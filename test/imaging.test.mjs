@@ -8,6 +8,7 @@ import {
   RULER_LEFT,
   RULER_TOP,
   addOuterPixelRuler,
+  cropRef,
   cropRgba,
   decodeImageFile,
   downscaleArea,
@@ -17,7 +18,7 @@ import {
   planOverviewScale,
   subdivideBox,
 } from "../src/imaging.mjs";
-import { IrisVault } from "../src/vault.mjs";
+import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
 
 test("downscaleIntegerBox uses Math.ceil, preserves trailing row, handles 4000x1, and uses premultiplied alpha (P1-14, P2-25)", () => {
   // 3x3 image with distinctive sentinel in trailing row y=2
@@ -205,7 +206,87 @@ test("addOuterPixelRuler preserves pixels untouched and subdivideBox covers full
   const tl = (RULER_TOP * wrapped.width + RULER_LEFT) * 4;
   assert.deepEqual([...wrapped.data.subarray(tl, tl + 4)], [250, 10, 20, 255]);
 
+  const native = addOuterPixelRuler({ width: 161, height: 161, data: new Uint8Array(161 * 161 * 4) }, 161, 161);
+  const tick = (x, y) => native.data[4 * (y * native.width + x)];
+  assert.equal(tick(RULER_LEFT + 100, RULER_TOP - 4), 55);
+  assert.equal(tick(RULER_LEFT + 99, RULER_TOP - 4), 243);
+  assert.equal(tick(RULER_LEFT - 4, RULER_TOP + 100), 55);
+
   const tiles = subdivideBox({ x: 0, y: 0, w: 3312, h: 2985 }, 3312, 2985, 1800, 60);
   assert.equal(tiles.length, 4);
   assert.ok(tiles.every((t) => t.w <= 1800 && t.h <= 1800));
+  // Budget is enforced before constructing a tile array, even for direct callers.
+  assert.throws(
+    () => subdivideBox({ x: 0, y: 0, w: 1_000_000, h: 1 }, 1_000_000, 1),
+    /32 tiles/,
+  );
+});
+
+test("direct JPEG overview keeps the raw matrix orientation warning", () => {
+  const item = { sha256: "a".repeat(64), blobRelPath: "small.jpg", width: 4, height: 2, exifOrientation: 6 };
+  const ov = generateOverview(new IrisVault(), item, { ruler: false });
+  assert.equal(ov.strategy, "direct-blob");
+  assert.equal(ov.exifOrientation, 6);
+  assert.match(ov.orientationNote, /raw decoded pixel matrix/);
+});
+
+test("cropRef validates before ingest and protects recently returned tiles across vault instances", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-cache-"));
+  try {
+    const dir = path.join(tmp, "vault");
+    const first = new IrisVault(dir, { maxCrops: 1 });
+    const second = new IrisVault(dir, { maxCrops: 1 });
+    const src = path.join(tmp, "input.png");
+    fs.writeFileSync(src, PNG.sync.write(new PNG({ width: 2000, height: 4 })));
+    const box = { x: 0, y: 0, w: 4, h: 4 };
+    const wide = { ...box, w: 2000 };
+    for (const opts of [
+      { boxes: [] },
+      { boxes: [box], grid: { cols: 1, rows: 1 } },
+      { boxes: [{ ...box, x: 2000 }] },
+      { boxes: [{ ...box, x: null }] },
+      { boxes: [wide] },
+      { boxes: Array(17).fill(wide) },
+      { grid: { cols: 1, rows: 5 } },
+    ]) {
+      assert.throws(() => cropRef(first, src, opts), InvalidParamsError);
+      assert.equal(fs.existsSync(first.indexPath), false);
+      assert.equal(fs.existsSync(first.blobsDir), false);
+    }
+    const a = cropRef(first, src, { boxes: [box] });
+    const file = a.crops[0].outputPath;
+    assert.throws(() => cropRef(second, a.sha256, { boxes: [{ ...box, x: 4 }] }), /recent results protected/);
+    assert.ok(fs.existsSync(file));
+    const old = new Date(0);
+    fs.utimesSync(file, old, old);
+    const b = cropRef(second, a.sha256, { boxes: [{ ...box, x: 4 }] });
+    assert.ok(fs.existsSync(b.crops[0].outputPath));
+    assert.equal(fs.existsSync(file), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("rebuild validates WebP chunk headers beyond the streamed 64 KiB prefix", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-riff-"));
+  try {
+    const vault = new IrisVault(path.join(tmp, "vault"));
+    const src = path.join(tmp, "wide-chunks.webp");
+    const webp = Buffer.alloc(12 + 18 + 8 + 65536 + 14);
+    webp.write("RIFF");
+    webp.writeUInt32LE(webp.length - 8, 4);
+    webp.write("WEBPVP8X", 8);
+    webp.writeUInt32LE(10, 16);
+    webp.write("JUNK", 30);
+    webp.writeUInt32LE(65536, 34);
+    webp.write("VP8L", webp.length - 14);
+    webp.writeUInt32LE(5, webp.length - 10);
+    webp[webp.length - 6] = 0x2f;
+    fs.writeFileSync(src, webp);
+    vault.ingestFile(src);
+    assert.equal(vault.rebuildIndex().rebuiltItems, 1);
+    assert.equal(vault.verify().ok, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

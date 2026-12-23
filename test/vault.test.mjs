@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import { IrisVault } from "../src/vault.mjs";
 
@@ -25,6 +26,38 @@ function writeTestPng(filePath, w, h, seed = 42) {
   }
   fs.writeFileSync(filePath, PNG.sync.write(png));
 }
+
+function sample(t) {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const img = path.join(tmp, "sample.png");
+  writeTestPng(img, 3, 2);
+  return { vault: new IrisVault(path.join(tmp, "vault")), img };
+}
+
+test("a failed hardlink must never publish by rename; cleanup failure is not a failed publication", (t) => {
+  const { vault, img } = sample(t);
+  let destination;
+  const link = t.mock.method(fs, "linkSync", (_, to) => {
+    destination = to;
+    throw Object.assign(new Error("hardlink denied"), { code: "EPERM" });
+  });
+  assert.throws(() => vault.ingestFile(img));
+  assert.ok(destination);
+  assert.equal(fs.existsSync(destination), false);
+  link.mock.restore();
+
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", (p) => {
+    if (path.dirname(p) === path.dirname(destination)) {
+      throw Object.assign(new Error("temporary file busy"), { code: "EBUSY" });
+    }
+    return unlink(p);
+  });
+  const published = vault.ingestFile(img);
+  assert.equal(published.deduplicated, false);
+  assert.deepEqual(fs.readFileSync(published.blobPath), fs.readFileSync(img));
+});
 
 test("vault ingests, detects equal-length blob tamper on re-ingest, and verifies full mirror integrity", () => {
   const tmp = makeTempDir();
@@ -96,6 +129,7 @@ test("missing index.json does NOT wipe notes metadata and rebuildIndex recovers 
       userTitle: "Human Title",
       allowOverwriteUserTitle: true,
     });
+    vault.ingestFile(img, { client: "agy" }); // Same source: seenCount must not be inferred from sources.length.
     vault.appendNote(r.sha256, {
       level: "verified-1:1",
       region: "full",
@@ -104,6 +138,12 @@ test("missing index.json does NOT wipe notes metadata and rebuildIndex recovers 
       tags: ["gold"],
       content: "Verbatim text",
     });
+
+    const before = vault.loadIndex().items[r.sha256];
+    const note = vault.readNote(r.sha256).note;
+    assert.equal(note.seenCount, 2);
+    assert.equal(note.firstSeenAt, before.firstSeenAt);
+    assert.equal(note.lastSeenAt, before.lastSeenAt);
 
     // Simulate index.json deletion
     fs.unlinkSync(vault.indexPath);
@@ -121,6 +161,7 @@ test("missing index.json does NOT wipe notes metadata and rebuildIndex recovers 
     assert.equal(idx.summary, "Important summary");
     assert.deepEqual(idx.tags, ["gold"]);
     assert.equal(idx.noteStatus, "verified-1:1");
+    assert.deepEqual(idx, before);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -132,11 +173,19 @@ test("missing note for indexed SHA errors on readNote and re-ingest (P1-08); arr
     const vault = new IrisVault(path.join(tmp, "vault"));
     const img = path.join(tmp, "x.png");
     writeTestPng(img, 50, 50, 12);
-    const r = vault.ingestFile(img);
+    const r = vault.ingestFile(img, { userTitle: "Last surviving title", allowOverwriteUserTitle: true });
+    const oldIndex = fs.readFileSync(vault.indexPath);
 
     fs.unlinkSync(r.notePath);
     assert.throws(() => vault.readNote(r.sha256), /Missing authoritative note document/);
     assert.throws(() => vault.ingestFile(img), /Note file missing on disk/);
+    // Losing a note must not let rebuild erase the only remaining copy of the title.
+    assert.throws(() => vault.rebuildIndex());
+    assert.deepEqual(fs.readFileSync(vault.indexPath), oldIndex);
+    assert.equal(vault.verify().ok, false);
+    fs.unlinkSync(r.blobPath); // Old index alone still proves the pair is missing.
+    assert.throws(() => vault.rebuildIndex());
+    assert.deepEqual(fs.readFileSync(vault.indexPath), oldIndex);
 
     // Corrupt index.json with items: []
     fs.writeFileSync(vault.indexPath, JSON.stringify({ schemaVersion: 1, updatedAt: "", items: [] }));
@@ -144,6 +193,103 @@ test("missing note for indexed SHA errors on readNote and re-ingest (P1-08); arr
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("verify and rebuild reject contradictions with the actual blob before replacing the index", (t) => {
+  const { vault, img } = sample(t);
+  const r = vault.ingestFile(img);
+  const before = fs.readFileSync(vault.indexPath);
+  const good = vault.readNote(r.sha256).note;
+  for (const change of [
+    { width: 3000 }, { height: 10 }, { bytes: 1 }, { bitDepth: 16 },
+    { exifOrientation: 6 }, { format: "jpeg" }, { mimeType: "image/jpeg" },
+  ]) {
+    const bad = { ...good, image: { ...good.image, ...change } };
+    fs.writeFileSync(r.notePath, JSON.stringify(bad));
+    // Both JSON files agree on the wrong value: the blob itself must be checked.
+    const mirrored = JSON.parse(before.toString("utf8"));
+    Object.assign(mirrored.items[r.sha256], change);
+    const damaged = JSON.stringify(mirrored);
+    fs.writeFileSync(vault.indexPath, damaged);
+    assert.equal(vault.verify().ok, false, JSON.stringify(change));
+    assert.throws(() => vault.rebuildIndex());
+    assert.equal(fs.readFileSync(vault.indexPath, "utf8"), damaged);
+  }
+  fs.writeFileSync(vault.indexPath, before);
+  const wrongPath = good.blobRelPath.replace(/\.png$/, ".jpg");
+  fs.writeFileSync(r.notePath, JSON.stringify({ ...good, blobRelPath: wrongPath }));
+  assert.equal(vault.verify().ok, false);
+  assert.throws(() => vault.rebuildIndex());
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+
+  // No previous index to consult: an orphan blob alone must also block rebuild.
+  fs.unlinkSync(vault.indexPath);
+  fs.unlinkSync(r.notePath);
+  assert.throws(() => vault.rebuildIndex());
+  assert.equal(fs.existsSync(vault.indexPath), false);
+});
+
+test("legacy notes recover missing bit depth and EXIF orientation from the actual image", (t) => {
+  const { vault, img } = sample(t);
+  const png = { width: 1, height: 1, data: Buffer.alloc(8, 255) };
+  fs.writeFileSync(img, PNG.sync.write(png, { bitDepth: 16, colorType: 6, inputColorType: 6 }));
+  const p = vault.ingestFile(img);
+  // Exif + TIFF little-endian IFD0 with a single SHORT Orientation=6.
+  const exifBuffer = Buffer.from("45786966000049492a0008000000010012010300010000000600000000000000", "hex");
+  fs.writeFileSync(img, jpeg.encode({ width: 1, height: 1, data: Buffer.alloc(4), exifBuffer }).data);
+  const j = vault.ingestFile(img);
+  for (const r of [p, j]) {
+    const note = vault.readNote(r.sha256).note;
+    delete note.image.bitDepth;
+    delete note.image.exifOrientation;
+    delete note.seenCount;
+    delete note.firstSeenAt;
+    delete note.lastSeenAt;
+    fs.writeFileSync(r.notePath, JSON.stringify(note));
+  }
+  fs.unlinkSync(vault.indexPath);
+  assert.equal(vault.rebuildIndex().rebuiltItems, 2);
+  const { items } = vault.loadIndex();
+  assert.equal(items[p.sha256].bitDepth, 16);
+  assert.equal(items[j.sha256].exifOrientation, 6);
+  assert.equal(vault.readNote(p.sha256).note.image.bitDepth, 16);
+  assert.equal(vault.readNote(j.sha256).note.image.exifOrientation, 6);
+  assert.equal(vault.verify().ok, true);
+});
+
+test("a corrupt index cannot redirect ordinary reads or appends to another image", (t) => {
+  const { vault, img } = sample(t);
+  const a = vault.ingestFile(img);
+  writeTestPng(img, 4, 5);
+  const b = vault.ingestFile(img);
+  const saved = fs.readFileSync(b.notePath);
+  const index = vault.loadIndex();
+  const original = index.items[a.sha256];
+  const other = index.items[b.sha256];
+  for (const patch of [other, { noteRelPath: other.noteRelPath }, { blobRelPath: other.blobRelPath }]) {
+    index.items[a.sha256] = { ...original, ...patch };
+    fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+    assert.throws(() => vault.resolveRef(a.sha256));
+    assert.throws(() => vault.appendNote(a.sha256, { level: "overview", content: "For A only" }));
+    assert.deepEqual(fs.readFileSync(b.notePath), saved);
+  }
+});
+
+test("path replacement after probing cannot transfer inferred full verification to a large image", (t) => {
+  const { vault, img } = sample(t);
+  const original = fs.readFileSync(img);
+  const probe = vault.probeLocalFile.bind(vault);
+  const calls = t.mock.method(vault, "probeLocalFile", (p) => {
+    const snapshot = probe(p);
+    writeTestPng(p, 3000, 2);
+    return snapshot;
+  });
+  const result = vault.appendNote(img, { level: "verified-1:1", content: "Observed 3x2" });
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(result.region, "full");
+  const item = vault.resolveRef(result.sha256);
+  assert.deepEqual(fs.readFileSync(vault.absPath(item.blobRelPath)), original);
+  assert.equal(vault.verify().ok, true);
 });
 
 test("appendNote validates bounds/userTitle BEFORE mutating vault (P1-09, P1-10, P1-11)", () => {
@@ -200,9 +346,65 @@ test("appendNote validates bounds/userTitle BEFORE mutating vault (P1-09, P1-10,
       /restricted to explicit user/,
     );
     assert.equal(vault.loadIndex().items[ing.sha256].userTitle, "Locked");
+    const userTitle = "x".repeat(159) + "🌍";
+    const summary = "y".repeat(239) + "🌍";
+    vault.updateMeta(ing.sha256, { userTitle: userTitle + "!", summary: summary + "!", allowOverwriteUserTitle: true });
+    const note = vault.readNote(ing.sha256).note;
+    assert.equal(note.userTitle, userTitle);
+    assert.equal(note.summary, summary);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("a live writer keeps its lock beyond 30s; a timed-out writer can retry after release", (t) => {
+  const { vault, img } = sample(t);
+  const { sha256 } = vault.ingestFile(img);
+  const other = new IrisVault(vault.root, { lockTimeoutMs: 40 });
+  const appendB = () => other.appendNote(sha256, { level: "overview", content: "B" });
+  vault.withLock(() => {
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(vault.lockPath, old, old);
+    assert.throws(appendB, /timed out|timeout/i);
+    vault.appendNote(sha256, { level: "overview", content: "A" });
+  });
+  appendB();
+  assert.deepEqual(vault.readNote(sha256).note.observations.map((o) => o.text), ["A", "B"]);
+  assert.equal(vault.verify().ok, true);
+});
+
+test("release never removes a replacement owner's lock", (t) => {
+  const { vault } = sample(t);
+  const replacement = path.join(vault.lockPath, "new-owner");
+  assert.throws(() => vault.withLock(() => {
+    const [token] = fs.readdirSync(vault.lockPath);
+    fs.rmdirSync(path.join(vault.lockPath, token));
+    fs.mkdirSync(replacement);
+  }), { code: "ENOENT" });
+  assert.ok(fs.existsSync(replacement));
+});
+
+test("transient rename failures retry; an interrupted projection recovers the committed note exactly once", (t) => {
+  const { vault, img } = sample(t);
+  const { sha256 } = vault.ingestFile(img);
+  const before = fs.readFileSync(vault.indexPath);
+  const rename = fs.renameSync;
+  let transient = 0;
+  const fault = t.mock.method(fs, "renameSync", (source, dest) => {
+    if (dest === vault.indexPath) throw Object.assign(new Error("interrupted"), { code: "EIO" });
+    if (++transient <= 2) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return rename(source, dest);
+  });
+  assert.throws(() => vault.appendNote(sha256, { level: "overview", content: "only once", aiTitle: "saved" }),
+    /already saved.*rebuild-index/);
+  fault.mock.restore();
+  assert.equal(transient, 3);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+  assert.equal(vault.verify().ok, false);
+  vault.rebuildIndex();
+  assert.equal(vault.loadIndex().items[sha256].aiTitle, "saved");
+  assert.deepEqual(vault.readNote(sha256).note.observations.map(o => o.text), ["only once"]);
+  assert.equal(vault.verify().ok, true);
 });
 
 test("cross-process concurrent writes preserve all observations under vault lock (P0-01)", async () => {
@@ -214,18 +416,7 @@ test("cross-process concurrent writes preserve all observations under vault lock
     const vault = new IrisVault(vaultDir);
     const r = vault.ingestFile(img);
 
-    const runCli = (args) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [CLI_PATH, ...args], { stdio: ["ignore", "pipe", "pipe"] });
-        let out = "";
-        let err = "";
-        child.stdout.on("data", (d) => (out += d));
-        child.stderr.on("data", (d) => (err += d));
-        child.on("close", (code) => {
-          if (code === 0) resolve(JSON.parse(out));
-          else reject(new Error(`exit ${code}: ${err}`));
-        });
-      });
+    const runCli = async args => JSON.parse(await runNode(tmp, [CLI_PATH, ...args]));
 
     // Launch 4 concurrent note appends across separate OS processes
     const results = await Promise.all([
@@ -248,7 +439,7 @@ test("cross-process concurrent writes preserve all observations under vault lock
   }
 });
 
-test("pruneCrops uses LRU only on managed filenames and protects active batch (P1-20, P2-31)", () => {
+test("pruneCrops tolerates concurrent removal and protects the active batch and unmanaged files", (t) => {
   const tmp = makeTempDir();
   try {
     const vault = new IrisVault(path.join(tmp, "vault"), { maxCrops: 2 });
@@ -266,9 +457,19 @@ test("pruneCrops uses LRU only on managed filenames and protects active batch (P
       managed.push(p);
     }
 
+    // A second client cleaned one file after readdir but before stat.
+    const vanished = path.join(vault.cropsDir, `${sha}_c_v1_4_0_10x10.png`);
+    fs.writeFileSync(vanished, "stale");
+    const stat = fs.statSync;
+    t.mock.method(fs, "statSync", (p, ...args) => {
+      if (p === vanished && fs.existsSync(p)) fs.unlinkSync(p);
+      return stat(p, ...args);
+    });
+
     // Protect oldest file managed[0]; expect managed[1] and managed[2] to be evicted
     const removed = vault.pruneCrops(new Set([managed[0]]));
     assert.equal(removed, 2);
+    assert.equal(fs.existsSync(vanished), false);
     assert.equal(fs.existsSync(foreign), true);
     assert.equal(fs.existsSync(managed[0]), true);
     assert.equal(fs.existsSync(managed[3]), true);

@@ -4,7 +4,7 @@
  * Shares core vault/imaging/action-resolution logic with the Stdio MCP server.
  */
 
-import { generateCrops, generateOverview } from "./imaging.mjs";
+import { cropRef, generateOverview } from "./imaging.mjs";
 import { resolveNoteAction, startStdioServer } from "./mcp-server.mjs";
 import { IrisVault } from "./vault.mjs";
 
@@ -63,6 +63,7 @@ export function parseArgs(argv) {
     } else if (a === "--meta") {
       flags.meta = true;
     } else if (a === "--full") {
+      if (flags.region !== undefined) throw new Error("--full and --region are mutually exclusive");
       flags.region = "full";
     } else if (a === "--vault" && i + 1 < argv.length) {
       flags.vault = argv[++i];
@@ -93,6 +94,7 @@ export function parseArgs(argv) {
     } else if (a === "--text" && i + 1 < argv.length) {
       flags.text = argv[++i];
     } else if (a === "--region" && i + 1 < argv.length) {
+      if (flags.region !== undefined) throw new Error("--full and --region are mutually exclusive");
       const val = argv[++i];
       flags.region = val === "full" ? "full" : parseBoxString(val);
     } else if (a === "--ai-title" && i + 1 < argv.length) {
@@ -135,38 +137,21 @@ function main() {
 
   if (command === "inspect") {
     if (rest.length === 0) throw new Error("inspect requires at least one file path or sha256 ref");
-    const items = rest.map((entry) => {
-      if (/^[0-9a-f]{8,64}$/i.test(entry.trim())) {
-        const hasMetaUpdate = Boolean(flags.project) || flags.tags.length > 0 || flags.userTitle !== undefined;
-        if (hasMetaUpdate) {
-          vault.updateMeta(entry, {
-            project: flags.project,
-            tags: flags.tags,
-            userTitle: flags.userTitle,
-            client: flags.client || "cli",
-            conversationId: flags.conversationId,
-            allowOverwriteUserTitle: flags.userTitle !== undefined,
-          });
-        }
-        const existing = vault.resolveRef(entry, { autoIngest: false });
-        return vault.buildInspectResult(existing, { deduplicated: true });
-      }
-      return vault.ingestFile(entry, {
-        client: flags.client || "cli",
-        via: flags.via || "local-path",
-        conversationId: flags.conversationId,
-        project: flags.project,
-        tags: flags.tags,
-        userTitle: flags.userTitle,
-        allowOverwriteUserTitle: flags.userTitle !== undefined,
-      });
-    });
+    const meta = {
+      client: flags.client || "cli", via: flags.via, conversationId: flags.conversationId,
+      project: flags.project, tags: flags.tags, userTitle: flags.userTitle,
+      allowOverwriteUserTitle: flags.userTitle !== undefined,
+    };
+    const items = rest.map(entry => /^[0-9a-f]{8,64}$/i.test(entry.trim())
+      ? vault.inspectRef(entry, meta) : vault.ingestFile(entry, meta));
     console.log(JSON.stringify({ vaultDir: vault.root, count: items.length, items }, null, 2));
     return;
   }
 
   if (command === "overview") {
     if (!rest[0]) throw new Error("overview requires a sha256 ref or file path");
+    if (flags.mode !== undefined && !["integer", "auto"].includes(flags.mode)) throw new Error("Invalid --mode");
+    if (flags.maxSide !== undefined && !Number.isSafeInteger(flags.maxSide)) throw new Error("Invalid --max-side");
     const item = vault.resolveRef(rest[0], {
       autoIngest: true,
       client: flags.client || "cli",
@@ -184,17 +169,15 @@ function main() {
 
   if (command === "crop") {
     if (!rest[0]) throw new Error("crop requires a sha256 ref or file path");
-    const item = vault.resolveRef(rest[0], {
-      autoIngest: true,
-      client: flags.client || "cli",
-      conversationId: flags.conversationId,
-      project: flags.project,
-    });
-    const res = generateCrops(vault, item, {
+    const res = cropRef(vault, rest[0], {
       boxes: flags.boxes.length > 0 ? flags.boxes : undefined,
       grid: flags.grid,
       overlap: flags.overlap,
       autoTile: flags.autoTile !== false,
+    }, {
+      client: flags.client || "cli",
+      conversationId: flags.conversationId,
+      project: flags.project,
     });
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -212,6 +195,9 @@ function main() {
       tags: flags.tags,
       project: flags.project,
     });
+    if (action !== "append" && (flags.level !== undefined || flags.region !== undefined || flags.text !== undefined)) {
+      throw new Error("--level, --region and --full require a note with --text");
+    }
     if (action === "read") {
       const res = vault.readNote(rest[0]);
       console.log(JSON.stringify(res, null, 2));

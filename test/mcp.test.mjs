@@ -1,187 +1,167 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
+import { sha256Buffer } from "../src/vault.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
-import { MAX_INLINE_BYTES } from "../src/mcp-server.mjs";
+import { InvalidParamsError, MAX_INLINE_BYTES, createMcpHandler, executeTool, serializeBoundedJson } from "../src/mcp-server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "src", "mcp-entry.mjs");
 
-function startMcp(vaultDir) {
-  const child = spawn(process.execPath, [ENTRY_PATH], {
-    env: { ...process.env, AGY_IRIS_VAULT: vaultDir },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  const pending = new Map();
-  let batchWaiter = null;
-
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    const msg = JSON.parse(trimmed);
-    if (Array.isArray(msg)) {
-      if (batchWaiter) {
-        const fn = batchWaiter;
-        batchWaiter = null;
-        fn(msg);
-      }
-      return;
-    }
-    const waiter = pending.get(msg.id);
-    if (waiter) {
-      pending.delete(msg.id);
-      waiter(msg);
-    }
-  });
-
-  let nextId = 1;
-  function sendRaw(payload, expectId = null) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timeout waiting for MCP response")), 8000);
-      if (Array.isArray(payload)) {
-        batchWaiter = (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        };
-      } else {
-        pending.set(expectId, (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        });
-      }
-      child.stdin.write(JSON.stringify(payload) + "\n");
-    });
-  }
-
-  function send(method, params) {
-    const id = nextId++;
-    return sendRaw({ jsonrpc: "2.0", id, method, params }, id);
-  }
-
-  function notify(method, params) {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
-  }
-
-  return {
-    send,
-    sendRaw,
-    notify,
-    close: () => {
-      rl.close();
-      child.stdin.end();
-      child.kill();
-    },
-  };
+function boundedJson(text) {
+  assert.ok(Buffer.byteLength(text) <= MAX_INLINE_BYTES);
+  assert.ok(!text.includes("\uFFFD"));
+  return JSON.parse(text);
 }
 
-test("Stdio MCP enforces version whitelist, batch arrays, JSON-RPC error codes, and bounded valid Chinese JSON (P0-03, P0-04, P1-21)", async () => {
+const initParams = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+
+test("MCP lifecycle rejects premature, malformed, batched or repeated initialization", () => {
+  const { handlePayload: handle, getState } = createMcpHandler();
+  const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: initParams };
+  const ready = { jsonrpc: "2.0", method: "notifications/initialized" };
+  const list = { jsonrpc: "2.0", id: 2, method: "tools/list" };
+  assert.equal(handle(ready), null);
+  assert.equal(handle(list).error.code, -32600);
+  assert.equal(handle([init])[0].error.code, -32600);
+  assert.equal(handle({ ...init, params: {} }).error.code, -32602);
+  assert.equal(handle({ ...init, id: 1.25 }).error.code, -32600);
+  assert.equal(getState().phase, "uninitialized");
+  assert.equal(handle(init).result.protocolVersion, initParams.protocolVersion);
+  assert.equal(getState().phase, "initializing");
+  assert.equal(handle({ ...list, method: "tools/call" }).error.code, -32600);
+  assert.equal(handle(ready), null);
+  assert.equal(getState().phase, "ready");
+  assert.equal(handle(init).error.code, -32600);
+  assert.equal(handle(list).result.tools.length, 5);
+  assert.equal(handle([ready, ready]), null);
+  assert.equal(handle([ready, list]).length, 1);
+  assert.equal(handle([]).error.code, -32600);
+  const old = createMcpHandler();
+  const version = "2024-11-05";
+  assert.equal(old.handlePayload({ ...init, params: { ...initParams, protocolVersion: version } }).result.protocolVersion, version);
+});
+
+test("8000B cap holds for long paths, deep data, omitted final observation and tool errors", () => {
+  const huge = "图🙂\n".repeat(4000);
+  const note = { observations: [{ text: huge }] };
+  const dropped = boundedJson(serializeBoundedJson({ note, tags: ["x".repeat(7900)] }));
+  assert.equal(dropped.omittedObservations, 1);
+  assert.deepEqual(dropped.note.observations, []);
+  assert.equal(note.observations[0].text, huge);
+  assert.equal(boundedJson(serializeBoundedJson({ text: huge }, 8000, huge)).truncated, true);
+  let deep = "value";
+  for (let i = 0; i < 10000; i++) deep = { nested: deep };
+  assert.equal(boundedJson(serializeBoundedJson(deep)).truncated, true);
+
+  const { handlePayload: handle } = createMcpHandler();
+  const request = (method, params) => handle({ jsonrpc: "2.0", id: 1, method, params });
+  request("initialize", initParams);
+  handle({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const unknown = request(huge);
+  assert.equal(boundedJson(JSON.stringify(unknown)).error.code, -32601);
+  const invalid = request("tools/call", { name: "iris_inspect", arguments: { paths: [deep] } });
+  assert.equal(invalid.error.code, -32602);
+  const longPath = request("tools/call", { name: "iris_index", arguments: { vaultDir: "大".repeat(3000) } });
+  boundedJson(longPath.result.content[0].text);
+  const failed = request("tools/call", { name: "iris_note", arguments: { ref: huge, vaultDir: REPO_ROOT } });
+  assert.equal(failed.result.isError, true);
+  assert.ok(boundedJson(failed.result.content[0].text).error);
+});
+
+test("32-tile grid returns every output and rejects invalid input before ingestion", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-grid-"));
+  try {
+    const vaultDir = path.join(tmp, "vault");
+    const ref = path.join(tmp, "grid.png");
+    const png = new PNG({ width: 128, height: 64 });
+    fs.writeFileSync(ref, PNG.sync.write(png));
+    const grid = { cols: 8, rows: 4, overlap: 0 };
+    const call = (name, args) => executeTool(name, { vaultDir, ...args });
+    for (const args of [{ boxes: [] }, { boxes: [], grid }, { grid: { ...grid, cols: 0 } }]) {
+      assert.throws(() => call("iris_crop", { ref, ...args }), InvalidParamsError);
+    }
+    assert.throws(() => call("iris_inspect", { paths: [ref, 23] }), InvalidParamsError);
+    assert.throws(() => call("iris_note", {
+      ref, content: "invalid", level: "verified-1:1", full: true, region: { x: 0, y: 0, w: 1, h: 1 },
+    }), InvalidParamsError);
+    assert.equal(fs.existsSync(path.join(vaultDir, "index.json")), false);
+
+    const result = boundedJson(call("iris_crop", { ref, grid }).text);
+    assert.equal(result.count, 32);
+    assert.equal(result.crops.length, 32);
+    assert.equal(new Set(result.crops.map((c) => c.file)).size, 32);
+    result.crops.forEach(({ file, region }, i) => {
+      assert.deepEqual(region, { x: 16 * (i % 8), y: 16 * Math.floor(i / 8), w: 16, h: 16 });
+      assert.ok(fs.existsSync(path.join(result.cropsDir, file)));
+    });
+    const boxes = result.crops.map((c) => ({ ...c.region, label: "长".repeat(5000) }));
+    const large = boundedJson(call("iris_crop", { ref: result.sha256, boxes }).text);
+    assert.equal(large.crops.length, 32);
+    assert.equal(large.labelsOmitted, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Stdio MCP: real entrypoint, negotiated session, batches, errors, provenance and bounded UTF-8", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-"));
-  const vaultDir = path.join(tmp, "vault");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const imgPath = path.join(tmp, "board.png");
   const png = new PNG({ width: 300, height: 200 });
   png.data.fill(180);
-  fs.writeFileSync(imgPath, PNG.sync.write(png));
-
-  const client = startMcp(vaultDir);
-  try {
-    // Unknown protocol version must NOT be echoed back verbatim
-    const initUnknown = await client.send("initialize", {
-      protocolVersion: "2099-01-01",
-      capabilities: {},
-      clientInfo: { name: "test", version: "1.0" },
-    });
-    assert.equal(initUnknown.result.protocolVersion, "2025-03-26");
-
-    // Supported version accepted + notifications/initialized produces no response
-    const init = await client.send("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "test", version: "1.0" },
-    });
-    assert.equal(init.result.protocolVersion, "2025-03-26");
-    client.notify("notifications/initialized", {});
-
-    // JSON-RPC batch array returns array of responses (P0-04)
-    const batch = await client.sendRaw([
-      { jsonrpc: "2.0", id: "b1", method: "ping" },
-      { jsonrpc: "2.0", id: "b2", method: "ping" },
-    ]);
-    assert.equal(Array.isArray(batch), true);
-    assert.equal(batch.length, 2);
-    assert.deepEqual(batch.map((r) => r.id), ["b1", "b2"]);
-
-    // Strict JSON-RPC error codes (P1-21)
-    const badVer = await client.sendRaw({ jsonrpc: "1.0", id: 9001, method: "ping" }, 9001);
-    assert.equal(badVer.error.code, -32600);
-
-    const emptyObj = await client.sendRaw({}, null);
-    assert.equal(emptyObj.error.code, -32600);
-
-    const nullId = await client.sendRaw({ jsonrpc: "2.0", id: null, method: "ping" }, null);
-    assert.equal(nullId.error.code, -32600);
-
-    const unknownTool = await client.send("tools/call", { name: "iris_nonexistent", arguments: {} });
-    assert.equal(unknownTool.error.code, -32602);
-
-    const badParams = await client.send("tools/call", { name: "iris_inspect", arguments: { paths: [] } });
-    assert.equal(badParams.error.code, -32602);
-
-    // Reject userTitle mutation via MCP (P1-10)
-    const inspectResp = await client.send("tools/call", {
-      name: "iris_inspect",
-      arguments: { paths: [imgPath], client: "agy", conversationId: "conv-1", project: "p1" },
-    });
-    const sha = JSON.parse(inspectResp.result.content[0].text).items[0].sha256;
-
-    const forbidUserTitle = await client.send("tools/call", {
-      name: "iris_note",
-      arguments: { ref: sha, userTitle: "nope", aiTitle: "ok" },
-    });
-    assert.equal(forbidUserTitle.error.code, -32602);
-
-    // Append >10KB Chinese note and verify read returns <=8000B VALID JSON with zero U+FFFD (P0-03)
-    const longZh = "季度核心指标分层与核验规则逐字核实文本。".repeat(350);
-    const appendResp = await client.send("tools/call", {
-      name: "iris_note",
-      arguments: {
-        ref: sha,
-        level: "verified-1:1",
-        full: true,
-        aiTitle: "超长中文笔记测试",
-        content: longZh,
-      },
-    });
-    assert.equal(appendResp.result.isError, false);
-
-    const readResp = await client.send("tools/call", {
-      name: "iris_note",
-      arguments: { ref: sha, action: "read" },
-    });
-    const rawText = readResp.result.content[0].text;
-    assert.ok(Buffer.byteLength(rawText, "utf8") <= MAX_INLINE_BYTES);
-    assert.equal(rawText.includes("\uFFFD"), false);
-    const parsedNote = JSON.parse(rawText);
-    assert.equal(parsedNote.truncated, true);
-    assert.ok(parsedNote.fullPath);
-
-    // 20-item inspect batch must also stay <=8000B valid JSON
-    const batch20 = await client.send("tools/call", {
-      name: "iris_inspect",
-      arguments: { paths: Array.from({ length: 20 }, () => sha) },
-    });
-    const text20 = batch20.result.content[0].text;
-    assert.ok(Buffer.byteLength(text20, "utf8") <= MAX_INLINE_BYTES);
-    const parsed20 = JSON.parse(text20);
-    assert.equal(parsed20.truncated, true);
-    assert.ok(parsed20.omittedCount > 0);
-  } finally {
-    client.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  const data = PNG.sync.write(png);
+  fs.writeFileSync(imgPath, data);
+  const sha = sha256Buffer(data);
+  const request = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+  const tool = (id, name, args) => request(id, "tools/call", { name, arguments: args });
+  const input = [
+    request(1, "initialize", { ...initParams, protocolVersion: "2099-01-01" }),
+    request(undefined, "notifications/initialized"),
+    [request("b1", "ping"), request("b2", "ping")],
+    { jsonrpc: "1.0", id: 3, method: "ping" },
+    {},
+    request(null, "ping"),
+    tool(6, "iris_nonexistent", {}),
+    tool(7, "iris_inspect", { paths: [] }),
+    tool(8, "iris_inspect", { paths: [imgPath], client: "agy", conversationId: "conv-1", project: "p1" }),
+    tool(9, "iris_inspect", { paths: [sha], conversationId: "conv-2" }),
+    tool(10, "iris_index", { conversationId: "conv-2" }),
+    tool(11, "iris_note", { ref: sha, userTitle: "nope", aiTitle: "ok" }),
+    tool(12, "iris_note", {
+      ref: sha, level: "verified-1:1", full: true,
+      aiTitle: "字".repeat(159) + "🙂末尾",
+      content: "季度核心指标分层与核验规则逐字核实文本。".repeat(350),
+    }),
+    tool(13, "iris_note", { ref: sha, action: "read" }),
+    tool(14, "iris_inspect", { paths: Array(20).fill(sha) }),
+  ];
+  const output = await runNode(tmp, [ENTRY_PATH], input.map(m => JSON.stringify(m)).join("\r\n") + "\n", {
+    ...process.env, AGY_IRIS_VAULT: path.join(tmp, "vault"),
+  });
+  // No stray stdout, including replies to notifications. Each line must be one JSON value.
+  const replies = output.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(replies.map(r => Array.isArray(r) ? r.map(m => m.id) : r.id),
+    [1, ["b1", "b2"], 3, null, null, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+  assert.equal(replies[0].result.protocolVersion, "2025-03-26");
+  assert.deepEqual(replies[1].map(r => r.result), [{}, {}]);
+  assert.deepEqual(replies.slice(2, 7).map(r => r.error.code), [-32600, -32600, -32600, -32602, -32602]);
+  const result = id => {
+    const { result } = replies.find(r => r.id === id);
+    assert.equal(result.isError, false);
+    return boundedJson(result.content[0].text);
+  };
+  assert.equal(result(8).items[0].sha256, sha);
+  assert.equal(result(9).items[0].sha256, sha);
+  assert.equal(result(10).matched, 1);
+  assert.equal(replies.find(r => r.id === 11).error.code, -32602);
+  assert.equal(result(12).aiTitle, "字".repeat(159) + "🙂");
+  assert.equal(result(13).truncated, true);
+  assert.ok(result(13).fullPath);
+  assert.equal(result(14).truncated, true);
+  assert.ok(result(14).omittedCount > 0);
 });

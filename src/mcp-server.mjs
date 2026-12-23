@@ -11,8 +11,10 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { generateCrops, generateOverview } from "./imaging.mjs";
-import { IrisVault } from "./vault.mjs";
+import { cropRef, generateOverview } from "./imaging.mjs";
+import { InvalidParamsError, IrisVault } from "./vault.mjs";
+
+export { InvalidParamsError };
 
 export const SERVER_INFO = {
   name: "agy-iris",
@@ -22,13 +24,6 @@ export const SERVER_INFO = {
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
 export const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 export const MAX_INLINE_BYTES = 8000;
-
-export class InvalidParamsError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "InvalidParamsError";
-  }
-}
 
 export class UnknownToolError extends Error {
   constructor(name) {
@@ -134,7 +129,7 @@ export const TOOLS = [
   {
     name: "iris_crop",
     description:
-      "Crop one or more 1:1 native-pixel lossless PNG regions from an immutable 8-bit PNG/JPEG vault blob using original image coordinates (or an even grid). Rejects empty intersections; boxes >1800px auto-tile with 60px overlap so every output stays <=2000px for lossless read_file.",
+      "Crop 1:1 PNGs from an 8-bit PNG/JPEG. Supply either boxes or grid, at most 32 tiles. Boxes >1800px auto-tile with 60px overlap. For each crop use outputPath if present, else join cropsDir and file.",
     inputSchema: {
       type: "object",
       properties: {
@@ -290,7 +285,7 @@ export const TOOLS = [
   },
 ];
 
-const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
+const TOOL_SCHEMAS = new Map(TOOLS.map((t) => [t.name, t.inputSchema]));
 
 /**
  * Shared note-action resolution used by both MCP and CLI so behavior is 100% consistent.
@@ -298,7 +293,7 @@ const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
 export function resolveNoteAction(opts = {}) {
   if (opts.action) return opts.action;
   if (opts.read) return "read";
-  if (opts.content || opts.text) return "append";
+  if (opts.content !== undefined || opts.text !== undefined) return "append";
   const hasMeta =
     Boolean(opts.meta) ||
     opts.aiTitle !== undefined ||
@@ -314,10 +309,11 @@ export function resolveNoteAction(opts = {}) {
  * Never produces U+FFFD or splits surrogate pairs.
  */
 export function truncateUtf8Safe(str, maxBytes, suffix = "...") {
-  const s = String(str ?? "");
+  const s = String(str ?? "").toWellFormed();
   if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
-  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (suffixBytes > maxBytes) return "";
+  const budget = maxBytes - suffixBytes;
   let bytes = 0;
   let out = "";
   for (const ch of s) {
@@ -329,292 +325,232 @@ export function truncateUtf8Safe(str, maxBytes, suffix = "...") {
   return out + suffix;
 }
 
-/**
- * Serialize a structured JSON payload guaranteed to be valid JSON and strictly <= maxBytes UTF-8.
- * Trims list entries or long observation text at the object level before JSON.stringify.
- */
+// Always measure the serialized form: escaping can expand even an ASCII string.
+function fit(value, maxBytes) {
+  try {
+    const text = JSON.stringify(value);
+    return text && Buffer.byteLength(text) <= maxBytes ? text : null;
+  } catch {
+    return null; // e.g. excessive nesting
+  }
+}
+
+function largestPage(length, build, maxBytes) {
+  let lo = 0;
+  let hi = Math.min(length, maxBytes); // even a one-byte item needs space
+  let best = null;
+  while (lo <= hi) {
+    const n = Math.floor((lo + hi) / 2);
+    const text = fit(build(n), maxBytes);
+    if (text) {
+      best = text;
+      lo = n + 1;
+    } else {
+      hi = n - 1;
+    }
+  }
+  return best;
+}
+
 export function serializeBoundedJson(payload, maxBytes = MAX_INLINE_BYTES, fallbackPath = null) {
-  let json = JSON.stringify(payload, null, 2);
-  if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
+  const cap = Number.isInteger(maxBytes) ? Math.min(maxBytes, MAX_INLINE_BYTES) : MAX_INLINE_BYTES;
+  const complete = fit(payload, cap);
+  if (complete) return complete;
 
-  const clone = structuredClone(payload);
-  clone.truncated = true;
-  if (fallbackPath) clone.fullPath = fallbackPath;
+  const summary = { truncated: true };
+  const fullPath = fallbackPath || payload?.notePath || payload?.indexPath;
+  if (typeof fullPath === "string" && fit({ ...summary, fullPath }, cap)) summary.fullPath = fullPath;
 
-  // 1. Trim list-style payloads (items / crops)
-  for (const listKey of ["items", "crops"]) {
-    if (Array.isArray(clone[listKey])) {
-      const originalCount = clone[listKey].length;
-      while (clone[listKey].length > 0) {
-        clone.showing = clone[listKey].length;
-        clone.omittedCount = originalCount - clone[listKey].length;
-        json = JSON.stringify(clone, null, 2);
-        if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-        clone[listKey].pop();
-      }
-      clone.showing = 0;
-      clone.omittedCount = originalCount;
+  if (Array.isArray(payload?.items)) {
+    const items = payload.items;
+    const page = largestPage(items.length, (n) => ({
+      ...payload, ...summary, showing: n, omittedCount: items.length - n, items: items.slice(0, n),
+    }), cap);
+    if (page) return page;
+    summary.omittedCount = items.length;
+  }
+
+  if (isPlainObject(payload?.note)) {
+    const note = { ...payload.note };
+    if (Array.isArray(note.sources) && note.sources.length > 3) {
+      summary.omittedSources = note.sources.length - 3;
+      note.sources = note.sources.slice(-3);
+    }
+    const obs = note.observations ?? [];
+    if (Array.isArray(obs)) {
+      const page = largestPage(obs.length, (n) => ({
+        ...payload, ...summary, omittedObservations: obs.length - n,
+        note: {
+          ...note,
+          observations: obs.slice(obs.length - n).map((o) =>
+            typeof o?.text === "string" ? { ...o, text: truncateUtf8Safe(o.text, 400) } : o),
+        },
+      }), cap);
+      if (page) return page;
+      summary.omittedObservations = obs.length;
     }
   }
 
-  // 2. Trim note read payloads (observations & sources)
-  if (clone.note && typeof clone.note === "object") {
-    if (Array.isArray(clone.note.sources) && clone.note.sources.length > 3) {
-      clone.omittedSources = clone.note.sources.length - 3;
-      clone.note.sources = clone.note.sources.slice(-3);
-      json = JSON.stringify(clone, null, 2);
-      if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-    }
-    if (Array.isArray(clone.note.observations)) {
-      const totalObs = clone.note.observations.length;
-      // First shrink individual long text fields
-      for (const obs of clone.note.observations) {
-        if (typeof obs.text === "string" && Buffer.byteLength(obs.text, "utf8") > 400) {
-          obs.text = truncateUtf8Safe(obs.text, 400, " ...[truncated; read full notePath via read_file]");
-        }
-      }
-      json = JSON.stringify(clone, null, 2);
-      if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-      // Next drop older observations while keeping the newest ones
-      while (clone.note.observations.length > 0) {
-        clone.omittedObservations = totalObs - clone.note.observations.length;
-        json = JSON.stringify(clone, null, 2);
-        if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-        clone.note.observations.shift();
-      }
-    }
+  // Prefer exact omission counts over a path that no longer fits. Never return a partial path.
+  const small = fit(summary, cap);
+  if (small) return small;
+  delete summary.fullPath;
+  return fit(summary, cap) ?? fit({ truncated: true }, cap) ?? (cap >= 2 ? "{}" : "0");
+}
+
+// Never drop tiles: the vault-relative form with bounded coordinates and generated file names
+// fits all 32 outputs even when user labels or the absolute vault path are exceptionally long.
+function serializeCrops(result, cropsDir) {
+  if (result.count === 1) {
+    const single = fit(result, MAX_INLINE_BYTES);
+    if (single) return single;
   }
-
-  // 3. Try compact JSON (no pretty whitespace)
-  json = JSON.stringify(clone);
-  if (Buffer.byteLength(json, "utf8") <= maxBytes) return json;
-
-  // 4. Guaranteed minimal valid JSON fallback
-  const minimal = {
-    truncated: true,
-    fullPath: fallbackPath || clone.notePath || clone.indexPath || null,
-    message: "Response exceeded inline byte cap; inspect fullPath via read_file or narrow query.",
-  };
-  return JSON.stringify(minimal);
+  const crops = result.crops.map(({ outputPath, region, label }) => ({
+    file: path.basename(outputPath), region, ...(label ? { label } : {}),
+  }));
+  const compact = { ...result, cropsDir, crops };
+  let text = fit(compact, MAX_INLINE_BYTES);
+  if (text) return text;
+  if (crops.some((c) => c.label)) {
+    for (const c of crops) delete c.label;
+    compact.labelsOmitted = true;
+    text = fit(compact, MAX_INLINE_BYTES);
+    if (text) return text;
+  }
+  compact.cropsDir = "crops";
+  compact.relativeToVault = true;
+  return serializeBoundedJson(compact);
 }
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-export function executeTool(name, args) {
-  if (!TOOL_NAMES.has(name)) {
-    throw new UnknownToolError(name);
+// Validate only the schema vocabulary used by TOOLS. Recursion follows the fixed schema,
+// never user-controlled nesting, and completes before any item in a batch can be ingested.
+function validateArg(value, schema, field) {
+  const fail = () => { throw new InvalidParamsError("Invalid parameter: " + field); };
+  if (schema.type === "object") {
+    if (!isPlainObject(value)) fail();
+    for (const key of schema.required ?? []) {
+      if (!Object.hasOwn(value, key)) throw new InvalidParamsError("Missing parameter: " + field + "." + key);
+    }
+    for (const key of Object.keys(value)) {
+      if (!Object.hasOwn(schema.properties, key)) throw new InvalidParamsError("Unknown parameter: " + key);
+      validateArg(value[key], schema.properties[key], field + "." + key);
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(value)) fail();
+    for (const item of value) validateArg(item, schema.items, field + "[]");
+  } else if (schema.type === "integer") {
+    if (!Number.isSafeInteger(value)) fail();
+  } else if (schema.type === "number") {
+    if (!Number.isFinite(value)) fail();
+  } else if (typeof value !== schema.type || (schema.enum && !schema.enum.includes(value))) {
+    fail();
   }
-  if (args !== undefined && !isPlainObject(args)) {
-    throw new InvalidParamsError("Tool arguments must be a JSON object");
-  }
-  const a = args || {};
+}
+
+export function executeTool(name, args = {}) {
+  const schema = TOOL_SCHEMAS.get(name);
+  if (!schema) throw new UnknownToolError(name);
+  validateArg(args, schema, name);
+  const a = args;
+  if (a.ref !== undefined && !a.ref.trim()) throw new InvalidParamsError("ref must be non-empty");
+  if (a.vaultDir !== undefined && !a.vaultDir.trim()) throw new InvalidParamsError("vaultDir must be non-empty");
   const vault = new IrisVault(a.vaultDir);
 
   if (name === "iris_inspect") {
-    if (!Array.isArray(a.paths) || a.paths.length === 0 || a.paths.length > 20) {
-      throw new InvalidParamsError("paths must be an array of 1..20 strings");
+    if (!a.paths.length || a.paths.length > 20 || a.paths.some((p) => !p.trim())) {
+      throw new InvalidParamsError("paths must be an array of 1..20 non-empty strings");
     }
-    if (a.userTitle !== undefined) {
-      throw new InvalidParamsError("userTitle cannot be modified via AI MCP tools; use CLI --user-title instead");
-    }
-    const results = [];
-    for (const entry of a.paths) {
-      if (typeof entry !== "string" || !entry.trim()) {
-        results.push({ input: entry, error: "Path/ref must be a non-empty string" });
-        continue;
-      }
+    const items = a.paths.map((entry) => {
       try {
-        const isHexRef = /^[0-9a-f]{8,64}$/i.test(entry.trim());
-        let res;
-        if (isHexRef) {
-          const hasMetaUpdate = Boolean(a.project) || (Array.isArray(a.tags) && a.tags.length > 0);
-          if (hasMetaUpdate) {
-            vault.updateMeta(entry, {
-              project: a.project,
-              tags: a.tags,
-              client: a.client || "agy",
-              conversationId: a.conversationId,
-              allowOverwriteUserTitle: false,
-            });
-          }
-          const existing = vault.resolveRef(entry, { autoIngest: false });
-          res = vault.buildInspectResult(existing, { deduplicated: true });
-        } else {
-          res = vault.ingestFile(entry, {
-            client: a.client || "agy",
-            via: a.via || "local-path",
-            conversationId: a.conversationId,
-            project: a.project,
-            tags: a.tags,
-            allowOverwriteUserTitle: false,
-          });
-        }
-        results.push(res);
+        return /^[0-9a-f]{8,64}$/i.test(entry.trim()) ? vault.inspectRef(entry, a) : vault.ingestFile(entry, a);
       } catch (err) {
-        results.push({ input: entry, error: truncateUtf8Safe(err.message, 500) });
+        return { input: truncateUtf8Safe(entry, 500), error: truncateUtf8Safe(err.message, 500) };
       }
-    }
+    });
     return {
-      text: serializeBoundedJson(
-        { vaultDir: vault.root, count: results.length, items: results },
-        MAX_INLINE_BYTES,
-        vault.indexPath,
-      ),
+      text: serializeBoundedJson({ vaultDir: vault.root, count: items.length, items }, MAX_INLINE_BYTES, vault.indexPath),
+      isError: items.every((item) => item.error !== undefined),
     };
   }
 
   if (name === "iris_overview") {
-    if (typeof a.ref !== "string" || !a.ref.trim()) {
-      throw new InvalidParamsError("ref must be a non-empty string");
-    }
-    if (a.mode !== undefined && a.mode !== "auto" && a.mode !== "integer") {
-      throw new InvalidParamsError('mode must be "auto" or "integer"');
-    }
-    const item = vault.resolveRef(a.ref, {
-      autoIngest: true,
-      client: a.client || "agy",
-      conversationId: a.conversationId,
-      project: a.project,
-    });
-    const res = generateOverview(vault, item, {
-      ruler: a.ruler !== false,
-      mode: a.mode || "auto",
-      maxSide: a.maxSide,
-    });
+    const item = vault.resolveRef(a.ref, { ...a, autoIngest: true, client: a.client || "agy" });
+    const res = generateOverview(vault, item, a);
     return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.outputPath) };
   }
 
   if (name === "iris_crop") {
-    if (typeof a.ref !== "string" || !a.ref.trim()) {
-      throw new InvalidParamsError("ref must be a non-empty string");
+    if ((a.boxes !== undefined) === (a.grid !== undefined) || a.boxes?.length === 0) {
+      throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
     }
-    if (!Array.isArray(a.boxes) && !isPlainObject(a.grid)) {
-      throw new InvalidParamsError('Provide either non-empty "boxes" array or "grid" { cols, rows }');
-    }
-    const item = vault.resolveRef(a.ref, { autoIngest: true, client: "agy" });
-    const res = generateCrops(vault, item, {
-      boxes: a.boxes,
-      grid: a.grid,
-      overlap: a.overlap,
-      autoTile: a.autoTile !== false,
-    });
-    return { text: serializeBoundedJson(res, MAX_INLINE_BYTES) };
+    const res = cropRef(vault, a.ref, a, { client: "agy" });
+    return { text: serializeCrops(res, vault.cropsDir) };
   }
 
   if (name === "iris_note") {
-    if (typeof a.ref !== "string" || !a.ref.trim()) {
-      throw new InvalidParamsError("ref must be a non-empty string");
-    }
-    if (a.userTitle !== undefined) {
-      throw new InvalidParamsError("userTitle cannot be modified via AI MCP tools; use aiTitle or CLI --user-title");
-    }
+    if (a.full && a.region !== undefined) throw new InvalidParamsError("full=true and region are mutually exclusive");
     const action = resolveNoteAction(a);
-
+    if (action !== "append" && (a.content !== undefined || a.level !== undefined || a.full || a.region)) {
+      throw new InvalidParamsError("content, level, full and region require append");
+    }
+    let res;
     if (action === "read") {
-      const res = vault.readNote(a.ref);
-      return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
+      res = vault.readNote(a.ref);
+    } else if (action === "meta") {
+      res = vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
+    } else {
+      if (!a.level || !a.content?.trim()) throw new InvalidParamsError("append requires level and non-empty content");
+      res = vault.appendNote(a.ref, a);
     }
-    if (action === "meta") {
-      const res = vault.updateMeta(a.ref, {
-        aiTitle: a.aiTitle,
-        summary: a.summary,
-        tags: a.tags,
-        project: a.project,
-        client: a.client || "agy",
-        conversationId: a.conversationId,
-        allowOverwriteUserTitle: false,
-      });
-      return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
-    }
-    if (action === "append") {
-      if (a.level !== "overview" && a.level !== "verified-1:1") {
-        throw new InvalidParamsError('level must be "overview" or "verified-1:1"');
-      }
-      if (typeof a.content !== "string" || !a.content.trim()) {
-        throw new InvalidParamsError("content must be a non-empty string");
-      }
-      const regionVal = a.full === true ? "full" : a.region;
-      const res = vault.appendNote(a.ref, {
-        level: a.level,
-        content: a.content,
-        region: regionVal,
-        aiTitle: a.aiTitle,
-        summary: a.summary,
-        tags: a.tags,
-        project: a.project,
-        client: a.client || "agy",
-        model: a.model,
-        conversationId: a.conversationId,
-        allowOverwriteUserTitle: false,
-      });
-      return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
-    }
-    throw new InvalidParamsError(`Unsupported iris_note action: ${action}`);
+    return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
   }
 
-  if (name === "iris_index") {
-    const res = vault.queryIndex({
-      client: a.client,
-      project: a.project,
-      tag: a.tag,
-      noteStatus: a.noteStatus,
-      conversationId: a.conversationId,
-      query: a.query,
-      sortBy: a.sortBy,
-      limit: a.limit,
-    });
-    return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.indexPath) };
-  }
-
-  throw new UnknownToolError(name);
+  const res = vault.queryIndex(a);
+  return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.indexPath) };
 }
 
-/**
- * Create stateful JSON-RPC 2.0 MCP message processor supporting:
- * - Strict JSON-RPC 2.0 validation
- * - Real protocol version negotiation whitelist
- * - Batch array requests (MCP 2025-03-26)
- * - Proper -32600 / -32601 / -32602 vs runtime isError separation
- */
+function rpcError(id, code, message) {
+  // Leave room for JSON escaping even for arbitrary method names and diagnostics.
+  return { jsonrpc: "2.0", id, error: { code, message: truncateUtf8Safe(message, 1000) } };
+}
+
 export function createMcpHandler() {
-  let initialized = false;
-  let negotiatedVersion = DEFAULT_PROTOCOL_VERSION;
+  let phase = "uninitialized";
+  let negotiatedVersion = null;
 
-  function handleSingle(msg) {
-    if (!isPlainObject(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
-      const respId = isPlainObject(msg) && (typeof msg.id === "string" || typeof msg.id === "number") ? msg.id : null;
-      return { jsonrpc: "2.0", id: respId, error: { code: -32600, message: "Invalid Request" } };
-    }
-
-    const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
-    if (hasId) {
-      // MCP forbids null request IDs; must be string or finite number
-      const validId = typeof msg.id === "string" || (typeof msg.id === "number" && Number.isFinite(msg.id));
-      if (!validId) {
-        return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: id must be string or number" } };
-      }
-    }
-
+  function handleSingle(msg, inBatch = false) {
+    if (!isPlainObject(msg)) return rpcError(null, -32600, "Invalid Request");
     const { id, method, params } = msg;
+    const hasId = Object.hasOwn(msg, "id");
+    const validId = typeof id === "string" || Number.isSafeInteger(id);
+    if (msg.jsonrpc !== "2.0" || typeof method !== "string" || !method || (hasId && !validId)) {
+      return rpcError(validId ? id : null, -32600, "Invalid Request");
+    }
 
-    // Notifications (no id property) produce no response
+    const validParams = params === undefined || isPlainObject(params);
     if (!hasId) {
-      if (method === "notifications/initialized") {
-        initialized = true;
-      }
+      if (method === "notifications/initialized" && phase === "initializing" && validParams) phase = "ready";
       return null;
     }
-
+    if (!validParams) return rpcError(id, -32602, "params must be an object");
     if (method === "initialize") {
+      if (inBatch || phase !== "uninitialized") return rpcError(id, -32600, "Expected a single initial initialize request");
       const requested = params?.protocolVersion;
-      negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
-        ? requested
-        : DEFAULT_PROTOCOL_VERSION;
+      const info = params?.clientInfo;
+      if (
+        typeof requested !== "string" || !requested.trim() || !isPlainObject(params.capabilities) ||
+        !isPlainObject(info) || typeof info.name !== "string" || typeof info.version !== "string"
+      ) {
+        return rpcError(id, -32602, "initialize requires protocolVersion, capabilities and clientInfo");
+      }
+      negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+      phase = "initializing";
       return {
-        jsonrpc: "2.0",
-        id,
+        jsonrpc: "2.0", id,
         result: {
           protocolVersion: negotiatedVersion,
           capabilities: { tools: { listChanged: false } },
@@ -622,75 +558,44 @@ export function createMcpHandler() {
         },
       };
     }
-
-    if (method === "ping") {
-      return { jsonrpc: "2.0", id, result: {} };
-    }
+    if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (method === "notifications/initialized") return rpcError(id, -32600, "Notifications must not have an id");
+    if (method !== "tools/list" && method !== "tools/call") return rpcError(id, -32601, "Method not found: " + method);
+    if (phase !== "ready") return rpcError(id, -32600, "Initialize the MCP session before using tools");
 
     if (method === "tools/list") {
+      if (params?.cursor !== undefined) return rpcError(id, -32602, "Invalid tools cursor");
       return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     }
-
-    if (method === "tools/call") {
-      if (!isPlainObject(params) || typeof params.name !== "string" || !params.name) {
-        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params: tools/call requires string name" } };
-      }
-      const toolName = params.name;
-      const toolArgs = params.arguments;
-      try {
-        const out = executeTool(toolName, toolArgs);
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: out.text }],
-            isError: false,
-          },
-        };
-      } catch (err) {
-        if (err instanceof UnknownToolError || err instanceof InvalidParamsError) {
-          return {
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32602, message: truncateUtf8Safe(err.message, 2000) },
-          };
-        }
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: truncateUtf8Safe(`Error (${toolName}): ${err.message}`, MAX_INLINE_BYTES) }],
-            isError: true,
-          },
-        };
-      }
+    if (typeof params?.name !== "string" || !params.name) return rpcError(id, -32602, "tools/call requires name");
+    let out;
+    try {
+      out = executeTool(params.name, params.arguments);
+    } catch (err) {
+      if (err instanceof UnknownToolError || err instanceof InvalidParamsError) return rpcError(id, -32602, err.message);
+      const error = truncateUtf8Safe(err.message || "Tool execution failed", 1000);
+      out = { isError: true, text: serializeBoundedJson({ tool: params.name, error }) };
     }
-
     return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
+      jsonrpc: "2.0", id,
+      result: { content: [{ type: "text", text: out.text }], isError: out.isError ?? false },
     };
   }
 
   function handlePayload(parsed) {
-    if (Array.isArray(parsed)) {
-      if (parsed.length === 0) {
-        return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: empty batch" } };
-      }
-      const responses = [];
-      for (const item of parsed) {
-        const resp = handleSingle(item);
-        if (resp !== null) responses.push(resp);
-      }
-      return responses.length > 0 ? responses : null;
+    if (!Array.isArray(parsed)) return handleSingle(parsed);
+    if (!parsed.length) return rpcError(null, -32600, "Invalid Request: empty batch");
+    const responses = [];
+    for (const msg of parsed) {
+      const resp = handleSingle(msg, true);
+      if (resp !== null) responses.push(resp);
     }
-    return handleSingle(parsed);
+    return responses.length ? responses : null;
   }
 
   return {
     handlePayload,
-    getState: () => ({ initialized, negotiatedVersion }),
+    getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
   };
 }
 
@@ -709,11 +614,7 @@ export function startStdioServer() {
     try {
       parsed = JSON.parse(trimmed);
     } catch (err) {
-      const errResp = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: truncateUtf8Safe(`Parse error: ${err.message}`, 1000) },
-      };
+      const errResp = rpcError(null, -32700, "Parse error: " + err.message);
       process.stdout.write(JSON.stringify(errResp) + "\n");
       return;
     }

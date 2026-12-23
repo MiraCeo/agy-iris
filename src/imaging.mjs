@@ -11,16 +11,15 @@ import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { parseImageHeader } from "./headers.mjs";
-import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, atomicWriteFile } from "./vault.mjs";
+import { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
+import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile } from "./vault.mjs";
 
-export const ALGO_VERSION = 1;
+export { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS };
+export const ALGO_VERSION = 2;
 export const RULER_TOP = 28;
 export const RULER_LEFT = 52;
 export const DEFAULT_TILE_MAX_SIDE = 1800;
 export const DEFAULT_TILE_OVERLAP = 60;
-export const MAX_DECODE_PIXELS = 64_000_000;
-export const MAX_DECODE_FILE_BYTES = 100 * 1024 * 1024;
 export const MAX_TILES_PER_CALL = 32;
 
 const FONT_5X7 = {
@@ -39,11 +38,17 @@ const FONT_5X7 = {
   "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
 };
 
-/**
- * Decode 8-bit PNG or JPEG file into { width, height, data: Uint8Array (RGBA) }.
- * Enforces file-size and pixel-count budgets and rejects 16-bit PNGs before decoding.
- */
-export function decodeImageFile(filePath, format) {
+function requirePixelOps(item) {
+  if (!pixelOpsSupported(item)) {
+    throw new Error(
+      `${item.bitDepth}-bit ${item.format.toUpperCase()} is not supported for these pixel operations; ` +
+      "requires 8-bit PNG/JPEG within the 64 MP / 100 MiB decode budget.",
+    );
+  }
+}
+
+/** Check both the budget and the actual blob header before allocating RGBA pixels. */
+export function decodeImageFile(filePath, format, expected = null) {
   const stat = fs.statSync(filePath);
   if (stat.size > MAX_DECODE_FILE_BYTES) {
     throw new Error(
@@ -52,33 +57,21 @@ export function decodeImageFile(filePath, format) {
   }
   const buf = fs.readFileSync(filePath);
   const hdr = parseImageHeader(buf);
-  const pixels = hdr.width * hdr.height;
-  if (pixels > MAX_DECODE_PIXELS) {
-    throw new Error(
-      `Image dimensions ${hdr.width}x${hdr.height} (${pixels} pixels) exceed pure-JS decode budget (${MAX_DECODE_PIXELS} pixels).`,
-    );
+  requirePixelOps({ ...hdr, bytes: buf.length });
+  if (format !== hdr.format || (expected && (hdr.width !== expected.width || hdr.height !== expected.height))) {
+    throw new Error("Image header does not match vault metadata. Run verify.");
   }
   if (format === "png") {
-    if (hdr.bitDepth === 16) {
-      throw new Error(
-        "16-bit PNG is not supported for pure-JS pixel operations in v0.1 (pngjs downsamples to 8-bit; refusing silent precision loss).",
-      );
-    }
     const png = PNG.sync.read(buf);
     return { width: png.width, height: png.height, data: png.data };
   }
-  if (format === "jpeg") {
-    const decoded = jpeg.decode(buf, {
-      useTArray: true,
-      formatAsRGBA: true,
-      maxMemoryUsageInMB: 512,
-      maxResolutionInMP: Math.ceil(MAX_DECODE_PIXELS / 1_000_000),
-    });
-    return { width: decoded.width, height: decoded.height, data: decoded.data };
-  }
-  throw new Error(
-    `Pure-JS pixel decoding does not support format "${format}" in v0.1 (supported: 8-bit png, jpeg).`,
-  );
+  const decoded = jpeg.decode(buf, {
+    useTArray: true,
+    formatAsRGBA: true,
+    maxMemoryUsageInMB: 512,
+    maxResolutionInMP: Math.ceil(MAX_DECODE_PIXELS / 1_000_000),
+  });
+  return { width: decoded.width, height: decoded.height, data: decoded.data };
 }
 
 /**
@@ -280,19 +273,16 @@ export function addOuterPixelRuler(img, origW, origH, divisor = null) {
   fillRect(out, outW, outH, 0, RULER_TOP - 1, outW, 1, 156, 163, 175, 255);
   fillRect(out, outW, outH, RULER_LEFT - 1, 0, 1, outH, 156, 163, 175, 255);
 
-  const mapX = (ox) =>
-    Number.isInteger(divisor) && divisor > 1
-      ? Math.min(img.width - 1, Math.floor(ox / divisor))
-      : Math.min(img.width - 1, Math.floor((ox / origW) * img.width));
-  const mapY = (oy) =>
-    Number.isInteger(divisor) && divisor > 1
-      ? Math.min(img.height - 1, Math.floor(oy / divisor))
-      : Math.min(img.height - 1, Math.floor((oy / origH) * img.height));
+  const mapTick = (pixel, original, rendered) => {
+    if (original === rendered) return pixel;
+    if (Number.isInteger(divisor) && divisor > 1) return Math.floor(pixel / divisor);
+    return Math.floor((pixel * rendered) / original);
+  };
 
   // Strictly < origW so endpoint pixel origW-1 is never mislabeled as origW
   const stepX = chooseTickStep(origW, img.width);
   for (let ox = 0; ox < origW; ox += stepX) {
-    const rx = RULER_LEFT + mapX(ox);
+    const rx = RULER_LEFT + mapTick(ox, origW, img.width);
     fillRect(out, outW, outH, rx, RULER_TOP - 7, 1, 7, 55, 65, 81, 255);
     const label = String(ox);
     const labelW = label.length * 6 - 1;
@@ -302,7 +292,7 @@ export function addOuterPixelRuler(img, origW, origH, divisor = null) {
 
   const stepY = chooseTickStep(origH, img.height);
   for (let oy = 0; oy < origH; oy += stepY) {
-    const ry = RULER_TOP + mapY(oy);
+    const ry = RULER_TOP + mapTick(oy, origH, img.height);
     fillRect(out, outW, outH, RULER_LEFT - 7, ry, 7, 1, 55, 65, 81, 255);
     const label = String(oy);
     const labelW = label.length * 6 - 1;
@@ -384,14 +374,27 @@ export function planOverviewScale(origW, origH, opts = {}) {
   };
 }
 
-/**
- * Generate (or reuse cached) overview PNG in vault.cropsDir.
- */
+// Reserve the entire batch under the vault lock. The closing pass renews its
+// short-lived protection even if the first file took a long time to render.
+function withCacheBatch(vault, paths, render) {
+  return vault.withLock(() => {
+    vault.pruneCrops(paths);
+    const result = render();
+    vault.pruneCrops(paths);
+    return result;
+  });
+}
+
+/** Generate (or reuse cached) overview PNG in vault.cropsDir. */
 export function generateOverview(vault, item, opts = {}) {
   const ruler = opts.ruler !== false;
   const targetMaxSide = clampMaxSide(opts.maxSide);
   const mode = opts.mode || "auto";
   const blobPath = vault.absPath(item.blobRelPath);
+  const orientation = { exifOrientation: item.exifOrientation ?? 1 };
+  if (orientation.exifOrientation !== 1) {
+    orientation.orientationNote = `JPEG has EXIF Orientation=${item.exifOrientation}; coordinates refer to raw decoded pixel matrix.`;
+  }
 
   // Clamp BEFORE checking direct-blob return (P1-17)
   if (Math.max(item.width, item.height) <= targetMaxSide && !ruler) {
@@ -405,24 +408,18 @@ export function generateOverview(vault, item, opts = {}) {
       ruler: false,
       cached: true,
       outputPath: blobPath,
+      ...orientation,
     };
   }
 
+  requirePixelOps(item);
   const plan = planOverviewScale(item.width, item.height, { maxSide: targetMaxSide, ruler, mode });
   const cacheName = `${item.sha256}_ov_v${ALGO_VERSION}_${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${targetMaxSide}_r${ruler ? 1 : 0}.png`;
   const outPath = path.join(vault.cropsDir, cacheName);
 
-  let cached = false;
-  if (fs.existsSync(outPath)) {
-    cached = true;
-    const now = new Date();
-    try {
-      fs.utimesSync(outPath, now, now);
-    } catch {
-      /* ignore */
-    }
-  } else {
-    const src = decodeImageFile(blobPath, item.format);
+  const cached = withCacheBatch(vault, new Set([outPath]), () => {
+    if (fs.existsSync(outPath)) return true;
+    const src = decodeImageFile(blobPath, item.format, item);
     let rendered;
     if (plan.strategy === "native-1:1") {
       rendered = src;
@@ -441,10 +438,10 @@ export function generateOverview(vault, item, opts = {}) {
       : rendered;
     vault.ensureLayout();
     atomicWriteFile(outPath, encodePng(finalImg));
-    vault.pruneCrops(new Set([outPath]));
-  }
+    return false;
+  });
 
-  const res = {
+  return {
     sha256: item.sha256,
     shortId: item.sha256.slice(0, 12),
     originalSize: `${item.width}x${item.height}`,
@@ -458,12 +455,8 @@ export function generateOverview(vault, item, opts = {}) {
       : null,
     cached,
     outputPath: outPath,
+    ...orientation,
   };
-  if ((item.exifOrientation ?? 1) !== 1) {
-    res.exifOrientation = item.exifOrientation;
-    res.orientationNote = `JPEG has EXIF Orientation=${item.exifOrientation}; coordinates refer to raw decoded pixel matrix.`;
-  }
-  return res;
 }
 
 /**
@@ -471,12 +464,18 @@ export function generateOverview(vault, item, opts = {}) {
  * Throws if intersection is empty (never fabricates a 1x1 edge pixel).
  */
 export function intersectBox(box, imgW, imgH) {
+  if (
+    !box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) ||
+    box.w <= 0 || box.h <= 0 || (box.label != null && typeof box.label !== "string")
+  ) {
+    throw new InvalidParamsError("Invalid crop box; expected finite x,y,w,h with positive w,h and optional string label");
+  }
   const x0 = Math.max(0, Math.floor(box.x));
   const y0 = Math.max(0, Math.floor(box.y));
   const x1 = Math.min(imgW, Math.ceil(box.x + box.w));
   const y1 = Math.min(imgH, Math.ceil(box.y + box.h));
   if (x0 >= x1 || y0 >= y1) {
-    throw new Error(
+    throw new InvalidParamsError(
       `Crop box {x:${box.x}, y:${box.y}, w:${box.w}, h:${box.h}} has empty intersection with ${imgW}x${imgH} image`,
     );
   }
@@ -502,22 +501,27 @@ export function cropRgba(src, x, y, w, h) {
 /**
  * Subdivide a box into overlapping 1:1 tiles each <= maxTileSide.
  */
-export function subdivideBox(box, imgW, imgH, maxTileSide = DEFAULT_TILE_MAX_SIDE, overlap = DEFAULT_TILE_OVERLAP) {
-  if (!Number.isFinite(overlap) || overlap < 0) {
-    throw new Error(`Invalid overlap=${overlap}; must be a non-negative number`);
+export function subdivideBox(
+  box, imgW, imgH,
+  maxTileSide = DEFAULT_TILE_MAX_SIDE,
+  overlap = DEFAULT_TILE_OVERLAP,
+  remaining = MAX_TILES_PER_CALL,
+) {
+  if (!Number.isSafeInteger(overlap) || overlap < 0 || !Number.isSafeInteger(maxTileSide) || maxTileSide < 1) {
+    throw new InvalidParamsError("Expected non-negative integer overlap and positive integer maxTileSide");
   }
   const rect = intersectBox(box, imgW, imgH);
   const { x: x0, y: y0, w: bw, h: bh } = rect;
   const x1 = x0 + bw;
   const y1 = y0 + bh;
 
-  if (bw <= maxTileSide && bh <= maxTileSide) {
-    return [{ x: x0, y: y0, w: bw, h: bh, label: box.label || null }];
-  }
-
-  const ov = Math.min(Math.floor(overlap), Math.floor(maxTileSide / 4));
+  const ov = Math.min(overlap, Math.floor(maxTileSide / 4));
   const cols = bw <= maxTileSide ? 1 : Math.ceil((bw - ov) / (maxTileSide - ov));
   const rows = bh <= maxTileSide ? 1 : Math.ceil((bh - ov) / (maxTileSide - ov));
+  if (cols * rows > MAX_TILES_PER_CALL || cols * rows > remaining) {
+    throw new InvalidParamsError(`Crop exceeds the limit of ${MAX_TILES_PER_CALL} tiles per call`);
+  }
+  if (cols * rows === 1) return [rect];
   const stepX = cols === 1 ? bw : Math.ceil((bw + ov * (cols - 1)) / cols);
   const stepY = rows === 1 ? bh : Math.ceil((bh + ov * (rows - 1)) / rows);
 
@@ -541,35 +545,34 @@ export function subdivideBox(box, imgW, imgH, maxTileSide = DEFAULT_TILE_MAX_SID
   return tiles;
 }
 
-/**
- * Generate one or more 1:1 native-pixel lossless PNG crops from an immutable vault blob.
- */
-export function generateCrops(vault, item, opts = {}) {
-  const overlap = opts.overlap !== undefined ? Number(opts.overlap) : DEFAULT_TILE_OVERLAP;
-  if (!Number.isFinite(overlap) || overlap < 0) {
-    throw new Error(`Invalid overlap=${opts.overlap}; must be a non-negative integer`);
+function planCrops(item, opts, maxCrops) {
+  const { overlap = DEFAULT_TILE_OVERLAP, autoTile = true } = opts;
+  if (!Number.isSafeInteger(overlap) || overlap < 0) {
+    throw new InvalidParamsError("overlap must be a non-negative integer");
+  }
+  if (typeof autoTile !== "boolean" || (opts.boxes !== undefined && opts.grid !== undefined)) {
+    throw new InvalidParamsError("Expected boolean autoTile and exactly one of boxes or grid");
   }
   const maxTileSide = Math.min(
     Math.max(Math.floor(Number(opts.maxTileSide) || DEFAULT_TILE_MAX_SIDE), 256),
     ANTIGRAVITY_LOSSLESS_MAX_SIDE,
   );
-  const autoTile = opts.autoTile !== false;
 
   let requestedBoxes = [];
   if (opts.grid && typeof opts.grid === "object") {
-    const cols = Number(opts.grid.cols);
-    const rows = Number(opts.grid.rows);
+    const { cols, rows, overlap: ovInt = overlap } = opts.grid;
     if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1 || cols > 8 || rows > 8) {
-      throw new Error("grid.cols and grid.rows must be integers in 1..8");
+      throw new InvalidParamsError("grid.cols and grid.rows must be integers in 1..8");
     }
     if (cols > item.width || rows > item.height) {
-      throw new Error(`Grid ${cols}x${rows} exceeds image pixel dimensions ${item.width}x${item.height}`);
+      throw new InvalidParamsError(`Grid ${cols}x${rows} exceeds image pixel dimensions ${item.width}x${item.height}`);
     }
-    const gridOv = opts.grid.overlap !== undefined ? Number(opts.grid.overlap) : overlap;
-    if (!Number.isFinite(gridOv) || gridOv < 0) {
-      throw new Error(`Invalid grid.overlap=${opts.grid.overlap}; must be non-negative`);
+    if (cols * rows > MAX_TILES_PER_CALL) {
+      throw new InvalidParamsError(`Grid exceeds the limit of ${MAX_TILES_PER_CALL} tiles per call`);
     }
-    const ovInt = Math.floor(gridOv);
+    if (!Number.isSafeInteger(ovInt) || ovInt < 0) {
+      throw new InvalidParamsError("grid.overlap must be a non-negative integer");
+    }
     for (let r = 0; r < rows; r++) {
       const baseY0 = Math.floor((r * item.height) / rows);
       const baseY1 = Math.floor(((r + 1) * item.height) / rows);
@@ -589,85 +592,77 @@ export function generateCrops(vault, item, opts = {}) {
         });
       }
     }
-  } else if (Array.isArray(opts.boxes) && opts.boxes.length > 0) {
+  } else if (Array.isArray(opts.boxes) && opts.boxes.length > 0 && opts.boxes.length <= MAX_TILES_PER_CALL) {
     requestedBoxes = opts.boxes;
   } else {
-    throw new Error('Provide either non-empty "boxes" array or "grid" { cols, rows }');
+    throw new InvalidParamsError(`Provide a non-empty boxes array (max ${MAX_TILES_PER_CALL}) or grid {cols, rows}`);
   }
 
   const finalBoxes = [];
   for (const b of requestedBoxes) {
-    if (
-      !b ||
-      !Number.isFinite(Number(b.x)) ||
-      !Number.isFinite(Number(b.y)) ||
-      !Number.isFinite(Number(b.w)) ||
-      !Number.isFinite(Number(b.h)) ||
-      Number(b.w) <= 0 ||
-      Number(b.h) <= 0
-    ) {
-      throw new Error(`Invalid crop box: ${JSON.stringify(b)}`);
-    }
-    const norm = { x: Number(b.x), y: Number(b.y), w: Number(b.w), h: Number(b.h), label: b.label || null };
     if (autoTile) {
-      finalBoxes.push(...subdivideBox(norm, item.width, item.height, maxTileSide, overlap));
+      const remaining = MAX_TILES_PER_CALL - finalBoxes.length;
+      const tiles = subdivideBox(b, item.width, item.height, maxTileSide, overlap, remaining);
+      for (const tile of tiles) finalBoxes.push(tile);
     } else {
-      finalBoxes.push(intersectBox(norm, item.width, item.height));
+      finalBoxes.push(intersectBox(b, item.width, item.height));
     }
   }
 
-  if (finalBoxes.length > MAX_TILES_PER_CALL) {
-    throw new Error(`Requested crop expands to ${finalBoxes.length} tiles (limit: ${MAX_TILES_PER_CALL} per call).`);
-  }
-
-  // Pre-check batch output count against vault maxCrops so we never evict a file we're about to return
-  const plannedPaths = new Set(
-    finalBoxes.map((box) =>
-      path.resolve(vault.cropsDir, `${item.sha256}_c_v${ALGO_VERSION}_${box.x}_${box.y}_${box.w}x${box.h}.png`),
-    ),
-  );
-  if (plannedPaths.size > vault.maxCrops) {
-    throw new Error(
-      `Crop batch produces ${plannedPaths.size} unique files, exceeding vault maxCrops=${vault.maxCrops}. Raise AGY_IRIS_MAX_CROPS or request fewer boxes.`,
+  const unique = new Set(finalBoxes.map(cropKey));
+  if (unique.size > maxCrops) {
+    throw new InvalidParamsError(
+      `Crop batch produces ${unique.size} unique files, exceeding vault maxCrops=${maxCrops}. Raise AGY_IRIS_MAX_CROPS or request fewer boxes.`,
     );
   }
+  requirePixelOps(item);
+  return finalBoxes;
+}
 
-  const blobPath = vault.absPath(item.blobRelPath);
-  let src = null;
-  const outputs = [];
+function cropKey({ x, y, w, h }) {
+  return `${x}_${y}_${w}x${h}`;
+}
 
-  for (const box of finalBoxes) {
-    const cacheName = `${item.sha256}_c_v${ALGO_VERSION}_${box.x}_${box.y}_${box.w}x${box.h}.png`;
-    const outPath = path.resolve(vault.cropsDir, cacheName);
-    let cached = false;
+/** For local paths, validate the crop against the actual snapshot before publishing it. */
+export function cropRef(vault, ref, opts = {}, meta = {}) {
+  let boxes;
+  const item = vault.resolveRef(ref, {
+    ...meta,
+    autoIngest: true,
+    beforeIngest(snapshot) {
+      boxes = planCrops(snapshot, opts, vault.maxCrops);
+    },
+  });
+  return renderCrops(vault, item, boxes ?? planCrops(item, opts, vault.maxCrops));
+}
 
-    if (fs.existsSync(outPath)) {
-      cached = true;
-      const now = new Date();
-      try {
-        fs.utimesSync(outPath, now, now);
-      } catch {
-        /* ignore */
+export function generateCrops(vault, item, opts = {}) {
+  return renderCrops(vault, item, planCrops(item, opts, vault.maxCrops));
+}
+
+function renderCrops(vault, item, boxes) {
+  const paths = boxes.map((box) =>
+    path.join(vault.cropsDir, `${item.sha256}_c_v${ALGO_VERSION}_${cropKey(box)}.png`),
+  );
+  const outputs = withCacheBatch(vault, new Set(paths), () => {
+    let src;
+    return boxes.map(({ x, y, w, h, label }, i) => {
+      const outputPath = paths[i];
+      const cached = fs.existsSync(outputPath);
+      if (!cached) {
+        src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
+        atomicWriteFile(outputPath, encodePng(cropRgba(src, x, y, w, h)));
       }
-    } else {
-      if (!src) src = decodeImageFile(blobPath, item.format);
-      const cropped = cropRgba(src, box.x, box.y, box.w, box.h);
-      vault.ensureLayout();
-      atomicWriteFile(outPath, encodePng(cropped));
-    }
-
-    outputs.push({
-      label: box.label,
-      region: { x: box.x, y: box.y, w: box.w, h: box.h },
-      size: `${box.w}x${box.h}`,
-      fitsLosslessReadFile: Math.max(box.w, box.h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
-      cached,
-      outputPath: outPath,
+      return {
+        label,
+        region: { x, y, w, h },
+        size: `${w}x${h}`,
+        fitsLosslessReadFile: Math.max(w, h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
+        cached,
+        outputPath,
+      };
     });
-  }
-
-  // Evict only older LRU crops, strictly protecting every output file in this batch
-  vault.pruneCrops(plannedPaths);
+  });
 
   return {
     sha256: item.sha256,

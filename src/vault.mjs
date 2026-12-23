@@ -1,6 +1,6 @@
 /**
  * Immutable content-addressed image vault (blobs/, notes/*.json, crops/, index.json).
- * - Cross-process exclusive file lock covering complete read-modify-write cycles
+ * - Exclusive lock directory covering complete synchronous read-modify-write cycles
  * - notes/<aa>/<sha256>.json is the authoritative metadata source; index.json is a rebuildable projection
  * - Non-overwriting CAS blob publication (hardlink + EEXIST + SHA-256 verification)
  * - Programmatic protection of userTitle and strict in-bounds region validation
@@ -9,7 +9,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parseImageHeader } from "./headers.mjs";
+import { MIME_BY_FORMAT, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
+
+export class InvalidParamsError extends Error {
+  name = "InvalidParamsError";
+}
 
 export const DEFAULT_VAULT_DIR = "D:\\agy-iris-vault";
 export const INDEX_SCHEMA_VERSION = 1;
@@ -23,6 +27,7 @@ const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
 const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
 const TRANSIENT_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const CROP_GRACE_MS = 5000;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepSync(ms) {
@@ -53,10 +58,10 @@ function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-function renameWithRetry(src, dst, maxRetries = 6) {
+function retryTransient(op, maxRetries = 6) {
   for (let attempt = 0; ; attempt++) {
     try {
-      fs.renameSync(src, dst);
+      op();
       return;
     } catch (err) {
       if (attempt >= maxRetries || !TRANSIENT_FS_CODES.has(err?.code)) {
@@ -75,8 +80,8 @@ export function atomicWriteFile(filePath, content) {
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
   );
   try {
-    fs.writeFileSync(tmpPath, content);
-    renameWithRetry(tmpPath, filePath);
+    fs.writeFileSync(tmpPath, content, { flag: "wx" });
+    retryTransient(() => fs.renameSync(tmpPath, filePath));
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -87,63 +92,63 @@ export function atomicWriteFile(filePath, content) {
   }
 }
 
-/**
- * Publish an immutable CAS blob without ever overwriting an existing destination.
- * Uses same-directory temp file + hardlink (atomic non-overwriting on NTFS/POSIX),
- * falling back to rename only if hardlinks are unsupported on the filesystem.
- * Returns true if the blob already existed (deduplicated) after verifying its SHA-256.
- */
+// Hash one file at a time. The parser can seek to individual JPEG/RIFF segments.
+function readBlobInfo(filePath, expectedSha, needHeader = true) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const hash = crypto.createHash("sha256");
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const readAt = (offset, length) => {
+      const buf = Buffer.alloc(length);
+      if (fs.readSync(fd, buf, 0, length, offset) !== length) throw new Error("Truncated container");
+      return buf;
+    };
+    let bytes = 0, prefix;
+    for (;;) {
+      const n = fs.readSync(fd, chunk, 0, chunk.length, bytes);
+      if (!n) break;
+      if (!bytes && n === size) prefix = chunk.subarray(0, n);
+      bytes += n;
+      hash.update(chunk.subarray(0, n));
+    }
+    if (bytes !== size || hash.digest("hex") !== expectedSha) {
+      throw new Error(`Immutable blob corruption: SHA-256 mismatch for ${filePath}`);
+    }
+    if (!needHeader) return;
+    prefix ??= readAt(0, Math.min(size, chunk.length));
+    const header = parseImageHeader(prefix, size, readAt);
+    return { ...header, bytes };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// No overwrite-capable fallback. A hard link is the commit point; cleanup is not publication.
 function publishImmutableBlob(absBlob, buf, expectedSha256) {
   const verifyExisting = () => {
-    const diskBuf = fs.readFileSync(absBlob);
-    const actualSha = sha256Buffer(diskBuf);
-    if (actualSha !== expectedSha256) {
-      throw new Error(
-        `Immutable blob corruption detected for ${expectedSha256}: disk SHA-256=${actualSha}. Run verify.`,
-      );
-    }
+    readBlobInfo(absBlob, expectedSha256, false);
     return true;
   };
-
-  if (fs.existsSync(absBlob)) {
-    return verifyExisting();
-  }
-
+  if (fs.existsSync(absBlob)) return verifyExisting();
   const dir = path.dirname(absBlob);
   ensureDir(dir);
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(absBlob)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-  );
+  const tmpPath = path.join(dir, `.${expectedSha256}.${crypto.randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(tmpPath, buf);
+    fs.writeFileSync(tmpPath, buf, { flag: "wx" });
     try {
       fs.linkSync(tmpPath, absBlob);
-      fs.unlinkSync(tmpPath);
-      return false;
     } catch (err) {
-      if (err?.code === "EEXIST") {
-        fs.unlinkSync(tmpPath);
-        return verifyExisting();
-      }
-      // Fallback for filesystems without hardlink support (e.g. exFAT/FAT32)
-      if (err?.code === "EXDEV" || err?.code === "ENOTSUP" || err?.code === "EOPNOTSUPP" || err?.code === "EPERM") {
-        if (fs.existsSync(absBlob)) {
-          fs.unlinkSync(tmpPath);
-          return verifyExisting();
-        }
-        renameWithRetry(tmpPath, absBlob);
-        return false;
-      }
-      throw err;
+      if (err.code === "EEXIST") return verifyExisting();
+      throw new Error(`Cannot publish immutable blob by hard link (${err.code}): ${err.message}`, { cause: err });
     }
-  } catch (err) {
+    return false;
+  } finally {
     try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      retryTransient(() => fs.unlinkSync(tmpPath));
     } catch {
-      /* best-effort cleanup */
+      // A leftover hidden temporary link is safer than changing the published file.
     }
-    throw err;
   }
 }
 
@@ -155,13 +160,12 @@ function emptyIndex() {
   };
 }
 
-function dedupePush(arr, value, maxLen = 0) {
+function dedupePush(arr, value) {
   if (!value || typeof value !== "string") return arr;
   const trimmed = value.trim();
   if (!trimmed) return arr;
   if (!arr.includes(trimmed)) {
     arr.push(trimmed);
-    if (maxLen > 0 && arr.length > maxLen) arr.splice(0, arr.length - maxLen);
   }
   return arr;
 }
@@ -188,8 +192,10 @@ function toPosixRel(relPath) {
   return relPath.replace(/\\/g, "/");
 }
 
-function sanitizeText(text) {
-  return String(text ?? "").replace(/\r\n/g, "\n").trim();
+function shorten(text, maxPoints) {
+  // Bound the prefix first: a Unicode code point takes at most two UTF-16 units.
+  const prefix = text.trim().slice(0, 2 * maxPoints).toWellFormed();
+  return Array.from(prefix).slice(0, maxPoints).join("");
 }
 
 function arraysEqual(a, b) {
@@ -227,9 +233,9 @@ export function validateRegion(region, imgW = null, imgH = null) {
 }
 
 function addSourceRecord(sources, candidate) {
-  const key = `${candidate.client}|${candidate.via}|${candidate.conversationId || ""}|${candidate.path || ""}`;
-  const existing = sources.find(
-    (s) => `${s.client}|${s.via}|${s.conversationId || ""}|${s.path || ""}` === key,
+  const existing = sources.find((s) =>
+    s.client === candidate.client && s.via === candidate.via &&
+    (s.conversationId ?? null) === candidate.conversationId && (s.path ?? null) === candidate.path
   );
   if (existing) {
     existing.recordedAt = candidate.recordedAt;
@@ -270,7 +276,7 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
   if (doc.schemaVersion !== NOTE_SCHEMA_VERSION) {
     errors.push(`Invalid note schemaVersion: ${doc.schemaVersion}`);
   }
-  if (!SHA256_RE.test(String(doc.sha256 || ""))) {
+  if (typeof doc.sha256 !== "string" || !SHA256_RE.test(doc.sha256)) {
     errors.push(`Invalid note sha256: ${doc.sha256}`);
   } else if (expectedSha256 && doc.sha256 !== expectedSha256) {
     errors.push(`Note sha256 mismatch: expected=${expectedSha256}, actual=${doc.sha256}`);
@@ -296,11 +302,14 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
     }
   }
 
-  const expectedBlobPrefix = SHA256_RE.test(String(doc.sha256 || ""))
-    ? `blobs/${doc.sha256.slice(0, 2)}/${doc.sha256}.`
-    : null;
-  if (typeof doc.blobRelPath !== "string" || (expectedBlobPrefix && !doc.blobRelPath.startsWith(expectedBlobPrefix))) {
-    errors.push(`Invalid note.blobRelPath: ${doc.blobRelPath}`);
+  const spec = typeof doc.image?.format === "string" && Object.hasOwn(MIME_BY_FORMAT, doc.image.format)
+    && MIME_BY_FORMAT[doc.image.format];
+  if (!spec || spec.mimeType !== doc.image?.mimeType ||
+      doc.blobRelPath !== `blobs/${String(doc.sha256).slice(0, 2)}/${doc.sha256}.${spec.ext}`) {
+    errors.push("Invalid note format, mimeType or blobRelPath");
+  }
+  if (!validStats(doc, true) || (doc.image?.fileMtime != null && !validDate(doc.image.fileMtime))) {
+    errors.push("Invalid note timestamps or statistics");
   }
 
   if (typeof doc.userTitle !== "string" || typeof doc.aiTitle !== "string" || typeof doc.summary !== "string") {
@@ -320,7 +329,9 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
   } else {
     for (let i = 0; i < doc.sources.length; i++) {
       const s = doc.sources[i];
-      if (!isPlainObject(s) || typeof s.client !== "string" || typeof s.via !== "string" || typeof s.recordedAt !== "string") {
+      if (!isPlainObject(s) || typeof s.client !== "string" || typeof s.via !== "string" || !validDate(s.recordedAt)
+          || (s.path != null && typeof s.path !== "string")
+          || (s.conversationId != null && typeof s.conversationId !== "string")) {
         errors.push(`Invalid source record at sources[${i}]`);
       }
     }
@@ -331,12 +342,16 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
   if (!Array.isArray(doc.observations)) {
     errors.push("note.observations must be an array");
   } else {
+    const ids = new Set();
     for (let i = 0; i < doc.observations.length; i++) {
       const o = doc.observations[i];
-      if (!isPlainObject(o) || typeof o.id !== "string" || !VALID_LEVELS.has(o.level) || typeof o.text !== "string" || !o.text.trim()) {
+      if (!isPlainObject(o) || typeof o.id !== "string" || !o.id || ids.has(o.id) || !validDate(o.recordedAt)
+          || typeof o.client !== "string" || (o.conversationId != null && typeof o.conversationId !== "string")
+          || !VALID_LEVELS.has(o.level) || typeof o.text !== "string" || !o.text.trim()) {
         errors.push(`Invalid observation at observations[${i}]`);
         continue;
       }
+      ids.add(o.id);
       if (o.region === undefined || o.region === null) {
         if (o.level === "verified-1:1") {
           errors.push(`Missing region on verified-1:1 observation at observations[${i}]`);
@@ -347,6 +362,15 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
     }
   }
   return errors;
+}
+
+function validDate(s) {
+  return typeof s === "string" && Number.isFinite(Date.parse(s));
+}
+
+function validStats(obj, legacy = false) {
+  return ((legacy && obj.seenCount === undefined) || (Number.isSafeInteger(obj.seenCount) && obj.seenCount > 0)) &&
+    ["firstSeenAt", "lastSeenAt"].every(k => (legacy && obj[k] === undefined) || validDate(obj[k]));
 }
 
 export function validateIndexItem(sha256, item) {
@@ -362,6 +386,14 @@ export function validateIndexItem(sha256, item) {
   }
   if (!VALID_NOTE_STATUSES.has(item.noteStatus)) {
     errors.push(`Invalid noteStatus for ${sha256.slice(0, 12)}: ${item.noteStatus}`);
+  }
+  const format = typeof item.format === "string" && Object.hasOwn(MIME_BY_FORMAT, item.format) && MIME_BY_FORMAT[item.format];
+  if (!format || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item) ||
+      (item.fileMtime != null && !validDate(item.fileMtime)) ||
+      (item.bitDepth !== undefined && (!Number.isInteger(item.bitDepth) || item.bitDepth <= 0)) ||
+      (item.exifOrientation !== undefined && (!Number.isInteger(item.exifOrientation) ||
+        item.exifOrientation < 1 || item.exifOrientation > 8))) {
+    errors.push(`Invalid image metadata or statistics for ${sha256.slice(0, 12)}`);
   }
   const expectedBlob = `blobs/${sha256.slice(0, 2)}/${sha256}.${item.ext}`;
   const expectedNote = `notes/${sha256.slice(0, 2)}/${sha256}.json`;
@@ -385,11 +417,26 @@ export function validateIndexItem(sha256, item) {
   return errors;
 }
 
-function projectIndexItemFromNote(noteDoc, existingItem = null) {
-  const ext = path.extname(noteDoc.blobRelPath).replace(/^\./, "") || noteDoc.image.format;
-  const now = new Date().toISOString();
-  const firstSourceTs = noteDoc.sources[0]?.recordedAt || now;
-  const lastSourceTs = noteDoc.sources[noteDoc.sources.length - 1]?.recordedAt || firstSourceTs;
+// Only missing legacy fields can be inferred. Never normalize a contradictory header.
+function bindImage(doc, image, previous = null) {
+  for (const key of ["format", "mimeType", "width", "height", "bytes", "bitDepth", "exifOrientation"]) {
+    if (doc.image[key] === undefined && (key === "bitDepth" || key === "exifOrientation")) {
+      doc.image[key] = image[key];
+    }
+    if (doc.image[key] !== image[key]) throw new Error(`Image ${key} mismatch for ${doc.sha256}`);
+  }
+  if (!validStats(doc)) {
+    const old = previous?.sha256 === doc.sha256 && validStats(previous) ? previous : null;
+    const dates = [...doc.sources, ...doc.observations].map(e => e.recordedAt).filter(validDate).sort();
+    doc.firstSeenAt ??= old?.firstSeenAt ?? dates[0] ?? doc.image.fileMtime;
+    doc.lastSeenAt ??= old?.lastSeenAt ?? dates.at(-1) ?? doc.firstSeenAt;
+    doc.seenCount ??= old?.seenCount ?? Math.max(1, doc.sources.length);
+    if (!validStats(doc)) throw new Error(`Cannot infer statistics for ${doc.sha256}`);
+  }
+}
+
+function projectIndexItemFromNote(noteDoc) {
+  const ext = MIME_BY_FORMAT[noteDoc.image.format].ext;
   return {
     sha256: noteDoc.sha256,
     ext,
@@ -398,8 +445,8 @@ function projectIndexItemFromNote(noteDoc, existingItem = null) {
     width: noteDoc.image.width,
     height: noteDoc.image.height,
     bytes: noteDoc.image.bytes,
-    bitDepth: noteDoc.image.bitDepth ?? 8,
-    exifOrientation: noteDoc.image.exifOrientation ?? 1,
+    bitDepth: noteDoc.image.bitDepth,
+    exifOrientation: noteDoc.image.exifOrientation,
     blobRelPath: noteDoc.blobRelPath,
     noteRelPath: toPosixRel(path.join("notes", noteDoc.sha256.slice(0, 2), `${noteDoc.sha256}.json`)),
     noteStatus: computeNoteStatus(noteDoc.observations),
@@ -410,17 +457,17 @@ function projectIndexItemFromNote(noteDoc, existingItem = null) {
     projects: [...noteDoc.projects],
     clients: [...noteDoc.clients],
     originalNames: [...noteDoc.originalNames],
-    fileMtime: noteDoc.image.fileMtime || existingItem?.fileMtime || null,
-    firstSeenAt: existingItem?.firstSeenAt || firstSourceTs,
-    lastSeenAt: existingItem?.lastSeenAt || lastSourceTs,
-    seenCount: Math.max(Number(existingItem?.seenCount) || 0, noteDoc.sources.length || 1),
+    fileMtime: noteDoc.image.fileMtime ?? null,
+    firstSeenAt: noteDoc.firstSeenAt,
+    lastSeenAt: noteDoc.lastSeenAt,
+    seenCount: noteDoc.seenCount,
   };
 }
 
 export class IrisVault {
   /**
    * @param {string} [vaultDir]
-   * @param {{ maxCrops?: number, lockTimeoutMs?: number, staleLockMs?: number }} [opts]
+   * @param {{ maxCrops?: number, lockTimeoutMs?: number }} [opts]
    */
   constructor(vaultDir, opts = {}) {
     this.root = resolveVaultDir(vaultDir);
@@ -431,7 +478,6 @@ export class IrisVault {
     this.lockPath = path.join(this.root, ".vault.lock");
     this.maxCrops = resolveMaxCrops(opts.maxCrops);
     this.lockTimeoutMs = Number.isFinite(opts.lockTimeoutMs) ? opts.lockTimeoutMs : 10000;
-    this.staleLockMs = Number.isFinite(opts.staleLockMs) ? opts.staleLockMs : 30000;
     this._lockDepth = 0;
   }
 
@@ -441,71 +487,41 @@ export class IrisVault {
     ensureDir(this.cropsDir);
   }
 
-  /**
-   * Cross-process exclusive vault lock covering read-modify-write transactions.
-   * Re-entrant within the same IrisVault instance.
-   */
+  // Synchronous, reentrant per instance. Never steal based on time, PID or a stale stat.
+  // A crashed owner's directory must be removed offline with all writers stopped.
   withLock(fn) {
-    if (this._lockDepth > 0) {
-      this._lockDepth += 1;
-      try {
-        return fn();
-      } finally {
-        this._lockDepth -= 1;
-      }
-    }
-
+    if (this._lockDepth) return fn();
     ensureDir(this.root);
-    const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
-    const deadline = Date.now() + this.lockTimeoutMs;
-    let acquired = false;
-
-    while (!acquired) {
+    const owner = path.join(this.lockPath, `${process.pid}-${crypto.randomUUID()}`);
+    const deadline = performance.now() + this.lockTimeoutMs;
+    for (;;) {
       try {
-        const fd = fs.openSync(this.lockPath, "wx");
-        try {
-          fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, createdAt: new Date().toISOString() }));
-        } finally {
-          fs.closeSync(fd);
-        }
-        acquired = true;
+        fs.mkdirSync(this.lockPath);
+        break;
       } catch (err) {
-        if (err?.code !== "EEXIST") throw err;
-        // Check stale lock recovery
-        try {
-          const st = fs.statSync(this.lockPath);
-          if (Date.now() - st.mtimeMs > this.staleLockMs) {
-            try {
-              fs.unlinkSync(this.lockPath);
-            } catch {
-              /* another waiter may have unlinked it */
-            }
-            continue;
-          }
-        } catch {
-          /* lock disappeared between open and stat; retry immediately */
-          continue;
+        if (err.code !== "EEXIST" && !TRANSIENT_FS_CODES.has(err.code)) throw err;
+        const remaining = deadline - performance.now();
+        if (remaining > 0) sleepSync(Math.min(20, remaining));
+        if (performance.now() >= deadline) {
+          throw new Error(`Timed out waiting for ${this.lockPath}; never remove a live lock. Stop all writers before manual recovery.`);
         }
-        if (Date.now() >= deadline) {
-          throw new Error(`Timed out after ${this.lockTimeoutMs}ms waiting for vault lock: ${this.lockPath}`);
-        }
-        sleepSync(20);
       }
     }
 
+    try {
+      fs.mkdirSync(owner);
+    } catch (err) {
+      try { fs.rmdirSync(this.lockPath); } catch { /* leave nonempty locks alone */ }
+      throw err;
+    }
     this._lockDepth = 1;
     try {
       return fn();
     } finally {
       this._lockDepth = 0;
-      try {
-        const content = fs.readFileSync(this.lockPath, "utf8");
-        if (JSON.parse(content)?.token === token) {
-          fs.unlinkSync(this.lockPath);
-        }
-      } catch {
-        /* lock already cleaned or replaced */
-      }
+      // Remove our own token by name, not by read-then-unlink. Never recursively remove a lock.
+      retryTransient(() => fs.rmdirSync(owner));
+      retryTransient(() => fs.rmdirSync(this.lockPath));
     }
   }
 
@@ -519,6 +535,16 @@ export class IrisVault {
       }
       return emptyIndex();
     }
+    const index = this.readIndexMap();
+    for (const [sha, item] of Object.entries(index.items)) {
+      const errors = validateIndexItem(sha, item);
+      if (errors.length) throw new Error(`Corrupt index.json: ${errors.join("; ")}. Run rebuild-index.`);
+    }
+    return index;
+  }
+
+  // Recovery consults the old key set even when individual projections are wrong.
+  readIndexMap() {
     const raw = fs.readFileSync(this.indexPath, "utf8");
     const parsed = JSON.parse(raw);
     if (!isPlainObject(parsed) || parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !isPlainObject(parsed.items)) {
@@ -591,187 +617,140 @@ export class IrisVault {
       throw new Error("Image file path is required");
     }
     const absInput = path.resolve(filePath);
-    if (!fs.existsSync(absInput)) {
-      throw new Error(`File not found: ${absInput}`);
+    const fd = fs.openSync(absInput, "r");
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw new Error(`Path is not a regular file: ${absInput}`);
+      const buf = fs.readFileSync(fd);
+      const header = parseImageHeader(buf);
+      return { absInput, stat, buf, header, sha256: sha256Buffer(buf) };
+    } finally {
+      fs.closeSync(fd);
     }
-    const stat = fs.statSync(absInput);
-    if (!stat.isFile()) {
-      throw new Error(`Path is not a regular file: ${absInput}`);
-    }
-    const buf = fs.readFileSync(absInput);
-    const header = parseImageHeader(buf);
-    const sha256 = sha256Buffer(buf);
-    return { absInput, stat, buf, header, sha256 };
   }
 
-  /**
-   * Ingest a local image file into the immutable CAS store (idempotent by SHA-256).
-   * Always hydrates from authoritative notes/<aa>/<sha256>.json when present on disk.
-   */
-  ingestFile(filePath, meta = {}) {
-    const { absInput, stat, buf, header, sha256 } = this.probeLocalFile(filePath);
-    const allowOverwriteUserTitle = Boolean(meta.allowOverwriteUserTitle);
-
-    return this.withLock(() => {
-      const now = new Date().toISOString();
-      const fileMtime = stat.mtime.toISOString();
-      const client = normalizeClient(meta.client);
-      const via = normalizeVia(meta.via);
-      const conversationId = normalizeConversationId(meta.conversationId);
-      const baseName = path.basename(absInput);
-
-      this.ensureLayout();
-      const relBlob = this.blobRelPath(sha256, header.ext);
-      const absBlob = this.absPath(relBlob);
-      const relNote = this.noteRelPath(sha256);
-      const absNote = this.absPath(relNote);
-
-      const index = this.loadIndex();
-      const existingIndexItem = index.items[sha256] || null;
-      const noteExistsOnDisk = fs.existsSync(absNote);
-
-      // Guard: if index claims this SHA exists, its note MUST exist on disk (do not silently wipe observations!)
-      if (existingIndexItem && !noteExistsOnDisk) {
-        throw new Error(
-          `Note file missing on disk for already-indexed image ${sha256.slice(0, 12)}: ${absNote}. Refusing to recreate blank note; run verify.`,
-        );
-      }
-
-      const deduplicated = publishImmutableBlob(absBlob, buf, sha256);
-
-      // Hydrate from authoritative noteDoc if it exists (even if index lagged behind after an interrupted write)
-      const noteDoc = this.loadNoteDoc(sha256, {
-        allowCreate: !existingIndexItem,
-        template: {
-          schemaVersion: NOTE_SCHEMA_VERSION,
-          sha256,
-          blobRelPath: relBlob,
-          image: {
-            format: header.format,
-            mimeType: header.mimeType,
-            width: header.width,
-            height: header.height,
-            bytes: buf.length,
-            bitDepth: header.bitDepth,
-            exifOrientation: header.exifOrientation,
-            fileMtime,
-          },
-          userTitle: "",
-          aiTitle: "",
-          summary: "",
-          tags: [],
-          projects: [],
-          clients: [],
-          originalNames: [],
-          sources: [],
-          observations: [],
-        },
-      });
-
-      // Enforce userTitle protection: never overwrite existing non-empty userTitle unless explicitly permitted
-      if (typeof meta.userTitle === "string") {
-        const nextTitle = meta.userTitle.trim().slice(0, 160);
-        if (noteDoc.userTitle && noteDoc.userTitle !== nextTitle && !allowOverwriteUserTitle) {
-          throw new Error(
-            `Refusing to overwrite existing userTitle "${noteDoc.userTitle}" without explicit user permission`,
-          );
-        }
-        if (nextTitle || allowOverwriteUserTitle) {
-          noteDoc.userTitle = nextTitle;
-        }
-      }
-
-      if (!noteDoc.image.fileMtime) noteDoc.image.fileMtime = fileMtime;
-      dedupePush(noteDoc.originalNames, baseName);
-      dedupePush(noteDoc.clients, client);
-      if (meta.project) dedupePush(noteDoc.projects, meta.project);
-      if (Array.isArray(meta.tags)) {
-        for (const tag of meta.tags) dedupePush(noteDoc.tags, tag);
-      }
-      addSourceRecord(noteDoc.sources, {
-        client,
-        via,
-        conversationId,
-        path: absInput,
-        recordedAt: now,
-      });
-
-      // Write authoritative note first, then update index projection
-      this.saveNoteDoc(noteDoc);
-      const projected = projectIndexItemFromNote(noteDoc, existingIndexItem);
-      projected.lastSeenAt = now;
-      projected.seenCount = existingIndexItem ? (Number(existingIndexItem.seenCount) || 1) + 1 : 1;
-      index.items[sha256] = projected;
-      this.saveIndex(index);
-
-      return this.buildInspectResult(projected, {
-        deduplicated,
-        sourcesCount: noteDoc.sources.length,
-      });
-    });
+  // SHA keys and prefixes win over bare filenames. Prefix a hex filename with ./ to force a path.
+  findRef(index, ref) {
+    if (typeof ref !== "string" || !ref.trim()) throw new InvalidParamsError("Image reference is required");
+    const key = ref.trim().toLowerCase();
+    if (!HEX_PREFIX_RE.test(key)) return null;
+    if (SHA256_RE.test(key)) return index.items[key] ?? null;
+    const matches = Object.keys(index.items).filter(sha => sha.startsWith(key));
+    if (matches.length > 1) throw new Error(`Ambiguous sha256 prefix "${key}" matches ${matches.length} items`);
+    return matches.length ? index.items[matches[0]] : null;
   }
 
-  /**
-   * Resolve a reference: full sha256, unique >=8-char hex prefix, or local file path.
-   */
   resolveRef(ref, opts = {}) {
-    if (!ref || typeof ref !== "string") {
-      throw new Error("Image reference (sha256, prefix, or file path) is required");
-    }
-    const trimmed = ref.trim();
-    const lower = trimmed.toLowerCase();
     const index = this.loadIndex();
-
-    if (SHA256_RE.test(lower) && index.items[lower]) {
-      return index.items[lower];
-    }
-    if (HEX_PREFIX_RE.test(lower)) {
-      const matches = Object.keys(index.items).filter((k) => k.startsWith(lower));
-      if (matches.length === 1) return index.items[matches[0]];
-      if (matches.length > 1) {
-        throw new Error(`Ambiguous sha256 prefix "${trimmed}" matches ${matches.length} items`);
+    const item = this.findRef(index, ref);
+    if (item) {
+      if (item.bitDepth === undefined || item.exifOrientation === undefined) {
+        const actual = readBlobInfo(this.absPath(item.blobRelPath), item.sha256);
+        return { ...item, ...actual };
       }
+      return item;
     }
-
-    const resolvedPath = path.resolve(trimmed);
-    if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-      if (opts.autoIngest !== false) {
-        const res = this.ingestFile(resolvedPath, {
-          project: opts.project,
-          client: opts.client,
-          via: opts.via,
-          conversationId: opts.conversationId,
-        });
-        return this.loadIndex().items[res.sha256];
-      }
-      const sha = sha256Buffer(fs.readFileSync(resolvedPath));
-      if (index.items[sha]) return index.items[sha];
+    const snapshot = this.probeLocalFile(ref.trim());
+    if (opts.autoIngest === false) {
+      const existing = index.items[snapshot.sha256];
+      if (!existing) throw new Error(`Image reference not found in vault: ${ref}`);
+      return existing;
     }
-
-    throw new Error(`Image reference not found in vault and not an existing file: ${ref}`);
+    return this.edit(ref, opts, { snapshot }).item;
   }
 
-  /**
-   * Pure read-only probe of a ref's dimensions (from index or file header) without mutating disk.
-   */
-  probeRefDimensions(ref) {
-    const trimmed = String(ref || "").trim();
-    const lower = trimmed.toLowerCase();
-    const index = this.loadIndex();
-    if (SHA256_RE.test(lower) && index.items[lower]) {
-      return { width: index.items[lower].width, height: index.items[lower].height };
+  ingestFile(filePath, meta = {}) {
+    const snapshot = this.probeLocalFile(filePath);
+    const { item, deduplicated, sourcesCount } = this.edit(filePath, meta, { snapshot });
+    return this.buildInspectResult(item, { deduplicated, sourcesCount });
+  }
+
+  inspectRef(ref, meta = {}) {
+    if (!meta.project && !meta.tags?.length && meta.userTitle === undefined && !normalizeConversationId(meta.conversationId)) {
+      return this.buildInspectResult(this.resolveRef(ref, { autoIngest: false }), { deduplicated: true });
     }
-    if (HEX_PREFIX_RE.test(lower)) {
-      const matches = Object.keys(index.items).filter((k) => k.startsWith(lower));
-      if (matches.length === 1) {
-        return { width: index.items[matches[0]].width, height: index.items[matches[0]].height };
+    const { item, sourcesCount } = this.edit(ref, meta, { bySha: true });
+    return this.buildInspectResult(item, { deduplicated: true, sourcesCount });
+  }
+
+  // A path is read once. Validate against the exact bytes that will be published;
+  // a metadata change or observation is part of that same write, not a second ingest.
+  edit(ref, meta, { snapshot = null, bySha = false, append = null } = {}) {
+    return this.withLock(() => {
+      const index = this.loadIndex();
+      const match = snapshot ? null : this.findRef(index, ref);
+      if (!snapshot && !match) {
+        if (bySha) throw new Error(`Unknown sha256 reference: ${ref}`);
+        snapshot = this.probeLocalFile(ref.trim());
       }
-      if (matches.length > 1) {
-        throw new Error(`Ambiguous sha256 prefix "${trimmed}" matches ${matches.length} items`);
+      const previous = snapshot ? index.items[snapshot.sha256] : match;
+      const sha = snapshot?.sha256 ?? previous.sha256;
+      const now = new Date().toISOString();
+      const client = normalizeClient(meta.client);
+      const conversationId = normalizeConversationId(meta.conversationId);
+      const notePath = this.absPath(this.noteRelPath(sha));
+      if (previous && !fs.existsSync(notePath)) {
+        throw new Error(`Note file missing on disk for already-indexed image ${sha}: ${notePath}`);
       }
-    }
-    const probed = this.probeLocalFile(trimmed);
-    return { width: probed.header.width, height: probed.header.height };
+
+      let image, template;
+      if (snapshot) {
+        const { ext, ...header } = snapshot.header;
+        image = { ...header, bytes: snapshot.buf.length, fileMtime: snapshot.stat.mtime.toISOString() };
+        meta.beforeIngest?.({ ...image, sha256: sha });
+        template = {
+          schemaVersion: NOTE_SCHEMA_VERSION, sha256: sha, blobRelPath: this.blobRelPath(sha, ext),
+          image, userTitle: "", aiTitle: "", summary: "", tags: [], projects: [], clients: [],
+          originalNames: [], sources: [], observations: [], firstSeenAt: now, lastSeenAt: now, seenCount: 1,
+        };
+      } else {
+        image = previous;
+      }
+      const note = this.loadNoteDoc(sha, { allowCreate: !previous, template });
+      const blobPath = this.absPath(note.blobRelPath);
+      if (!snapshot && (meta.level === "verified-1:1" || image.bitDepth === undefined || image.exifOrientation === undefined ||
+          note.image.bitDepth === undefined || note.image.exifOrientation === undefined)) {
+        image = readBlobInfo(blobPath, sha);
+      }
+      bindImage(note, image, previous);
+      if (typeof meta.userTitle === "string") {
+        const title = shorten(meta.userTitle, 160);
+        if (meta.allowOverwriteUserTitle !== true && (!snapshot || note.userTitle || append)) {
+          throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
+        }
+        note.userTitle = title;
+      }
+      if (typeof meta.aiTitle === "string" && meta.aiTitle.trim()) note.aiTitle = shorten(meta.aiTitle, 160);
+      if (typeof meta.summary === "string" && meta.summary.trim()) note.summary = shorten(meta.summary, 240);
+      dedupePush(note.projects, meta.project);
+      if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
+      if (snapshot || meta.client || append || bySha) dedupePush(note.clients, client);
+      if (snapshot) {
+        dedupePush(note.originalNames, path.basename(snapshot.absInput));
+        note.image.fileMtime ??= image.fileMtime;
+      }
+      if (snapshot || (bySha && conversationId)) {
+        addSourceRecord(note.sources, {
+          client, conversationId, via: normalizeVia(meta.via || (snapshot ? "local-path" : "sha-ref")),
+          path: snapshot?.absInput ?? null, recordedAt: now,
+        });
+        if (note !== template) note.seenCount++;
+      }
+      note.lastSeenAt = now;
+      const obs = append?.(note, { recordedAt: now, client, conversationId });
+      const errors = validateNoteDocument(note, sha);
+      if (errors.length) throw new Error(`Invalid note: ${errors.join("; ")}`);
+      const item = projectIndexItemFromNote(note);
+      const deduplicated = snapshot ? publishImmutableBlob(blobPath, snapshot.buf, sha) : true;
+      this.saveNoteDoc(note);
+      index.items[sha] = item;
+      try {
+        this.saveIndex(index);
+      } catch (err) {
+        throw new Error(`Note already saved; run rebuild-index instead of repeating the write: ${err.message}`, { cause: err });
+      }
+      return { item, notePath, obs, deduplicated, sourcesCount: note.sources.length };
+    });
   }
 
   buildInspectResult(item, extra = {}) {
@@ -779,8 +758,7 @@ export class IrisVault {
     const absNote = this.absPath(item.noteRelPath);
     const maxSide = Math.max(item.width, item.height);
     const fitsLossless = maxSide <= ANTIGRAVITY_LOSSLESS_MAX_SIDE;
-    const is16BitPng = item.format === "png" && item.bitDepth === 16;
-    const pixelOpsSupported = (item.format === "png" && !is16BitPng) || item.format === "jpeg";
+    const supported = pixelOpsSupported(item);
     const exifOrientation = item.exifOrientation ?? 1;
 
     let recommendation;
@@ -788,12 +766,10 @@ export class IrisVault {
       recommendation = `Verified 1:1 note exists. Read "${absNote}" via read_file before loading pixels; crop original only for unrecorded regions.`;
     } else if (fitsLossless) {
       recommendation = `Image is ${item.width}x${item.height} (<= ${ANTIGRAVITY_LOSSLESS_MAX_SIDE}px). Call read_file directly on "${absBlob}" for bit-for-bit lossless viewing, then record findings via iris_note.`;
-    } else if (pixelOpsSupported) {
-      recommendation = `Image is ${item.width}x${item.height} (> ${ANTIGRAVITY_LOSSLESS_MAX_SIDE}px). Call iris_overview first to get a ruler-annotated integer-scaled PNG, then iris_crop specific regions at 1:1 native pixels.`;
-    } else if (is16BitPng) {
-      recommendation = `Image is 16-bit PNG (${item.width}x${item.height}). Pure-JS 8-bit cropping is disabled to avoid silent bit-depth loss; inspect blob directly.`;
+    } else if (supported) {
+      recommendation = "Use iris_overview for a ruler-annotated PNG, then iris_crop in original pixel coordinates.";
     } else {
-      recommendation = `Image is ${item.width}x${item.height} (${item.format}). Pure-JS crop/overview only supports 8-bit PNG/JPEG in v0.1; do NOT call iris_overview/iris_crop or record verified-1:1 notes from host-downscaled views.`;
+      recommendation = "Pure-JS pixels require an 8-bit PNG/JPEG within 64 MP and 100 MiB. Do not use iris_overview/iris_crop or record verified-1:1 from a downscaled view.";
     }
 
     const res = {
@@ -804,11 +780,11 @@ export class IrisVault {
       width: item.width,
       height: item.height,
       bytes: item.bytes,
-      bitDepth: item.bitDepth ?? 8,
+      bitDepth: item.bitDepth,
       exifOrientation,
       fileMtime: item.fileMtime || null,
       fitsLosslessReadFile: fitsLossless,
-      pixelOpsSupported,
+      pixelOpsSupported: supported,
       blobPath: absBlob,
       notePath: fs.existsSync(absNote) ? absNote : null,
       noteStatus: item.noteStatus,
@@ -842,274 +818,134 @@ export class IrisVault {
     };
   }
 
-  /**
-   * Update metadata fields on notes/<aa>/<sha256>.json & index.json under vault lock.
-   * Programmatically blocks overwriting an existing userTitle unless allowOverwriteUserTitle=true.
-   */
   updateMeta(ref, meta = {}) {
-    const allowOverwriteUserTitle = Boolean(meta.allowOverwriteUserTitle);
-
-    return this.withLock(() => {
-      const item = this.resolveRef(ref, {
-        autoIngest: true,
-        project: meta.project,
-        client: meta.client,
-        conversationId: meta.conversationId,
-      });
-      const index = this.loadIndex();
-      const rec = index.items[item.sha256];
-      const noteDoc = this.loadNoteDoc(item.sha256, { allowCreate: false });
-      const now = new Date().toISOString();
-
-      if (typeof meta.userTitle === "string") {
-        const nextTitle = meta.userTitle.trim().slice(0, 160);
-        if (!allowOverwriteUserTitle) {
-          throw new Error("Modifying userTitle is restricted to explicit user/CLI actions (AI must use aiTitle)");
-        }
-        noteDoc.userTitle = nextTitle;
-      }
-      if (typeof meta.aiTitle === "string" && meta.aiTitle.trim()) {
-        noteDoc.aiTitle = meta.aiTitle.trim().slice(0, 160);
-      }
-      if (typeof meta.summary === "string" && meta.summary.trim()) {
-        noteDoc.summary = meta.summary.trim().slice(0, 240);
-      }
-      if (meta.project) dedupePush(noteDoc.projects, meta.project);
-      if (meta.client) dedupePush(noteDoc.clients, normalizeClient(meta.client));
-      if (Array.isArray(meta.tags)) {
-        for (const tag of meta.tags) dedupePush(noteDoc.tags, tag);
-      }
-
-      const { absNote } = this.saveNoteDoc(noteDoc);
-      const projected = projectIndexItemFromNote(noteDoc, rec);
-      projected.lastSeenAt = now;
-      index.items[item.sha256] = projected;
-      this.saveIndex(index);
-
-      return {
-        sha256: projected.sha256,
-        shortId: projected.sha256.slice(0, 12),
-        notePath: absNote,
-        noteStatus: projected.noteStatus,
-        userTitle: projected.userTitle,
-        aiTitle: projected.aiTitle,
-        summary: projected.summary,
-        tags: projected.tags,
-        projects: projected.projects,
-        clients: projected.clients,
-      };
-    });
+    if (meta.userTitle !== undefined && meta.allowOverwriteUserTitle !== true) {
+      throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
+    }
+    const { item, notePath } = this.edit(ref, meta);
+    const { sha256, noteStatus, userTitle, aiTitle, summary, tags, projects, clients } = item;
+    return { sha256, shortId: sha256.slice(0, 12), notePath, noteStatus, userTitle, aiTitle, summary, tags, projects, clients };
   }
 
-  /**
-   * Append a structured, precision-tagged observation to notes/<aa>/<sha256>.json.
-   * Validates ALL parameters and image bounds BEFORE mutating disk or ingesting.
-   */
   appendNote(ref, entry) {
-    if (!entry || !VALID_LEVELS.has(entry.level)) {
-      throw new Error('Note level must be "overview" or "verified-1:1"');
+    if (!VALID_LEVELS.has(entry?.level)) throw new InvalidParamsError("Invalid note level");
+    if (typeof entry.content !== "string" || !entry.content.trim()) throw new InvalidParamsError("Note content must not be empty");
+    if (entry.userTitle !== undefined && entry.allowOverwriteUserTitle !== true) {
+      throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
     }
-    const body = sanitizeText(entry.content);
-    if (!body) {
-      throw new Error("Note content must not be empty");
-    }
-    const allowOverwriteUserTitle = Boolean(entry.allowOverwriteUserTitle);
-    if (typeof entry.userTitle === "string" && !allowOverwriteUserTitle) {
-      throw new Error("Modifying userTitle is restricted to explicit user/CLI actions (AI must use aiTitle)");
-    }
-
-    // Validate bounds BEFORE acquiring lock or auto-ingesting (P1-11: zero side effects on invalid input!)
-    const dims = this.probeRefDimensions(ref);
-    const maxSide = Math.max(dims.width, dims.height);
-
-    let normalizedRegion = "full";
-    if (entry.region !== undefined && entry.region !== null) {
-      const valid = validateRegion(entry.region, dims.width, dims.height);
-      if (valid === null) {
-        throw new Error(
-          `Invalid or out-of-bounds region for ${dims.width}x${dims.height} image; ` +
-            `expected integer { x, y, w, h } with 0 <= x, 0 <= y, w > 0, h > 0, x+w <= ${dims.width}, y+h <= ${dims.height}, or "full".`,
-        );
+    if (entry.full === true && entry.region !== undefined) throw new InvalidParamsError("full and region are mutually exclusive");
+    const append = (note, provenance) => {
+      const { width, height } = note.image;
+      const explicit = entry.full === true ? "full" : entry.region;
+      if (explicit === undefined && entry.level === "verified-1:1" && Math.max(width, height) > ANTIGRAVITY_LOSSLESS_MAX_SIDE) {
+        throw new InvalidParamsError('Large verified-1:1 notes require an explicit pixel region or full=true after reading all tiles');
       }
-      normalizedRegion = valid;
-    } else if (entry.level === "verified-1:1" && maxSide > ANTIGRAVITY_LOSSLESS_MAX_SIDE) {
-      throw new Error(
-        `Image is ${dims.width}x${dims.height} (> ${ANTIGRAVITY_LOSSLESS_MAX_SIDE}px). ` +
-          `To prevent hallucination caching, "verified-1:1" notes require an explicit pixel region { x, y, w, h } ` +
-          `(or pass full=true / region="full" only after reading complete 1:1 tiles). Use level="overview" for coarse views.`,
-      );
-    }
-
-    return this.withLock(() => {
-      const item = this.resolveRef(ref, {
-        autoIngest: true,
-        project: entry.project,
-        client: entry.client,
-        conversationId: entry.conversationId,
-      });
-      const index = this.loadIndex();
-      const rec = index.items[item.sha256];
-      const noteDoc = this.loadNoteDoc(item.sha256, { allowCreate: false });
-      const now = new Date().toISOString();
-      const client = normalizeClient(entry.client);
-      const conversationId = normalizeConversationId(entry.conversationId);
-      const model = typeof entry.model === "string" && entry.model.trim() ? entry.model.trim() : null;
-
-      // Generate monotonically increasing unique observation ID even if older ones were edited
-      let maxIdNum = noteDoc.observations.length;
-      for (const existingObs of noteDoc.observations) {
-        const m = /^obs_(\d+)$/.exec(String(existingObs.id || ""));
-        if (m) maxIdNum = Math.max(maxIdNum, Number(m[1]));
+      const region = explicit === undefined ? "full" : validateRegion(explicit, width, height);
+      if (!region) throw new InvalidParamsError(`Invalid or out-of-bounds region for ${width}x${height} image`);
+      let maxId = note.observations.length;
+      for (const existing of note.observations) {
+        const match = /^obs_(\d+)$/.exec(existing.id);
+        if (match) maxId = Math.max(maxId, Number(match[1]));
       }
-      const obsId = `obs_${maxIdNum + 1}`;
-      noteDoc.observations.push({
-        id: obsId,
-        recordedAt: now,
-        level: entry.level,
-        region: normalizedRegion,
-        client,
-        model,
-        conversationId,
-        text: body,
-      });
-
-      if (typeof entry.userTitle === "string" && allowOverwriteUserTitle) {
-        noteDoc.userTitle = entry.userTitle.trim().slice(0, 160);
-      }
-      if (typeof entry.aiTitle === "string" && entry.aiTitle.trim()) {
-        noteDoc.aiTitle = entry.aiTitle.trim().slice(0, 160);
-      }
-      if (typeof entry.summary === "string" && entry.summary.trim()) {
-        noteDoc.summary = entry.summary.trim().slice(0, 240);
-      }
-      if (entry.project) dedupePush(noteDoc.projects, entry.project);
-      dedupePush(noteDoc.clients, client);
-      if (Array.isArray(entry.tags)) {
-        for (const tag of entry.tags) dedupePush(noteDoc.tags, tag);
-      }
-
-      const { absNote } = this.saveNoteDoc(noteDoc);
-      const projected = projectIndexItemFromNote(noteDoc, rec);
-      projected.lastSeenAt = now;
-      index.items[item.sha256] = projected;
-      this.saveIndex(index);
-
-      return {
-        sha256: projected.sha256,
-        shortId: projected.sha256.slice(0, 12),
-        observationId: obsId,
-        notePath: absNote,
-        noteStatus: projected.noteStatus,
-        levelRecorded: entry.level,
-        region: normalizedRegion,
-        userTitle: projected.userTitle,
-        aiTitle: projected.aiTitle,
-        summary: projected.summary,
-        tags: projected.tags,
-        clients: projected.clients,
+      if (!Number.isSafeInteger(maxId + 1)) throw new Error("Invalid observation sequence");
+      const obs = {
+        id: `obs_${maxId + 1}`, ...provenance, level: entry.level, region,
+        model: typeof entry.model === "string" ? entry.model.trim() || null : null,
+        text: entry.content.replace(/\r\n/g, "\n").trim(),
       };
-    });
+      note.observations.push(obs);
+      return obs;
+    };
+    const { item, notePath, obs } = this.edit(ref, entry, { append });
+    const { sha256, noteStatus, userTitle, aiTitle, summary, tags, clients } = item;
+    return {
+      sha256, shortId: sha256.slice(0, 12), observationId: obs.id, notePath, noteStatus,
+      levelRecorded: obs.level, region: obs.region, userTitle, aiTitle, summary, tags, clients,
+    };
   }
 
-  /**
-   * Rebuild index.json authoritatively from notes/<aa>/<sha256>.json + blobs/<aa>/<sha256>.<ext>.
-   * Recovers cleanly from deleted or interrupted index.json without losing any note metadata.
-   */
+  // Both recovery and verification validate physical pairs, including entries not in the index.
+  audit(previous, rebuilding) {
+    const errors = [];
+    const candidate = emptyIndex();
+    const migrations = [];
+    let checkedBlobs = 0, checkedNotes = 0, totalBytes = 0;
+    const collect = (root, pattern) => {
+      const files = new Map();
+      const walk = dir => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+            continue;
+          }
+          if (entry.name.startsWith(".") && entry.name.endsWith(".tmp")) continue;
+          const match = pattern.exec(entry.name);
+          if (!entry.isFile() || !match || files.has(match[1])) {
+            errors.push(`Unexpected or duplicate archive file: ${full}`);
+            continue;
+          }
+          files.set(match[1], full);
+        }
+      };
+      if (fs.existsSync(root)) walk(root);
+      return files;
+    };
+    const blobs = collect(this.blobsDir, /^([a-f0-9]{64})\.[a-z0-9]+$/);
+    const notes = collect(this.notesDir, /^([a-f0-9]{64})\.json$/);
+    const keys = new Set([...Object.keys(previous.items), ...blobs.keys(), ...notes.keys()]);
+    for (const sha of keys) {
+      const old = previous.items[sha];
+      try {
+        if (!SHA256_RE.test(sha)) throw new Error("Invalid index key");
+        if (!notes.has(sha)) throw new Error("Missing authoritative note; orphan blob or stale index");
+        if (!blobs.has(sha)) throw new Error("Missing blob");
+        if (notes.get(sha) !== this.absPath(this.noteRelPath(sha))) throw new Error("Noncanonical note path");
+        const image = readBlobInfo(blobs.get(sha), sha);
+        if (blobs.get(sha) !== this.absPath(this.blobRelPath(sha, image.ext))) throw new Error("Noncanonical blob path");
+        checkedBlobs++;
+        totalBytes += image.bytes;
+        const note = this.loadNoteDoc(sha);
+        const legacy = note.image.bitDepth === undefined || note.image.exifOrientation === undefined || !validStats(note);
+        bindImage(note, image, old);
+        const projected = projectIndexItemFromNote(note);
+        const issues = validateIndexItem(sha, projected);
+        if (issues.length) throw new Error(issues.join("; "));
+        if (legacy) {
+          if (!rebuilding) throw new Error("Incomplete legacy fields; run rebuild-index");
+          migrations.push(sha);
+        }
+        if (!rebuilding) {
+          if (!old) throw new Error("Unindexed pair; run rebuild-index");
+          for (const [key, value] of Object.entries(projected)) {
+            if (Array.isArray(value) ? arraysEqual(old[key], value) : value === old[key]) continue;
+            const label = ["userTitle", "aiTitle", "summary"].includes(key) ? "Title/summary" : key;
+            throw new Error(`${label} drift between index.json and note`);
+          }
+        }
+        checkedNotes++;
+        candidate.items[sha] = projected;
+      } catch (err) {
+        errors.push(`${sha}: ${err.message}`);
+      }
+    }
+    return { candidate, migrations, errors, checkedBlobs, checkedNotes, totalBytes };
+  }
+
   rebuildIndex() {
     return this.withLock(() => {
-      this.ensureLayout();
-      const rebuilt = emptyIndex();
-      const errors = [];
-      const recoveredNotes = [];
-      const orphanBlobs = [];
-
-      const blobBySha = new Map();
-      if (fs.existsSync(this.blobsDir)) {
-        const walkBlobs = (dir) => {
-          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (ent.name.startsWith(".")) continue;
-            const full = path.join(dir, ent.name);
-            if (ent.isDirectory()) {
-              walkBlobs(full);
-            } else if (ent.isFile()) {
-              const m = /^([0-9a-f]{64})\.([a-z0-9]+)$/.exec(ent.name);
-              if (!m) {
-                errors.push(`Unexpected filename in blobs/: ${full}`);
-                continue;
-              }
-              const sha = m[1];
-              const raw = fs.readFileSync(full);
-              const actualSha = sha256Buffer(raw);
-              if (actualSha !== sha) {
-                errors.push(`SHA-256 mismatch while rebuilding blob ${full}: actual=${actualSha}`);
-                continue;
-              }
-              const hdr = parseImageHeader(raw);
-              blobBySha.set(sha, { full, rel: toPosixRel(path.relative(this.root, full)), raw, hdr });
-            }
-          }
-        };
-        walkBlobs(this.blobsDir);
+      const previous = fs.existsSync(this.indexPath) ? this.readIndexMap() : emptyIndex();
+      const { candidate, migrations, errors, checkedNotes } = this.audit(previous, true);
+      if (errors.length) throw new Error(`rebuild-index aborted: ${errors.join(" | ")}`);
+      // Nothing is written until every SHA is accounted for. Backfills are idempotent.
+      for (const sha of migrations) {
+        const note = this.loadNoteDoc(sha);
+        const item = candidate.items[sha];
+        bindImage(note, item, item);
+        this.saveNoteDoc(note);
       }
-
-      const seenShas = new Set();
-      if (fs.existsSync(this.notesDir)) {
-        const walkNotes = (dir) => {
-          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (ent.name.startsWith(".")) continue;
-            const full = path.join(dir, ent.name);
-            if (ent.isDirectory()) {
-              walkNotes(full);
-            } else if (ent.isFile()) {
-              const m = /^([0-9a-f]{64})\.json$/.exec(ent.name);
-              if (!m) {
-                errors.push(`Unexpected filename in notes/: ${full}`);
-                continue;
-              }
-              const sha = m[1];
-              let doc;
-              try {
-                doc = JSON.parse(fs.readFileSync(full, "utf8"));
-              } catch (err) {
-                errors.push(`Unparseable note JSON ${full}: ${err.message}`);
-                continue;
-              }
-              const noteErrs = validateNoteDocument(doc, sha);
-              if (noteErrs.length > 0) {
-                errors.push(`Invalid note JSON ${full}: ${noteErrs.join("; ")}`);
-                continue;
-              }
-              if (!blobBySha.has(sha)) {
-                errors.push(`Note ${full} references missing blob for ${sha}`);
-                continue;
-              }
-              rebuilt.items[sha] = projectIndexItemFromNote(doc, null);
-              seenShas.add(sha);
-              recoveredNotes.push(sha);
-            }
-          }
-        };
-        walkNotes(this.notesDir);
-      }
-
-      for (const [sha, binfo] of blobBySha.entries()) {
-        if (!seenShas.has(sha)) {
-          orphanBlobs.push(binfo.rel);
-        }
-      }
-
-      if (errors.length > 0) {
-        throw new Error(`rebuild-index aborted with ${errors.length} error(s): ${errors.join(" | ")}`);
-      }
-
-      this.saveIndex(rebuilt);
-      return {
-        ok: true,
-        vaultDir: this.root,
-        indexPath: this.indexPath,
-        rebuiltItems: recoveredNotes.length,
-        orphanBlobs,
-      };
+      this.saveIndex(candidate);
+      return { ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: migrations.length };
     });
   }
 
@@ -1211,170 +1047,56 @@ export class IrisVault {
     };
   }
 
-  /**
-   * LRU prune of managed agy-iris derived files in crops/ only.
-   * Never deletes user files not matching MANAGED_CROP_RE, and never deletes files in protectedPaths.
-   */
+  // Reserve space for all planned paths before publishing. The same lock covers the
+  // caller's generation step. Leave a short read window for other completed batches.
   pruneCrops(protectedPaths = new Set()) {
-    if (!fs.existsSync(this.cropsDir)) return 0;
-    const protectedResolved = new Set([...protectedPaths].map((p) => path.resolve(p)));
-    const entries = fs
-      .readdirSync(this.cropsDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && MANAGED_CROP_RE.test(e.name))
-      .map((e) => {
-        const fp = path.resolve(this.cropsDir, e.name);
-        return { fp, mtimeMs: fs.statSync(fp).mtimeMs, protected: protectedResolved.has(fp) };
-      });
-    if (entries.length <= this.maxCrops) return 0;
-
-    const evictable = entries.filter((e) => !e.protected).sort((a, b) => a.mtimeMs - b.mtimeMs);
-    const needed = entries.length - this.maxCrops;
-    const toRemove = evictable.slice(0, needed);
-    let removed = 0;
-    for (const { fp } of toRemove) {
-      try {
-        fs.unlinkSync(fp);
-        removed += 1;
-      } catch {
-        /* ignore concurrent unlink */
+    return this.withLock(() => {
+      if (!fs.existsSync(this.cropsDir)) return 0;
+      const planned = new Set([...protectedPaths].map(p => path.resolve(p)));
+      const now = new Date();
+      const evictable = [];
+      let count = planned.size;
+      for (const ent of fs.readdirSync(this.cropsDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !MANAGED_CROP_RE.test(ent.name)) continue;
+        const fp = path.join(this.cropsDir, ent.name);
+        try {
+          if (planned.has(fp)) {
+            fs.utimesSync(fp, now, now);
+            continue;
+          }
+          const { mtimeMs } = fs.statSync(fp);
+          count++;
+          if (now.getTime() - mtimeMs >= CROP_GRACE_MS) evictable.push({ fp, mtimeMs });
+        } catch (err) {
+          if (err.code !== "ENOENT") throw err;
+        }
       }
-    }
-    return removed;
+      const needed = count - this.maxCrops;
+      if (needed <= 0) return 0;
+      if (needed > evictable.length) throw new Error("Crop cache busy: recent results protected for 5s; retry later");
+      evictable.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      let removed = 0;
+      for (const { fp } of evictable.slice(0, needed)) {
+        try {
+          fs.unlinkSync(fp);
+          removed++;
+        } catch (err) {
+          if (err.code !== "ENOENT") throw err;
+        }
+      }
+      return removed;
+    });
   }
 
-  /**
-   * Strict offline integrity verification:
-   * - Validates index.json structure & every item's canonical paths and fields
-   * - Validates every blob's SHA-256, length, and header dimensions
-   * - Validates every notes/<aa>/<sha256>.json schema, observation regions, and exact mirror match with index.json
-   * - Detects orphan blobs and orphan notes
-   */
   verify() {
-    const errors = [];
-    const warnings = [];
-    let index;
+    const result = { vaultDir: this.root, warnings: [], checkedBlobs: 0, checkedNotes: 0, totalBytes: 0 };
     try {
-      index = this.loadIndex();
+      return this.withLock(() => {
+        const { errors, checkedBlobs, checkedNotes, totalBytes } = this.audit(this.loadIndex(), false);
+        return { ...result, checkedBlobs, checkedNotes, totalBytes, errors, ok: !errors.length };
+      });
     } catch (err) {
-      return {
-        ok: false,
-        vaultDir: this.root,
-        checkedBlobs: 0,
-        checkedNotes: 0,
-        totalBytes: 0,
-        errors: [err.message],
-        warnings,
-      };
+      return { ...result, errors: [err.message], ok: false };
     }
-
-    const trackedBlobs = new Set();
-    const trackedNotes = new Set();
-    let checkedBlobs = 0;
-    let checkedNotes = 0;
-    let totalBytes = 0;
-
-    for (const [sha256, item] of Object.entries(index.items)) {
-      const idxErrs = validateIndexItem(sha256, item);
-      if (idxErrs.length > 0) {
-        errors.push(...idxErrs);
-        continue;
-      }
-      const absBlob = this.absPath(item.blobRelPath);
-      trackedBlobs.add(absBlob);
-      if (!fs.existsSync(absBlob)) {
-        errors.push(`Missing blob for ${sha256.slice(0, 12)}: ${absBlob}`);
-        continue;
-      }
-      const raw = fs.readFileSync(absBlob);
-      const actualSha = sha256Buffer(raw);
-      if (actualSha !== sha256) {
-        errors.push(`SHA-256 MISMATCH for ${absBlob}: expected=${sha256}, actual=${actualSha}`);
-        continue;
-      }
-      if (raw.length !== item.bytes) {
-        errors.push(`Byte length mismatch for ${sha256.slice(0, 12)}: index=${item.bytes}, disk=${raw.length}`);
-      }
-      try {
-        const hdr = parseImageHeader(raw);
-        if (hdr.width !== item.width || hdr.height !== item.height) {
-          errors.push(
-            `Dimension mismatch for ${sha256.slice(0, 12)}: index=${item.width}x${item.height}, header=${hdr.width}x${hdr.height}`,
-          );
-        }
-      } catch (err) {
-        errors.push(`Header parse failure for ${sha256.slice(0, 12)}: ${err.message}`);
-      }
-
-      const absNote = this.absPath(item.noteRelPath);
-      trackedNotes.add(absNote);
-      if (!fs.existsSync(absNote)) {
-        errors.push(`Missing note JSON for ${sha256.slice(0, 12)}: ${absNote}`);
-      } else {
-        try {
-          const doc = JSON.parse(fs.readFileSync(absNote, "utf8"));
-          const noteErrs = validateNoteDocument(doc, sha256);
-          if (noteErrs.length > 0) {
-            errors.push(`Invalid note JSON for ${sha256.slice(0, 12)}: ${noteErrs.join("; ")}`);
-          } else {
-            const expectedStatus = computeNoteStatus(doc.observations);
-            if (expectedStatus !== item.noteStatus) {
-              errors.push(
-                `Note status drift for ${sha256.slice(0, 12)}: index=${item.noteStatus}, observations=${expectedStatus}`,
-              );
-            }
-            if (doc.userTitle !== item.userTitle || doc.aiTitle !== item.aiTitle || doc.summary !== item.summary) {
-              errors.push(`Title/summary drift between index.json and note JSON for ${sha256.slice(0, 12)}`);
-            }
-            if (
-              !arraysEqual(doc.tags, item.tags) ||
-              !arraysEqual(doc.projects, item.projects) ||
-              !arraysEqual(doc.clients, item.clients) ||
-              !arraysEqual(doc.originalNames, item.originalNames)
-            ) {
-              errors.push(`Metadata array drift between index.json and note JSON for ${sha256.slice(0, 12)}`);
-            }
-            if (doc.image.width !== item.width || doc.image.height !== item.height || doc.image.bytes !== item.bytes) {
-              errors.push(`Image metadata drift between index.json and note JSON for ${sha256.slice(0, 12)}`);
-            }
-            checkedNotes += 1;
-          }
-        } catch (err) {
-          errors.push(`Unparseable note JSON for ${sha256.slice(0, 12)}: ${err.message}`);
-        }
-      }
-
-      checkedBlobs += 1;
-      totalBytes += raw.length;
-    }
-
-    const scanOrphans = (rootDir, tracked, kind) => {
-      if (!fs.existsSync(rootDir)) return;
-      const walk = (dir) => {
-        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, ent.name);
-          if (ent.isDirectory()) {
-            walk(full);
-          } else if (ent.isFile() && !ent.name.startsWith(".")) {
-            if (!tracked.has(path.resolve(full))) {
-              warnings.push(`Orphan ${kind} not in index.json: ${full}`);
-            }
-          }
-        }
-      };
-      walk(rootDir);
-    };
-
-    scanOrphans(this.blobsDir, trackedBlobs, "blob");
-    scanOrphans(this.notesDir, trackedNotes, "note");
-
-    return {
-      ok: errors.length === 0,
-      vaultDir: this.root,
-      checkedBlobs,
-      checkedNotes,
-      totalBytes,
-      errors,
-      warnings,
-    };
   }
 }
