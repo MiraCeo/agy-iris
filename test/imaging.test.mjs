@@ -5,9 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import {
+  ALGO_VERSION,
+  DEFAULT_OVERVIEW_MAX_SIDE,
   RULER_LEFT,
   RULER_TOP,
   addOuterPixelRuler,
+  clampMaxSide,
   cropRef,
   cropRgba,
   decodeImageFile,
@@ -69,26 +72,115 @@ test("downscaleIntegerBox uses Math.ceil, preserves trailing row, handles 4000x1
   assert.equal(sArea.data[3], 64);
 });
 
-test("planOverviewScale respects 2400px original-side threshold and clamps maxSide (P1-17)", () => {
-  const p2400 = planOverviewScale(2400, 1200, { ruler: true, mode: "auto" });
-  assert.equal(p2400.strategy, "area-fit");
-  assert.ok(p2400.finalWidth <= 2000 && p2400.finalHeight <= 2000);
+test("auto overview uses the largest fitting reduced fraction within 95% or fills the available rectangle", () => {
+  for (const [width, strategy, w, h, p, q] of [
+    [2100, "area-fit", 1948, 1001],
+    [2560, "rational-area-3_4", 1920, 810, 3, 4],
+    [2880, "rational-area-2_3", 1920, 720, 2, 3],
+    [3456, "area-fit", 1948, 608],
+    [3833, "integer-box-1/2", 1917, 540, 1, 2],
+    [3840, "integer-box-1/2", 1920, 540, 1, 2],
+    [4797, "rational-area-2_5", 1919, 432, 2, 5],
+    [4807, "rational-area-2_5", 1923, 432, 2, 5],
+    [4873, "area-fit", 1948, 431],
+    [5120, "rational-area-3_8", 1920, 405, 3, 8],
+    [7500, "integer-box-1/4", 1875, 270, 1, 4],
+  ]) {
+    const plan = planOverviewScale(width, 1080, { maxSide: 2000 });
+    assert.equal(plan.strategy, strategy, String(width));
+    assert.deepEqual(plan.ratio, p ? { p, q } : undefined);
+    assert.deepEqual([plan.renderedWidth, plan.renderedHeight], [w, h]);
+    assert.deepEqual([plan.finalWidth, plan.finalHeight], [w + RULER_LEFT, h + RULER_TOP]);
+  }
+  const bare = { ruler: false, maxSide: 3200 };
+  assert.equal(planOverviewScale(3799, 10, bare).strategy, "area-fit");
+  assert.equal(planOverviewScale(3800, 10, bare).strategy, "integer-box-1/2"); // exactly 95%
+  assert.equal(planOverviewScale(18000, 1, bare).strategy, "area-fit"); // 1/9 not eligible
+  assert.equal(planOverviewScale(1948, 1972, { maxSide: 2000 }).strategy, "native-1:1");
+  assert.equal(planOverviewScale(1000, 2629, { maxSide: 2000 }).strategy, "rational-area-3_4");
+  assert.notEqual(planOverviewScale(1000, 2630, { maxSide: 2000 }).strategy, "rational-area-3_4");
+});
 
-  const p2401 = planOverviewScale(2401, 1200, { ruler: true, mode: "auto" });
-  assert.equal(p2401.strategy, "integer-box-1/2");
-  assert.equal(p2401.renderedWidth, 1201);
+test("integer mode keeps strict BOX even outside the auto denominator and utilization windows", () => {
+  const integer = { mode: "integer", maxSide: 2000 };
+  for (const [w, h, k] of [[2100, 1200, 2], [2880, 1080, 2], [3312, 2985, 2], [1, 18000, 10]]) {
+    const plan = planOverviewScale(w, h, integer);
+    assert.equal(plan.strategy, `integer-box-1/${k}`);
+    assert.equal(plan.divisor, k);
+    assert.deepEqual(plan.ratio, { p: 1, q: k });
+    assert.equal(plan.renderedWidth, Math.ceil(w / k));
+    assert.equal(plan.renderedHeight, Math.ceil(h / k));
+  }
+});
 
-  // 3312x2985 ÷ 2 uses Math.ceil -> 1656x1493
-  const pTable = planOverviewScale(3312, 2985, { ruler: true, mode: "auto" });
-  assert.equal(pTable.strategy, "integer-box-1/2");
-  assert.equal(pTable.renderedWidth, 1656);
-  assert.equal(pTable.renderedHeight, 1493);
-  assert.ok(pTable.finalWidth <= 2000 && pTable.finalHeight <= 2000);
+test("overview defaults follow the environment and explicit maxSide wins", () => {
+  const saved = process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+  try {
+    delete process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+    assert.equal(DEFAULT_OVERVIEW_MAX_SIDE, 2000);
+    assert.equal(clampMaxSide(), 2000);
+    for (const [configured, expected] of [["0", 256], ["bad", 2000], ["9000", 2000], ["1536", 1536]]) {
+      process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = configured;
+      assert.equal(clampMaxSide(), expected);
+    }
+    assert.ok(planOverviewScale(1800, 1).finalWidth <= 1536);
+    assert.equal(planOverviewScale(1800, 1, { maxSide: 2000 }).strategy, "native-1:1");
+  } finally {
+    if (saved === undefined) delete process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+    else process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = saved;
+  }
+});
 
-  // Over-limit maxSide=3200 must clamp to 2000
-  const pClamp = planOverviewScale(3100, 1800, { ruler: false, maxSide: 3200 });
-  assert.equal(pClamp.strategy, "integer-box-1/2");
-  assert.ok(pClamp.finalWidth <= 2000);
+test("rational-area steps by q/p in both axes and averages partial tails without padding", () => {
+  const data = new Uint8Array(4 * 4 * 4);
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) data.set([30 * x, 30 * y, 0, 255], 4 * (4 * y + x));
+  }
+  data.set([90, 90, 70, 121], 60);
+  const scaled = downscaleArea({ width: 4, height: 4, data }, 3, 3, { p: 2, q: 3 });
+  for (const [i, expected] of [[0, [10, 10, 0, 255]], [4, [50, 50, 0, 255]], [8, [90, 90, 70, 121]]]) {
+    assert.deepEqual([...scaled.data.subarray(4 * i, 4 * i + 4)], expected);
+  }
+});
+
+test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd dimensions", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-ratio-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const src = path.join(tmp, "odd.png");
+  const vault = new IrisVault(path.join(tmp, "vault"));
+  const png = new PNG({ width: 2879, height: 4 });
+  png.data.fill(255);
+  png.data.fill(80, 2879 * 3 * 4);
+  fs.writeFileSync(src, PNG.sync.write(png));
+  const item = vault.resolveRef(src);
+  const opts = { maxSide: 2000 };
+  const first = generateOverview(vault, item, opts);
+  assert.equal(ALGO_VERSION, "v3");
+  assert.match(path.basename(first.outputPath), /_ov_v3_rational_area_2_3_/);
+  assert.equal(first.cached, false);
+  assert.deepEqual(first.ratio, { p: 2, q: 3 });
+  assert.equal(generateOverview(vault, item, opts).cached, true);
+  const out = PNG.sync.read(fs.readFileSync(first.outputPath));
+  const at = (x, y) => out.data[(y * out.width + x) * 4];
+  assert.equal(at(RULER_LEFT, RULER_TOP + 2), 80); // last scanline only
+  assert.equal(at(RULER_LEFT + 1066, RULER_TOP - 4), 55); // floor(1600 * 2 / 3)
+  assert.equal(at(RULER_LEFT + 1067, RULER_TOP - 4), 243); // proportional mapping would drift
+});
+
+test("ruler uses strict rational/BOX coordinates, proportional area-fit and excludes the endpoint", () => {
+  const column = (orig, rendered, ratio) => {
+    const img = { width: 1, height: rendered, data: new Uint8Array(rendered * 4) };
+    const out = addOuterPixelRuler(img, 1, orig, ratio);
+    return y => out.data[((y + RULER_TOP) * out.width + RULER_LEFT - 4) * 4];
+  };
+  const rational = column(2879, 1920, { p: 2, q: 3 });
+  const fit = column(2879, 1920, null);
+  assert.equal(rational(1066), 55);
+  assert.equal(fit(1067), 55);
+  const box = column(4000, 1334, { p: 1, q: 3 });
+  assert.equal(box(1166), 55); // floor(3500 / 3)
+  assert.equal(box(1167), 243);
+  assert.equal(box(1333), 243); // no tick at 4000
 });
 
 test("cropRgba rejects empty intersection; generateCrops validates grid/negative overlap/quota and matches pixels (P1-15, P1-16, P1-20)", () => {

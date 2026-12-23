@@ -10,29 +10,25 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { MIME_BY_FORMAT, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
+import { generateOverview, planOverviewScale } from "./imaging.mjs";
+import {
+  ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, TRANSIENT_FS_CODES,
+  atomicWriteFile, retryTransient, sleepSync,
+} from "./shared.mjs";
 
-export class InvalidParamsError extends Error {
-  name = "InvalidParamsError";
-}
+export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile };
 
 export const DEFAULT_VAULT_DIR = "D:\\agy-iris-vault";
 export const INDEX_SCHEMA_VERSION = 1;
 export const NOTE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_CROPS = 120;
-export const ANTIGRAVITY_LOSSLESS_MAX_SIDE = 2000;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const HEX_PREFIX_RE = /^[0-9a-f]{8,64}$/;
 const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
 const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
-const TRANSIENT_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const CROP_GRACE_MS = 5000;
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepSync(ms) {
-  Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, Math.floor(ms)));
-}
 
 export function resolveVaultDir(explicitDir) {
   const dir = explicitDir || process.env.AGY_IRIS_VAULT || DEFAULT_VAULT_DIR;
@@ -56,40 +52,6 @@ function ensureDir(dir) {
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
-}
-
-function retryTransient(op, maxRetries = 6) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      op();
-      return;
-    } catch (err) {
-      if (attempt >= maxRetries || !TRANSIENT_FS_CODES.has(err?.code)) {
-        throw err;
-      }
-      sleepSync(15 * (attempt + 1));
-    }
-  }
-}
-
-export function atomicWriteFile(filePath, content) {
-  const dir = path.dirname(filePath);
-  ensureDir(dir);
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-  );
-  try {
-    fs.writeFileSync(tmpPath, content, { flag: "wx" });
-    retryTransient(() => fs.renameSync(tmpPath, filePath));
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      /* best-effort cleanup */
-    }
-    throw err;
-  }
 }
 
 // Hash one file at a time. The parser can seek to individual JPEG/RIFF segments.
@@ -125,7 +87,7 @@ function readBlobInfo(filePath, expectedSha, needHeader = true) {
 }
 
 // No overwrite-capable fallback. A hard link is the commit point; cleanup is not publication.
-function publishImmutableBlob(absBlob, buf, expectedSha256) {
+function publishImmutableBlob(absBlob, buf, expectedSha256, verifyStaged) {
   const verifyExisting = () => {
     readBlobInfo(absBlob, expectedSha256, false);
     return true;
@@ -136,6 +98,9 @@ function publishImmutableBlob(absBlob, buf, expectedSha256) {
   const tmpPath = path.join(dir, `.${expectedSha256}.${crypto.randomUUID()}.tmp`);
   try {
     fs.writeFileSync(tmpPath, buf, { flag: "wx" });
+    // Verify the staged inode, not the final name: a failed read-back must
+    // leave only the disposable temp file for the finally block.
+    if (verifyStaged) readBlobInfo(tmpPath, expectedSha256);
     try {
       fs.linkSync(tmpPath, absBlob);
     } catch (err) {
@@ -251,6 +216,62 @@ function computeNoteStatus(observations) {
   if (observations.some((o) => o && o.level === "verified-1:1")) return "verified-1:1";
   if (observations.some((o) => o && o.level === "overview")) return "overview";
   return "none";
+}
+
+const OBSERVATION_FIELDS = ["level", "content", "region", "full"];
+
+function prepareObservations(entry, { width, height }) {
+  const batch = Object.hasOwn(entry, "observations");
+  if (batch && OBSERVATION_FIELDS.some(key => Object.hasOwn(entry, key))) {
+    throw new InvalidParamsError("observations and flat observation fields are mutually exclusive");
+  }
+  const rows = batch ? entry.observations : [entry];
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 32) {
+    throw new InvalidParamsError("observations must contain 1..32 items");
+  }
+  const large = Math.max(width, height) > ANTIGRAVITY_LOSSLESS_MAX_SIDE;
+  return Array.from(rows, (row, i) => {
+    const fail = message => { throw new InvalidParamsError(`observations[${i}]: ${message}`); };
+    if (!isPlainObject(row) || (batch && Object.keys(row).some(k => !OBSERVATION_FIELDS.includes(k)))) {
+      fail("Expected { level, content, region?, full? }");
+    }
+    if (!VALID_LEVELS.has(row.level)) fail("Invalid note level");
+    if (typeof row.content !== "string" || !row.content.trim()) fail("Note content must not be empty");
+    if (row.full !== undefined && typeof row.full !== "boolean") fail("full must be a boolean");
+    if (row.full && row.region !== undefined) fail("full and region are mutually exclusive");
+    if (batch && row.region === "full") fail("Use full: true in a batch");
+    const explicit = row.full ? "full" : row.region;
+    if (explicit === undefined && row.level === "verified-1:1" && large) {
+      fail("Large verified-1:1 notes require an explicit pixel region or full=true after reading all tiles");
+    }
+    const region = explicit === undefined ? "full" : validateRegion(explicit, width, height);
+    if (!region) fail(`Invalid or out-of-bounds region for ${width}x${height} image`);
+    return { level: row.level, region, text: row.content.replace(/\r\n/g, "\n").trim() };
+  });
+}
+
+function appendPrepared(note, pending, provenance) {
+  let maxId = 0;
+  for (const existing of note.observations) {
+    const match = /^obs_(\d+)$/.exec(existing.id);
+    if (match) maxId = Math.max(maxId, Number(match[1]));
+  }
+  if (!Number.isSafeInteger(maxId + pending.length)) throw new Error("Invalid observation sequence");
+  for (const row of pending) {
+    row.id = `obs_${++maxId}`;
+    note.observations.push({ ...row, ...provenance });
+  }
+}
+
+function noteReceipt({ item, notePath, pending, indexUpdated }) {
+  const { sha256, noteStatus, userTitle, aiTitle, summary, tags, clients } = item;
+  return {
+    shortId: sha256.slice(0, 12), sha256, appended: pending.length,
+    firstId: pending[0]?.id ?? null, lastId: pending.at(-1)?.id ?? null,
+    noteStatus, noteCommitted: true, indexUpdated,
+    ...(!indexUpdated && { recovery: "rebuild-index" }),
+    userTitle, aiTitle, summary, tags, clients, notePath,
+  };
 }
 
 function hasAnyFilesRecursive(dir) {
@@ -464,6 +485,40 @@ function projectIndexItemFromNote(noteDoc) {
   };
 }
 
+function recommend(item) {
+  if (item.overviewError) return "Archive saved. Check overviewError before attempting pixel reads.";
+  if (item.noteStatus === "verified-1:1" && item.notePath) return "Read notePath first. Load pixels only for uncovered details.";
+  if (item.fitsLosslessReadFile) return "Read blobPath directly.";
+  if (!item.pixelOpsSupported) return "No local pixel operations. Use blobPath for orientation only, not verbatim text.";
+  if (item.isLongStrip) {
+    const nav = item.overviewPath ? "overviewPath" : "explicit iris_overview";
+    return `For verbatim reading use 1D iris_crop along the long axis (overlap: 120); use ${nav} for navigation.`;
+  }
+  const first = item.overviewPath ? "Read overviewPath" : "Use iris_overview";
+  return `${first}. Stop if legible; crop 1:1 only for unclear text or fine detail.`;
+}
+
+// An unrelated writer can run between items. Renew only this batch's successful
+// previews, and never advertise a path that disappeared during that gap.
+function refreshPreviews(vault, previews) {
+  const fail = (sha, err) => previews.set(sha, { overviewError: shorten(err.message, 240) });
+  try {
+    vault.withLock(() => {
+      const now = new Date();
+      for (const [sha, preview] of previews) {
+        if (!preview.overviewPath) continue;
+        try {
+          fs.utimesSync(preview.overviewPath, now, now);
+        } catch (err) {
+          fail(sha, err);
+        }
+      }
+    });
+  } catch (err) {
+    for (const [sha, preview] of previews) if (preview.overviewPath) fail(sha, err);
+  }
+}
+
 export class IrisVault {
   /**
    * @param {string} [vaultDir]
@@ -659,23 +714,82 @@ export class IrisVault {
     return this.edit(ref, opts, { snapshot }).item;
   }
 
+  // Keep the projected item until rendering finishes. Each edit and each cache
+  // operation takes its own lock; no lock spans this batch.
+  inspect(paths, meta = {}) {
+    if (!Array.isArray(paths) || !paths.length || paths.some(p => typeof p !== "string" || !p.trim())) {
+      throw new InvalidParamsError("Expected non-empty image paths or SHA references");
+    }
+    if (meta.overview !== undefined && typeof meta.overview !== "boolean") {
+      throw new InvalidParamsError("overview must be a boolean");
+    }
+    if (meta.overview && paths.length > 3) {
+      throw new InvalidParamsError("overview=true accepts at most 3 items");
+    }
+    const previews = new Map();
+    const protectedPaths = new Set();
+    const auto = meta.overview === undefined && paths.length === 1;
+    const items = paths.map(ref => {
+      try {
+        const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
+        const { item, deduplicated, sourcesCount } = this.inspectRecord(ref, meta, bySha);
+        const result = this.buildInspectResult(item, { deduplicated, sourcesCount });
+        const eligible = auto && !result.fitsLosslessReadFile && !result.isLongStrip &&
+          result.noteStatus !== "verified-1:1";
+        if (!result.pixelOpsSupported || !(meta.overview || eligible)) return result;
+
+        if (!previews.has(item.sha256)) {
+          try {
+            const ov = generateOverview(this, item, { protectedPaths });
+            protectedPaths.add(ov.outputPath);
+            previews.set(item.sha256, {
+              overviewPath: ov.outputPath, overviewSize: ov.outputSize,
+              overviewStrategy: ov.strategy, overviewCached: ov.cached,
+            });
+          } catch (err) {
+            previews.set(item.sha256, { overviewError: shorten(err.message, 240) });
+          }
+        }
+        return result;
+      } catch (err) {
+        return { input: shorten(ref, 240), error: shorten(err.message, 240) };
+      }
+    });
+    if (paths.length > 1 && protectedPaths.size) refreshPreviews(this, previews);
+    for (const item of items) {
+      const preview = previews.get(item.sha256);
+      if (!preview) continue;
+      Object.assign(item, preview);
+      item.recommendation = recommend(item);
+      if (preview.overviewPath) preview.overviewCached = true; // later references reuse this result
+    }
+    return items;
+  }
+
+  inspectRecord(ref, meta, bySha) {
+    if (!bySha) {
+      const snapshot = this.probeLocalFile(ref);
+      return this.edit(ref, meta, { snapshot });
+    }
+    if (!meta.project && !meta.tags?.length && meta.userTitle === undefined && !normalizeConversationId(meta.conversationId)) {
+      return { item: this.resolveRef(ref, { autoIngest: false }), deduplicated: true };
+    }
+    return this.edit(ref, meta, { bySha: true });
+  }
+
   ingestFile(filePath, meta = {}) {
-    const snapshot = this.probeLocalFile(filePath);
-    const { item, deduplicated, sourcesCount } = this.edit(filePath, meta, { snapshot });
+    const { item, deduplicated, sourcesCount } = this.inspectRecord(filePath, meta, false);
     return this.buildInspectResult(item, { deduplicated, sourcesCount });
   }
 
   inspectRef(ref, meta = {}) {
-    if (!meta.project && !meta.tags?.length && meta.userTitle === undefined && !normalizeConversationId(meta.conversationId)) {
-      return this.buildInspectResult(this.resolveRef(ref, { autoIngest: false }), { deduplicated: true });
-    }
-    const { item, sourcesCount } = this.edit(ref, meta, { bySha: true });
+    const { item, sourcesCount } = this.inspectRecord(ref, meta, true);
     return this.buildInspectResult(item, { deduplicated: true, sourcesCount });
   }
 
   // A path is read once. Validate against the exact bytes that will be published;
   // a metadata change or observation is part of that same write, not a second ingest.
-  edit(ref, meta, { snapshot = null, bySha = false, append = null } = {}) {
+  edit(ref, meta, { snapshot = null, bySha = false, noteAction = null } = {}) {
     return this.withLock(() => {
       const index = this.loadIndex();
       const match = snapshot ? null : this.findRef(index, ref);
@@ -708,14 +822,20 @@ export class IrisVault {
       }
       const note = this.loadNoteDoc(sha, { allowCreate: !previous, template });
       const blobPath = this.absPath(note.blobRelPath);
-      if (!snapshot && (meta.level === "verified-1:1" || image.bitDepth === undefined || image.exifOrientation === undefined ||
+      const pending = noteAction === "append" ? prepareObservations(meta, note.image) : [];
+      const verified = pending.some(row => row.level === "verified-1:1");
+      if (!snapshot && (verified || image.bitDepth === undefined || image.exifOrientation === undefined ||
           note.image.bitDepth === undefined || note.image.exifOrientation === undefined)) {
         image = readBlobInfo(blobPath, sha);
       }
       bindImage(note, image, previous);
+      if (pending.length) {
+        const model = typeof meta.model === "string" ? meta.model.trim() || null : null;
+        appendPrepared(note, pending, { recordedAt: now, client, conversationId, model });
+      }
       if (typeof meta.userTitle === "string") {
         const title = shorten(meta.userTitle, 160);
-        if (meta.allowOverwriteUserTitle !== true && (!snapshot || note.userTitle || append)) {
+        if (meta.allowOverwriteUserTitle !== true && (!snapshot || note.userTitle || noteAction)) {
           throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
         }
         note.userTitle = title;
@@ -724,7 +844,7 @@ export class IrisVault {
       if (typeof meta.summary === "string" && meta.summary.trim()) note.summary = shorten(meta.summary, 240);
       dedupePush(note.projects, meta.project);
       if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
-      if (snapshot || meta.client || append || bySha) dedupePush(note.clients, client);
+      if (snapshot || meta.client || pending.length || bySha) dedupePush(note.clients, client);
       if (snapshot) {
         dedupePush(note.originalNames, path.basename(snapshot.absInput));
         note.image.fileMtime ??= image.fileMtime;
@@ -737,19 +857,22 @@ export class IrisVault {
         if (note !== template) note.seenCount++;
       }
       note.lastSeenAt = now;
-      const obs = append?.(note, { recordedAt: now, client, conversationId });
       const errors = validateNoteDocument(note, sha);
       if (errors.length) throw new Error(`Invalid note: ${errors.join("; ")}`);
       const item = projectIndexItemFromNote(note);
-      const deduplicated = snapshot ? publishImmutableBlob(blobPath, snapshot.buf, sha) : true;
+      const deduplicated = snapshot ? publishImmutableBlob(blobPath, snapshot.buf, sha, verified) : true;
       this.saveNoteDoc(note);
       index.items[sha] = item;
+      let indexUpdated = true;
       try {
         this.saveIndex(index);
       } catch (err) {
-        throw new Error(`Note already saved; run rebuild-index instead of repeating the write: ${err.message}`, { cause: err });
+        if (!noteAction) {
+          throw new Error(`Note already saved; run rebuild-index instead of repeating the write: ${err.message}`, { cause: err });
+        }
+        indexUpdated = false;
       }
-      return { item, notePath, obs, deduplicated, sourcesCount: note.sources.length };
+      return { item, notePath, pending, indexUpdated, deduplicated, sourcesCount: note.sources.length };
     });
   }
 
@@ -761,16 +884,9 @@ export class IrisVault {
     const supported = pixelOpsSupported(item);
     const exifOrientation = item.exifOrientation ?? 1;
 
-    let recommendation;
-    if (item.noteStatus === "verified-1:1" && fs.existsSync(absNote)) {
-      recommendation = `Verified 1:1 note exists. Read "${absNote}" via read_file before loading pixels; crop original only for unrecorded regions.`;
-    } else if (fitsLossless) {
-      recommendation = `Image is ${item.width}x${item.height} (<= ${ANTIGRAVITY_LOSSLESS_MAX_SIDE}px). Call read_file directly on "${absBlob}" for bit-for-bit lossless viewing, then record findings via iris_note.`;
-    } else if (supported) {
-      recommendation = "Use iris_overview for a ruler-annotated PNG, then iris_crop in original pixel coordinates.";
-    } else {
-      recommendation = "Pure-JS pixels require an 8-bit PNG/JPEG within 64 MP and 100 MiB. Do not use iris_overview/iris_crop or record verified-1:1 from a downscaled view.";
-    }
+    const plan = planOverviewScale(item.width, item.height);
+    const isLongStrip = !fitsLossless && maxSide >= 3 * Math.min(item.width, item.height) &&
+      Math.min(plan.renderedWidth, plan.renderedHeight) < 500;
 
     const res = {
       sha256: item.sha256,
@@ -785,6 +901,7 @@ export class IrisVault {
       fileMtime: item.fileMtime || null,
       fitsLosslessReadFile: fitsLossless,
       pixelOpsSupported: supported,
+      isLongStrip,
       blobPath: absBlob,
       notePath: fs.existsSync(absNote) ? absNote : null,
       noteStatus: item.noteStatus,
@@ -797,8 +914,8 @@ export class IrisVault {
       originalNames: item.originalNames || [],
       seenCount: item.seenCount || 1,
       ...extra,
-      recommendation,
     };
+    res.recommendation = recommend(res);
     if (exifOrientation !== 1) {
       res.orientationNote = `JPEG has EXIF Orientation=${exifOrientation}. All agy-iris dimensions and crop/ruler coordinates use the raw decoded pixel matrix.`;
     }
@@ -822,46 +939,20 @@ export class IrisVault {
     if (meta.userTitle !== undefined && meta.allowOverwriteUserTitle !== true) {
       throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
     }
-    const { item, notePath } = this.edit(ref, meta);
-    const { sha256, noteStatus, userTitle, aiTitle, summary, tags, projects, clients } = item;
-    return { sha256, shortId: sha256.slice(0, 12), notePath, noteStatus, userTitle, aiTitle, summary, tags, projects, clients };
+    const result = this.edit(ref, meta, { noteAction: "meta" });
+    return { ...noteReceipt(result), projects: result.item.projects };
   }
 
   appendNote(ref, entry) {
-    if (!VALID_LEVELS.has(entry?.level)) throw new InvalidParamsError("Invalid note level");
-    if (typeof entry.content !== "string" || !entry.content.trim()) throw new InvalidParamsError("Note content must not be empty");
+    if (!isPlainObject(entry)) throw new InvalidParamsError("Expected note arguments");
     if (entry.userTitle !== undefined && entry.allowOverwriteUserTitle !== true) {
       throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
     }
-    if (entry.full === true && entry.region !== undefined) throw new InvalidParamsError("full and region are mutually exclusive");
-    const append = (note, provenance) => {
-      const { width, height } = note.image;
-      const explicit = entry.full === true ? "full" : entry.region;
-      if (explicit === undefined && entry.level === "verified-1:1" && Math.max(width, height) > ANTIGRAVITY_LOSSLESS_MAX_SIDE) {
-        throw new InvalidParamsError('Large verified-1:1 notes require an explicit pixel region or full=true after reading all tiles');
-      }
-      const region = explicit === undefined ? "full" : validateRegion(explicit, width, height);
-      if (!region) throw new InvalidParamsError(`Invalid or out-of-bounds region for ${width}x${height} image`);
-      let maxId = note.observations.length;
-      for (const existing of note.observations) {
-        const match = /^obs_(\d+)$/.exec(existing.id);
-        if (match) maxId = Math.max(maxId, Number(match[1]));
-      }
-      if (!Number.isSafeInteger(maxId + 1)) throw new Error("Invalid observation sequence");
-      const obs = {
-        id: `obs_${maxId + 1}`, ...provenance, level: entry.level, region,
-        model: typeof entry.model === "string" ? entry.model.trim() || null : null,
-        text: entry.content.replace(/\r\n/g, "\n").trim(),
-      };
-      note.observations.push(obs);
-      return obs;
-    };
-    const { item, notePath, obs } = this.edit(ref, entry, { append });
-    const { sha256, noteStatus, userTitle, aiTitle, summary, tags, clients } = item;
-    return {
-      sha256, shortId: sha256.slice(0, 12), observationId: obs.id, notePath, noteStatus,
-      levelRecorded: obs.level, region: obs.region, userTitle, aiTitle, summary, tags, clients,
-    };
+    const result = this.edit(ref, entry, { noteAction: "append" });
+    const receipt = noteReceipt(result);
+    if (Object.hasOwn(entry, "observations")) return receipt;
+    const [obs] = result.pending;
+    return { ...receipt, observationId: obs.id, levelRecorded: obs.level, region: obs.region };
   }
 
   // Both recovery and verification validate physical pairs, including entries not in the index.
@@ -1051,8 +1142,9 @@ export class IrisVault {
   // caller's generation step. Leave a short read window for other completed batches.
   pruneCrops(protectedPaths = new Set()) {
     return this.withLock(() => {
-      if (!fs.existsSync(this.cropsDir)) return 0;
       const planned = new Set([...protectedPaths].map(p => path.resolve(p)));
+      if (planned.size > this.maxCrops) throw new Error(`Batch exceeds cache capacity (maxCrops=${this.maxCrops})`);
+      if (!fs.existsSync(this.cropsDir)) return 0;
       const now = new Date();
       const evictable = [];
       let count = planned.size;

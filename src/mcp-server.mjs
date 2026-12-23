@@ -18,7 +18,7 @@ export { InvalidParamsError };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.1.0",
+  version: "0.1.1",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
@@ -32,254 +32,110 @@ export class UnknownToolError extends Error {
   }
 }
 
+const string = { type: "string" };
+const integer = { type: "integer" };
+const tags = { type: "array", items: string };
+const ref = { ...string, description: "Local path, SHA-256 or unique 8+ hex prefix." };
+const common = { vaultDir: string, toolSummary: string };
+const source = { client: string, project: string, conversationId: string };
+const coordinates = ["x", "y", "w", "h"];
+const observation = {
+  level: { type: "string", enum: ["overview", "verified-1:1"] },
+  content: string,
+  region: {
+    type: "object",
+    properties: { x: integer, y: integer, w: integer, h: integer },
+    required: coordinates,
+  },
+  full: { type: "boolean", description: "Entire image checked at 1:1; omit region." },
+};
+
 export const TOOLS = [
   {
     name: "iris_inspect",
-    description:
-      "Batch-ingest/inspect 1..20 local image paths or sha256 refs into the immutable CAS vault. Computes pure SHA-256, deduplicates losslessly, records provenance (client/via/conversationId) in notes/<aa>/<sha256>.json, reads header dimensions/bitDepth/exifOrientation without decoding pixels, and returns noteStatus plus next recommendation.",
+    description: "Archive paths or look up SHA refs. A single large supported image gets overviewPath unless verified or a long strip. Read that path before cropping.",
     inputSchema: {
       type: "object",
       properties: {
-        paths: {
-          type: "array",
-          items: { type: "string" },
-          description: "List of local image file paths or existing sha256 / >=8-char hex prefixes (1..20).",
-        },
-        client: {
-          type: "string",
-          description: "Source client identifier (default: 'agy').",
-        },
-        via: {
-          type: "string",
-          description: "Ingestion channel (e.g., 'local-path', 'agy-uploaded', 'clipboard'; default: 'local-path').",
-        },
-        conversationId: {
-          type: "string",
-          description: "Optional Antigravity conversation ID for provenance traceability.",
-        },
-        project: {
-          type: "string",
-          description: "Optional project or workspace name to associate with inspected/ingested images.",
-        },
-        tags: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional tags to attach to inspected/ingested images.",
-        },
-        vaultDir: {
-          type: "string",
-          description: "Optional override for vault root directory (default: AGY_IRIS_VAULT or D:\\agy-iris-vault).",
-        },
-        toolSummary: {
-          type: "string",
-          description: "Optional brief 2-5 word summary for Antigravity eager-loaded calls.",
-        },
+        paths: { type: "array", items: string, minItems: 1, maxItems: 20 },
+        overview: { type: "boolean", description: "Force previews (max 3 inputs) or skip. Batches default to metadata only." },
+        via: string, tags, ...source, ...common,
       },
       required: ["paths"],
     },
   },
   {
     name: "iris_overview",
-    description:
-      "Generate (or reuse) a <=2000px overview PNG for a large 8-bit PNG/JPEG image using integer BOX downscaling (Math.ceil, premultiplied alpha, zero moire) with an outer original-pixel coordinate ruler. Returns outputPath for built-in read_file; never inlines base64 pixels.",
+    description: "Explicit overview for navigation or changed settings. Read outputPath; ruler shows original 0-based pixels.",
     inputSchema: {
       type: "object",
       properties: {
-        ref: {
-          type: "string",
-          description: "Image sha256, unique >=8-char hex prefix, or local file path.",
-        },
-        ruler: {
-          type: "boolean",
-          description: "Draw outer pixel coordinate ruler in original 0-based pixel coordinates (default: true).",
-        },
-        mode: {
-          type: "string",
-          enum: ["auto", "integer"],
-          description: "Scaling mode: auto (integer BOX above 2400px, area-fit for 2001..2400px) or strict integer.",
-        },
-        maxSide: {
-          type: "integer",
-          description: "Maximum output side in pixels (clamped to 256..2000, default: 2000).",
-        },
-        client: {
-          type: "string",
-          description: "Source client identifier if ref is a newly ingested file path (default: 'agy').",
-        },
-        conversationId: {
-          type: "string",
-          description: "Optional conversation ID if ref is a newly ingested file path.",
-        },
-        project: {
-          type: "string",
-          description: "Optional project tag if ref is a newly ingested file path.",
-        },
-        vaultDir: {
-          type: "string",
-          description: "Optional override for vault root directory.",
-        },
-        toolSummary: {
-          type: "string",
-          description: "Optional brief 2-5 word summary for Antigravity eager-loaded calls.",
-        },
+        ref, ruler: { type: "boolean", description: "Outer ruler (default true)." },
+        mode: { type: "string", enum: ["auto", "integer"], description: "Auto: rational/area fit. Integer: strict 1/k BOX." },
+        maxSide: { ...integer, description: "256..2000 px including ruler." },
+        ...source, ...common,
       },
       required: ["ref"],
     },
   },
   {
     name: "iris_crop",
-    description:
-      "Crop 1:1 PNGs from an 8-bit PNG/JPEG. Supply either boxes or grid, at most 32 tiles. Boxes >1800px auto-tile with 60px overlap. For each crop use outputPath if present, else join cropsDir and file.",
+    description: "Read unclear details at 1:1. Supply original pixel boxes OR a grid, max 32 tiles. Read outputPath or join cropsDir and file.",
     inputSchema: {
       type: "object",
       properties: {
-        ref: {
-          type: "string",
-          description: "Image sha256, unique >=8-char hex prefix, or local file path.",
-        },
+        ref,
         boxes: {
-          type: "array",
-          description: "Array of crop boxes in ORIGINAL image pixels: { x, y, w, h, label? }.",
+          type: "array", minItems: 1, maxItems: 32,
           items: {
             type: "object",
             properties: {
-              x: { type: "number" },
-              y: { type: "number" },
-              w: { type: "number" },
-              h: { type: "number" },
-              label: { type: "string" },
+              x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" }, label: string,
             },
-            required: ["x", "y", "w", "h"],
+            required: coordinates,
           },
         },
         grid: {
           type: "object",
-          description: "Alternative to boxes: split the whole image into an even grid { cols, rows, overlap? }.",
-          properties: {
-            cols: { type: "integer" },
-            rows: { type: "integer" },
-            overlap: { type: "integer" },
-          },
+          properties: { cols: integer, rows: integer, overlap: integer },
           required: ["cols", "rows"],
         },
-        overlap: {
-          type: "integer",
-          description: "Non-negative overlap in pixels when auto-tiling boxes >1800px (default: 60).",
-        },
-        autoTile: {
-          type: "boolean",
-          description: "Automatically split boxes >1800px into overlapping 1:1 tiles (default: true).",
-        },
-        vaultDir: {
-          type: "string",
-          description: "Optional override for vault root directory.",
-        },
-        toolSummary: {
-          type: "string",
-          description: "Optional brief 2-5 word summary for Antigravity eager-loaded calls.",
-        },
+        overlap: { ...integer, description: "Tile overlap in px (default 60; long strips 120)." },
+        autoTile: { type: "boolean", description: "Split boxes over 1800px (default true)." },
+        ...common,
       },
       required: ["ref"],
     },
   },
   {
     name: "iris_note",
-    description:
-      "Read, update AI metadata (aiTitle/summary/tags/project), or append precision-tagged objective observations to notes/<aa>/<sha256>.json. Never overwrites userTitle. For >2000px images, verified-1:1 observations require an in-bounds pixel region object { x, y, w, h } (or full=true only after complete 1:1 tiling).",
+    description: "Batch observations per image, or read/update metadata. Large verified-1:1 entries need an in-bounds region or full:true. Never replay a committed write.",
     inputSchema: {
       type: "object",
       properties: {
-        ref: {
-          type: "string",
-          description: "Image sha256, unique >=8-char hex prefix, or local file path.",
+        ref,
+        action: { type: "string", enum: ["read", "append", "meta"] },
+        observations: {
+          type: "array", minItems: 1, maxItems: 32,
+          description: "Use instead of top-level level/content/region/full.",
+          items: { type: "object", properties: observation, required: ["level", "content"] },
         },
-        action: {
-          type: "string",
-          enum: ["read", "append", "meta"],
-          description: "Action to perform (auto-inferred when omitted).",
-        },
-        level: {
-          type: "string",
-          enum: ["overview", "verified-1:1"],
-          description: "Precision tier for appended observation.",
-        },
-        content: {
-          type: "string",
-          description: "Objective observation or verbatim text extracted from the image.",
-        },
-        region: {
-          type: "object",
-          description: "In-bounds integer pixel coordinates { x, y, w, h } verified at 1:1.",
-          properties: {
-            x: { type: "integer" },
-            y: { type: "integer" },
-            w: { type: "integer" },
-            h: { type: "integer" },
-          },
-          required: ["x", "y", "w", "h"],
-        },
-        full: {
-          type: "boolean",
-          description: "Set true when observation covers the entire image at 1:1 (replaces string region='full').",
-        },
-        aiTitle: {
-          type: "string",
-          description: "AI-generated semantic title (never touches userTitle).",
-        },
-        summary: {
-          type: "string",
-          description: "Concise one-line summary synced to index.json.",
-        },
-        tags: {
-          type: "array",
-          items: { type: "string" },
-          description: "Tags synced to index.json.",
-        },
-        project: {
-          type: "string",
-          description: "Project name synced to index.json.",
-        },
-        client: {
-          type: "string",
-          description: "Client recording this observation (default: 'agy').",
-        },
-        model: {
-          type: "string",
-          description: "Optional model identifier recording this observation.",
-        },
-        conversationId: {
-          type: "string",
-          description: "Optional conversation ID recording this observation.",
-        },
-        vaultDir: {
-          type: "string",
-          description: "Optional override for vault root directory.",
-        },
-        toolSummary: {
-          type: "string",
-          description: "Optional brief 2-5 word summary for Antigravity eager-loaded calls.",
-        },
+        ...observation,
+        aiTitle: string, summary: string, tags, model: string, ...source, ...common,
       },
       required: ["ref"],
     },
   },
   {
     name: "iris_index",
-    description:
-      "Search and summarize the vault's global index.json by client, project, tag, noteStatus, conversationId, or keyword without reading any image blobs.",
+    description: "Search archived images by metadata; not required after a write.",
     inputSchema: {
       type: "object",
       properties: {
-        client: { type: "string" },
-        project: { type: "string" },
-        tag: { type: "string" },
+        ...source, tag: string, query: string,
         noteStatus: { type: "string", enum: ["none", "overview", "verified-1:1"] },
-        conversationId: { type: "string" },
-        query: { type: "string" },
         sortBy: { type: "string", enum: ["lastSeenAt", "fileMtime"] },
-        limit: { type: "integer" },
-        vaultDir: { type: "string" },
-        toolSummary: { type: "string" },
+        limit: integer, ...common,
       },
     },
   },
@@ -293,7 +149,7 @@ const TOOL_SCHEMAS = new Map(TOOLS.map((t) => [t.name, t.inputSchema]));
 export function resolveNoteAction(opts = {}) {
   if (opts.action) return opts.action;
   if (opts.read) return "read";
-  if (opts.content !== undefined || opts.text !== undefined) return "append";
+  if (Object.hasOwn(opts, "observations") || opts.content !== undefined || opts.text !== undefined) return "append";
   const hasMeta =
     Boolean(opts.meta) ||
     opts.aiTitle !== undefined ||
@@ -422,6 +278,30 @@ function serializeCrops(result, cropsDir) {
   return serializeBoundedJson(compact);
 }
 
+// Keep actionable paths ahead of unbounded titles, tags and provenance.
+function serializeInspect(vault, items) {
+  const payload = { vaultDir: vault.root, count: items.length, items };
+  if (items.length <= 3) {
+    const complete = fit(payload, MAX_INLINE_BYTES);
+    if (complete) return complete;
+    payload.truncated = true;
+    payload.items = items.map(({ userTitle, aiTitle, summary, tags, clients, projects, originalNames, ...item }) => item);
+  }
+  return serializeBoundedJson(payload, MAX_INLINE_BYTES, vault.indexPath);
+}
+
+// A truncation must never hide that a note is already committed.
+function serializeReceipt(receipt) {
+  const text = fit(receipt, MAX_INLINE_BYTES);
+  if (text) return text;
+  const { tags, clients, projects, userTitle, aiTitle, summary, notePath, ...core } = receipt;
+  const compact = { ...core, truncated: true };
+  for (const [key, value] of Object.entries({ notePath, userTitle, aiTitle, summary, tags, clients, projects })) {
+    if (value !== undefined && fit({ ...compact, [key]: value }, MAX_INLINE_BYTES)) compact[key] = value;
+  }
+  return JSON.stringify(compact);
+}
+
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
@@ -440,7 +320,7 @@ function validateArg(value, schema, field) {
       validateArg(value[key], schema.properties[key], field + "." + key);
     }
   } else if (schema.type === "array") {
-    if (!Array.isArray(value)) fail();
+    if (!Array.isArray(value) || value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) fail();
     for (const item of value) validateArg(item, schema.items, field + "[]");
   } else if (schema.type === "integer") {
     if (!Number.isSafeInteger(value)) fail();
@@ -461,18 +341,9 @@ export function executeTool(name, args = {}) {
   const vault = new IrisVault(a.vaultDir);
 
   if (name === "iris_inspect") {
-    if (!a.paths.length || a.paths.length > 20 || a.paths.some((p) => !p.trim())) {
-      throw new InvalidParamsError("paths must be an array of 1..20 non-empty strings");
-    }
-    const items = a.paths.map((entry) => {
-      try {
-        return /^[0-9a-f]{8,64}$/i.test(entry.trim()) ? vault.inspectRef(entry, a) : vault.ingestFile(entry, a);
-      } catch (err) {
-        return { input: truncateUtf8Safe(entry, 500), error: truncateUtf8Safe(err.message, 500) };
-      }
-    });
+    const items = vault.inspect(a.paths, a);
     return {
-      text: serializeBoundedJson({ vaultDir: vault.root, count: items.length, items }, MAX_INLINE_BYTES, vault.indexPath),
+      text: serializeInspect(vault, items),
       isError: items.every((item) => item.error !== undefined),
     };
   }
@@ -492,21 +363,26 @@ export function executeTool(name, args = {}) {
   }
 
   if (name === "iris_note") {
-    if (a.full && a.region !== undefined) throw new InvalidParamsError("full=true and region are mutually exclusive");
     const action = resolveNoteAction(a);
-    if (action !== "append" && (a.content !== undefined || a.level !== undefined || a.full || a.region)) {
-      throw new InvalidParamsError("content, level, full and region require append");
+    const flat = Object.keys(observation).some(key => Object.hasOwn(a, key));
+    if (flat && a.observations) throw new InvalidParamsError("observations and flat fields are mutually exclusive");
+    if (action !== "append" && (flat || a.observations)) {
+      throw new InvalidParamsError("Observation fields require append");
     }
-    let res;
     if (action === "read") {
-      res = vault.readNote(a.ref);
-    } else if (action === "meta") {
-      res = vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
-    } else {
-      if (!a.level || !a.content?.trim()) throw new InvalidParamsError("append requires level and non-empty content");
-      res = vault.appendNote(a.ref, a);
+      const res = vault.readNote(a.ref);
+      return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
     }
-    return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
+    if (action === "append") {
+      for (const row of a.observations ?? [a]) {
+        if (!row.level || !row.content?.trim()) throw new InvalidParamsError("append requires level and non-empty content");
+        if (row.full && row.region) throw new InvalidParamsError("full=true and region are mutually exclusive");
+      }
+    }
+    const receipt = action === "append"
+      ? vault.appendNote(a.ref, a)
+      : vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
+    return { text: serializeReceipt(receipt) };
   }
 
   const res = vault.queryIndex(a);

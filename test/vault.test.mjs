@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { IrisVault } from "../src/vault.mjs";
+import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = path.join(REPO_ROOT, "src", "cli.mjs");
@@ -57,6 +57,32 @@ test("a failed hardlink must never publish by rename; cleanup failure is not a f
   const published = vault.ingestFile(img);
   assert.equal(published.deduplicated, false);
   assert.deepEqual(fs.readFileSync(published.blobPath), fs.readFileSync(img));
+});
+
+test("first verified write rejects a damaged staging file before publishing to a fresh vault", (t) => {
+  const { vault, img } = sample(t);
+  const entry = { level: "verified-1:1", content: "checked" };
+  const link = t.mock.method(fs, "linkSync");
+  const write = fs.writeFileSync;
+  let staged;
+  const fault = t.mock.method(fs, "writeFileSync", (file, data, options) => {
+    if (file.startsWith(vault.blobsDir + path.sep) && file.endsWith(".tmp")) {
+      staged = file;
+      data = Buffer.from(data);
+      data[data.length - 1] ^= 1; // header and byte count still match, digest does not
+    }
+    return write(file, data, options);
+  });
+  assert.throws(() => vault.appendNote(img, entry), /SHA-256 mismatch/);
+  fault.mock.restore();
+  assert.ok(staged);
+  assert.equal(link.mock.callCount(), 0);
+  assert.deepEqual(fs.readdirSync(path.dirname(staged)), []);
+  assert.equal(fs.existsSync(vault.indexPath), false);
+  assert.deepEqual(vault.loadIndex().items, {});
+  assert.equal(vault.rebuildIndex().rebuiltItems, 0);
+  assert.equal(vault.appendNote(img, entry).firstId, "obs_1");
+  assert.equal(vault.verify().ok, true);
 });
 
 test("vault ingests, detects equal-length blob tamper on re-ingest, and verifies full mirror integrity", () => {
@@ -357,6 +383,92 @@ test("appendNote validates bounds/userTitle BEFORE mutating vault (P1-09, P1-10,
   }
 });
 
+test("one batch lock, one blob verification, one note/index write and consecutive IDs after a gap", (t) => {
+  const { vault, img } = sample(t);
+  const { sha256, blobPath, notePath } = vault.ingestFile(img, { userTitle: "Pinned" });
+  const first = vault.appendNote(sha256, { observations: [{ level: "overview", content: "layout" }] });
+  assert.equal(first.appended, 1);
+  assert.equal(first.firstId, "obs_1");
+  assert.equal(first.lastId, first.firstId);
+  const note = vault.readNote(sha256).note;
+  note.observations[0].id = "obs_17";
+  vault.saveNoteDoc(note);
+
+  const methods = ["withLock", "loadIndex", "loadNoteDoc", "saveNoteDoc", "saveIndex"];
+  const counts = methods.map(name => t.mock.method(vault, name));
+  const opens = t.mock.method(fs, "openSync");
+  const observations = Array.from({ length: 32 }, (_, i) => ({
+    level: i % 2 ? "verified-1:1" : "overview",
+    content: `  line ${i}\r\nread  `,
+    ...(i % 2 ? { region: { x: 0, y: 0, w: 3, h: 2 } } : {}),
+  }));
+  const receipt = vault.appendNote(sha256.slice(0, 12), {
+    observations, aiTitle: "AI", summary: "summary", tags: ["a"], project: "sample",
+    client: "AGY", model: "reader", conversationId: "cid-batch",
+  });
+  counts.forEach((fn, i) => assert.equal(fn.mock.callCount(), 1, methods[i]));
+  assert.equal(opens.mock.calls.filter(c => c.arguments[0] === blobPath).length, 1);
+  assert.deepEqual(receipt, {
+    shortId: sha256.slice(0, 12), sha256, appended: 32, firstId: "obs_18", lastId: "obs_49",
+    noteStatus: "verified-1:1", noteCommitted: true, indexUpdated: true, userTitle: "Pinned",
+    aiTitle: "AI", summary: "summary", tags: ["a"], clients: ["agy"], notePath,
+  });
+  const saved = vault.readNote(sha256).note;
+  assert.deepEqual(saved.projects, ["sample"]);
+  assert.equal(saved.observations.length, 33);
+  saved.observations.slice(1).forEach((o, i) => {
+    assert.equal(o.id, `obs_${18 + i}`);
+    assert.equal(o.text, `line ${i}\nread`);
+    assert.deepEqual(o.region, observations[i].region ?? "full");
+    assert.equal(o.level, observations[i].level);
+    assert.equal(o.client, "agy");
+    assert.equal(o.model, "reader");
+    assert.equal(o.conversationId, "cid-batch");
+  });
+  assert.equal(vault.verify().ok, true);
+});
+
+test("invalid observations cannot partially ingest, alter metadata or append a valid prefix", (t) => {
+  const { vault, img } = sample(t);
+  writeTestPng(img, 2100, 2);
+  const valid = { level: "overview", content: "layout" };
+  const verified = { level: "verified-1:1", content: "exact" };
+  const region = { x: 0, y: 0, w: 1, h: 1 };
+  assert.throws(() => vault.appendNote(img, { observations: [valid, verified] }), InvalidParamsError);
+  assert.equal(fs.existsSync(vault.indexPath), false);
+  assert.equal(fs.existsSync(vault.blobsDir), false);
+  const { sha256, notePath } = vault.ingestFile(img);
+  const before = [vault.indexPath, notePath].map(p => fs.readFileSync(p));
+  for (const observations of [
+    null, [], Array(33).fill(valid), [valid, null], [valid, { ...verified, full: true, region }],
+    [valid, { ...verified, region: { ...region, y: 2 } }], [valid, { ...valid, content: " " }],
+    [valid, { ...verified, full: "true" }], [valid, { ...valid, userTitle: "bad" }],
+  ]) {
+    assert.throws(() => vault.appendNote(sha256, { observations, aiTitle: "no", project: "no" }), InvalidParamsError);
+  }
+  for (const extra of [{ level: "overview" }, { content: "bad" }, { region }, { full: false }, { userTitle: "bad" }]) {
+    assert.throws(() => vault.appendNote(sha256, { observations: [valid], ...extra }), InvalidParamsError);
+  }
+  assert.deepEqual([vault.indexPath, notePath].map(p => fs.readFileSync(p)), before);
+});
+
+test("verified rows after an overview still reject a corrupt blob, for both path and SHA", (t) => {
+  const { vault, img } = sample(t);
+  const { sha256, blobPath, notePath } = vault.ingestFile(img);
+  const before = fs.readFileSync(notePath);
+  const bad = fs.readFileSync(blobPath);
+  bad[bad.length - 1] ^= 1;
+  fs.writeFileSync(blobPath, bad);
+  const observations = [
+    { level: "overview", content: "coarse" },
+    { level: "verified-1:1", content: "exact", full: true },
+  ];
+  for (const ref of [sha256, img]) {
+    assert.throws(() => vault.appendNote(ref, { observations }), /Immutable blob corruption/);
+    assert.deepEqual(fs.readFileSync(notePath), before);
+  }
+});
+
 test("a live writer keeps its lock beyond 30s; a timed-out writer can retry after release", (t) => {
   const { vault, img } = sample(t);
   const { sha256 } = vault.ingestFile(img);
@@ -395,15 +507,22 @@ test("transient rename failures retry; an interrupted projection recovers the co
     if (++transient <= 2) throw Object.assign(new Error("busy"), { code: "EBUSY" });
     return rename(source, dest);
   });
-  assert.throws(() => vault.appendNote(sha256, { level: "overview", content: "only once", aiTitle: "saved" }),
-    /already saved.*rebuild-index/);
+  const receipt = vault.appendNote(sha256, {
+    observations: [{ level: "overview", content: "only once" }, { level: "verified-1:1", content: "second" }],
+    aiTitle: "saved",
+  });
   fault.mock.restore();
   assert.equal(transient, 3);
+  assert.equal(receipt.noteCommitted, true);
+  assert.equal(receipt.indexUpdated, false);
+  assert.equal(receipt.recovery, "rebuild-index");
+  assert.equal(receipt.appended, 2);
+  assert.equal(receipt.lastId, "obs_2");
   assert.deepEqual(fs.readFileSync(vault.indexPath), before);
   assert.equal(vault.verify().ok, false);
   vault.rebuildIndex();
   assert.equal(vault.loadIndex().items[sha256].aiTitle, "saved");
-  assert.deepEqual(vault.readNote(sha256).note.observations.map(o => o.text), ["only once"]);
+  assert.deepEqual(vault.readNote(sha256).note.observations.map(o => o.text), ["only once", "second"]);
   assert.equal(vault.verify().ok, true);
 });
 

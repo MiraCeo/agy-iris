@@ -34,6 +34,11 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
     ]);
     assert.equal(ins.count, 1);
     const sha = ins.items[0].sha256;
+    assert.equal(ins.items[0].overviewPath, undefined);
+    const forced = await runCli(["inspect", sha, "--overview", "--vault", vaultDir]);
+    assert.ok(fs.existsSync(forced.items[0].overviewPath));
+    const skipped = await runCli(["inspect", sha, "--no-overview", "--vault", vaultDir]);
+    assert.equal(skipped.items[0].overviewPath, undefined);
 
     // CLI note --project only executes meta (matching MCP resolveNoteAction, P2-30)
     const meta1 = await runCli(["note", sha, "--project", "extra-proj", "--vault", vaultDir]);
@@ -45,7 +50,8 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
     assert.equal((await runCli(["index", "--conversation-id", "cid-cli-2", "--vault", vaultDir])).matched, 1);
 
     const ov = await runCli(["overview", sha.slice(0, 12), "--vault", vaultDir]);
-    assert.ok(fs.existsSync(ov.outputPath));
+    assert.equal(ov.outputPath, forced.items[0].overviewPath);
+    assert.equal(ov.cached, true);
 
     const cr = await runCli(["crop", sha, "--box", "0,0,100,80", "--vault", vaultDir]);
     assert.equal(cr.count, 1);

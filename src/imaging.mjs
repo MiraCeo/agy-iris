@@ -2,7 +2,7 @@
  * Pure-JS image processing engine (pngjs + jpeg-js, zero native binaries).
  * - Decodes 8-bit PNG / JPEG into raw RGBA buffers with pre-decode pixel/size budgets
  * - Rejects 16-bit PNGs explicitly rather than silently downsampling bit depth
- * - Integer k×k BOX area averaging with Math.ceil + exact edge-block averaging + premultiplied alpha
+ * - Premultiplied integer BOX, small-denominator rational area and continuous area-fit
  * - Outer-margin crisp 5x7 bitmap pixel coordinate ruler (never covers original image pixels)
  * - 1:1 native pixel lossless PNG cropping with strict non-empty intersection & overlap tiling
  */
@@ -12,10 +12,11 @@ import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
-import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile } from "./vault.mjs";
+import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile } from "./shared.mjs";
 
 export { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS };
-export const ALGO_VERSION = 2;
+export const ALGO_VERSION = "v3";
+export const DEFAULT_OVERVIEW_MAX_SIDE = 2000;
 export const RULER_TOP = 28;
 export const RULER_LEFT = 52;
 export const DEFAULT_TILE_MAX_SIDE = 1800;
@@ -68,7 +69,7 @@ export function decodeImageFile(filePath, format, expected = null) {
   const decoded = jpeg.decode(buf, {
     useTArray: true,
     formatAsRGBA: true,
-    maxMemoryUsageInMB: 512,
+    maxMemoryUsageInMB: 1024,
     maxResolutionInMP: Math.ceil(MAX_DECODE_PIXELS / 1_000_000),
   });
   return { width: decoded.width, height: decoded.height, data: decoded.data };
@@ -138,25 +139,28 @@ export function downscaleIntegerBox(src, k) {
 }
 
 /**
- * General premultiplied-alpha Area resampling downscale for 2001..2400px edge band.
+ * With a ratio, step by exactly q/p on both axes and clip only the last sample.
+ * Without one, fit the full source extent to each destination dimension.
  */
-export function downscaleArea(src, dstW, dstH) {
+export function downscaleArea(src, dstW, dstH, ratio = null) {
   const out = new Uint8Array(dstW * dstH * 4);
   const srcData = src.data;
   const srcW = src.width;
   const srcH = src.height;
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
+  const qx = ratio?.q ?? srcW;
+  const qy = ratio?.q ?? srcH;
+  const px = ratio?.p ?? dstW;
+  const py = ratio?.p ?? dstH;
 
   for (let dy = 0; dy < dstH; dy++) {
-    const syStart = dy * scaleY;
-    const syEnd = Math.min(srcH, (dy + 1) * scaleY);
+    const syStart = (dy * qy) / py;
+    const syEnd = Math.min(srcH, ((dy + 1) * qy) / py);
     const iyStart = Math.floor(syStart);
     const iyEnd = Math.min(srcH - 1, Math.ceil(syEnd) - 1);
 
     for (let dx = 0; dx < dstW; dx++) {
-      const sxStart = dx * scaleX;
-      const sxEnd = Math.min(srcW, (dx + 1) * scaleX);
+      const sxStart = (dx * qx) / px;
+      const sxEnd = Math.min(srcW, ((dx + 1) * qx) / px);
       const ixStart = Math.floor(sxStart);
       const ixEnd = Math.min(srcW - 1, Math.ceil(sxEnd) - 1);
 
@@ -254,7 +258,7 @@ function chooseTickStep(origSpan, renderedSpan) {
  * Wrap a rendered overview image with an outer-margin pixel coordinate ruler
  * labeled in ORIGINAL 0-based pixel coordinates (ticks strictly < origW / origH).
  */
-export function addOuterPixelRuler(img, origW, origH, divisor = null) {
+export function addOuterPixelRuler(img, origW, origH, ratio = null) {
   const outW = img.width + RULER_LEFT;
   const outH = img.height + RULER_TOP;
   const out = new Uint8Array(outW * outH * 4);
@@ -273,11 +277,11 @@ export function addOuterPixelRuler(img, origW, origH, divisor = null) {
   fillRect(out, outW, outH, 0, RULER_TOP - 1, outW, 1, 156, 163, 175, 255);
   fillRect(out, outW, outH, RULER_LEFT - 1, 0, 1, outH, 156, 163, 175, 255);
 
-  const mapTick = (pixel, original, rendered) => {
-    if (original === rendered) return pixel;
-    if (Number.isInteger(divisor) && divisor > 1) return Math.floor(pixel / divisor);
-    return Math.floor((pixel * rendered) / original);
-  };
+  // Also accept the pre-v3 integer divisor for callers of this exported helper.
+  if (typeof ratio === "number") ratio = Number.isInteger(ratio) && ratio > 0 ? { p: 1, q: ratio } : null;
+  const mapTick = (pixel, original, rendered) => ratio
+    ? Math.floor((pixel * ratio.p) / ratio.q)
+    : Math.floor((pixel * rendered) / original);
 
   // Strictly < origW so endpoint pixel origW-1 is never mislabeled as origW
   const stepX = chooseTickStep(origW, img.width);
@@ -307,18 +311,29 @@ export function addOuterPixelRuler(img, origW, origH, divisor = null) {
 /**
  * Clamp requested maxSide into [256, 2000] (Antigravity lossless read_file ceiling).
  */
-export function clampMaxSide(maxSide) {
-  return Math.min(
-    Math.max(Math.floor(Number(maxSide) || ANTIGRAVITY_LOSSLESS_MAX_SIDE), 256),
-    ANTIGRAVITY_LOSSLESS_MAX_SIDE,
-  );
+export function clampMaxSide(maxSide = process.env.AGY_IRIS_OVERVIEW_MAX_SIDE) {
+  const value = Math.floor(Number(maxSide));
+  if (!Number.isFinite(value) || !String(maxSide ?? "").trim()) return DEFAULT_OVERVIEW_MAX_SIDE;
+  return Math.min(Math.max(value, 256), ANTIGRAVITY_LOSSLESS_MAX_SIDE);
 }
 
-/**
- * Decide scaling strategy for overview image so final output (including optional ruler)
- * stays strictly <= clamped targetMaxSide.
- * SPEC contract: when mode="auto", origMaxSide in [2001..2400] uses area-fit; >2400 uses integer BOX.
- */
+function gcd(a, b) {
+  return b === 0 ? a : gcd(b, a % b);
+}
+
+function autoRatio(available, original) {
+  let best = null;
+  for (let q = 2; q <= 8; q++) {
+    for (let p = 1; p < q; p++) {
+      if (gcd(p, q) !== 1 || original * p > available * q) continue;
+      if (!best || p * best.q > best.p * q) best = { p, q };
+    }
+  }
+  // Compare p/q >= 0.95 * fit without rounding at an exact threshold.
+  return best && 20 * best.p * original >= 19 * available * best.q ? best : null;
+}
+
+/** Plan a single rectangle, including the optional ruler in the output budget. */
 export function planOverviewScale(origW, origH, opts = {}) {
   const targetMaxSide = clampMaxSide(opts.maxSide);
   const ruler = opts.ruler !== false;
@@ -338,34 +353,24 @@ export function planOverviewScale(origW, origH, opts = {}) {
     };
   }
 
-  const origMaxSide = Math.max(origW, origH);
-  // Find smallest integer k such that ceil(origW/k) <= availW and ceil(origH/k) <= availH
-  let k = Math.max(2, Math.ceil(origW / availW), Math.ceil(origH / availH));
-  while (Math.ceil(origW / k) > availW || Math.ceil(origH / k) > availH) {
-    k += 1;
+  // Keep fit = min(availW/origW, availH/origH) as an exact fraction.
+  const [available, original] = availW * origH <= availH * origW ? [availW, origW] : [availH, origH];
+  const ratio = mode === "integer"
+    ? { p: 1, q: Math.ceil(original / available) }
+    : autoRatio(available, original);
+  const scaled = n => ratio
+    ? Math.ceil((n * ratio.p) / ratio.q)
+    : Math.max(1, Math.floor((n * available) / original));
+  const rw = scaled(origW);
+  const rh = scaled(origH);
+  let strategy = "area-fit";
+  if (ratio) {
+    strategy = ratio.p === 1 ? `integer-box-1/${ratio.q}` : `rational-area-${ratio.p}_${ratio.q}`;
   }
-
-  // SPEC edge band: 2001..2400px (original long side) under mode=auto uses area-fit
-  if (mode === "auto" && origMaxSide <= 2400) {
-    const scale = Math.min(availW / origW, availH / origH);
-    const rw = Math.max(1, Math.floor(origW * scale));
-    const rh = Math.max(1, Math.floor(origH * scale));
-    return {
-      strategy: "area-fit",
-      divisor: Number((1 / scale).toFixed(4)),
-      renderedWidth: rw,
-      renderedHeight: rh,
-      finalWidth: ruler ? rw + RULER_LEFT : rw,
-      finalHeight: ruler ? rh + RULER_TOP : rh,
-      ruler,
-    };
-  }
-
-  const rw = Math.max(1, Math.ceil(origW / k));
-  const rh = Math.max(1, Math.ceil(origH / k));
   return {
-    strategy: `integer-box-1/${k}`,
-    divisor: k,
+    strategy,
+    divisor: ratio ? ratio.q / ratio.p : Number((original / available).toFixed(4)),
+    ...(ratio && { ratio }),
     renderedWidth: rw,
     renderedHeight: rh,
     finalWidth: ruler ? rw + RULER_LEFT : rw,
@@ -414,28 +419,24 @@ export function generateOverview(vault, item, opts = {}) {
 
   requirePixelOps(item);
   const plan = planOverviewScale(item.width, item.height, { maxSide: targetMaxSide, ruler, mode });
-  const cacheName = `${item.sha256}_ov_v${ALGO_VERSION}_${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${targetMaxSide}_r${ruler ? 1 : 0}.png`;
+  const cacheName = `${item.sha256}_ov_${ALGO_VERSION}_${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${targetMaxSide}_r${ruler ? 1 : 0}.png`;
   const outPath = path.join(vault.cropsDir, cacheName);
 
-  const cached = withCacheBatch(vault, new Set([outPath]), () => {
+  // A failed reservation/render must not consume a slot in the caller's batch.
+  const reserved = new Set(opts.protectedPaths);
+  reserved.add(outPath);
+  const cached = withCacheBatch(vault, reserved, () => {
     if (fs.existsSync(outPath)) return true;
     const src = decodeImageFile(blobPath, item.format, item);
     let rendered;
     if (plan.strategy === "native-1:1") {
       rendered = src;
-    } else if (plan.strategy.startsWith("integer-box-")) {
-      rendered = downscaleIntegerBox(src, plan.divisor);
+    } else if (plan.ratio?.p === 1) {
+      rendered = downscaleIntegerBox(src, plan.ratio.q);
     } else {
-      rendered = downscaleArea(src, plan.renderedWidth, plan.renderedHeight);
+      rendered = downscaleArea(src, plan.renderedWidth, plan.renderedHeight, plan.ratio);
     }
-    const finalImg = ruler
-      ? addOuterPixelRuler(
-          rendered,
-          item.width,
-          item.height,
-          plan.strategy.startsWith("integer-box-") ? plan.divisor : null,
-        )
-      : rendered;
+    const finalImg = ruler ? addOuterPixelRuler(rendered, item.width, item.height, plan.ratio) : rendered;
     vault.ensureLayout();
     atomicWriteFile(outPath, encodePng(finalImg));
     return false;
@@ -449,9 +450,10 @@ export function generateOverview(vault, item, opts = {}) {
     renderedImageSize: `${plan.renderedWidth}x${plan.renderedHeight}`,
     strategy: plan.strategy,
     divisor: plan.divisor,
+    ...(plan.ratio && { ratio: plan.ratio }),
     ruler,
     rulerNote: ruler
-      ? "Top/left outer margin ticks show ORIGINAL 0-based pixel coordinates. Pass those coordinates directly to iris_crop."
+      ? "Ticks are original 0-based pixels. Crop only for illegible text or details."
       : null,
     cached,
     outputPath: outPath,
@@ -642,7 +644,7 @@ export function generateCrops(vault, item, opts = {}) {
 
 function renderCrops(vault, item, boxes) {
   const paths = boxes.map((box) =>
-    path.join(vault.cropsDir, `${item.sha256}_c_v${ALGO_VERSION}_${cropKey(box)}.png`),
+    path.join(vault.cropsDir, `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`),
   );
   const outputs = withCacheBatch(vault, new Set(paths), () => {
     let src;

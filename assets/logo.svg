@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="IRIS">
+  <rect x="12" y="12" width="136" height="136" rx="36" fill="#11283a"/>
+  <path d="M28 80Q80 9 132 80Q80 151 28 80Z" fill="#e6fff8"/>
+  <circle cx="80" cy="80" r="32" fill="#22c7ab"/>
+  <circle cx="80" cy="80" r="18" fill="#11283a"/>
+  <circle cx="90" cy="70" r="6" fill="#e6fff8"/>
+</svg>

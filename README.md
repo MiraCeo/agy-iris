@@ -1,17 +1,17 @@
-# agy-iris
+# agy-iris v0.1.1
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）
 
 面向 **Antigravity（`agy`）** 的本地优先、纯 JavaScript（零原生二进制依赖）无损原图资料库与视觉路由插件，提供 **CLI** 与 **Stdio MCP** 两套同构入口。
 
-## 核心能力（v0.1）
+## 核心能力
 
 * **不可变原件库（`blobs/`）**：按纯 `SHA-256` 去重存储无损原图，永不改写，标题与来源全部外置。
 * **双层结构化 JSON（`index.json` + `notes/<aa>/<sha256>.json`）**：轻量总目录用于跨会话秒查（含 `clients`、`projects`、`userTitle`、`aiTitle`、`fileMtime`、`noteStatus`）；单图伴生 JSON 记录详细来源（`client` / `via` / `conversationId` / `path`）与带像素坐标的分级观察记录（`overview` / `verified-1:1`）。
-* **整数倍 `BOX` 概览 + 1:1 原生精切**：纯 JS（`pngjs` + `jpeg-js`）处理 8 位 PNG/JPEG（≤64 MP、≤100 MiB），生成带外置原图像素标尺的概览与 1:1 局部切片。以原始像素矩阵为坐标系，不按 EXIF 自动旋转。实际读图交由 Antigravity 内置 `read_file`。
+* **自适应概览 + 1:1 原生精切**：纯 JS（`pngjs` + `jpeg-js`）处理 8 位 PNG/JPEG（≤64 MP、≤100 MiB）。默认在 2000 px 内使用整数 BOX、小分母有理数或连续面积缩放，外置标尺使用未旋转的原始像素坐标。实际读图交由 Antigravity 内置 `read_file`。
 * **离线自检（`verify`）**：全量核验每个 `blobs/` 文件的 `SHA-256`、每份 `notes/*.json` 的契约字段以及 `index.json` 一致性。
 
-完整数据契约与边界见 [SPEC.md](SPEC.md)。
+完整契约见 [SPEC.md](SPEC.md)；尺寸、视觉成本及复测条件见[实测校准](docs/empirical-calibration.md)。
 
 ## 快速开始
 
@@ -29,8 +29,8 @@ npm test
 # 1. 入库并记录来源（默认库：D:\agy-iris-vault，可用 --vault 或 AGY_IRIS_VAULT 覆盖）
 node src/cli.mjs inspect "D:\path\to\table.png" --client agy --via local-path --project my-proj --tag table
 
-# 2. 生成带外置原图像素标尺的整数倍 BOX 概览图（<=2000px 无损 PNG）
-node src/cli.mjs overview <sha256-prefix>
+# 2. inspect 已返回 overviewPath 时直接读图。只有改变参数时才需单独生成
+node src/cli.mjs overview <sha256-prefix> --mode integer
 
 # 3. 按原图像素坐标 1:1 无损切图（支持多框批量与 --grid 2x2）
 node src/cli.mjs crop <sha256-prefix> --box 1920,2000,1392,985
@@ -44,6 +44,25 @@ node src/cli.mjs index --client agy --project my-proj
 # 6. 离线校验所有 blobs 的 SHA-256 与所有 notes/*.json 契约
 node src/cli.mjs verify
 ```
+
+### 一次检查、一次记录
+
+单图 `iris_inspect` 默认给符合条件的大图附上 `overviewPath`；小图读 `blobPath`，已核实的优先读 `notePath`，长条逐字读取沿长轴切图并设 `overlap: 120`。多图默认只归档及探测元数据。用 `overview: false` 关闭，或 `overview: true` 强制生成（最多 3 个输入，跳过不支持的图片）；CLI 对应 `--no-overview` / `--overview`。可用 `AGY_IRIS_OVERVIEW_MAX_SIDE` 调整默认预算（256–2000 px）。
+
+概览已经看清就停止；模糊数字、文字或标识符再按需读取 1:1 切片。每图用一次 `iris_note` 提交 1–32 条记录，共享元信息；旧单条格式仍可用，但不能混用：
+
+```json
+{
+  "ref": "bfb9471e",
+  "aiTitle": "统计表",
+  "observations": [
+    { "level": "overview", "content": "左侧为行标题。" },
+    { "level": "verified-1:1", "region": { "x": 0, "y": 0, "w": 640, "h": 360 }, "content": "首行标题：项目" }
+  ]
+}
+```
+
+收据含追加数、首尾 ID 和提交状态，无需再查索引确认。若 `noteCommitted:true, indexUpdated:false`，按下节重建，不要重复写入。
 
 ### 校验与恢复
 
@@ -62,7 +81,7 @@ node src/cli.mjs verify --vault "D:\agy-iris-vault"
 
 ### 挂载到 Antigravity
 
-将本目录复制或目录联接（junction）到 `~/.gemini/config/plugins/agy-iris`（已内置 `plugin.json`、`mcp_config.json`、`rules/AGENTS.md`）并在 Antigravity 中启用即可。
+安装依赖后先执行 `agy plugin validate --strict`。准备部署时运行 `node scripts/install.mjs`，默认目标为 `~/.gemini/config/plugins/agy-iris`；可用 `--target "D:\staging\agy-iris"` 指向独立目录。脚本整体替换同名部署，不合并旧文件。除源码、目录联接和无关非空目录外，目标顶层有运行清单外的条目、`rules/` 有额外文件或 `AGY_IRIS_VAULT` 位于目标内时也会拒绝覆盖。完成后在 Antigravity 中启用插件。
 
 MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工具。每个工具文本结果为 ≤8000 字节 JSON。多片切图返回公共 `cropsDir` 与每片的 `file`、`region`；一次最多 32 片。若缓存被近期批次占满，请等待 5 秒后重试，或提高 `AGY_IRIS_MAX_CROPS`。
 

@@ -1,7 +1,7 @@
 {
   "name": "agy-iris",
-  "version": "0.1.0",
-  "description": "Immutable Raw Image Store (IRIS) for Antigravity — local pure-SHA256 lossless image vault, two-layer JSON index and sidecar notes, integer-ratio overview with pixel rulers, and 1:1 native cropping.",
+  "version": "0.1.1",
+  "description": "Immutable Raw Image Store for Antigravity: local SHA-256 archive, adaptive overviews, 1:1 crops and structured notes.",
   "type": "module",
   "license": "MIT",
   "engines": {

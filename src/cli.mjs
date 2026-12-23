@@ -5,14 +5,14 @@
  */
 
 import { cropRef, generateOverview } from "./imaging.mjs";
-import { resolveNoteAction, startStdioServer } from "./mcp-server.mjs";
+import { SERVER_INFO, resolveNoteAction, startStdioServer } from "./mcp-server.mjs";
 import { IrisVault } from "./vault.mjs";
 
 function printHelp() {
-  console.log(`agy-iris v0.1.0 — Immutable Raw Image Store for Antigravity (CLI & Stdio MCP)
+  console.log(`agy-iris v${SERVER_INFO.version} — Immutable Raw Image Store for Antigravity (CLI & Stdio MCP)
 
 Usage:
-  agy-iris inspect <path-or-ref...> [--client agy] [--via local-path] [--conversation-id <cid>] [--project <name>] [--tag <t>] [--user-title "..."] [--vault <dir>]
+  agy-iris inspect <path-or-ref...> [--overview|--no-overview] [--client agy] [--via local-path] [--conversation-id <cid>] [--project <name>] [--tag <t>] [--user-title "..."] [--vault <dir>]
   agy-iris overview <ref> [--no-ruler] [--mode auto|integer] [--max-side 2000] [--vault <dir>]
   agy-iris crop <ref> --box x,y,w,h [--box ...] [--overlap 60] [--no-auto-tile] [--vault <dir>]
   agy-iris crop <ref> --grid COLSxROWS [--overlap 60] [--vault <dir>]
@@ -27,6 +27,7 @@ Usage:
 Environment:
   AGY_IRIS_VAULT      Override default vault directory (default: D:\\agy-iris-vault)
   AGY_IRIS_MAX_CROPS  LRU limit for managed derived files in crops/ (default: 120)
+  AGY_IRIS_OVERVIEW_MAX_SIDE  Overview budget in pixels (256..2000, default: 2000)
 `);
 }
 
@@ -54,6 +55,9 @@ export function parseArgs(argv) {
     const a = argv[i];
     if (a === "--help" || a === "-h") {
       flags.help = true;
+    } else if (a === "--overview" || a === "--no-overview") {
+      if (flags.overview !== undefined) throw new Error("Specify only one overview flag");
+      flags.overview = a === "--overview";
     } else if (a === "--no-ruler") {
       flags.ruler = false;
     } else if (a === "--no-auto-tile") {
@@ -134,6 +138,9 @@ function main() {
   }
 
   const vault = new IrisVault(flags.vault);
+  if (flags.overview !== undefined && command !== "inspect") {
+    throw new Error("--overview and --no-overview only apply to inspect");
+  }
 
   if (command === "inspect") {
     if (rest.length === 0) throw new Error("inspect requires at least one file path or sha256 ref");
@@ -142,9 +149,9 @@ function main() {
       project: flags.project, tags: flags.tags, userTitle: flags.userTitle,
       allowOverwriteUserTitle: flags.userTitle !== undefined,
     };
-    const items = rest.map(entry => /^[0-9a-f]{8,64}$/i.test(entry.trim())
-      ? vault.inspectRef(entry, meta) : vault.ingestFile(entry, meta));
+    const items = vault.inspect(rest, { ...meta, overview: flags.overview });
     console.log(JSON.stringify({ vaultDir: vault.root, count: items.length, items }, null, 2));
+    if (items.some(item => item.error)) process.exitCode = 1;
     return;
   }
 
@@ -215,6 +222,7 @@ function main() {
         allowOverwriteUserTitle: flags.userTitle !== undefined,
       });
       console.log(JSON.stringify(res, null, 2));
+      if (res.indexUpdated === false) process.exitCode = 1;
       return;
     }
     const res = vault.appendNote(rest[0], {
@@ -232,6 +240,7 @@ function main() {
       allowOverwriteUserTitle: flags.userTitle !== undefined,
     });
     console.log(JSON.stringify(res, null, 2));
+    if (res.indexUpdated === false) process.exitCode = 1;
     return;
   }
 

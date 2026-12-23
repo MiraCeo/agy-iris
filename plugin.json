@@ -1,8 +1,9 @@
 {
   "name": "agy-iris",
   "displayName": "agy-iris",
-  "version": "0.1.0",
-  "description": "Immutable Raw Image Store (IRIS) for Antigravity: pure-SHA256 lossless image vault, two-layer JSON index and sidecar notes, integer-ratio overview with pixel rulers, and 1:1 native cropping.",
+  "version": "0.1.1",
+  "logo": "assets/logo.svg",
+  "description": "Archive original images locally by SHA-256, inspect adaptive overviews, read fine details at 1:1 and record reusable notes in Antigravity.",
   "author": {
     "name": "MiraCeo",
     "url": "https://github.com/MiraCeo"
