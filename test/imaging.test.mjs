@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { PNG } from "pngjs";
+import {
+  RULER_LEFT,
+  RULER_TOP,
+  addOuterPixelRuler,
+  cropRgba,
+  decodeImageFile,
+  downscaleArea,
+  downscaleIntegerBox,
+  generateCrops,
+  generateOverview,
+  planOverviewScale,
+  subdivideBox,
+} from "../src/imaging.mjs";
+import { IrisVault } from "../src/vault.mjs";
+
+test("downscaleIntegerBox uses Math.ceil, preserves trailing row, handles 4000x1, and uses premultiplied alpha (P1-14, P2-25)", () => {
+  // 3x3 image with distinctive sentinel in trailing row y=2
+  const data3 = new Uint8Array(3 * 3 * 4);
+  for (let y = 0; y < 3; y++) {
+    for (let x = 0; x < 3; x++) {
+      const off = (y * 3 + x) * 4;
+      data3[off] = y === 2 ? 250 : 10;
+      data3[off + 1] = x === 2 ? 240 : 20;
+      data3[off + 2] = 30;
+      data3[off + 3] = 255;
+    }
+  }
+  const s3 = downscaleIntegerBox({ width: 3, height: 3, data: data3 }, 2);
+  assert.equal(s3.width, 2);
+  assert.equal(s3.height, 2);
+  // Bottom-right single pixel (2,2) must survive intact without zero-padding dilution
+  const brOff = (1 * 2 + 1) * 4;
+  assert.deepEqual([...s3.data.subarray(brOff, brOff + 4)], [250, 240, 30, 255]);
+
+  // 4000x1 solid opaque white ÷ 3 must stay opaque white (NOT transparent!)
+  const whiteRow = new Uint8Array(4000 * 1 * 4);
+  whiteRow.fill(255);
+  const sWhite = downscaleIntegerBox({ width: 4000, height: 1, data: whiteRow }, 3);
+  assert.equal(sWhite.width, 1334);
+  assert.equal(sWhite.height, 1);
+  assert.deepEqual([...sWhite.data.subarray(0, 4)], [255, 255, 255, 255]);
+  const lastOff = (1333) * 4;
+  assert.deepEqual([...sWhite.data.subarray(lastOff, lastOff + 4)], [255, 255, 255, 255]);
+
+  // Premultiplied alpha: opaque red (255,0,0,255) + transparent blue (0,0,255,0) -> semi-transparent RED, not purple
+  const alphaImg = new Uint8Array(2 * 2 * 4);
+  // (0,0) opaque red
+  alphaImg.set([255, 0, 0, 255], 0);
+  // (1,0), (0,1), (1,1) transparent blue
+  alphaImg.set([0, 0, 255, 0], 4);
+  alphaImg.set([0, 0, 255, 0], 8);
+  alphaImg.set([0, 0, 255, 0], 12);
+  const sAlpha = downscaleIntegerBox({ width: 2, height: 2, data: alphaImg }, 2);
+  assert.equal(sAlpha.data[0], 255);
+  assert.equal(sAlpha.data[1], 0);
+  assert.equal(sAlpha.data[2], 0); // zero blue bleed!
+  assert.equal(sAlpha.data[3], 64);
+
+  const sArea = downscaleArea({ width: 2, height: 2, data: alphaImg }, 1, 1);
+  assert.equal(sArea.data[0], 255);
+  assert.equal(sArea.data[2], 0);
+  assert.equal(sArea.data[3], 64);
+});
+
+test("planOverviewScale respects 2400px original-side threshold and clamps maxSide (P1-17)", () => {
+  const p2400 = planOverviewScale(2400, 1200, { ruler: true, mode: "auto" });
+  assert.equal(p2400.strategy, "area-fit");
+  assert.ok(p2400.finalWidth <= 2000 && p2400.finalHeight <= 2000);
+
+  const p2401 = planOverviewScale(2401, 1200, { ruler: true, mode: "auto" });
+  assert.equal(p2401.strategy, "integer-box-1/2");
+  assert.equal(p2401.renderedWidth, 1201);
+
+  // 3312x2985 ÷ 2 uses Math.ceil -> 1656x1493
+  const pTable = planOverviewScale(3312, 2985, { ruler: true, mode: "auto" });
+  assert.equal(pTable.strategy, "integer-box-1/2");
+  assert.equal(pTable.renderedWidth, 1656);
+  assert.equal(pTable.renderedHeight, 1493);
+  assert.ok(pTable.finalWidth <= 2000 && pTable.finalHeight <= 2000);
+
+  // Over-limit maxSide=3200 must clamp to 2000
+  const pClamp = planOverviewScale(3100, 1800, { ruler: false, maxSide: 3200 });
+  assert.equal(pClamp.strategy, "integer-box-1/2");
+  assert.ok(pClamp.finalWidth <= 2000);
+});
+
+test("cropRgba rejects empty intersection; generateCrops validates grid/negative overlap/quota and matches pixels (P1-15, P1-16, P1-20)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-img-"));
+  try {
+    const vault = new IrisVault(path.join(tmp, "vault"), { maxCrops: 2 });
+    const png = new PNG({ width: 100, height: 80 });
+    for (let y = 0; y < 80; y++) {
+      for (let x = 0; x < 100; x++) {
+        const off = (y * 100 + x) * 4;
+        png.data[off] = x;
+        png.data[off + 1] = y;
+        png.data[off + 2] = (x + y) & 0xff;
+        png.data[off + 3] = 255;
+      }
+    }
+    const srcPath = path.join(tmp, "grad.png");
+    fs.writeFileSync(srcPath, PNG.sync.write(png));
+    const info = vault.ingestFile(srcPath);
+    const item = vault.resolveRef(info.sha256, { autoIngest: false });
+
+    // Empty intersection MUST throw (never fabricate 1x1 edge pixel)
+    assert.throws(
+      () => cropRgba({ width: 100, height: 80, data: png.data }, 250, 300, 20, 50),
+      /empty intersection/,
+    );
+    assert.throws(
+      () => generateCrops(vault, item, { boxes: [{ x: 250, y: 300, w: 20, h: 50 }] }),
+      /empty intersection/,
+    );
+
+    // Negative overlap rejected
+    assert.throws(
+      () => generateCrops(vault, item, { grid: { cols: 2, rows: 1 }, overlap: -5 }),
+      /non-negative/,
+    );
+
+    // Batch exceeding vault.maxCrops (2) rejected cleanly rather than deleting its own outputs
+    assert.throws(
+      () => generateCrops(vault, item, { grid: { cols: 2, rows: 2, overlap: 0 } }),
+      /exceeding vault maxCrops/,
+    );
+
+    // Valid 2x1 crop succeeds and decoded PNG pixels match source 1:1
+    const res = generateCrops(vault, item, { grid: { cols: 2, rows: 1, overlap: 0 } });
+    assert.equal(res.count, 2);
+    for (const c of res.crops) {
+      assert.ok(fs.existsSync(c.outputPath));
+      const dec = PNG.sync.read(fs.readFileSync(c.outputPath));
+      assert.equal(dec.width, c.region.w);
+      assert.equal(dec.height, c.region.h);
+      // Verify top-left pixel matches exact (region.x, region.y)
+      assert.deepEqual([...dec.data.subarray(0, 4)], [c.region.x, c.region.y, (c.region.x + c.region.y) & 0xff, 255]);
+    }
+
+    // Narrow 5x1 image split into 4 cols, overlap 0 produces valid positive widths covering 0..5
+    const narrowVault = new IrisVault(path.join(tmp, "vault2"), { maxCrops: 10 });
+    const narrow = new PNG({ width: 5, height: 1 });
+    narrow.data.fill(200);
+    const narrowPath = path.join(tmp, "narrow.png");
+    fs.writeFileSync(narrowPath, PNG.sync.write(narrow));
+    const nItem = narrowVault.resolveRef(narrowPath, { autoIngest: true });
+    const nCrops = generateCrops(narrowVault, nItem, { grid: { cols: 4, rows: 1, overlap: 0 } });
+    assert.equal(nCrops.count, 4);
+    assert.equal(nCrops.crops.reduce((s, c) => s + c.region.w, 0), 5);
+    assert.ok(nCrops.crops.every((c) => c.region.w >= 1));
+
+    // Grid cols > width rejected
+    assert.throws(
+      () => generateCrops(narrowVault, nItem, { grid: { cols: 6, rows: 1, overlap: 0 } }),
+      /exceeds image pixel dimensions/,
+    );
+
+    // generateOverview with maxSide=3200 on 2200x100 still clamps to <=2000
+    const wide = new PNG({ width: 2200, height: 100 });
+    wide.data.fill(100);
+    const widePath = path.join(tmp, "wide.png");
+    fs.writeFileSync(widePath, PNG.sync.write(wide));
+    const wItem = narrowVault.resolveRef(widePath, { autoIngest: true });
+    const ov = generateOverview(narrowVault, wItem, { ruler: false, maxSide: 3200 });
+    assert.notEqual(ov.strategy, "direct-blob");
+    const decOv = PNG.sync.read(fs.readFileSync(ov.outputPath));
+    assert.ok(decOv.width <= 2000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("decodeImageFile explicitly rejects 16-bit PNGs (P1-18)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-16b-"));
+  try {
+    const p16 = path.join(tmp, "sixteen.png");
+    const buf = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write("IHDR", 12, "ascii");
+    buf.writeUInt32BE(10, 16);
+    buf.writeUInt32BE(10, 20);
+    buf[24] = 16;
+    buf[25] = 6;
+    fs.writeFileSync(p16, buf);
+    assert.throws(() => decodeImageFile(p16, "png"), /16-bit PNG is not supported/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("addOuterPixelRuler preserves pixels untouched and subdivideBox covers full span", () => {
+  const data = new Uint8Array(40 * 30 * 4);
+  data.fill(50);
+  data.set([250, 10, 20, 255], 0);
+  const wrapped = addOuterPixelRuler({ width: 40, height: 30, data }, 80, 60, 2);
+  assert.equal(wrapped.width, 40 + RULER_LEFT);
+  assert.equal(wrapped.height, 30 + RULER_TOP);
+  const tl = (RULER_TOP * wrapped.width + RULER_LEFT) * 4;
+  assert.deepEqual([...wrapped.data.subarray(tl, tl + 4)], [250, 10, 20, 255]);
+
+  const tiles = subdivideBox({ x: 0, y: 0, w: 3312, h: 2985 }, 3312, 2985, 1800, 60);
+  assert.equal(tiles.length, 4);
+  assert.ok(tiles.every((t) => t.w <= 1800 && t.h <= 1800));
+});

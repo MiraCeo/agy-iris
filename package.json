@@ -1,0 +1,22 @@
+{
+  "name": "agy-iris",
+  "version": "0.1.0",
+  "description": "Immutable Raw Image Store (IRIS) for Antigravity — local pure-SHA256 lossless image vault, two-layer JSON index and sidecar notes, integer-ratio overview with pixel rulers, and 1:1 native cropping.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-iris": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "mcp": "node ./src/mcp-entry.mjs",
+    "cli": "node ./src/cli.mjs"
+  },
+  "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "pngjs": "^7.0.0"
+  }
+}

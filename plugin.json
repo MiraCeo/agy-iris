@@ -1,0 +1,26 @@
+{
+  "name": "agy-iris",
+  "displayName": "agy-iris",
+  "version": "0.1.0",
+  "description": "Immutable Raw Image Store (IRIS) for Antigravity: pure-SHA256 lossless image vault, two-layer JSON index and sidecar notes, integer-ratio overview with pixel rulers, and 1:1 native cropping.",
+  "author": {
+    "name": "MiraCeo",
+    "url": "https://github.com/MiraCeo"
+  },
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "image",
+    "vision",
+    "mcp",
+    "crop",
+    "vault",
+    "cas",
+    "notes"
+  ],
+  "suggestedPrompts": [
+    "Inspect this local image with agy-iris and check if a verified note already exists",
+    "Generate a ruler-annotated overview for a large table image and crop dense cells at 1:1",
+    "Search the agy-iris vault index by client, project, or tag"
+  ]
+}

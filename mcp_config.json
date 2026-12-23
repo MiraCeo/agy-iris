@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "iris": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-entry.mjs"
+      ],
+      "tools": {
+        "iris_inspect": {
+          "eager": true
+        },
+        "iris_overview": {
+          "eager": true
+        },
+        "iris_crop": {
+          "eager": true
+        },
+        "iris_note": {
+          "eager": true
+        },
+        "iris_index": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
