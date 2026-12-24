@@ -10,6 +10,21 @@ import { deployRuntime } from "../scripts/deployment.mjs";
 import { runNode } from "./run-node.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const manifest = ".agy-iris-manifest.json";
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const readJSON = file => JSON.parse(fs.readFileSync(file, "utf8"));
+const writeJSON = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
+
+// Model a previous release which shipped the indicated files.
+function previousRelease(target, changes) {
+  const control = path.join(target, manifest);
+  const data = readJSON(control);
+  for (const [rel, bytes] of Object.entries(changes)) {
+    fs.writeFileSync(path.join(target, rel), bytes);
+    data.files[rel] = digest(bytes);
+  }
+  writeJSON(control, data);
+}
 
 function temp(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-install-"));
@@ -49,7 +64,7 @@ test("install CLI validates arguments and vault environment before deploying to 
   assert.equal(invoke(path.join(target, "archive")), 1);
   assert.match(fs.readFileSync(log, "utf8"), /AGY_IRIS_VAULT/);
   assert.equal(fs.existsSync(target), false);
-  assert.equal(invoke(vault), 0);
+  assert.equal(invoke(vault), 0, fs.readFileSync(log, "utf8"));
   assert.match(fs.readFileSync(log, "utf8"), /Installed agy-iris/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(target, "plugin.json"), "utf8")).name, "agy-iris");
   assert.equal(fs.existsSync(vault), false);
@@ -59,14 +74,15 @@ test("install stages only runtime files and replaces an earlier deployment", asy
   const tmp = temp(t);
   const target = path.join(tmp, "plugins", "图像 资料库");
   deployRuntime(root, target);
-  fs.writeFileSync(path.join(target, "src", "stale.mjs"), "obsolete");
+  previousRelease(target, { "src/stale.mjs": "obsolete" });
   deployRuntime(root, target);
   assert.deepEqual(fs.readdirSync(target).sort(),
-    ["assets", "mcp_config.json", "node_modules", "package.json", "plugin.json", "rules", "src"]);
+    [manifest, "assets", "mcp_config.json", "node_modules", "package.json", "plugin.json", "rules", "src"]);
   assert.equal(fs.existsSync(path.join(target, "src", "stale.mjs")), false);
   const plugin = JSON.parse(fs.readFileSync(path.join(target, "plugin.json"), "utf8"));
   assert.ok(fs.existsSync(path.join(target, plugin.logo)));
-  const help = await runNode(tmp, [path.join(target, "src", "cli.mjs"), "--help"]);
+  const help = await runNode(tmp, [path.join(target, "src", "cli.mjs"), "--help"], undefined,
+    { ...process.env, AGY_IRIS_VAULT: path.join(tmp, "test-vault") });
   assert.ok(help.includes(plugin.version));
 });
 
@@ -76,19 +92,24 @@ for (const failure of ["backup", "manifest", "copy", "delete"]) {
     const target = path.join(tmp, "plugin");
     const modules = path.join(target, "node_modules");
     const stale = path.join(target, "src", "stale.mjs");
-    fs.mkdirSync(path.dirname(stale), { recursive: true });
+    deployRuntime(root, target);
     fs.mkdirSync(path.join(modules, "jpeg-js", "empty"), { recursive: true });
-    fs.writeFileSync(path.join(target, "package.json"), "{}");
-    fs.writeFileSync(path.join(target, "plugin.json"), '{"name":"agy-iris","version":"0.1.0"}');
-    fs.writeFileSync(path.join(modules, "jpeg-js", "index.js"), Buffer.from([0, 255, 42]));
-    fs.writeFileSync(stale, "obsolete");
+    previousRelease(target, {
+      "package.json": "{}",
+      "node_modules/jpeg-js/index.js": Buffer.from([0, 255, 42]),
+      "src/stale.mjs": "obsolete",
+    });
+    fs.unlinkSync(path.join(target, "src", "cli.mjs"));
+    fs.rmSync(path.join(target, "assets"), { recursive: true });
     const before = snapshot(target);
-    const { renameSync, cpSync, copyFileSync, rmSync } = fs;
+    const { renameSync, cpSync, rmSync } = fs;
     t.mock.method(fs, "renameSync", (src, dest) => {
       if (src === target) throw Object.assign(new Error("directory busy"), {
         code: failure === "delete" ? "EPERM" : "EBUSY",
       });
-      return renameSync(src, dest);
+      renameSync(src, dest);
+      if (failure === "manifest" && dest === path.join(target, manifest)) failOnce();
+      if (failure === "copy" && dest === path.join(target, "src", "cli.mjs")) failOnce();
     });
     let injected = false;
     function failOnce() {
@@ -102,11 +123,6 @@ for (const failure of ["backup", "manifest", "copy", "delete"]) {
     t.mock.method(fs, "cpSync", (src, dest, opts) => {
       if (failure === "backup" && src === target) failOnce();
       cpSync(src, dest, opts);
-      if (failure === "copy" && dest === modules) failOnce();
-    });
-    t.mock.method(fs, "copyFileSync", (src, dest, flags) => {
-      if (failure === "manifest" && dest === path.join(target, "plugin.json")) failOnce();
-      copyFileSync(src, dest, flags);
     });
     t.mock.method(fs, "rmSync", (file, opts) => {
       rmSync(file, opts);
@@ -206,4 +222,322 @@ test("source overlap and incomplete staging leave an existing deployment intact"
   assert.equal(fs.existsSync(path.join(source, "nested")), false);
   assert.equal(fs.readFileSync(previous, "utf8"), '{"name":"agy-iris"}');
   assert.deepEqual(fs.readdirSync(tmp).sort(), ["checkout", "plugin"]);
+});
+
+test("manifest exactly covers staged runtime; missing files heal, local changes and links block upgrade", t => {
+  const tmp = temp(t);
+  const target = path.join(tmp, "plugin");
+  fs.mkdirSync(target);
+  deployRuntime(root, target);
+  const control = path.join(target, manifest);
+  const data = readJSON(control);
+  function list(dir, prefix = "") {
+    return fs.readdirSync(dir, { withFileTypes: true }).flatMap(e => {
+      const file = path.join(dir, e.name);
+      return e.isDirectory() ? list(file, prefix + e.name + "/") :
+        [[prefix + e.name, digest(fs.readFileSync(file))]];
+    });
+  }
+  const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.1.3", files });
+  assert.ok(files["node_modules/pngjs/lib/png.js"]);
+  fs.unlinkSync(path.join(target, "src", "cli.mjs"));
+  deployRuntime(root, target);
+  assert.deepEqual(Object.fromEntries(list(target).filter(([rel]) => rel !== manifest)), files);
+  const alias = path.join(target, "node_modules", "alias");
+  fs.symlinkSync(tmp, alias, "junction");
+  assert.throws(() => deployRuntime(root, target), /link/);
+  fs.unlinkSync(alias);
+  fs.appendFileSync(path.join(target, "node_modules", "jpeg-js", "index.js"), "// local change");
+  fs.writeFileSync(path.join(target, "src", "stale.mjs"), "local");
+  const before = snapshot(target);
+  assert.throws(() => deployRuntime(root, target), /modified: node_modules\/jpeg-js\/index\.js.*unmanaged: src\/stale\.mjs/);
+  assert.deepEqual(snapshot(target), before);
+});
+
+test("manifest parsing refuses corrupt, duplicate, escaping and case-colliding paths, including missing files", t => {
+  const tmp = temp(t);
+  const target = path.join(tmp, "plugin");
+  deployRuntime(root, target);
+  const control = path.join(target, manifest);
+  const data = readJSON(control);
+  const hash = data.files["src/cli.mjs"];
+  const raw = JSON.stringify(data);
+  const badManifests = [
+    "{", JSON.stringify({ ...data, schemaVersion: 2 }),
+    JSON.stringify({ ...data, version: "0.1.2" }),
+    raw.replace('"files":{', '"files":{"src/cli.mjs":"' + hash + '",'),
+    raw.replace('"files":{', '"files":{"src/cli.\\u006djs":"' + hash + '",'),
+    ...["/src/cli.mjs", "C:/file", "src/../memo", "src//memo", "src/./memo", "src\\memo",
+      "src/CLI.mjs", "src/cli.mjs.", "src/cli.mjs:stream", manifest].map(rel =>
+      JSON.stringify({ ...data, files: { ...data.files, [rel]: hash } })),
+  ];
+  for (const text of badManifests) {
+    fs.writeFileSync(control, text);
+    assert.throws(() => deployRuntime(root, target), /Refusing to replace/);
+    assert.equal(fs.readFileSync(control, "utf8"), text);
+  }
+});
+
+function legacyTarget(tmp) {
+  const target = path.join(tmp, "plugins", "agy-iris");
+  deployRuntime(root, target);
+  fs.unlinkSync(path.join(target, manifest));
+  for (const rel of ["package.json", "plugin.json"]) {
+    const file = path.join(target, rel);
+    writeJSON(file, { ...readJSON(file), version: "0.1.2" });
+  }
+  return target;
+}
+
+test("965450d v0.1.2: both upgrade modes retain the entire original runtime and its caret declaration", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const base = legacyTarget(tmp); // includes the same two installed dependencies as v0.1.2
+  const rev = "965450d971f0a8eb2d5b42ae45f4653391cca150";
+  const git = (args, stdio) => spawnSync("git", args, {
+    cwd: root, stdio, windowsHide: true, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+  });
+  if (git(["cat-file", "-e", rev + ":package.json"], "ignore").status === 0) {
+    // Read the actual historical files without checking out or modifying the source tree.
+    for (const rel of ["package.json", "plugin.json", "mcp_config.json", "assets/logo.svg", "rules/AGENTS.md",
+      "src/cli.mjs", "src/headers.mjs", "src/imaging.mjs", "src/mcp-entry.mjs", "src/mcp-server.mjs",
+      "src/shared.mjs", "src/vault.mjs"]) {
+      const fd = fs.openSync(path.join(base, rel), "w");
+      try {
+        const result = git(["show", rev + ":" + rel], ["ignore", fd, "inherit"]);
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, rel);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } else {
+    // Exported source trees and shallow clones still exercise the legacy declaration.
+    t.diagnostic("965450d unavailable; exercising the v0.1.2 runtime layout with reconstructed metadata");
+    const pkgFile = path.join(base, "package.json");
+    const pkg = readJSON(pkgFile);
+    pkg.dependencies["jpeg-js"] = "^0.4.4";
+    pkg.scripts.test = "node --test test/*.test.mjs";
+    writeJSON(pkgFile, pkg);
+    const server = path.join(base, "src", "mcp-server.mjs");
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.1.3"', 'version: "0.1.2"'));
+  }
+  const before = snapshot(base);
+  assert.equal(fs.existsSync(path.join(base, manifest)), false);
+  assert.equal(readJSON(path.join(base, "plugin.json")).version, "0.1.2");
+  assert.equal(readJSON(path.join(base, "package.json")).version, "0.1.2");
+  assert.equal(readJSON(path.join(base, "package.json")).dependencies["jpeg-js"], "^0.4.4");
+  assert.match(fs.readFileSync(path.join(base, "src", "mcp-server.mjs"), "utf8"), /version: "0\.1\.2"/);
+  for (const mode of ["atomic", "in-place"]) {
+    const parent = path.join(tmp, mode);
+    const target = path.join(parent, "plugins", "agy-iris");
+    fs.cpSync(base, target, { recursive: true });
+    const rename = fs.renameSync;
+    const busy = t.mock.method(fs, "renameSync", (from, to) => {
+      if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return rename(from, to);
+    });
+    const result = deployRuntime(root, target);
+    busy.mock.restore();
+    assert.equal(result.mode, mode);
+    assert.equal(path.dirname(result.backupPath), path.join(parent, ".agy-iris-backups"));
+    assert.deepEqual(snapshot(result.backupPath), before);
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+    assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
+    assert.equal(deployRuntime(root, target).backupPath, undefined);
+    assert.deepEqual(snapshot(result.backupPath), before);
+  }
+});
+
+test("only complete v0.1.2 deployments migrate, retaining a verified backup outside plugins", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = legacyTarget(tmp);
+  const pending = path.join(target, "node_modules", "jpeg-js", ".pending");
+  fs.mkdirSync(pending);
+  assert.throws(() => deployRuntime(root, target), /vault.*pending/);
+  fs.rmdirSync(pending);
+  const entry = path.join(target, "src", "mcp-entry.mjs");
+  const contents = fs.readFileSync(entry);
+  fs.unlinkSync(entry);
+  assert.throws(() => deployRuntime(root, target), /Missing runtime file/);
+  fs.writeFileSync(entry, contents);
+  assert.deepEqual(fs.readdirSync(tmp), ["plugins"]);
+  const before = snapshot(target);
+  const { backupPath } = deployRuntime(root, target);
+  assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
+  assert.deepEqual(snapshot(backupPath), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+  assert.equal(deployRuntime(root, target).backupPath, undefined);
+  assert.deepEqual(snapshot(backupPath), before);
+});
+
+test("migration stops on backup integrity failure, then supports a busy Windows cwd", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = legacyTarget(tmp);
+  const before = snapshot(target);
+  const { cpSync, renameSync } = fs;
+  const brokenCopy = t.mock.method(fs, "cpSync", (src, dest, opts) => {
+    cpSync(src, dest, opts);
+    if (src === target) fs.unlinkSync(path.join(dest, "src", "shared.mjs"));
+  });
+  assert.throws(() => deployRuntime(root, target), /copy incomplete/);
+  assert.deepEqual(snapshot(target), before);
+  brokenCopy.mock.restore();
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (src === target) throw Object.assign(new Error("busy"), { code: "EPERM" });
+    renameSync(src, dest);
+  });
+  const result = deployRuntime(root, target);
+  assert.equal(result.mode, "in-place");
+  assert.deepEqual(snapshot(result.backupPath), before);
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+});
+
+test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const parent = path.join(tmp, "plugins");
+  const alias = path.join(tmp, "alias");
+  fs.mkdirSync(parent);
+  fs.symlinkSync(parent, alias, "junction");
+  const target = path.join(parent, "Plugin");
+  const key = process.platform === "win32" ? target.toLowerCase() : target;
+  const lock = path.join(parent, ".agy-iris-deploy-" + digest(key) + ".lock");
+  const marker = path.join(lock, "owner");
+  const { mkdtempSync } = fs;
+  t.mock.method(fs, "mkdtempSync", prefix => {
+    assert.match(fs.readFileSync(marker, "utf8"), /^[\da-f-]{36}$/);
+    const other = path.join(alias, process.platform === "win32" ? "PLUGIN" : "Plugin");
+    assert.throws(() => deployRuntime(root, other), /Deployment locked/);
+    fs.writeFileSync(marker, "different owner");
+    return mkdtempSync(prefix);
+  });
+  assert.throws(() => deployRuntime(root, target), /lock ownership changed/);
+  assert.equal(fs.existsSync(target), false);
+  fs.utimesSync(lock, new Date(0), new Date(0));
+  assert.throws(() => deployRuntime(root, target), /Deployment locked/);
+  assert.equal(fs.readFileSync(marker, "utf8"), "different owner");
+});
+
+test("failed in-place rollback exposes the verified backup and never sweeps concurrent user files", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = path.join(tmp, "plugin");
+  deployRuntime(root, target);
+  previousRelease(target, { "package.json": "{}", "src/old.mjs": "old" });
+  const before = snapshot(target);
+  const user = path.join(target, "user.txt");
+  const { renameSync } = fs;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (src === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    if (dest === path.join(target, manifest)) {
+      fs.writeFileSync(user, "personal");
+      throw new Error("injected publish failure");
+    }
+    if (dest === path.join(target, "src", "old.mjs")) throw new Error("injected rollback failure");
+    renameSync(src, dest);
+  });
+  assert.throws(() => deployRuntime(root, target), err => {
+    assert.match(err.message, /rollback failed .*Backup:/);
+    assert.deepEqual(snapshot(err.backupPath), before);
+    return true;
+  });
+  assert.equal(fs.readFileSync(user, "utf8"), "personal");
+  assert.equal(fs.readFileSync(path.join(target, "package.json"), "utf8"), "{}");
+  assert.equal(fs.readdirSync(tmp).some(name => name.endsWith(".lock")), false);
+});
+
+test("atomic move and publish faults restore the old directory or preserve its exact backup", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = path.join(tmp, "plugin");
+  deployRuntime(root, target);
+  previousRelease(target, { "src/old.mjs": "previous" });
+  const before = snapshot(target);
+  const { renameSync } = fs;
+  for (const phase of ["move", "publish", "rollback"]) {
+    const mocked = t.mock.method(fs, "renameSync", (src, dest) => {
+      if (dest === target && (phase === "rollback" || path.basename(src) === "next")) {
+        throw new Error("injected rename failure");
+      }
+      renameSync(src, dest);
+      if (phase === "move" && src === target) throw new Error("injected rename failure");
+    });
+    assert.throws(() => deployRuntime(root, target), err => {
+      assert.match(err.message, /injected rename failure/);
+      assert.deepEqual(snapshot(phase === "rollback" ? err.backupPath : target), before);
+      return true;
+    });
+    mocked.mock.restore();
+  }
+});
+
+test("staging validates config, dependency resolution, files, CLI and real MCP replies before touching target", t => {
+  const tmp = temp(t);
+  const target = path.join(tmp, "plugin");
+  const source = path.join(tmp, "checkout");
+  deployRuntime(root, target);
+  fs.cpSync(target, source, { recursive: true });
+  const before = snapshot(target);
+  const config = readJSON(path.join(source, "mcp_config.json"));
+  config.mcpServers.iris.args[0] = "${PLUGIN_ROOT}/../src/mcp-entry.mjs";
+  const pkg = readJSON(path.join(source, "package.json"));
+  const jpeg = readJSON(path.join(source, "node_modules", "jpeg-js", "package.json"));
+  for (const [rel, replacement, expected] of [
+    ["package.json", JSON.stringify({ ...pkg, version: "9.9.9" }), /name or version/],
+    ["package.json", JSON.stringify({ ...pkg, bin: { "agy-iris": "../cli.mjs" } }), /CLI entrypoint/],
+    ["package.json", JSON.stringify({ ...pkg, dependencies: { ...pkg.dependencies, "jpeg-js": "^0.4.4" } }), /dependencies/],
+    ["mcp_config.json", JSON.stringify(config), /Invalid MCP/],
+    ["mcp_config.json", "{", SyntaxError],
+    ["src/headers.mjs", null, /Missing runtime/],
+    ["src/cli.mjs", null, /Missing runtime/],
+    ["src/mcp-entry.mjs", null, /Missing runtime/],
+    ["src/shared.mjs", "", /Empty runtime/],
+    ["rules/AGENTS.md", null, /Missing runtime/],
+    ["assets/logo.svg", null, /Missing runtime/],
+    ["node_modules/jpeg-js/index.js", null, /Missing runtime/],
+    ["node_modules/jpeg-js/package.json", JSON.stringify({ ...jpeg, main: "../../../external.js" }), /Invalid deployment path/],
+    ["src/cli.mjs", "process.exit(2);", /Staging smoke test failed/],
+    ["src/mcp-entry.mjs", 'console.log(JSON.stringify({jsonrpc:"2.0",id:1,result:{tools:[]}}));', /Invalid staging MCP/],
+  ]) {
+    const file = path.join(source, rel);
+    const bytes = fs.readFileSync(file);
+    if (replacement === null) fs.unlinkSync(file);
+    else fs.writeFileSync(file, replacement);
+    assert.throws(() => deployRuntime(source, target), expected, rel);
+    fs.writeFileSync(file, bytes);
+    assert.deepEqual(snapshot(target), before, rel);
+    assert.deepEqual(fs.readdirSync(tmp).sort(), ["checkout", "plugin"]);
+  }
+});
+
+test("staging rejects mismatched versions and present but broken codecs before replacing any old file", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = path.join(tmp, "plugin");
+  const source = path.join(tmp, "checkout");
+  deployRuntime(root, target);
+  fs.cpSync(target, source, { recursive: true });
+  const before = snapshot(target);
+  const renames = t.mock.method(fs, "renameSync");
+  for (const [rel, modify, expected] of [
+    ["node_modules/jpeg-js/package.json", json => json.replace('"0.4.4"', '"0.4.5"'), /Invalid staged dependency: jpeg-js/],
+    ["node_modules/pngjs/package.json", json => json.replace('"7.0.0"', '"8.0.0"'), /pngjs version 8.0.0/],
+    ["package.json", json => json.replace('"^7.0.0"', '"^7.0.1"'), /pngjs version 7.0.0/],
+    ["node_modules/jpeg-js/index.js", () => "module.exports = {};", /jpeg\.decode is not a function/],
+    ["node_modules/jpeg-js/index.js", () => "exports.decode = () => ({width:2, height:1, data:Buffer.alloc(8)});",
+      /Staging smoke test failed/],
+    ["node_modules/pngjs/lib/png.js", js => js + "\nexports.PNG.sync.read = undefined;", /PNG\.sync\.read is not a function/],
+    ["node_modules/pngjs/lib/png.js", js => js +
+      "\nconst encode = exports.PNG.sync.write; exports.PNG.sync.write = (im, opts) => { im.data[0]=0; return encode(im, opts); };",
+      /Staging smoke test failed/],
+  ]) {
+    const file = path.join(source, rel);
+    const original = fs.readFileSync(file, "utf8");
+    const corrupted = modify(original);
+    assert.notEqual(corrupted, original);
+    fs.writeFileSync(file, corrupted);
+    assert.throws(() => deployRuntime(source, target), expected, rel);
+    fs.writeFileSync(file, original);
+    assert.ok(!renames.mock.calls.some(c => c.arguments.includes(target)));
+    assert.deepEqual(snapshot(target), before);
+    assert.deepEqual(fs.readdirSync(tmp).sort(), ["checkout", "plugin"]);
+  }
 });

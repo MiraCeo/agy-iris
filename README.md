@@ -1,4 +1,4 @@
-# agy-iris v0.1.2
+# agy-iris v0.1.3
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）
 
@@ -8,8 +8,8 @@
 
 * **不可变原件库（`blobs/`）**：按纯 `SHA-256` 去重存储无损原图，永不改写，标题与来源全部外置。
 * **双层结构化 JSON（`index.json` + `notes/<aa>/<sha256>.json`）**：轻量总目录用于跨会话秒查（含 `clients`、`projects`、`userTitle`、`aiTitle`、`fileMtime`、`noteStatus`）；单图伴生 JSON 记录详细来源（`client` / `via` / `conversationId` / `path`）与带像素坐标的分级观察记录（`overview` / `verified-1:1`）。
-* **单图、折叠、分页、精切**：纯 JS（`pngjs` + `jpeg-js`）处理 8 位 PNG/JPEG（≤64 MP、≤100 MiB）。派生 PNG 默认使用 Paeth 过滤，保留透明通道。原件不重编码。实际读图交由 Antigravity 内置 `read_file`。
-* **离线自检（`verify`）**：全量核验每个 `blobs/` 文件的 `SHA-256`、每份 `notes/*.json` 的契约字段以及 `index.json` 一致性。
+* **单图、折叠、分页、精切**：纯 JS（`pngjs` + `jpeg-js@0.4.4`）处理非交错 8 位 PNG 和受支持的 8 位 JPEG（≤64 MP、≤100 MiB，JPEG 估算解码记账 ≤1 GiB）。超预算原件仍可流式归档。派生 PNG 使用 Paeth 过滤，保留透明通道；原件不重编码。
+* **可恢复提交**：`.pending/` 记录建档最终状态或重建投影的意图，不重放追加操作。`verify` 只诊断，正常访问遇到待恢复项才会取锁复核。根目录可用别名；库内受管路径禁止符号链接、目录联接及特殊文件。
 
 完整契约见 [SPEC.md](SPEC.md)；尺寸、视觉成本及复测条件见[实测校准](docs/empirical-calibration.md)。
 
@@ -23,11 +23,11 @@ npm install
 npm test
 ```
 
-### v0.1.2：选择阅读方式
+### 选择阅读方式
 
 | 需求 | 调用 | 证据上限 |
 | --- | --- | --- |
-| 看整体 | `iris_overview`，`layout:"single"` | 通常为 `overview`；关闭标尺且直接返回原件时为 `verified-1:1` |
+| 看整体 | `iris_overview`，`layout:"single"` | 通常为 `overview`；无标尺直返且 `fitsLosslessReadFile:true` 的原件可用于核实 |
 | 在长图中定位 | `layout:"fold"`，竖图分栏、横图分行，均不旋转 | 即使某栏没有缩放，也只作 `overview` |
 | 从头到尾阅读 | `layout:"pages"`，按短边定全局比例，顺序读页 | `pixelExact:true` 的原生页才可逐字核实；缩放页只作 `overview` |
 | 精读局部小字 | `iris_crop`，按原图像素框 1:1 切片 | 读取未被宿主再缩放的原生像素后可记 `verified-1:1` |
@@ -62,13 +62,17 @@ node src/cli.mjs verify
 
 ### 一次检查、一次记录
 
-单图 `iris_inspect` 对符合条件的大图返回 `overviewPath` 和 `overviewLayout`；小图读 `blobPath`，已核实的优先读 `notePath`。多图默认只归档及探测元数据。用 `overview:false` 直跳分页流程，或 `overview:true` 强制生成导航图（最多 3 个输入，跳过不支持的图片）；CLI 对应 `--no-overview` / `--overview`。可用 `AGY_IRIS_OVERVIEW_MAX_SIDE` 调整默认预算（256–2000 px）。
+单图 `iris_inspect` 对符合条件的大图返回 `overviewPath` 和 `overviewLayout`，已核实的优先读 `notePath`。`fitsReadFileSize` 只看长边是否 ≤2000 px；`fitsLosslessReadFile` 还要求是实测过的 PNG、JPEG 或 WebP。小 BMP/GIF 不自动视为 1:1 证据。`pixelOpsSupported:false` 时查看 `pixelOpsReason`，例如 `PNG_INTERLACED` 仅归档，不本地解码。
+
+`inspect` 接受 1–20 项，结果按原序保留 `i`（从 0 开始）、`ok`、`shortId`。先看 `succeeded/failed/overviewFailed/partial`，再看各项提交状态；`truncated:true` 表示省略细节，不会丢失失败项。MCP 仅在全部归档或引用失败时置 `isError:true`；CLI 部分失败也返回非零退出码并保留完整 JSON。多图默认只返回元数据。`overview:false` 跳过导航，`overview:true` 强制生成导航图（最多 3 项）；CLI 对应 `--no-overview` / `--overview`。默认预算由 `AGY_IRIS_OVERVIEW_MAX_SIDE` 调整（256–2000 px）。
 
 **通读长图**：用 `iris_inspect({paths:[path],overview:false})` 取得引用，然后 `iris_overview({ref,layout:"pages"})`。按页码拼接 `cropsDir` 与 `filePrefix + suffix` 并读取；若 `relativeToVault:true`，从资料库根目录解析相对路径。每页用 `readRegion` 理解上下文，只归纳 `coreRegion`，避免重叠处重复计入。若 `pagesPixelExact:false` 或分页结果为 `pixelExact:false`，需回原图精切核实小字。超出 32 页或缓存配额会返回 `PAGE_LIMIT_EXCEEDED`，改用折叠导航与局部精切。
 
 CLI 的 `--layout`、`--ruler` / `--no-ruler` 只适用于 `overview`，`--overlap` 适用于 `overview` 和 `crop`。在 `overview` 中 `--overlap` 仅接受显式 fold（原图像素）和 pages（输出像素），默认 120，范围为 0 到 `floor(maxSide / 2)`；在 `crop` 中默认 60。fold 必带标尺，pages 不带标尺。分页不得用虚拟页偏移 `u` 直接写入笔记。
 
-阅读带的 `fitsSingleCrop:true` 表示两轴都不超过 2000 px，不代表默认裁切不会拆片。长边为 1801–2000 px 时，如要单片读取，请给 `iris_crop` 传 `autoTile:false`，或给 CLI `crop` 加 `--no-auto-tile`。
+`crop` 的重叠默认始终为 **60 px**，长图建议显式设置 120，不会自动切换。`grid` 在每条内部分界两侧各扩 `overlap`，相邻格通常共享 `2×overlap`。阅读带的 `fitsSingleCrop:true` 表示两轴都不超过 2000 px，不代表默认裁切不会拆片。长边为 1801–2000 px 时，如要单片读取，请给 `iris_crop` 传 `autoTile:false`，或给 CLI `crop` 加 `--no-auto-tile`。
+
+CLI 支持 `--选项=值`，例如 `--box=-10,0,80,40`。`note --read` 或 MCP `action:"read"` 不能混用写入字段。MCP 优先返回完整观察，单条正文超限时会标注 `textTruncated:true` 和 `originalTextBytes`，请按 `notePath` 读完整正文。
 
 概览已经看清就停止；模糊数字、文字或标识符再按需读取 1:1 切片。每图用一次 `iris_note` 提交 1–32 条记录，共享元信息；旧单条格式仍可用，但不能混用：
 
@@ -85,6 +89,8 @@ CLI 的 `--layout`、`--ruler` / `--no-ruler` 只适用于 `overview`，`--overl
 
 收据含追加数、首尾 ID 和提交状态，无需再查索引确认。若 `noteCommitted:true, indexUpdated:false`，按下节重建，不要重复写入。
 
+读取源文件前后会在同一个文件描述符上比较大小、修改时间和状态变更时间。检测到读取期间的等长改写也会拒绝入库。无标尺的 `single` 直返原件前仍会分块校验文件、SHA-256、格式和尺寸；`directBlob` 只表示无需生成派生图，并非 1:1 证据资格。
+
 ### 校验与恢复
 
 `notes/` 是权威记录，`index.json` 是检索投影。先停止其他写入并备份资料库；以下命令对同一个库运行：
@@ -96,21 +102,39 @@ node src/cli.mjs rebuild-index --vault "D:\agy-iris-vault"
 node src/cli.mjs verify --vault "D:\agy-iris-vault"
 ```
 
-* 重建分块校验每份原件的 SHA、头部、路径及配对关系。核对通过才会补齐旧 note 缺失的方向、位深、统计并替换索引。若提示 note 已保存而索引失败，重建即可，不要重复追加。
-* 缺失 note、孤儿原件、摘要不符或头部冲突时，重建中止并保留旧索引。先从备份找回配对文件；不要通过删除原件或创建空笔记消除错误。旧索引本身无法解析时，先离线留存并核对旧索引副本，再按缺失索引恢复。
+* `verify` 对不存在的库返回 `VAULT_NOT_FOUND`，不创建目录。`temporaryFiles` 列出 `blobs/`、`notes/`、`.pending/` 内遗留的隐藏 `.tmp` 路径和字节数，只警示、不删除。恢复在平台支持时重新同步相关原件分片、笔记分片与索引目录；同步失败保留提交意图。
+* `lockReleased:false` 或 `lockRecovery:"offline-lock-recovery"` 优先按离线流程处理锁，**保留回执，不重提原请求**。同时有 `recovery:"rebuild-index"` 时，处理锁后再重建。即使此次请求因参数错误失败，同一批的后续同库操作也会立即报告离线恢复要求。
+* `blobPublished:true, noteCommitted:false, pendingRecovery:true` 表示原件已发布，需用有效建档草案补齐。`noteCommitted:true` 而索引失败或清理未完成时，只从权威记录恢复。切勿手动删除 `.pending/` 或重复追加；`retryable:false` 不是普通可重试错误。
+* 重建分块校验每份原件的 SHA、头部、路径及配对关系。核对通过才会补齐旧 note 缺失的方向、位深、统计并替换索引。没有可信提交意图的孤儿原件、缺失笔记、摘要不符或头部冲突会中止重建。先从备份找回配对文件，不要通过删除原件或创建空笔记消除错误。旧索引本身无法解析时，先离线留存并核对旧索引副本，再按缺失索引恢复。
 * 遇到锁等待超时，先等待长任务结束。程序不会抢占活锁。只有确认所有访问该库的 CLI 和 MCP 进程已停止，才能离线移走崩溃残留的 `.vault.lock` 目录，再执行校验。
 
 ### 挂载到 Antigravity
 
 安装依赖后先执行 `agy plugin validate --strict`。准备部署时运行 `node scripts/install.mjs`，默认目标为 `~/.gemini/config/plugins/agy-iris`；可用 `--target "D:\staging\agy-iris"` 指向独立目录。
 
-* **覆盖前检查**：拒绝源码、目录联接、无关非空目录、清单外条目和额外本地规则。除检查 `AGY_IRIS_VAULT` 外，还会递归检查旧部署（包括 `node_modules/`）中的资料库目录组合和锁标记，发现即停止。
+* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、MCP 五工具自检和依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`）或锁都会阻止覆盖。
+* **旧版迁移**：仅结构完整且无清单的 v0.1.2 可迁移。先在插件扫描目录的同级 `.agy-iris-backups/v0.1.2-…/` 完整备份并逐项校验；成功后保留并输出 `backupPath`。无清单的原位升级不能删除旧独有文件。
 * **常规替换**：在目标同一父目录暂存并检查新版本。先重命名移开旧目录，再以同卷原子重命名发布新目录；发布失败则移回旧目录。这是两次重命名，并非一次目录交换。
-* **Windows 占用回退**：移开旧目录遇到 `EBUSY` / `EPERM` 时，先完整备份，再原位同步。备份失败不改目标；复制或删除失败则还原旧文件、移除本次新增项并报错。成功或回滚完成后清理暂存目录；若回滚本身也失败，保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
+* **Windows 占用回退**：移开旧目录遇到 `EBUSY` / `EPERM` 时，先完整备份，再原位同步，只删除旧清单确认且未改动的受管文件，最后提交清单。失败则还原旧文件、移除本次新增项并报错；回滚失败保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
 
-安装成功后在 Antigravity 中启用或重新加载插件。
+**部署中断时**，先区分发布与清理。若 CLI 非零退出但标准输出 JSON 为 `published:true`，说明已发布；按 `cleanupCompleted`、`lockReleased` 和返回路径离线处理，不要再次发布。`backupPath` 指向保留的备份，`stagingPath` 本身不保证含完整备份。
 
-MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工具。每个工具文本结果为 ≤8000 字节 JSON。多片切图返回公共 `cropsDir` 与每片的 `file`、`region`；一次最多 32 片。若缓存被近期批次占满，请等待 5 秒后重试，或提高 `AGY_IRIS_MAX_CROPS`。
+原位写入前会在目标父目录保存 `.agy-iris-deploy-<物理目标哈希>.tx.json`。硬中断后先确认所有安装进程已停止，保留现场并离线移走残留的部署锁，再以同一目标运行安装器。检测到事务时只诊断，不改写目标；从标准错误 JSON 查看 `phase` 和已核验的 `backupPath`：
+
+| `phase` | 处理方法 |
+| --- | --- |
+| `unchanged` | 目标未变。核对后离线移走残留事务和暂存目录，再重试。 |
+| `partial` | 已部分替换。先离线用核验通过的备份还原，核对后再处理残留事务。 |
+| `committed` | 清单和文件已提交。仅完成清理，不重复发布。 |
+| `conflict` / `invalid` | 检出额外变更或证据不足。保留现场，人工核对，不自动覆盖。 |
+
+保留 v0.1.2 永久迁移备份。安装成功后在 Antigravity 中启用或重新加载插件。
+
+MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工具。每个工具文本结果为 ≤8000 字节 JSON。多片切图返回公共 `cropsDir` 与每片的 `file`、`region`；一次最多 32 片。v4 用整数面积权重和动态标尺，缓存 PNG 与 `.sha256` 伴生文件算一个条目，损坏时重建。同一 JSON-RPC 批次不会淘汰前项。
+
+多库批次交付前按物理库键排序加锁，所有输出摘要复核完成后才统一刷新保护时间。离线或无法确认的派生路径会标记 `OUTPUT_EXPIRED`。复核或序列化失败只影响对应结果，不吞掉同批笔记回执。分页结果优先保留完整页表、坐标、提交和恢复状态，必要时缩短或省略诊断正文。
+
+遇到 `CACHE_BUSY`、`RENDER_FAILED` 或 `OUTPUT_EXPIRED`，先检查恢复要求。`archiveCommitted:true` 表示路径已入库，按 `retryBy:"sha256"` 用返回的 SHA 重新请求图像，避免重复计次。仅近期输出保护窗口会给出 `retryAfterMs:5000`；若整批超过容量，请拆批或提高 `AGY_IRIS_MAX_CROPS`。
 
 ## 明确不做（v0.1）
 

@@ -1,0 +1,5 @@
+# Keep source and deployment manifests reproducible across Windows and POSIX.
+*.mjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.svg text eol=lf

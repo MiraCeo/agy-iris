@@ -18,7 +18,7 @@ export { InvalidParamsError };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.1.2",
+  version: "0.1.3",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
@@ -83,7 +83,7 @@ export const TOOLS = [
   },
   {
     name: "iris_crop",
-    description: "Read unclear details at 1:1. Supply original pixel boxes OR a grid, max 32 tiles. Read outputPath or join cropsDir and file.",
+    description: "Read 1:1 boxes OR a grid, max 32 tiles. Overlap defaults to 60 px; 120 is a long-strip suggestion. Grid expands both sides (2×overlap shared). Read outputPath or join cropsDir and file.",
     inputSchema: {
       type: "object",
       properties: {
@@ -100,10 +100,13 @@ export const TOOLS = [
         },
         grid: {
           type: "object",
-          properties: { cols: integer, rows: integer, overlap: integer },
+          properties: {
+            cols: integer, rows: integer,
+            overlap: { ...integer, description: "Overrides top-level overlap. Both sides expand by this many pixels (2×overlap shared before clipping)." },
+          },
           required: ["cols", "rows"],
         },
-        overlap: { ...integer, description: "Tile overlap in px (default 60; long strips 120)." },
+        overlap: { ...integer, description: "Always defaults to 60 px. For long strips consider 120. Grid expands both sides by overlap (internal shared width 2×overlap)." },
         autoTile: { type: "boolean", description: "Split boxes over 1800px (default true)." },
         ...common,
       },
@@ -150,8 +153,15 @@ const TOOL_SCHEMAS = new Map(TOOLS.map((t) => [t.name, t.inputSchema]));
  * Shared note-action resolution used by both MCP and CLI so behavior is 100% consistent.
  */
 export function resolveNoteAction(opts = {}) {
+  if (opts.action === "read" || opts.read) {
+    const writes = ["observations", ...Object.keys(observation), "text", "meta", "aiTitle", "userTitle",
+      "summary", "tags", "model", ...Object.keys(source)];
+    if (writes.some(key => opts[key] !== undefined) || (opts.action && opts.action !== "read")) {
+      throw new InvalidParamsError("read and write fields are mutually exclusive");
+    }
+    return "read";
+  }
   if (opts.action) return opts.action;
-  if (opts.read) return "read";
   if (Object.hasOwn(opts, "observations") || opts.content !== undefined || opts.text !== undefined) return "append";
   const hasMeta =
     Boolean(opts.meta) ||
@@ -211,12 +221,79 @@ function largestPage(length, build, maxBytes) {
   return best;
 }
 
+function includeField(payload, object, key, value, cap = MAX_INLINE_BYTES) {
+  if (value === undefined) return false;
+  const previous = object[key];
+  object[key] = value;
+  if (fit(payload, cap)) return true;
+  if (previous === undefined) delete object[key];
+  else object[key] = previous;
+  return false;
+}
+
+// Preserve a suffix of complete observations before metadata. Only shorten
+// a body when even the latest observation on its own would exceed the budget.
+function serializeNoteRead(payload, cap, fullPath) {
+  const { note, sha256, shortId, noteStatus } = payload;
+  const rows = note.observations;
+  const frame = {
+    truncated: true, sha256, shortId, noteStatus, notePath: fullPath,
+    ...(payload.lockReleased === false && {
+      lockReleased: false, lockRecovery: payload.lockRecovery, retryable: false,
+    }),
+  };
+  const build = n => ({
+    ...frame, omittedObservations: rows.length - n,
+    note: { observations: rows.slice(rows.length - n) },
+  });
+  const latest = rows.at(-1);
+  const minimal = latest && { id: latest.id, level: latest.level, region: latest.region, text: "",
+    textTruncated: true, originalTextBytes: Buffer.byteLength(latest.text ?? "") };
+  if (!fit({ ...build(0), note: { observations: latest ? [minimal] : [] } }, cap) && typeof sha256 === "string") {
+    frame.notePath = "notes/" + sha256.slice(0, 2) + "/" + sha256 + ".json";
+    frame.relativeToVault = true;
+  }
+  const page = largestPage(rows.length, build, cap);
+  if (!page) return null;
+  const result = JSON.parse(page);
+  if (rows.length && !result.note.observations.length) {
+    const { id, level, region, text } = latest;
+    if (typeof text === "string") {
+      const row = { id, level, region, text };
+      const one = build(0);
+      one.omittedObservations--;
+      one.note.observations = [row];
+      const body = fit(one, cap);
+      if (body) return body;
+      Object.assign(row, minimal);
+      if (fullPath && !one.relativeToVault) includeField(one, one, "fullPath", fullPath, Math.floor(cap / 2));
+      const shortened = largestPage(Math.min(row.originalTextBytes, cap), n => {
+        row.text = truncateUtf8Safe(text, n);
+        return one;
+      }, cap);
+      if (shortened) return shortened;
+    }
+  }
+  if (!result.relativeToVault && fullPath) includeField(result, result, "fullPath", fullPath, cap);
+  if (note.sources?.length) {
+    const sourcePage = largestPage(note.sources.length, n => ({
+      ...result, omittedSources: note.sources.length - n,
+      note: { ...result.note, sources: note.sources.slice(note.sources.length - n) },
+    }), cap);
+    if (sourcePage) Object.assign(result, JSON.parse(sourcePage));
+  }
+  for (const [key, value] of Object.entries(note)) {
+    if (key !== "sources" && key !== "observations") includeField(result, result.note, key, value, cap);
+  }
+  return JSON.stringify(result);
+}
+
 export function serializeBoundedJson(payload, maxBytes = MAX_INLINE_BYTES, fallbackPath = null) {
   const cap = Number.isInteger(maxBytes) ? Math.min(maxBytes, MAX_INLINE_BYTES) : MAX_INLINE_BYTES;
   const complete = fit(payload, cap);
   if (complete) return complete;
 
-  const summary = { truncated: true };
+  const summary = { truncated: true, ...fields(payload, COMMIT_FIELDS) };
   const fullPath = fallbackPath || payload?.notePath || payload?.indexPath;
   if (typeof fullPath === "string" && fit({ ...summary, fullPath }, cap)) summary.fullPath = fullPath;
 
@@ -229,32 +306,17 @@ export function serializeBoundedJson(payload, maxBytes = MAX_INLINE_BYTES, fallb
     summary.omittedCount = items.length;
   }
 
-  if (isPlainObject(payload?.note)) {
-    const note = { ...payload.note };
-    if (Array.isArray(note.sources) && note.sources.length > 3) {
-      summary.omittedSources = note.sources.length - 3;
-      note.sources = note.sources.slice(-3);
-    }
-    const obs = note.observations ?? [];
-    if (Array.isArray(obs)) {
-      const page = largestPage(obs.length, (n) => ({
-        ...payload, ...summary, omittedObservations: obs.length - n,
-        note: {
-          ...note,
-          observations: obs.slice(obs.length - n).map((o) =>
-            typeof o?.text === "string" ? { ...o, text: truncateUtf8Safe(o.text, 400) } : o),
-        },
-      }), cap);
-      if (page) return page;
-      summary.omittedObservations = obs.length;
-    }
+  if (Array.isArray(payload?.note?.observations)) {
+    const read = serializeNoteRead(payload, cap, fullPath);
+    if (read) return read;
+    summary.omittedObservations = payload.note.observations.length;
   }
 
   // Prefer exact omission counts over a path that no longer fits. Never return a partial path.
   const small = fit(summary, cap);
   if (small) return small;
   delete summary.fullPath;
-  return fit(summary, cap) ?? fit({ truncated: true }, cap) ?? (cap >= 2 ? "{}" : "0");
+  return fit(summary, cap) ?? fit(fields(payload, COMMIT_FIELDS), cap) ?? (cap >= 2 ? "{}" : "0");
 }
 
 // Never drop tiles: the vault-relative form with bounded coordinates and generated file names
@@ -278,7 +340,11 @@ function serializeCrops(result, cropsDir) {
   }
   compact.cropsDir = "crops";
   compact.relativeToVault = true;
-  return serializeBoundedJson(compact);
+  return fit(compact, MAX_INLINE_BYTES) ?? finishManifest({
+    ...fields(compact, ["count", "crops", "cropsDir", "relativeToVault", "labelsOmitted", ...COMMIT_FIELDS,
+      "sha256", "shortId", "originalSize"]),
+    truncated: true,
+  }, result);
 }
 
 // A page manifest is indivisible: generic list truncation would lose reading order
@@ -288,8 +354,29 @@ export function serializePages(result, vaultDir) {
   const absolute = fit({ ...result, cropsDir }, MAX_INLINE_BYTES);
   if (absolute) return absolute;
   const relative = fit({ ...result, cropsDir: "crops", relativeToVault: true }, MAX_INLINE_BYTES);
-  if (!relative) throw new Error("Complete page manifest exceeds 8000 bytes");
-  return relative;
+  if (relative) return relative;
+
+  // At most 32 generated rows, with bounded integer coordinates and fixed
+  // suffixes. Reserve the complete table and recovery flags before adding
+  // metadata. Error messages are not bounded by their Unicode point count.
+  const compact = {
+    layout: "pages", count: result.count, pages: result.pages,
+    ...fields(result, COMMIT_FIELDS), truncated: true, cropsDir: "crops", relativeToVault: true,
+  };
+  for (const key of ["sha256", "pixelExact", "maxNoteLevel", "filePrefix", "scale", "axis", "originalSize",
+    "virtualSize", "overlap", "exifOrientation", "strategy", "shortId", "orientationNote"]) {
+    includeField(compact, compact, key, result[key]);
+  }
+  return finishManifest(compact, result);
+}
+
+// Never paginate a manifest to fit optional diagnostics. Measure each
+// shortened field after JSON escaping, which may expand control characters.
+function finishManifest(compact, result) {
+  for (const key of ["pendingError", "lockError", "indexError"]) {
+    if (result[key]) includeField(compact, compact, key, truncateUtf8Safe(result[key], 160));
+  }
+  return JSON.stringify(compact);
 }
 
 function serializeOverview(result, vaultDir) {
@@ -300,45 +387,81 @@ function serializeOverview(result, vaultDir) {
   return serializeBoundedJson({ ...result, outputPath, relativeToVault: true });
 }
 
-// Preserve all preview paths and their precision contracts before unbounded metadata.
-function serializeInspect(vault, items) {
-  const payload = { vaultDir: vault.root, count: items.length, items };
-  if (items.length <= 3) {
-    const complete = fit(payload, MAX_INLINE_BYTES);
-    if (complete) return complete;
-    payload.truncated = true;
-    payload.items = items.map(({ userTitle, aiTitle, summary, tags, clients, projects, originalNames, ...item }) => item);
-    const compact = fit(payload, MAX_INLINE_BYTES);
-    if (compact) return compact;
-    delete payload.vaultDir;
-    payload.relativeToVault = true;
-    for (const item of payload.items) {
-      for (const key of ["blobPath", "notePath", "overviewPath"]) {
-        if (item[key]) item[key] = path.relative(vault.root, item[key]);
-      }
-    }
-    const relative = fit(payload, MAX_INLINE_BYTES);
-    if (relative) return relative;
-    for (const item of payload.items) {
-      if (item.readingBands) {
-        delete item.readingBands;
-        item.bandsOmitted = true;
-        item.bandsOmittedReason = "inline byte limit";
-      }
+const COMMIT_FIELDS = [
+  "blobPublished", "archiveCommitted", "noteCommitted", "indexUpdated", "pendingRecovery",
+  "recovery", "lockReleased", "lockRecovery", "retryable", "deduplicated",
+  "renderCompleted", "retryBy", "retryAfterMs",
+];
+
+function fields(data, keys) {
+  return Object.fromEntries(keys.filter(key => data?.[key] !== undefined).map(key => [key, data[key]]));
+}
+
+export function needsRecovery(item) {
+  return item.indexUpdated === false || item.pendingRecovery || item.lockReleased === false || !!item.recovery;
+}
+
+export function inspectReport(vault, results) {
+  const items = results.map((item, i) => {
+    const ok = !item.error && item.noteCommitted !== false;
+    const status = { i, ok, shortId: item.shortId ?? item.sha256?.slice(0, 12) ?? null };
+    if (!ok || item.overviewError) status.code = item.code ?? (ok ? "OVERVIEW_FAILED" : "INSPECT_FAILED");
+    return { ...item, ...status };
+  });
+  const count = items.length;
+  const failed = items.filter(item => !item.ok).length;
+  const succeeded = count - failed;
+  const overviewFailed = items.filter(item => item.overviewError).length;
+  const partial = succeeded > 0 && (failed > 0 || overviewFailed > 0 || items.some(needsRecovery));
+  return { vaultDir: vault.root, count, succeeded, failed, overviewFailed, partial, truncated: false, items };
+}
+
+// No generic pagination here: a failure in slot 20 is as important as slot 0.
+// Add whole fields, breadth-first across the batch, measuring actual escaped JSON.
+function serializeInspect(report) {
+  const complete = fit(report, MAX_INLINE_BYTES);
+  if (complete) return complete;
+  const { vaultDir, items, ...stats } = report;
+  const out = { ...stats, truncated: true, items: items.map(({ i, ok, shortId }) => ({ i, ok, shortId })) };
+  const add = (key, get = item => item[key]) => {
+    for (const item of items) includeField(out, out.items[item.i], key, get(item));
+  };
+  for (const key of [...COMMIT_FIELDS, "code", "overviewCode"]) add(key);
+  for (const budget of [64, 240]) {
+    for (const key of ["error", "overviewError", "indexError", "lockError", "pendingError", "input"]) {
+      add(key, item => item[key] && truncateUtf8Safe(item[key], budget));
     }
   }
-  return serializeBoundedJson(payload, MAX_INLINE_BYTES, vault.indexPath);
+  for (const key of ["sha256", "pixelExact", "maxNoteLevel", "pagesPixelExact"]) add(key);
+
+  // Prefer absolute paths. Switch all paths together when repeating the
+  // vault prefix would otherwise obscure a preview or a readable original.
+  const paths = ["overviewPath", "blobPath", "notePath"];
+  const absolute = items.map(item => Object.fromEntries(paths.map(key => [key, item[key]])));
+  const relative = !fit({
+    ...out, vaultDir, items: out.items.map((item, i) => ({ ...item, ...absolute[i] })),
+  }, MAX_INLINE_BYTES) && includeField(out, out, "relativeToVault", true);
+  if (!relative) includeField(out, out, "vaultDir", vaultDir);
+  for (const key of paths) add(key, item => relative && item[key] ? path.relative(vaultDir, item[key]) : item[key]);
+  for (const key of [
+    "noteStatus", "fitsReadFileSize", "fitsLosslessReadFile", "pixelOpsSupported", "pixelOpsReason",
+    "width", "height", "format", "exifOrientation", "isLongStrip", "overviewLayout", "foldAxis",
+    "foldCount", "pageCount", "overviewSize", "overviewStrategy", "overviewCached", "strips",
+    "readingBands", "bandsOmitted", "bandsOmittedReason", "recommendation", "orientationNote",
+    "bitDepth", "bytes", "mimeType", "seenCount", "sourcesCount", "fileMtime", "userTitle",
+    "aiTitle", "summary", "tags", "projects", "clients", "originalNames",
+  ]) add(key);
+  return JSON.stringify(out);
 }
 
 // A truncation must never hide that a note is already committed.
 function serializeReceipt(receipt) {
   const text = fit(receipt, MAX_INLINE_BYTES);
   if (text) return text;
-  const { tags, clients, projects, userTitle, aiTitle, summary, notePath, ...core } = receipt;
-  const compact = { ...core, truncated: true };
-  for (const [key, value] of Object.entries({ notePath, userTitle, aiTitle, summary, tags, clients, projects })) {
-    if (value !== undefined && fit({ ...compact, [key]: value }, MAX_INLINE_BYTES)) compact[key] = value;
-  }
+  const compact = { truncated: true };
+  const fields = ["sha256", "shortId", ...COMMIT_FIELDS, "code", "appended", "firstId",
+    "lastId", "noteStatus", "observationId", "levelRecorded", "region", "error", "notePath"];
+  for (const key of new Set([...fields, ...Object.keys(receipt)])) includeField(compact, compact, key, receipt[key]);
   return JSON.stringify(compact);
 }
 
@@ -371,62 +494,78 @@ function validateArg(value, schema, field) {
   }
 }
 
-export function executeTool(name, args = {}) {
+export function toolError(err) {
+  const error = truncateUtf8Safe(err.message || "Tool execution failed", 1000);
+  return { error, ...(err.code && { code: err.code }), ...err.details };
+}
+
+function validateNote(a) {
+  const action = resolveNoteAction(a);
+  const flat = Object.keys(observation).some(key => Object.hasOwn(a, key));
+  if (flat && a.observations) throw new InvalidParamsError("observations and flat fields are mutually exclusive");
+  if (action !== "append" && (flat || a.observations)) {
+    throw new InvalidParamsError("Observation fields require append");
+  }
+  if (action === "append") {
+    for (const row of a.observations ?? [a]) {
+      if (!row.level || !row.content?.trim()) throw new InvalidParamsError("append requires level and non-empty content");
+      if (row.full && row.region) throw new InvalidParamsError("full=true and region are mutually exclusive");
+    }
+  }
+  return action;
+}
+
+function renderResult(name, vault, data) {
+  if (name === "iris_inspect") {
+    const report = inspectReport(vault, data);
+    return { text: serializeInspect(report), isError: report.succeeded === 0 };
+  }
+  return { text: name === "iris_crop" ? serializeCrops(data, vault.cropsDir) : serializeOverview(data, vault.root) };
+}
+
+export function executeTool(name, args = {}, context = null) {
   const schema = TOOL_SCHEMAS.get(name);
   if (!schema) throw new UnknownToolError(name);
   validateArg(args, schema, name);
   const a = args;
   if (a.ref !== undefined && !a.ref.trim()) throw new InvalidParamsError("ref must be non-empty");
   if (a.vaultDir !== undefined && !a.vaultDir.trim()) throw new InvalidParamsError("vaultDir must be non-empty");
+  const action = name === "iris_note" ? validateNote(a) : null;
+  if (name === "iris_crop" && (a.boxes !== undefined) === (a.grid !== undefined)) {
+    throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
+  }
   const vault = new IrisVault(a.vaultDir);
+  if (context) context.vault = vault;
+  const protectedPaths = context?.batch.protect(vault);
 
-  if (name === "iris_inspect") {
-    const items = vault.inspect(a.paths, a);
-    return {
-      text: serializeInspect(vault, items),
-      isError: items.every((item) => item.error !== undefined),
-    };
-  }
-
-  if (name === "iris_overview") {
-    const result = overviewRef(vault, a.ref, a, {
-      client: a.client || "agy", project: a.project, conversationId: a.conversationId,
+  if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
+    const opts = context ? { ...a, protectedPaths } : a;
+    const onRecoveryLockFailure = status => context?.batch.observe(vault, status);
+    let data;
+    if (name === "iris_inspect") data = vault.inspect(a.paths, opts);
+    else if (name === "iris_crop") data = cropRef(vault, a.ref, opts, { client: "agy", onRecoveryLockFailure });
+    else data = overviewRef(vault, a.ref, opts, {
+      client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
     });
-    return { text: serializeOverview(result, vault.root) };
-  }
-
-  if (name === "iris_crop") {
-    if ((a.boxes !== undefined) === (a.grid !== undefined) || a.boxes?.length === 0) {
-      throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
-    }
-    const res = cropRef(vault, a.ref, a, { client: "agy" });
-    return { text: serializeCrops(res, vault.cropsDir) };
+    if (context) context.data = data;
+    return renderResult(name, vault, data);
   }
 
   if (name === "iris_note") {
-    const action = resolveNoteAction(a);
-    const flat = Object.keys(observation).some(key => Object.hasOwn(a, key));
-    if (flat && a.observations) throw new InvalidParamsError("observations and flat fields are mutually exclusive");
-    if (action !== "append" && (flat || a.observations)) {
-      throw new InvalidParamsError("Observation fields require append");
-    }
     if (action === "read") {
       const res = vault.readNote(a.ref);
+      if (context && res.lockReleased === false) context.data = res;
       return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
-    }
-    if (action === "append") {
-      for (const row of a.observations ?? [a]) {
-        if (!row.level || !row.content?.trim()) throw new InvalidParamsError("append requires level and non-empty content");
-        if (row.full && row.region) throw new InvalidParamsError("full=true and region are mutually exclusive");
-      }
     }
     const receipt = action === "append"
       ? vault.appendNote(a.ref, a)
       : vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
+    if (context) context.data = receipt;
     return { text: serializeReceipt(receipt) };
   }
 
   const res = vault.queryIndex(a);
+  if (context && res.lockReleased === false) context.data = res;
   return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.indexPath) };
 }
 
@@ -437,11 +576,121 @@ function rpcError(id, code, message, data) {
   return { jsonrpc: "2.0", id, error };
 }
 
+function outputPaths(data) {
+  if (Array.isArray(data)) return data.map(item => item.overviewPath).filter(Boolean);
+  if (data.crops) return data.crops.map(crop => crop.outputPath);
+  if (data.pages) return data.pages.map(page => path.join(data.cropsDir, data.filePrefix + page.suffix));
+  return data.outputPath && data.strategy !== "direct-blob" ? [data.outputPath] : [];
+}
+
+function expiredOutput(data) {
+  const failed = {
+    code: "OUTPUT_EXPIRED", error: "OUTPUT_EXPIRED: a derived output expired before batch delivery",
+    sha256: data.sha256, shortId: data.shortId, archiveCommitted: false,
+  };
+  for (const key of [...COMMIT_FIELDS, "lockError", "indexError", "pendingError"]) {
+    if (data[key] !== undefined) failed[key] = data[key];
+  }
+  return { ...failed, renderCompleted: false, ...(!needsRecovery(data) && { retryBy: "sha256" }) };
+}
+
+function reviewOutput({ vault, name, data, paths, result }, { expired, ...release }) {
+  const missing = paths.some(file => expired.has(file));
+  if (!missing && release.lockReleased !== false) return;
+  let out;
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      if (!item.overviewPath) continue;
+      Object.assign(item, release);
+      if (!expired.has(item.overviewPath)) continue;
+      const { error, ...failure } = expiredOutput(item);
+      const recommendation = needsRecovery(item) ? "Complete recovery before reading." : "Retry preview by SHA-256.";
+      Object.assign(item, failure, { overviewError: error, recommendation });
+      for (const key of ["overviewPath", "overviewLayout", "overviewCached", "overviewSize", "overviewStrategy",
+        "pixelExact", "maxNoteLevel", "foldAxis", "foldCount", "strips", "pageCount", "pagesPixelExact",
+        "readingBands", "bandsOmitted", "bandsOmittedReason"]) delete item[key];
+    }
+    out = renderResult(name, vault, data);
+  } else if (missing) {
+    out = { text: serializeReceipt(expiredOutput({ ...data, ...release })), isError: true };
+  } else out = renderResult(name, vault, { ...data, ...release });
+  result.content[0].text = out.text;
+  result.isError = out.isError ?? false;
+}
+
+// Fall back to the already bounded receipt, not the object whose review
+// just failed. Never forward a path that could not be confirmed.
+function failReview(result, review) {
+  const saved = JSON.parse(result.content[0].text);
+  const release = fields(review, ["lockReleased", "lockRecovery", "retryable"]);
+  const failure = expiredOutput({ ...saved, ...release });
+  if (saved.items) {
+    failure.items = saved.items.map(item => fields(item, ["i", "ok", "shortId", "sha256", "code", ...COMMIT_FIELDS]));
+  }
+  result.content[0].text = serializeReceipt(failure);
+  result.isError = true;
+}
+
+// A JSON-RPC array owns these reservations only until its response is built.
+// Retain actual absolute paths, not potentially relative/compacted JSON fields.
+class OutputBatch {
+  protectedByVault = new Map();
+  pending = new Map();
+  offline = new Map();
+
+  observe(vault, data) {
+    if (!vault || !data) return;
+    const status = Array.isArray(data) ? data.find(item => item.lockReleased === false) : data;
+    if (status?.lockReleased === false && !this.offline.has(vault.physicalKey)) {
+      this.offline.set(vault.physicalKey, fields(status, ["lockReleased", "lockRecovery", "retryable", "lockError"]));
+    }
+  }
+
+  protect(vault) {
+    const key = vault.physicalKey;
+    if (this.offline.has(key)) {
+      const err = new Error("Vault requires offline lock recovery");
+      err.details = { code: "LOCK_RECOVERY_REQUIRED", lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
+      throw err;
+    }
+    if (!this.protectedByVault.has(key)) this.protectedByVault.set(key, new Set());
+    return this.protectedByVault.get(key);
+  }
+
+  record({ vault, data }, name, result) {
+    if (!vault || !data) return;
+    const key = vault.physicalKey;
+    const paths = outputPaths(data);
+    if (!paths.length) return;
+    if (!this.pending.has(key)) this.pending.set(key, []);
+    this.pending.get(key).push({ vault, name, data, paths, result });
+  }
+
+  finish() {
+    const online = new Map();
+    for (const [key, requests] of this.pending) {
+      if (!this.offline.has(key)) {
+        online.set(key, { vault: requests[0].vault, paths: this.protectedByVault.get(key) });
+      }
+    }
+    IrisVault.refreshOutputGroups(online);
+    for (const [key, requests] of this.pending) {
+      const review = online.get(key)?.review ?? {
+        expired: this.protectedByVault.get(key), ...this.offline.get(key),
+      };
+      for (const request of requests) {
+        try { reviewOutput(request, review); }
+        catch { failReview(request.result, review); }
+      }
+    }
+  }
+}
+
 export function createMcpHandler() {
   let phase = "uninitialized";
   let negotiatedVersion = null;
 
-  function handleSingle(msg, inBatch = false) {
+  function handleSingle(msg, batch = null) {
     if (!isPlainObject(msg)) return rpcError(null, -32600, "Invalid Request");
     const { id, method, params } = msg;
     const hasId = Object.hasOwn(msg, "id");
@@ -457,7 +706,7 @@ export function createMcpHandler() {
     }
     if (!validParams) return rpcError(id, -32602, "params must be an object");
     if (method === "initialize") {
-      if (inBatch || phase !== "uninitialized") return rpcError(id, -32600, "Expected a single initial initialize request");
+      if (batch || phase !== "uninitialized") return rpcError(id, -32600, "Expected a single initial initialize request");
       const requested = params?.protocolVersion;
       const info = params?.clientInfo;
       if (
@@ -487,28 +736,37 @@ export function createMcpHandler() {
       return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     }
     if (typeof params?.name !== "string" || !params.name) return rpcError(id, -32602, "tools/call requires name");
-    let out;
+    let out, failure;
+    const context = batch ? { batch } : null;
     try {
-      out = executeTool(params.name, params.arguments);
-    } catch (err) {
-      if (err instanceof UnknownToolError || err instanceof InvalidParamsError) return rpcError(id, -32602, err.message, err.details);
-      const error = truncateUtf8Safe(err.message || "Tool execution failed", 1000);
-      out = { isError: true, text: serializeBoundedJson({ tool: params.name, error }) };
+      out = executeTool(params.name, params.arguments, context);
+    } catch (err) { failure = err; }
+    // Even a protocol-level InvalidParamsError can come from inside a
+    // vault lock. Register the failed release before any early RPC return.
+    batch?.observe(context.vault, context.data);
+    if (failure) {
+      batch?.observe(context.vault, failure.details);
+      if (failure instanceof UnknownToolError || (failure instanceof InvalidParamsError && !failure.details?.archiveCommitted)) {
+        return rpcError(id, -32602, failure.message, failure.details);
+      }
+      if (context) context.data = null;
+      out = { isError: true, text: serializeReceipt(toolError(failure)) };
     }
-    return {
-      jsonrpc: "2.0", id,
-      result: { content: [{ type: "text", text: out.text }], isError: out.isError ?? false },
-    };
+    const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
+    batch?.record(context, params.name, result);
+    return { jsonrpc: "2.0", id, result };
   }
 
   function handlePayload(parsed) {
     if (!Array.isArray(parsed)) return handleSingle(parsed);
     if (!parsed.length) return rpcError(null, -32600, "Invalid Request: empty batch");
     const responses = [];
+    const batch = new OutputBatch();
     for (const msg of parsed) {
-      const resp = handleSingle(msg, true);
+      const resp = handleSingle(msg, batch);
       if (resp !== null) responses.push(resp);
     }
+    batch.finish();
     return responses.length ? responses : null;
   }
 
@@ -544,15 +802,15 @@ export function startStdioServer() {
   });
 }
 
-function isDirectExecution() {
+export function isDirectExecution(moduleUrl) {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]));
+    return fs.realpathSync(fileURLToPath(moduleUrl)) === fs.realpathSync(path.resolve(process.argv[1]));
   } catch {
     return false;
   }
 }
 
-if (isDirectExecution()) {
+if (isDirectExecution(import.meta.url)) {
   startStdioServer();
 }

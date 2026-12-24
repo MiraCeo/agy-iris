@@ -341,12 +341,12 @@ test("single evidence, pages cache reuse, partial rerender and managed LRU keys"
   evidence(direct, true);
   evidence(generateOverview(vault, item, { layout: "single", maxSide: 400 }), false);
   const fold = generateOverview(vault, item, { layout: "fold", maxSide: 256 });
-  assert.match(path.basename(fold.outputPath), /_ov_v3_f1_m256_o120_a_k[234]\.png$/);
+  assert.match(path.basename(fold.outputPath), /_ov_v4_f1_m256_o120_a_k[234]\.png$/);
   const decode = t.mock.method(PNG.sync, "read");
   const encode = t.mock.method(PNG.sync, "write");
   const render = () => generateOverview(vault, item, { layout: "pages", maxSide: 256, mode: "integer" });
   const first = render();
-  assert.equal(first.filePrefix, item.sha256 + "_ov_v3_pg1_m256_o120_i_");
+  assert.equal(first.filePrefix, item.sha256 + "_ov_v4_pg1_m256_o120_i_");
   assert.deepEqual(first.pages.map(p => p.cached), [false, false]);
   assert.equal(decode.mock.callCount(), 1);
   assert.deepEqual(render().pages.map(p => p.cached), [true, true]);
@@ -362,4 +362,7 @@ test("single evidence, pages cache reuse, partial rerender and managed LRU keys"
   assert.equal(fs.existsSync(fold.outputPath), false);
   assert.equal(fs.existsSync(paths[0]), false);
   assert.equal(fs.existsSync(paths[1]), true);
+  assert.equal(fs.existsSync(fold.outputPath + ".sha256"), false);
+  assert.equal(fs.existsSync(paths[0] + ".sha256"), false);
+  assert.equal(fs.existsSync(paths[1] + ".sha256"), true);
 });

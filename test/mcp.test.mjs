@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
+import { cropRef, planOverviewLayout } from "../src/imaging.mjs";
+import { sleepSync } from "../src/shared.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import { InvalidParamsError, MAX_INLINE_BYTES, TOOLS, createMcpHandler, executeTool, resolveNoteAction, serializeBoundedJson, serializePages } from "../src/mcp-server.mjs";
 
@@ -120,7 +124,9 @@ test("forced inspect protects cached and new previews beyond the grace window, t
     assert.equal(item.maxNoteLevel, "overview");
     assert.ok(Date.now() - fs.statSync(item.overviewPath).mtimeMs < 5000);
   }
-  assert.equal(fs.readdirSync(path.dirname(first.overviewPath)).length, 2);
+  const filesInCache = fs.readdirSync(path.dirname(first.overviewPath));
+  assert.equal(filesInCache.filter(file => file.endsWith(".png")).length, 2);
+  assert.equal(filesInCache.filter(file => file.endsWith(".png.sha256")).length, 2);
 });
 
 test("inspect: a long strip kept as single reuses overviewPath and reserves pages for reading", t => {
@@ -320,8 +326,12 @@ test("8000B cap holds for long paths, deep data, omitted final observation and t
   const huge = "图🙂\n".repeat(4000);
   const note = { observations: [{ text: huge }] };
   const dropped = boundedJson(serializeBoundedJson({ note, tags: ["x".repeat(7900)] }));
-  assert.equal(dropped.omittedObservations, 1);
-  assert.deepEqual(dropped.note.observations, []);
+  assert.equal(dropped.omittedObservations, 0);
+  assert.equal(dropped.note.observations[0].textTruncated, true);
+  assert.equal(dropped.note.observations[0].originalTextBytes, Buffer.byteLength(huge));
+  const tiny = boundedJson(serializeBoundedJson({ note }, 96));
+  assert.equal(tiny.omittedObservations, 1);
+  assert.deepEqual(tiny.note.observations, []);
   assert.equal(note.observations[0].text, huge);
   assert.equal(boundedJson(serializeBoundedJson({ text: huge }, 8000, huge)).truncated, true);
   let deep = "value";
@@ -376,6 +386,37 @@ test("32-tile grid returns every output and rejects invalid input before ingesti
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("32 crops keep all regions and recovery flags under two maximally escaped diagnostics", t => {
+  const { vaultDir, png, call } = fixture(t, 32);
+  const ref = png("crop-double-fault", 1200, 1100);
+  const boxes = Array.from({ length: 32 }, (_, i) => ({ x: 1000 + i, y: 1000, w: 100, h: 100 }));
+  const pendingError = "\u0001".repeat(240), lockError = "\u0002".repeat(240);
+  t.mock.method(IrisVault.prototype, "removeIntent", () => { throw new Error(pendingError); });
+  const rmdir = fs.rmdirSync;
+  const lock = new IrisVault(vaultDir).lockPath;
+  let releases = 0;
+  const unlock = t.mock.method(fs, "rmdirSync", dir => {
+    if (dir === lock && ++releases === 2) throw new Error(lockError); // cache release, after ingest
+    rmdir(dir);
+  });
+  const result = call("iris_crop", { ref, boxes });
+  unlock.mock.restore();
+  assert.equal(result.count, 32);
+  assert.deepEqual(result.crops.map(c => c.region), boxes);
+  assert.equal(new Set(result.crops.map(c => c.file)).size, 32);
+  assert.equal(result.relativeToVault, true);
+  for (const { file } of result.crops) assert.ok(fs.existsSync(path.join(vaultDir, result.cropsDir, file)));
+  assert.equal(result.archiveCommitted, true);
+  assert.equal(result.noteCommitted, true);
+  assert.equal(result.indexUpdated, true);
+  assert.equal(result.pendingRecovery, true);
+  assert.equal(result.lockReleased, false);
+  assert.equal(result.lockRecovery, "offline-lock-recovery");
+  assert.equal(result.retryable, false);
+  assert.equal(result.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify({ ...result, pendingError, lockError })) > MAX_INLINE_BYTES);
 });
 
 test("Stdio MCP: real entrypoint, negotiated session, batches, errors, provenance and bounded UTF-8", async (t) => {
@@ -433,5 +474,659 @@ test("Stdio MCP: real entrypoint, negotiated session, batches, errors, provenanc
   assert.equal(result(13).truncated, true);
   assert.ok(result(13).fullPath);
   assert.equal(result(14).truncated, true);
-  assert.ok(result(14).omittedCount > 0);
+  assert.equal(result(14).items.length, 20);
+  assert.equal(result(14).succeeded, 20);
+  assert.equal(result(14).failed, 0);
+  assert.ok(result(14).items.every((item, i) => item.i === i && item.ok && item.shortId === sha.slice(0, 12)));
+});
+
+function session(vaultDir) {
+  const { handlePayload: run } = createMcpHandler();
+  run({ jsonrpc: "2.0", id: 1, method: "initialize", params: initParams });
+  run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  let id = 1;
+  const request = (name, args) => ({
+    jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: { vaultDir, ...args } },
+  });
+  const body = reply => boundedJson(reply.result.content[0].text);
+  return { run, request, body };
+}
+
+test("inspect: every slot survives 1..20 items, long metadata, partial and total failure", t => {
+  const { vaultDir, png, inspect, call, tmp } = fixture(t);
+  const [image] = inspect([png("ok", 12, 15)]);
+  call("iris_note", { ref: image.sha256, tags: ["🙂".repeat(3000)] });
+  const missing = path.join(tmp, "not-an-image.png");
+  for (let n = 1; n <= 20; n++) {
+    const paths = [...Array(n - 1).fill(image.sha256), missing];
+    const reply = executeTool("iris_inspect", { vaultDir, paths });
+    const result = boundedJson(reply.text);
+    assert.equal(reply.isError, n === 1);
+    assert.equal(result.count, n);
+    assert.equal(result.succeeded, n - 1);
+    assert.equal(result.failed, 1);
+    assert.equal(result.overviewFailed, 0);
+    assert.equal(result.partial, n > 1);
+    assert.equal(result.truncated, n > 1);
+    assert.equal(result.items.length, n);
+    assert.ok(result.items.every((item, i) => item.i === i && item.ok === (i < n - 1)));
+    assert.ok(result.items.slice(0, -1).every(item => item.shortId === image.shortId));
+    assert.ok(result.items.at(-1).code);
+    assert.ok(result.items.at(-1).error);
+  }
+  const paths = Array(20).fill(path.join(tmp, "图".repeat(350)));
+  const failed = executeTool("iris_inspect", { vaultDir, paths });
+  assert.equal(failed.isError, true);
+  const all = boundedJson(failed.text);
+  assert.equal(all.failed, 20);
+  assert.equal(all.items.length, 20);
+  assert.ok(all.items.every((item, i) => item.i === i && !item.ok && item.code && item.error));
+});
+
+test("inspect: recovery details outrank large tags and diagnostics in the final slot", t => {
+  const { vaultDir } = fixture(t);
+  const huge = "x".repeat(30000);
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    sha256: i.toString(16).padStart(64, "0"), noteCommitted: true, archiveCommitted: true, indexUpdated: true,
+    tags: [huge], deduplicated: false,
+  }));
+  Object.assign(rows.at(-1), {
+    indexUpdated: false, recovery: "rebuild-index", retryable: false, pendingRecovery: true,
+    lockReleased: false, lockRecovery: "offline-lock-recovery", lockError: huge,
+  });
+  t.mock.method(IrisVault.prototype, "inspect", () => rows);
+  const reply = executeTool("iris_inspect", { vaultDir, paths: Array(20).fill("x") });
+  const result = boundedJson(reply.text);
+  assert.equal(reply.isError, false);
+  assert.equal(result.partial, true);
+  assert.equal(result.items.length, 20);
+  const last = result.items.at(-1);
+  assert.equal(last.i, 19);
+  assert.equal(last.indexUpdated, false);
+  assert.equal(last.noteCommitted, true);
+  assert.equal(last.pendingRecovery, true);
+  assert.equal(last.lockReleased, false);
+  assert.equal(last.lockRecovery, "offline-lock-recovery");
+  assert.equal(last.recovery, "rebuild-index");
+  assert.equal(last.retryable, false);
+});
+
+test("note read excludes write fields, prioritizes intact observations and marks only oversized text", t => {
+  const { vaultDir, png, call } = fixture(t);
+  const ref = png("note-read", 200, 100);
+  for (const extra of [
+    { content: "text" }, { aiTitle: "" }, { summary: "s" }, { project: "p" }, { tags: [] },
+    { model: "m" }, { conversationId: "c" }, { client: "write" }, { full: false },
+  ]) assert.throws(() => call("iris_note", { action: "read", ref, ...extra }), InvalidParamsError);
+  assert.equal(fs.existsSync(vaultDir), false);
+  const text = "正文🙂".repeat(280);
+  const row = { level: "overview", content: text };
+  const { sha256, notePath } = call("iris_note", { ref, observations: [row, row, row], tags: ["y".repeat(10000)] });
+  const read = () => call("iris_note", { action: "read", ref: sha256 });
+  const page = read();
+  assert.equal(page.truncated, true);
+  assert.equal(page.omittedObservations, 1);
+  assert.deepEqual(page.note.observations.map(item => item.id), ["obs_2", "obs_3"]);
+  assert.ok(page.note.observations.every(item => item.text === text && !item.textTruncated));
+  const huge = '中"🙂\n'.repeat(3500).trim();
+  const region = { x: 1, y: 2, w: 3, h: 4 };
+  call("iris_note", { ref: sha256, level: "verified-1:1", content: huge, region });
+  const shortened = read();
+  assert.equal(shortened.notePath, notePath);
+  assert.equal(shortened.omittedObservations, 3);
+  const [obs] = shortened.note.observations;
+  assert.equal(obs.id, "obs_4");
+  assert.equal(obs.level, "verified-1:1");
+  assert.deepEqual(obs.region, region);
+  assert.equal(obs.originalTextBytes, Buffer.byteLength(huge));
+  assert.equal(obs.textTruncated, true);
+  assert.ok(obs.text.endsWith("...") && huge.startsWith(obs.text.slice(0, -3)));
+  assert.equal(JSON.parse(fs.readFileSync(notePath, "utf8")).observations.at(-1).text, huge);
+});
+
+test("JSON-RPC batch protects crop, pages and inspect across aliases beyond grace; refreshes per physical vault", t => {
+  const { vaultDir, png, tmp } = fixture(t, 4);
+  const alias = path.join(tmp, "alias");
+  fs.mkdirSync(vaultDir);
+  fs.symlinkSync(vaultDir, alias, process.platform === "win32" ? "junction" : "dir");
+  const other = path.join(tmp, "other");
+  const ref = png("short", 130, 90);
+  const strip = png("pages", 14, 330);
+  const { run, request, body } = session(vaultDir);
+  const original = IrisVault.prototype.pruneCrops;
+  t.mock.method(IrisVault.prototype, "pruneCrops", function (...args) {
+    const old = new Date(Date.now() - 20000);
+    for (const name of fs.readdirSync(this.cropsDir)) fs.utimesSync(path.join(this.cropsDir, name), old, old);
+    return original.apply(this, args);
+  });
+  const refresh = t.mock.method(IrisVault.prototype, "refreshOutputs");
+  const replies = run([
+    request("iris_crop", { ref, boxes: [{ x: 0, y: 0, w: 6, h: 10 }] }),
+    request("iris_overview", { vaultDir: alias, ref: strip, layout: "pages", maxSide: 256, overlap: 0 }),
+    request("iris_inspect", { paths: [ref], overview: true }),
+    request("iris_overview", { vaultDir: alias, ref: png("over", 99, 101), layout: "single" }),
+    request("iris_overview", { vaultDir: other, ref, layout: "single" }),
+  ]);
+  const [crop, pages, inspect, refused, separate] = replies.map(body);
+  assert.equal(refresh.mock.callCount(), 2);
+  assert.equal(pages.count, 2);
+  assert.equal(replies[3].result.isError, true);
+  assert.equal(refused.code, "CACHE_BUSY");
+  assert.equal(refused.archiveCommitted, true);
+  assert.equal(refused.renderCompleted, false);
+  assert.equal(refused.retryBy, "sha256");
+  assert.equal(refused.retryAfterMs, undefined);
+  const expected = [
+    crop.crops[0].outputPath, ...pages.pages.map(p => path.join(pages.cropsDir, pages.filePrefix + p.suffix)),
+    inspect.items[0].overviewPath, separate.outputPath,
+  ];
+  for (const file of expected) assert.ok(Date.now() - fs.statSync(file).mtimeMs < 5000);
+  assert.ok(!JSON.stringify(replies).includes(".png.sha256"));
+});
+
+test("batch expiry preserves archive receipts and leaves other vaults and direct-blob output intact", t => {
+  const { vaultDir, png, tmp } = fixture(t, 10);
+  const ref = png("expire", 170, 100);
+  const { run, request, body } = session(vaultDir);
+  const refresh = IrisVault.prototype.refreshOutputs;
+  const key = new IrisVault(vaultDir).physicalKey;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (paths) {
+    if (this.physicalKey === key) for (const file of paths) fs.unlinkSync(file);
+    return refresh.call(this, paths);
+  });
+  const replies = run([
+    request("iris_overview", { ref }),
+    request("iris_crop", { ref, grid: { cols: 2, rows: 1, overlap: 0 } }),
+    request("iris_overview", { ref, layout: "pages" }),
+    request("iris_inspect", { paths: [ref], overview: true }),
+    request("iris_overview", { ref, vaultDir: path.join(tmp, "other") }),
+    request("iris_overview", { ref, ruler: false, layout: "single" }),
+  ]);
+  const data = replies.map(body);
+  for (const [i, failure] of data.slice(0, 3).entries()) {
+    assert.equal(replies[i].result.isError, true);
+    assert.equal(failure.code, "OUTPUT_EXPIRED");
+    assert.equal(failure.archiveCommitted, true);
+    assert.equal(failure.noteCommitted, true);
+    assert.equal(failure.retryBy, "sha256");
+    assert.equal(failure.renderCompleted, false);
+    assert.ok(failure.sha256);
+    assert.ok(!failure.outputPath && !failure.crops && !failure.pages);
+  }
+  const report = data[3];
+  assert.equal(report.partial, true);
+  assert.equal(report.overviewFailed, 1);
+  assert.equal(report.failed, 0);
+  assert.equal(report.items[0].code, "OUTPUT_EXPIRED");
+  assert.equal(report.items[0].archiveCommitted, true);
+  assert.equal(report.items[0].overviewPath, undefined);
+  assert.ok(fs.existsSync(data[4].outputPath));
+  assert.equal(data[5].strategy, "direct-blob");
+  assert.ok(fs.existsSync(data[5].outputPath));
+});
+
+test("MCP crop contract: 60 always default, 120 suggested, grid expands each side", t => {
+  const { png, call } = fixture(t);
+  const schema = TOOLS.find(tool => tool.name === "iris_crop").inputSchema;
+  assert.match(schema.properties.overlap.description, /defaults to 60.*consider 120.*2×overlap/);
+  const ref = png("long-grid", 96, 2400);
+  const grid = call("iris_crop", { ref, grid: { cols: 1, rows: 2 } });
+  const [first, second] = grid.crops.map(item => item.region);
+  assert.equal(first.y + first.h - second.y, 2 * 60);
+  const tiles = call("iris_crop", { ref, boxes: [{ x: 0, y: 0, w: 96, h: 2400 }] });
+  assert.equal(tiles.crops[0].region.h - tiles.crops[1].region.y, 60);
+});
+
+test("MCP late index + unlock failure preserves both recovery instructions and blocks replay in the same batch", t => {
+  const { vaultDir, png, call } = fixture(t, 1);
+  const { run, body, request } = session(vaultDir);
+  const ref = png("commit", 123, 12);
+  call("iris_overview", { ref: png("warm", 120, 12) });
+  const save = t.mock.method(IrisVault.prototype, "saveIndex", () => { throw new Error("index failure"); });
+  const remove = fs.rmdirSync;
+  const locked = t.mock.method(fs, "rmdirSync", function (file, ...args) {
+    if (String(file) === path.join(vaultDir, ".vault.lock")) throw new Error("lock removal failure");
+    return remove.call(this, file, ...args);
+  });
+  const replies = run([
+    request("iris_overview", { ref }),
+    request("iris_note", { ref, level: "overview", content: "Do not append" }),
+  ]);
+  locked.mock.restore();
+  save.mock.restore();
+  assert.ok(replies.every(reply => reply.result.isError));
+  const [failure, blocked] = replies.map(body);
+  assert.equal(failure.code, "INDEX_RECOVERY_REQUIRED");
+  assert.equal(failure.noteCommitted, true);
+  assert.equal(failure.indexUpdated, false);
+  assert.equal(failure.pendingRecovery, true);
+  assert.equal(failure.recovery, "rebuild-index");
+  assert.equal(failure.lockReleased, false);
+  assert.equal(failure.lockRecovery, "offline-lock-recovery");
+  assert.equal(failure.retryable, false);
+  assert.equal(failure.retryBy, undefined);
+  assert.equal(failure.retryAfterMs, undefined);
+  assert.equal(blocked.code, "LOCK_RECOVERY_REQUIRED");
+  const vault = new IrisVault(vaultDir);
+  const note = vault.loadNoteDoc(failure.sha256);
+  assert.equal(note.seenCount, 1);
+  assert.equal(note.observations.length, 0);
+  assert.ok(fs.existsSync(vault.lockPath));
+});
+
+test("MCP batch carries final refresh lock failure through bounded 32-page results", t => {
+  const { vaultDir, png } = fixture(t, 32);
+  const { run, body, request } = session(vaultDir);
+  const ref = png("32pages", 257, 4489);
+  const refresh = IrisVault.prototype.refreshOutputs;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (paths) {
+    return {
+      ...refresh.call(this, paths), lockReleased: false, lockRecovery: "offline-lock-recovery",
+      lockError: "故障".repeat(120), retryable: false,
+    };
+  });
+  const [reply] = run([request("iris_overview", { ref, layout: "pages", maxSide: 256 })]);
+  const data = body(reply);
+  assert.equal(data.pages.length, 32);
+  assert.equal(data.lockReleased, false);
+  assert.equal(data.lockRecovery, "offline-lock-recovery");
+  assert.equal(data.retryable, false);
+  assert.equal(data.archiveCommitted, true);
+  assert.equal(data.indexUpdated, true);
+});
+
+test("32 pages survive pending cleanup and final unlock errors without hiding a committed sibling note", t => {
+  const { vaultDir, tmp } = fixture(t, 32);
+  const { run, body, request } = session(vaultDir);
+  const vault = new IrisVault(vaultDir);
+  // Five-digit source coordinates and a real EXIF warning put even the
+  // relative manifest over budget with the two maximal diagnostics.
+  const ref = path.join(tmp, "pages-double-fault.jpg");
+  const width = 100, height = 34000;
+  const exifBuffer = Buffer.from("45786966000049492a0008000000010012010300010000000600000000000000", "hex");
+  fs.writeFileSync(ref, jpeg.encode({ width, height, data: Buffer.alloc(width * height * 4), exifBuffer }).data);
+  const options = { layout: "pages", maxSide: 1200 };
+  const plan = planOverviewLayout([width, height], options);
+  const diagnostic = "🧭".repeat(240);
+  assert.equal(Buffer.byteLength(diagnostic), 960);
+  const unlink = fs.unlinkSync, rmdir = fs.rmdirSync;
+  let injected = false, delivering = false;
+  const pending = t.mock.method(fs, "unlinkSync", file => {
+    if (!injected && path.dirname(String(file)) === vault.pendingDir) {
+      injected = true;
+      throw new Error(diagnostic);
+    }
+    unlink(file);
+  });
+  const refresh = IrisVault.prototype.refreshOutputs;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (...args) {
+    delivering = true;
+    return refresh.apply(this, args);
+  });
+  const unlock = t.mock.method(fs, "rmdirSync", dir => {
+    if (delivering && dir === vault.lockPath) throw new Error(diagnostic);
+    rmdir(dir);
+  });
+  const replies = run([
+    request("iris_overview", { ref, ...options }),
+    request("iris_note", { ref, level: "overview", content: "must retain receipt" }),
+  ]);
+  pending.mock.restore();
+  unlock.mock.restore();
+  assert.equal(replies.length, 2);
+  const [pages, receipt] = replies.map(body);
+  assert.equal(pages.count, 32);
+  assert.equal(pages.truncated, true);
+  assert.deepEqual(pages.pages, plan.pages.map(page => ({ ...page, cached: false })));
+  assert.ok(pages.filePrefix.startsWith(pages.sha256));
+  assert.equal(pages.relativeToVault, true);
+  assert.equal(pages.pixelExact, plan.pixelExact);
+  assert.equal(pages.maxNoteLevel, plan.maxNoteLevel);
+  assert.equal(pages.pendingRecovery, true);
+  assert.equal(pages.lockReleased, false);
+  assert.equal(pages.lockRecovery, "offline-lock-recovery");
+  assert.equal(pages.retryable, false);
+  assert.equal(pages.archiveCommitted, true);
+  assert.equal(pages.indexUpdated, true);
+  assert.equal(receipt.sha256, pages.sha256);
+  assert.equal(receipt.noteCommitted, true);
+  assert.equal(receipt.indexUpdated, true);
+  assert.equal(receipt.firstId, "obs_1");
+  assert.equal(vault.loadNoteDoc(receipt.sha256).observations.length, 1);
+  const extra = boundedJson(serializePages({
+    ...pages, pendingError: diagnostic, lockError: diagnostic, indexError: diagnostic,
+    recovery: "rebuild-index", indexUpdated: false,
+  }, vaultDir));
+  assert.deepEqual(extra.pages, pages.pages);
+  assert.equal(extra.recovery, "rebuild-index");
+  assert.equal(extra.indexUpdated, false);
+  assert.equal(extra.lockRecovery, pages.lockRecovery);
+});
+
+test("an exception reviewing one RPC result cannot discard a same-vault output or a note receipt", t => {
+  const { vaultDir, png } = fixture(t);
+  const { run, body, request } = session(vaultDir);
+  const ref = png("review", 128, 32);
+  const refresh = IrisVault.prototype.refreshOutputs;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (...args) {
+    const review = refresh.apply(this, args);
+    const has = review.expired.has.bind(review.expired);
+    review.expired.has = file => {
+      if (file.includes("_ov_") && !fs.existsSync(this.lockPath)) throw new Error("injected final review error");
+      return has(file);
+    };
+    return review;
+  });
+  const replies = run([
+    request("iris_overview", { ref }),
+    request("iris_crop", { ref, grid: { cols: 1, rows: 1 } }),
+    request("iris_note", { ref, level: "overview", content: "confirmed" }),
+  ]);
+  const [expired, crop, receipt] = replies.map(body);
+  assert.ok(replies[0].result.isError);
+  assert.equal(expired.code, "OUTPUT_EXPIRED");
+  assert.equal(expired.archiveCommitted, true);
+  assert.equal(expired.outputPath, undefined);
+  assert.ok(fs.existsSync(crop.crops[0].outputPath));
+  assert.equal(receipt.noteCommitted, true);
+  assert.equal(receipt.lastId, "obs_1");
+});
+
+for (const [tool, options, reason] of [
+  ["iris_crop", { boxes: [{ x: 12, y: 0, w: 1, h: 1 }] }, /empty intersection/],
+  ["iris_overview", { layout: "pages", maxSide: 256 }, /PAGE_LIMIT_EXCEEDED/],
+]) {
+  test(`F1-01: SHA ${tool} planning error preserves failed recovery unlock and blocks the next write`, t => {
+    const { vaultDir, png } = fixture(t);
+    const { run, request, body } = session(vaultDir);
+    const vault = new IrisVault(vaultDir);
+    const { sha256: ref } = vault.ingestFile(png("pending", 12, 4473));
+    const fault = t.mock.method(vault, "saveIndex", () => { throw new Error("projection interrupted"); });
+    const receipt = vault.appendNote(ref, { level: "overview", content: "recorded once" });
+    fault.mock.restore();
+    assert.equal(receipt.pendingRecovery, true);
+    assert.equal(vault.readIntent(vault.pendingFiles()[0]).kind, "reindex");
+    const remove = fs.rmdirSync;
+    const unlock = t.mock.method(fs, "rmdirSync", dir => {
+      if (dir === vault.lockPath) throw new Error("recovery unlock failed");
+      return remove(dir);
+    });
+    // Fail fast if the dispatcher reaches a second write instead of rejecting it before lock acquisition.
+    const writes = t.mock.method(IrisVault.prototype, "appendNote", () => { throw new Error("unexpected write"); });
+    const [invalid, next] = run([
+      request(tool, { ref, ...options }),
+      request("iris_note", { ref, level: "overview", content: "must not run" }),
+    ]);
+    unlock.mock.restore();
+    assert.equal(vault.pendingFiles().length, 0);
+    assert.equal(vault.loadIndexRaw().items[ref].noteStatus, "overview");
+    assert.equal(vault.loadNoteDoc(ref).observations.length, 1);
+    assert.ok(fs.existsSync(vault.lockPath));
+    assert.equal(invalid.error.code, -32602);
+    assert.match(invalid.error.message, reason);
+    const details = invalid.error.data;
+    assert.equal(details?.lockReleased, false);
+    assert.equal(details.lockRecovery, "offline-lock-recovery");
+    assert.equal(details.retryable, false);
+    if (tool === "iris_overview") {
+      assert.equal(details.error, "PAGE_LIMIT_EXCEEDED");
+      assert.equal(details.requiredPages, 33);
+      assert.equal(details.limit, 32);
+    }
+    assert.equal(writes.mock.callCount(), 0);
+    assert.equal(next.result.isError, true);
+    assert.equal(body(next).code, "LOCK_RECOVERY_REQUIRED");
+  });
+}
+
+test("an invalid region plus failed release marks the vault offline before -32602 and expires unconfirmed outputs", t => {
+  const { vaultDir, png, tmp } = fixture(t);
+  const { run, body, request } = session(vaultDir);
+  const vault = new IrisVault(vaultDir);
+  const ref = png("bad-region", 12, 16);
+  const remove = fs.rmdirSync;
+  let releaseCount = 0;
+  const fault = t.mock.method(fs, "rmdirSync", dir => {
+    // Path overview does an edit and a cache write. The third lock is the invalid append.
+    if (dir === vault.lockPath && ++releaseCount === 3) throw new Error("failed to unlock invalid append");
+    remove(dir);
+  });
+  const attempts = t.mock.method(IrisVault.prototype, "appendNote");
+  const row = { ref, level: "overview", content: "never replay" };
+  const replies = run([
+    request("iris_overview", { ref }),
+    request("iris_note", { ...row, region: { x: 12, y: 0, w: 5, h: 1 } }),
+    request("iris_note", row),
+    request("iris_note", { ...row, vaultDir: path.join(tmp, "other") }),
+  ]);
+  fault.mock.restore();
+  assert.equal(attempts.mock.callCount(), 2); // invalid append + unrelated vault, no lock attempt by the blocked request
+  assert.equal(replies[1].error.code, -32602);
+  assert.equal(replies[1].error.data.lockReleased, false);
+  const blocked = body(replies[2]);
+  assert.equal(blocked.code, "LOCK_RECOVERY_REQUIRED");
+  assert.equal(blocked.lockRecovery, "offline-lock-recovery");
+  assert.equal(blocked.retryable, false);
+  const expired = body(replies[0]);
+  assert.equal(expired.code, "OUTPUT_EXPIRED");
+  assert.equal(expired.archiveCommitted, true);
+  assert.equal(expired.noteCommitted, true);
+  assert.equal(expired.lockReleased, false);
+  assert.equal(expired.outputPath, undefined);
+  assert.equal(vault.loadNoteDoc(expired.sha256).observations.length, 0);
+  assert.equal(body(replies[3]).noteCommitted, true);
+});
+
+test("iris_index minimal summary keeps recovery fields when even zero entries exceed 8000B", t => {
+  const { vaultDir, png } = fixture(t);
+  const vault = new IrisVault(vaultDir);
+  const { sha256 } = vault.ingestFile(png("index", 12, 17), { client: "😃".repeat(3000) });
+  fs.writeFileSync(path.join(vault.pendingDir, sha256 + ".json"), JSON.stringify({
+    schemaVersion: 1, kind: "reindex", operationId: "recovery", sha256,
+  }));
+  const rmdir = fs.rmdirSync;
+  const fault = t.mock.method(fs, "rmdirSync", dir => {
+    if (dir === vault.lockPath) throw new Error("release after reindex");
+    rmdir(dir);
+  });
+  const result = boundedJson(executeTool("iris_index", { vaultDir }).text);
+  fault.mock.restore();
+  assert.equal(result.truncated, true);
+  assert.equal(result.omittedCount, 1);
+  assert.equal(result.lockReleased, false);
+  assert.equal(result.lockRecovery, "offline-lock-recovery");
+  assert.equal(result.retryable, false);
+});
+
+// Advance wall time only. Lock timeouts still use the real monotonic clock.
+function delayedClock(t) {
+  const NativeDate = Date;
+  let extra = 0;
+  globalThis.Date = class extends NativeDate {
+    constructor(...args) { super(...(args.length ? args : [NativeDate.now() + extra])); }
+    static now() { return NativeDate.now() + extra; }
+  };
+  t.after(() => { globalThis.Date = NativeDate; });
+  return () => { extra += 6500; };
+}
+
+test("single-vault refresh takes one timestamp only after every slow digest check", t => {
+  const { vaultDir, png } = fixture(t);
+  const vault = new IrisVault(vaultDir);
+  const paths = new Set(cropRef(vault, png("late", 256, 32), {
+    grid: { cols: 2, rows: 1, overlap: 0 },
+  }).crops.map(crop => crop.outputPath));
+  const delay = delayedClock(t);
+  const read = fs.readFileSync;
+  let checks = 0, completed;
+  t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const result = read(file, ...args);
+    if (String(file).endsWith(".sha256")) {
+      checks++;
+      delay();
+      completed = Date.now();
+    }
+    return result;
+  });
+  assert.equal(vault.refreshOutputs(paths).expired.size, 0);
+  assert.equal(checks, 2);
+  const times = [...paths].map(file => Math.round(fs.statSync(file).mtimeMs));
+  assert.equal(times[0], times[1]);
+  assert.ok(times[0] >= completed);
+});
+
+test("physical-order multi-vault delivery holds A against another process while B is slow and refreshes both last", t => {
+  const { tmp, png } = fixture(t);
+  const a = new IrisVault(path.join(tmp, "a"));
+  const b = new IrisVault(path.join(tmp, "b"));
+  const ref = png("parallel", 64, 37);
+  const { run, request, body } = session(a.root);
+  const refresh = IrisVault.prototype.refreshOutputs;
+  const order = [];
+  const delay = delayedClock(t);
+  let competitor, completed;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (paths, opts) {
+    order.push(this.physicalKey);
+    if (this.physicalKey === b.physicalKey) {
+      // Simulate an earlier output outside the grace window. A real peer
+      // would evict it to make room if the first lock had been released.
+      delay();
+      for (const name of fs.readdirSync(a.cropsDir)) fs.utimesSync(path.join(a.cropsDir, name), 0, 0);
+      const code = `
+        import { IrisVault } from "./src/vault.mjs";
+        import path from "node:path";
+        const v = new IrisVault(process.argv[1], { maxCrops: 1, lockTimeoutMs: 40 });
+        try { v.pruneCrops(new Set([path.join(v.cropsDir, "other.png")])); process.exitCode = 2; }
+        catch (err) { if (!/Timed out/.test(err.message)) throw err; }
+      `;
+      competitor = spawnSync(process.execPath, ["--input-type=module", "-e", code, a.root], {
+        cwd: REPO_ROOT, stdio: "inherit", timeout: 10_000, windowsHide: true,
+      });
+    }
+    const review = refresh.call(this, paths, opts);
+    completed = Date.now();
+    return review;
+  });
+  const replies = run([b, a].map(vault => request("iris_overview", { ref, vaultDir: vault.root })));
+  assert.deepEqual(order, [a.physicalKey, b.physicalKey]);
+  assert.ifError(competitor.error);
+  assert.equal(competitor.status, 0);
+  const times = replies.map(reply => Math.round(fs.statSync(body(reply).outputPath).mtimeMs));
+  assert.equal(times[0], times[1]);
+  assert.ok(times[0] >= completed);
+  assert.ok(!fs.existsSync(a.lockPath) && !fs.existsSync(b.lockPath));
+});
+
+test("F1-02: delayed successful releases let a peer evict B before A unlocks; never deliver stale paths", t => {
+  const { tmp, png } = fixture(t);
+  const [a, b] = ["a", "b"].map(name => new IrisVault(path.join(tmp, name)));
+  const { run, request, body } = session(a.root);
+  const ref = png("slow-release", 41, 32);
+  const released = [];
+  const rmdir = fs.rmdirSync;
+  let delivering = false, peer, file;
+  const refresh = IrisVault.prototype.refreshOutputs;
+  t.mock.method(IrisVault.prototype, "refreshOutputs", function (paths, opts) {
+    if (this.physicalKey === b.physicalKey) {
+      [file] = paths;
+      delivering = true;
+    }
+    return refresh.call(this, paths, opts);
+  });
+  const unlock = t.mock.method(fs, "rmdirSync", dir => {
+    if (!delivering || (dir !== b.lockPath && dir !== a.lockPath)) return rmdir(dir);
+    if (dir === b.lockPath) {
+      rmdir(dir);
+      released.push(dir);
+      sleepSync(2550);
+      return;
+    }
+    sleepSync(2550);
+    // The other process uses the real filesystem clock and LRU. Neither
+    // the mtime nor the file itself is modified by this test process.
+    const code = `
+      import { IrisVault } from "./src/vault.mjs";
+      import path from "node:path";
+      const v = new IrisVault(process.argv[1], { maxCrops: 1, lockTimeoutMs: 100 });
+      if (v.pruneCrops(new Set([path.join(v.cropsDir, "new.png")])) !== 1) process.exitCode = 2;
+    `;
+    peer = spawnSync(process.execPath, ["--input-type=module", "-e", code, b.root], {
+      cwd: REPO_ROOT, stdio: "inherit", timeout: 5000, windowsHide: true,
+    });
+    rmdir(dir);
+    released.push(dir);
+  });
+  const replies = run([b, a].map(vault => request("iris_overview", { ref, vaultDir: vault.root })));
+  unlock.mock.restore();
+  assert.deepEqual(released, [b.lockPath, a.lockPath]);
+  assert.ifError(peer.error);
+  assert.equal(peer.status, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(file + ".sha256"), false);
+  for (const reply of replies) {
+    const result = body(reply);
+    assert.equal(result.code, "OUTPUT_EXPIRED");
+    assert.equal(reply.result.isError, true);
+    assert.equal(result.archiveCommitted, true);
+    assert.equal(result.noteCommitted, true);
+    assert.equal(result.indexUpdated, true);
+    assert.equal(result.retryBy, "sha256");
+    assert.equal(result.outputPath, undefined);
+  }
+});
+
+test("F1-03: B and C share one short delivery wait while a real writer waits for A", async t => {
+  const { tmp, png } = fixture(t);
+  const [a, b, c] = ["a", "b", "c"].map(name => new IrisVault(path.join(tmp, name)));
+  const { run, request, body } = session(a.root);
+  const ref = png("contended", 54, 12);
+  const sha = sha256Buffer(fs.readFileSync(ref));
+  const refresh = IrisVault.refreshOutputGroups;
+  const mkdir = fs.mkdirSync;
+  let delivery = false, started, elapsed, writer;
+  const attempts = new Map([[b.lockPath, 0], [c.lockPath, 0]]);
+  t.mock.method(IrisVault, "refreshOutputGroups", groups => {
+    // All three renders succeeded; B/C become busy only at delivery.
+    mkdir(b.lockPath);
+    mkdir(c.lockPath);
+    delivery = true;
+    started = performance.now();
+    refresh(groups);
+    elapsed = performance.now() - started;
+    delivery = false;
+  });
+  t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    if (delivery && attempts.has(dir)) {
+      attempts.set(dir, attempts.get(dir) + 1);
+      if (!writer) {
+        const code = `
+          import fs from "node:fs";
+          import { IrisVault } from "./src/vault.mjs";
+          const v = new IrisVault(process.argv[1]); // default 10s write timeout
+          const contended = fs.existsSync(v.lockPath);
+          const receipt = v.appendNote(process.argv[2], { level: "overview", content: "peer" });
+          console.log(JSON.stringify({ contended, receipt }));
+        `;
+        writer = runNode(tmp, ["--input-type=module", "-e", code, a.root, sha]);
+      }
+    }
+    return mkdir(dir, ...args);
+  });
+  const replies = run([c, b, a].map(vault => request("iris_overview", { ref, vaultDir: vault.root })));
+  const { contended, receipt } = JSON.parse(await writer);
+  assert.ok(contended && receipt.noteCommitted && receipt.indexUpdated);
+  assert.equal(receipt.firstId, "obs_1");
+  assert.ok(elapsed < 2000, `Shared delivery wait took ${elapsed} ms`);
+  assert.ok(attempts.get(b.lockPath) > 1);
+  assert.equal(attempts.get(c.lockPath), 1); // expired budget: non-blocking attempt only
+  assert.ok(!fs.existsSync(a.lockPath) && fs.existsSync(b.lockPath) && fs.existsSync(c.lockPath));
+  for (const reply of replies.slice(0, 2)) {
+    const result = body(reply);
+    assert.equal(reply.result.isError, true);
+    assert.equal(result.code, "OUTPUT_EXPIRED");
+    assert.equal(result.archiveCommitted, true);
+    assert.equal(result.noteCommitted, true);
+    assert.equal(result.outputPath, undefined);
+  }
+  assert.ok(fs.existsSync(body(replies[2]).outputPath));
 });

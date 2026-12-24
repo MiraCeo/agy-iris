@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import {
   ALGO_VERSION,
@@ -143,8 +144,8 @@ test("rational-area steps by q/p in both axes and averages partial tails without
   }
 });
 
-test("single keeps the v3 cache's rounding at fractional and area-fit boundaries", () => {
-  for (const [width, x, expectedRed] of [[2560, 16, 21], [3456, 1217, 111]]) {
+test("v4 single rounds exact half values up at fractional and area-fit boundaries", () => {
+  for (const [width, x, expectedRed] of [[2560, 16, 22], [3456, 1217, 112]]) {
     const data = Buffer.alloc(width * 4, 255);
     for (let i = 0; i < width; i++) data[i * 4] = i % 256;
     const plan = planOverviewScale(width, 1, { maxSide: 2000 });
@@ -153,7 +154,7 @@ test("single keeps the v3 cache's rounding at fractional and area-fit boundaries
   }
 });
 
-test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd dimensions", (t) => {
+test("v4 overview renders and reuses exact-ratio samples and ruler ticks on odd dimensions", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-ratio-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const src = path.join(tmp, "odd.png");
@@ -165,8 +166,8 @@ test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd 
   const item = vault.resolveRef(src);
   const opts = { layout: "single", maxSide: 2000 };
   const first = generateOverview(vault, item, opts);
-  assert.equal(ALGO_VERSION, "v3");
-  assert.match(path.basename(first.outputPath), /_ov_v3_rational_area_2_3_/);
+  assert.equal(ALGO_VERSION, "v4");
+  assert.match(path.basename(first.outputPath), /_ov_v4_rational_area_2_3_/);
   assert.equal(first.cached, false);
   assert.deepEqual(first.ratio, { p: 2, q: 3 });
   assert.equal(generateOverview(vault, item, opts).cached, true);
@@ -177,7 +178,7 @@ test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd 
   assert.equal(at(RULER_LEFT + 1067, RULER_TOP - 4), 243); // proportional mapping would drift
 });
 
-test("v3 single rulers retain 5000px ticks even when a larger step would fit better", () => {
+test("v4 single rulers increase the step beyond 5000px to keep labels legible", () => {
   for (const horizontal of [true, false]) {
     const width = horizontal ? 1000 : 1;
     const height = horizontal ? 1 : 1000;
@@ -186,7 +187,7 @@ test("v3 single rulers retain 5000px ticks even when a larger step would fit bet
     for (let i = 0; i < 1000; i++) {
       const x = RULER_LEFT + (horizontal ? i : -4);
       const y = RULER_TOP + (horizontal ? -4 : i);
-      assert.equal(ruler.data[(y * ruler.width + x) * 4], i % 50 === 0 ? 55 : 243);
+      assert.equal(ruler.data[(y * ruler.width + x) * 4], i % 100 === 0 ? 55 : 243);
     }
   }
 });
@@ -338,10 +339,18 @@ test("addOuterPixelRuler preserves pixels untouched and subdivideBox covers full
   );
 });
 
-test("direct JPEG overview keeps the raw matrix orientation warning", () => {
-  const item = { sha256: "a".repeat(64), blobRelPath: "small.jpg", width: 4, height: 2, exifOrientation: 6 };
-  const ov = generateOverview(new IrisVault(), item, { ruler: false });
+test("direct JPEG overview keeps the raw matrix orientation warning", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-direct-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const vault = new IrisVault(path.join(tmp, "vault"));
+  const input = path.join(tmp, "small.jpg");
+  const exifBuffer = Buffer.from("45786966000049492a0008000000010012010300010000000600000000000000", "hex");
+  fs.writeFileSync(input, jpeg.encode({ width: 4, height: 2, data: Buffer.alloc(32), exifBuffer }).data);
+  const item = vault.resolveRef(input);
+  const ov = generateOverview(vault, item, { ruler: false });
   assert.equal(ov.strategy, "direct-blob");
+  assert.equal(ov.pixelExact, true);
+  assert.equal(ov.maxNoteLevel, "verified-1:1");
   assert.equal(ov.exifOrientation, 6);
   assert.match(ov.orientationNote, /raw decoded pixel matrix/);
 });

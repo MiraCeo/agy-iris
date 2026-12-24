@@ -1,8 +1,11 @@
 /**
  * Zero-dependency strict binary header parser for common raster image formats.
- * Validates minimum container/chunk structure, extracts bitDepth (PNG) and
+ * Bounded input snapshots, container checks, decode budgets and
  * EXIF Orientation tag 0x0112 (JPEG, without reading GPS/device metadata).
  */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 export const MIME_BY_FORMAT = {
   png: { mimeType: "image/png", ext: "png" },
@@ -15,9 +18,128 @@ export const MIME_BY_FORMAT = {
 export const MAX_DECODE_PIXELS = 64_000_000;
 export const MAX_DECODE_FILE_BYTES = 100 * 1024 * 1024;
 
-export function pixelOpsSupported({ format, bitDepth, width, height, bytes }) {
-  return (format === "png" || format === "jpeg") && bitDepth === 8 &&
-    width * height <= MAX_DECODE_PIXELS && bytes <= MAX_DECODE_FILE_BYTES;
+const MAX_JPEG_DECODER_BYTES = 1024 ** 3;
+const MAX_PNG_ROWS = 1_000_000;
+const MAX_PNG_CHUNKS = 100_000;
+
+// Old schema-v1 projections do not carry these fields. Never infer decoder
+// eligibility from the extension, or treat an unknown interlace flag as zero.
+export function needsImageProbe(item) {
+  return item.bitDepth === undefined || item.exifOrientation === undefined ||
+    (item.format === "png" && item.interlace === undefined) ||
+    (item.format === "jpeg" && (item.supportedJPEG === undefined || item.estimatedDecoderBytes === undefined));
+}
+
+export function pixelOpsReason(item) {
+  const { format, bitDepth, width, height, bytes } = item;
+  if (format !== "png" && format !== "jpeg") return "UNSUPPORTED_FORMAT";
+  if (format === "png" && item.interlace !== 0) return "PNG_INTERLACED";
+  if (bitDepth !== 8) return "UNSUPPORTED_BIT_DEPTH";
+  if (!(width > 0 && height > 0 && width * height <= MAX_DECODE_PIXELS)) return "PIXEL_LIMIT";
+  if (!(bytes > 0 && bytes <= MAX_DECODE_FILE_BYTES)) return "FILE_SIZE_LIMIT";
+  if (format === "png" && height > MAX_PNG_ROWS) return "PNG_ROW_LIMIT";
+  if (format === "jpeg") {
+    if (item.supportedJPEG !== true) return "UNSUPPORTED_JPEG";
+    if (!(item.estimatedDecoderBytes > 0 && item.estimatedDecoderBytes <= MAX_JPEG_DECODER_BYTES)) {
+      return "JPEG_DECODER_MEMORY_LIMIT";
+    }
+  }
+}
+
+export function pixelOpsSupported(item) {
+  return pixelOpsReason(item) === undefined;
+}
+
+function withInputFile(filePath, decode, fn) {
+  const absInput = path.resolve(filePath);
+  const fd = fs.openSync(absInput, "r");
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) throw new Error(`Path is not a regular file: ${absInput}`);
+    const bytes = Number(stat.size);
+    if (!Number.isSafeInteger(bytes)) throw new Error("File size is not representable");
+    if (bytes > MAX_DECODE_FILE_BYTES && typeof decode === "function") {
+      const readAt = (pos, n) => readExact(fd, pos, n);
+      decode = decode({ ...parseImageHeader(readAt(0, 64 * 1024), bytes, readAt), bytes });
+    }
+    if (decode && bytes > MAX_DECODE_FILE_BYTES) {
+      throw new Error(
+        `Image file size (${bytes} bytes) exceeds pure-JS decode limit (${MAX_DECODE_FILE_BYTES} bytes, 100 MiB).`,
+      );
+    }
+    const result = fn(fd, { absInput, stat, bytes });
+    const extra = fs.readSync(fd, Buffer.alloc(1), 0, 1, bytes);
+    // A writer can change only the already-read part, without changing EOF.
+    // Compare full precision times on this open file, never the path's new target.
+    const after = fs.fstatSync(fd, { bigint: true });
+    if (extra || after.size !== stat.size) throw new Error("File size changed during read");
+    if (after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
+      throw new Error("Source file changed during read (mtime or ctime)");
+    }
+    return result;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readExact(fd, offset, length, buffer = Buffer.allocUnsafe(length)) {
+  for (let pos = 0; pos < length;) {
+    const n = fs.readSync(fd, buffer, pos, length - pos, offset + pos);
+    if (!n) throw new Error("File truncated during read");
+    pos += n;
+  }
+  return buffer.subarray(0, length);
+}
+
+export function readDecodeBuffer(filePath) {
+  return withInputFile(filePath, true, (fd, { bytes }) => readExact(fd, 0, bytes));
+}
+
+// Small files have a single, immutable in-memory snapshot. Large inputs are
+// hashed while being spooled; a read-only SHA lookup needs no temporary file.
+// On success, ownership of stagedPath (if present) passes to the caller.
+export function probeImageFile(filePath, { decode = false, stagePath } = {}) {
+  let stagedPath;
+  try {
+    return withInputFile(filePath, decode, (fd, info) => {
+      const { bytes } = info;
+      const hash = crypto.createHash("sha256");
+      if (bytes <= MAX_DECODE_FILE_BYTES) {
+        const buf = readExact(fd, 0, bytes);
+        return { ...info, buf, header: parseImageHeader(buf), sha256: hash.update(buf).digest("hex") };
+      }
+      let stagedFd;
+      if (stagePath) {
+        const tmp = stagePath();
+        stagedFd = fs.openSync(tmp, "wx+");
+        stagedPath = tmp;
+      }
+      try {
+        const scratch = Buffer.allocUnsafe(256 * 1024);
+        for (let offset = 0; offset < bytes; offset += scratch.length) {
+          const chunk = readExact(fd, offset, Math.min(scratch.length, bytes - offset), scratch);
+          hash.update(chunk);
+          if (stagedFd === undefined) continue;
+          for (let pos = 0; pos < chunk.length;) {
+            const n = fs.writeSync(stagedFd, chunk, pos, chunk.length - pos);
+            if (!n) throw new Error("Incomplete staging write");
+            pos += n;
+          }
+        }
+        if (stagedFd !== undefined) fs.fsyncSync(stagedFd);
+        const readAt = (pos, n) => readExact(stagedFd ?? fd, pos, n);
+        const header = parseImageHeader(readAt(0, 64 * 1024), bytes, readAt);
+        return { ...info, stagedPath, header, sha256: hash.digest("hex") };
+      } finally {
+        if (stagedFd !== undefined) fs.closeSync(stagedFd);
+      }
+    });
+  } catch (err) {
+    if (stagedPath) {
+      try { fs.unlinkSync(stagedPath); } catch { /* preserve the original error */ }
+    }
+    throw err;
+  }
 }
 
 const PNG_DEPTHS = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
@@ -62,7 +184,50 @@ function parsePng(buf) {
   ) {
     return null;
   }
-  return { format: "png", ...MIME_BY_FORMAT.png, width, height, bitDepth, exifOrientation: 1 };
+  return { format: "png", ...MIME_BY_FORMAT.png, width, height, bitDepth, interlace, exifOrientation: 1 };
+}
+
+// Admission to pngjs, not the archive. Check the exact buffer passed to the
+// decoder; CRC and deflate validation remain the decoder's responsibility.
+export function assertPngStructure(buf) {
+  const header = parsePng(buf);
+  if (!header) throw new Error("Invalid PNG IHDR");
+  const reason = pixelOpsReason({ ...header, bytes: buf.length });
+  if (reason) throw new Error(`PNG decode rejected: ${reason}`);
+  const color = buf[25];
+  let palette = 0, transparency = false, idat = false, ended = false, dataBytes = 0;
+  for (let pos = 8, count = 0; pos + 12 <= buf.length;) {
+    if (++count > MAX_PNG_CHUNKS) throw new Error("PNG chunk limit exceeded");
+    const size = buf.readUInt32BE(pos);
+    const type = buf.toString("latin1", pos + 4, pos + 8);
+    const next = pos + 12 + size;
+    if (next > buf.length) throw new Error("Truncated PNG chunk");
+    if (type === "IHDR") {
+      if (pos !== 8) throw new Error("Duplicate PNG IHDR");
+    } else if (type === "PLTE") {
+      if (palette || transparency || idat || !size || size % 3 || size > 768 || color === 0 || color === 4) {
+        throw new Error("Invalid PNG palette");
+      }
+      palette = size / 3;
+    } else if (type === "tRNS") {
+      const valid = (color === 0 && size === 2) || (color === 2 && size === 6) ||
+        (color === 3 && size > 0 && size <= palette);
+      if (transparency || idat || !valid) throw new Error("Invalid PNG transparency");
+      transparency = true;
+    } else if (type === "IDAT") {
+      if (ended || (color === 3 && !palette)) throw new Error("Invalid PNG IDAT sequence or palette");
+      idat = true;
+      dataBytes += size;
+    } else if (type === "IEND") {
+      if (!dataBytes || size || next !== buf.length) throw new Error("Invalid PNG IDAT or IEND");
+      return;
+    } else if (!/^[a-z][A-Za-z][A-Z][A-Za-z]$/.test(type)) {
+      throw new Error("Unknown critical or invalid PNG chunk");
+    }
+    if (idat && type !== "IDAT") ended = true;
+    pos = next;
+  }
+  throw new Error("Missing or truncated PNG IEND");
 }
 
 function parseGif(buf) {
@@ -208,68 +373,174 @@ function parseExifOrientation(seg) {
   return null;
 }
 
-function parseJpeg(buf, fileBytes, readAt) {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
-  const range = (pos, n) => pos + n <= buf.length ? buf.subarray(pos, pos + n) : readAt?.(pos, n);
-  const byte = pos => pos < buf.length ? buf[pos] : readAt?.(pos, 1)?.[0];
-  let offset = 2;
-  let frame = null;
-  let exifOrientation = null;
+// jpeg-js@0.4.4 charges MCU-padded coefficient blocks and the (differently
+// rounded) component sample planes, plus interleaved data and final RGBA.
+function jpegDecoderBytes({ width, height, components }, tableBytes) {
+  const maxH = Math.max(...components.map(c => c.h));
+  const maxV = Math.max(...components.map(c => c.v));
+  const mcusX = Math.ceil(width / (8 * maxH));
+  const mcusY = Math.ceil(height / (8 * maxV));
+  let bytes = width * height * (components.length + 4) + tableBytes;
+  for (const { h, v } of components) {
+    const blocksMCU = mcusX * mcusY * h * v;
+    const blocksX = Math.ceil(Math.ceil(width / 8) * h / maxH);
+    const blocksY = Math.ceil(Math.ceil(height / 8) * v / maxV);
+    bytes += 256 * blocksMCU + 64 * blocksX * blocksY;
+  }
+  return bytes;
+}
 
-  while (offset + 1 < fileBytes) {
-    if (byte(offset++) !== 0xff) return null;
+// Count allocations, not table IDs. A table redefinition in a later scan
+// still consumes budget. Accumulate as we walk rather than storing all tables.
+function jpegTableBytes(marker, data) {
+  let bytes = 0;
+  for (let pos = 0; pos < data.length;) {
+    const spec = data[pos++];
+    if ((spec & 15) > 3 || (spec >> 4) > 1) return null;
+    if (marker === 0xdb) {
+      pos += (spec >> 4) ? 128 : 64;
+      bytes += 256;
+    } else {
+      if (pos + 16 > data.length) return null;
+      let symbols = 0;
+      for (let i = 0; i < 16; i++) symbols += data[pos++];
+      if (!symbols || symbols > 256) return null;
+      pos += symbols;
+      bytes += 16 + symbols;
+    }
+    if (pos > data.length) return null;
+  }
+  return bytes || null;
+}
+
+function jpegFrame(marker, data) {
+  if (data.length < 6) return null;
+  const bitDepth = data[0];
+  const lossless = (marker & 3) === 3;
+  if (lossless ? bitDepth < 2 || bitDepth > 16 : bitDepth !== 8 && bitDepth !== 12) return null;
+  if (marker === 0xc0 && bitDepth !== 8) return null;
+  const height = data.readUInt16BE(1);
+  const width = data.readUInt16BE(3);
+  const count = data[5];
+  if (!width || !height || !count || data.length !== 6 + count * 3) return null;
+  const ids = new Set();
+  const components = [];
+  for (let i = 6; i < data.length; i += 3) {
+    const h = data[i + 1] >> 4, v = data[i + 1] & 15;
+    if (ids.has(data[i]) || h < 1 || h > 4 || v < 1 || v > 4 || data[i + 2] > 3) return null;
+    ids.add(data[i]);
+    components.push({ h, v });
+  }
+  return { marker, width, height, bitDepth, components, ids };
+}
+
+function validScan(frame, data) {
+  const count = data[0];
+  if (!frame || !count || count > 4 || data.length !== 4 + count * 2) return false;
+  const ids = new Set();
+  for (let pos = 1; pos < 1 + count * 2; pos += 2) {
+    const id = data[pos], tables = data[pos + 1];
+    if (!frame.ids.has(id) || ids.has(id) || (tables >> 4) > 3 || (tables & 15) > 3) return false;
+    ids.add(id);
+  }
+  const start = data.at(-3), end = data.at(-2);
+  const high = data.at(-1) >> 4, low = data.at(-1) & 15;
+  switch (frame.marker & 3) {
+    case 3: // Lossless: predictor selection and point transform
+      return start >= 1 && start <= 7 && end === 0 && !high && low < frame.bitDepth;
+    case 2: // Progressive: DC or one component's AC band, optionally refined
+      return (start === 0 ? end === 0 : count === 1 && start <= end && end <= 63) &&
+        high <= 13 && low <= 13 && (!high || high === low + 1);
+    default:
+      return start === 0 && end === 63 && !high && !low;
+  }
+}
+
+function parseJpeg(buf, fileBytes, readAt) {
+  if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  // A refill covers the longest possible segment payload. Entropy walks use
+  // indexOf within each window instead of issuing one readAt per byte.
+  let start = 0, window = buf;
+  function ensure(pos, n) {
+    if (pos + n > fileBytes) return false;
+    if (pos + n <= start + window.length) return true;
+    const length = Math.min(fileBytes - pos, 64 * 1024);
+    const next = readAt?.(pos, length);
+    if (next?.length !== length) return false;
+    start = pos;
+    window = next;
+    return true;
+  }
+
+  let offset = 2, frame, exifOrientation, adobe = false, tableBytes = 0;
+  let inScan = false, scanData = false, scanned = false;
+  while (offset < fileBytes) {
+    if (!ensure(offset, 1)) return null;
+    if (inScan) {
+      const next = window.indexOf(0xff, offset - start);
+      const end = start + (next < 0 ? window.length : next);
+      if (end > offset) scanData = true;
+      offset = end;
+      if (next < 0) continue;
+    }
+    if (window[offset++ - start] !== 0xff) return null;
     let marker;
     do {
-      if (offset >= fileBytes) return null;
-      marker = byte(offset++);
-    } while (marker === 0xff);
-    if (marker === undefined) return null;
+      if (!ensure(offset, 1)) return null;
+      marker = window[offset++ - start];
+    } while (marker === 0xff); // marker fill bytes
 
-    // APP1 may come after SOF. Do not accept a short prefix as a complete header.
-    if (marker === 0xd9 || marker === 0xda) {
-      return frame && { ...frame, exifOrientation: exifOrientation ?? 1 };
+    if (inScan) {
+      if (marker === 0x00) { scanData = true; continue; } // stuffed 0xff
+      if (marker >= 0xd0 && marker <= 0xd7) continue; // RST0..RST7
+      if (!scanData) return null;
+      inScan = false;
+      scanned = true;
     }
-    // Standalone markers without length
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      continue;
-    }
-
-    if (offset + 2 > fileBytes) break;
-    const segLen = range(offset, 2)?.readUInt16BE(0);
-    if (!segLen || segLen < 2 || offset + segLen > fileBytes) return null;
-    const segEnd = offset + segLen;
-
-    if (marker === 0xe1 && exifOrientation === null) {
-      const app1 = range(offset + 2, segLen - 2);
-      if (!app1) return null;
-      exifOrientation = parseExifOrientation(app1);
-    }
-
-    if (JPEG_SOF_MARKERS.has(marker)) {
-      if (frame || segLen < 8) return null;
-      const sof = range(offset + 2, 6);
-      if (!sof) return null;
-      const precision = sof[0];
-      const lossless = (marker & 3) === 3;
-      if (lossless ? precision < 2 || precision > 16 : precision !== 8 && precision !== 12) return null;
-      const height = sof.readUInt16BE(1);
-      const width = sof.readUInt16BE(3);
-      const components = sof[5];
-      if (!width || !height || components < 1 || segLen !== 8 + components * 3) {
-        return null;
-      }
-      frame = {
-        format: "jpeg",
-        ...MIME_BY_FORMAT.jpeg,
-        width,
-        height,
-        bitDepth: precision,
+    if (marker === 0xd9) {
+      if (!frame || !scanned) return null;
+      const { width, height, bitDepth, components } = frame;
+      const count = components.length;
+      const supportedJPEG = frame.marker <= 0xc2 && bitDepth === 8 &&
+        (count === 1 || count === 3 || (count === 4 && adobe));
+      return {
+        format: "jpeg", ...MIME_BY_FORMAT.jpeg, width, height, bitDepth, exifOrientation: exifOrientation ?? 1,
+        supportedJPEG, estimatedDecoderBytes: jpegDecoderBytes(frame, tableBytes),
       };
     }
-
-    offset = segEnd;
+    if (marker === 0x01) continue; // standalone TEM
+    if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd8) || !ensure(offset, 2)) return null;
+    const length = window.readUInt16BE(offset - start);
+    if (length < 2 || offset + length > fileBytes) return null;
+    // APP/COM contents (including thumbnails and their own EOIs) are data,
+    // never markers. Only request payloads we actually need to inspect.
+    if (marker === 0xe1 || marker === 0xee || marker === 0xdb || marker === 0xc4 ||
+        JPEG_SOF_MARKERS.has(marker) || marker === 0xda) {
+      if (!ensure(offset, length)) return null;
+      const data = window.subarray(offset + 2 - start, offset + length - start);
+      if (marker === 0xe1) {
+        exifOrientation ??= parseExifOrientation(data);
+      } else if (marker === 0xee) {
+        if (data.length >= 12 && data.toString("latin1", 0, 6) === "Adobe\0") adobe = true;
+      } else if (marker === 0xdb || marker === 0xc4) {
+        const bytes = jpegTableBytes(marker, data);
+        if (!bytes) return null;
+        tableBytes += bytes;
+      } else if (marker === 0xda) {
+        if (!validScan(frame, data)) return null;
+        inScan = true;
+        scanData = false;
+      } else {
+        if (frame) return null;
+        frame = jpegFrame(marker, data);
+        if (!frame) return null;
+      }
+    } else if ((marker === 0xdd || marker === 0xdc) && length !== 4) {
+      return null;
+    }
+    offset += length;
   }
-  return null;
+  return null; // no complete, outer EOI
 }
 
 /**
@@ -277,7 +548,9 @@ function parseJpeg(buf, fileBytes, readAt) {
  * @param {Buffer} buf
  * @param {number} [fileBytes] Actual file length when buf contains only a header prefix.
  * @param {(offset: number, length: number) => Buffer} [readAt] Positional reads for later JPEG/RIFF segments.
- * @returns {{ format: string, mimeType: string, ext: string, width: number, height: number, bitDepth: number, exifOrientation: number }}
+ * @returns {{ format: string, mimeType: string, ext: string, width: number, height: number,
+ *   bitDepth: number, exifOrientation: number, interlace?: number,
+ *   supportedJPEG?: boolean, estimatedDecoderBytes?: number }}
  */
 export function parseImageHeader(buf, fileBytes = buf?.length, readAt) {
   if (!Buffer.isBuffer(buf) || buf.length < 13 || !Number.isSafeInteger(fileBytes) || fileBytes < buf.length) {

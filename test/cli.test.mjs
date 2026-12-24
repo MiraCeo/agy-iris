@@ -7,6 +7,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
+import { parseArgs } from "../src/cli.mjs";
+import { createMcpHandler, executeTool } from "../src/mcp-server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = path.join(REPO_ROOT, "src", "cli.mjs");
@@ -176,4 +178,137 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function commandFixture(t, maxCrops = 120) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-cli-boundary-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const vaultDir = path.join(tmp, "vault");
+  const env = { ...process.env, AGY_IRIS_VAULT: vaultDir, AGY_IRIS_MAX_CROPS: String(maxCrops) };
+  const spawn = (...args) => {
+    const files = ["stdout", "stderr"].map(name => path.join(tmp, name));
+    const fds = files.map(file => fs.openSync(file, "w"));
+    try {
+      const run = spawnSync(process.execPath, [CLI_PATH, ...args], {
+        cwd: tmp, stdio: ["ignore", ...fds], windowsHide: true, env, timeout: 10000,
+      });
+      assert.ifError(run.error);
+      const [out, err] = files.map(file => fs.readFileSync(file, "utf8"));
+      return { status: run.status, out: out && JSON.parse(out), err: err && JSON.parse(err) };
+    } finally {
+      for (const fd of fds) fs.closeSync(fd);
+    }
+  };
+  const png = (name, width) => {
+    const ref = path.join(tmp, name + ".png");
+    fs.writeFileSync(ref, PNG.sync.write(new PNG({ width, height: 90 })));
+    return ref;
+  };
+  return { tmp, vaultDir, spawn, png };
+}
+
+test("CLI rejects missing values, write/read ambiguity and extra positionals before opening a vault", t => {
+  const { vaultDir, spawn, png } = commandFixture(t);
+  const ref = png("small", 90);
+  for (const args of [
+    ["note", ref, "--user-title", "--read"], ["note", ref, "--ai-title", "--level=overview"],
+    ["note", ref, "--read", "--user-title=x"], ["note", ref, "--tag", "a", "--read"],
+    ["note", ref, "--read", "--meta"], ["note", ref, "--level=overview", "--read", "--text=x"],
+    ["note", ref, "--read", "--client=cli"], ["note", ref, "--read", "--conversation-id=x"],
+    ["note", ref, "--meta", "--text=x", "--level=overview"],
+    ["note", ref, "--text=x"], ["note", ref, "--full", "--region", "1,1,1,1"],
+    ["overview", ref, "--layout=pages", "--ruler"], ["crop", ref, "--box", "0,,1,1"],
+    ["crop", ref, "--box", "--grid=1x1"], ["index", "--limit", "--project=p"],
+    ["inspect", ref, "--vault", "--overview"], ["inspect", ref, "--overview=true"],
+    ["inspect", ...Array(21).fill(ref)], ["inspect", ref, "--no-overview", "--overview"],
+    ...["note", "overview", "crop"].map(command => [command, ref, "extra"]),
+    ...["index", "verify", "rebuild-index", "mcp"].map(command => [command, "extra"]),
+  ]) assert.throws(() => parseArgs(args), args.join(" "));
+  const bad = spawn("note", ref, "--user-title", "--read");
+  assert.equal(bad.status, 1);
+  assert.match(bad.err.error, /--user-title/);
+  assert.equal(fs.existsSync(vaultDir), false);
+
+  const first = spawn("inspect", ref, "--vault=" + vaultDir, "--user-title=Original");
+  assert.equal(first.status, 0);
+  const [{ notePath, sha256 }] = first.out.items;
+  const before = fs.readFileSync(notePath);
+  assert.equal(spawn("note", sha256, "--user-title", "--read").status, 1);
+  assert.equal(spawn("note", sha256, "--user-title=bad", "--read").status, 1);
+  assert.deepEqual(fs.readFileSync(notePath), before);
+  const literal = spawn("note", sha256, "--user-title=--read");
+  assert.equal(literal.out.userTitle, "--read");
+  const crop = spawn("crop", ref, "--box", "-5,-2,10,9", "--overlap=0");
+  assert.equal(crop.status, 0);
+  assert.deepEqual(crop.out.crops[0].region, { x: 0, y: 0, w: 5, h: 7 });
+});
+
+test("CLI preserves path whitespace, full JSON and nonzero exits on partial archive or render failures", t => {
+  const { spawn, png } = commandFixture(t);
+  png(" with-leading-space", 115);
+  png("with-leading-space", 225);
+  const overview = spawn("overview", " with-leading-space.png", "--layout=single", "--no-ruler");
+  assert.equal(overview.status, 0);
+  assert.equal(overview.out.originalSize, "115x90");
+  const mixed = spawn("inspect", " with-leading-space.png", "missing.png", "--tag=" + "x".repeat(8100));
+  assert.equal(mixed.status, 1);
+  assert.equal(mixed.out.partial, true);
+  assert.equal(mixed.out.truncated, false);
+  assert.equal(mixed.out.items.length, 2);
+  assert.equal(mixed.out.failed, 1);
+  assert.equal(mixed.out.succeeded, 1);
+  assert.equal(mixed.out.items[0].tags[0].length, 8100);
+  assert.ok(mixed.out.items[1].error);
+  const broken = png("bad", 100);
+  fs.truncateSync(broken, 33);
+  const render = spawn("inspect", broken, "--overview");
+  assert.equal(render.status, 1);
+  assert.equal(render.out.partial, true);
+  assert.equal(render.out.overviewFailed, 1);
+  assert.equal(render.out.items[0].archiveCommitted, true);
+  const direct = spawn("overview", broken);
+  assert.equal(direct.status, 1);
+  assert.equal(direct.err.code, "RENDER_FAILED");
+  assert.equal(direct.err.retryBy, "sha256");
+  assert.equal(direct.err.archiveCommitted, true);
+  assert.equal(direct.err.renderCompleted, false);
+  assert.equal(direct.err.retryAfterMs, undefined);
+});
+
+test("CLI and MCP expose identical late CACHE_BUSY diagnostics; retry by SHA never re-ingests", t => {
+  const { tmp, vaultDir, spawn, png } = commandFixture(t, 1);
+  const previous = process.env.AGY_IRIS_MAX_CROPS;
+  process.env.AGY_IRIS_MAX_CROPS = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_IRIS_MAX_CROPS;
+    else process.env.AGY_IRIS_MAX_CROPS = previous;
+  });
+  const other = path.join(tmp, "second-vault");
+  const warm = png("warm", 120);
+  const ref = png("later", 121);
+  const first = spawn("overview", warm).out;
+  executeTool("iris_overview", { ref: warm, vaultDir: other });
+  const busy = spawn("overview", ref);
+  assert.equal(busy.status, 1);
+  assert.equal(busy.err.code, "CACHE_BUSY");
+  assert.equal(busy.err.archiveCommitted, true);
+  assert.equal(busy.err.renderCompleted, false);
+  assert.equal(busy.err.retryBy, "sha256");
+  assert.equal(busy.err.retryAfterMs, 5000);
+  assert.equal(busy.err.deduplicated, false);
+  const { handlePayload: run } = createMcpHandler();
+  const params = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } };
+  run({ jsonrpc: "2.0", id: 1, method: "initialize", params });
+  run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const reply = run({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "iris_overview", arguments: { ref, vaultDir: other } },
+  });
+  assert.equal(reply.result.isError, true);
+  assert.deepEqual(JSON.parse(reply.result.content[0].text), busy.err);
+  const old = new Date(Date.now() - 10000);
+  fs.utimesSync(first.outputPath, old, old);
+  assert.equal(spawn("overview", busy.err.sha256).status, 0);
+  const note = JSON.parse(executeTool("iris_note", { ref: busy.err.sha256, vaultDir }).text).note;
+  assert.equal(note.seenCount, 1);
 });

@@ -8,15 +8,19 @@
  * - 1:1 native pixel lossless PNG cropping with strict non-empty intersection & overlap tiling
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
-import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile } from "./shared.mjs";
+import {
+  MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsReason, pixelOpsSupported,
+  readDecodeBuffer, assertPngStructure,
+} from "./headers.mjs";
+import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, checkNode, sha256Buffer } from "./shared.mjs";
 
 export { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS };
-export const ALGO_VERSION = "v3";
+export const ALGO_VERSION = "v4";
 export const FOLD_VERSION = "f1";
 export const PAGES_VERSION = "pg1";
 export const GUTTER = 4;
@@ -50,26 +54,25 @@ function requirePixelOps(item) {
   if (!pixelOpsSupported(item)) {
     throw new Error(
       `${item.bitDepth}-bit ${item.format.toUpperCase()} is not supported for these pixel operations; ` +
-      "requires 8-bit PNG/JPEG within the 64 MP / 100 MiB decode budget.",
+      `requires supported 8-bit PNG/JPEG within the 64 MP / 100 MiB decode budget (${pixelOpsReason(item)}).`,
     );
   }
 }
 
 /** Check both the budget and the actual blob header before allocating RGBA pixels. */
 export function decodeImageFile(filePath, format, expected = null) {
-  const stat = fs.statSync(filePath);
-  if (stat.size > MAX_DECODE_FILE_BYTES) {
-    throw new Error(
-      `Image file size (${stat.size} bytes) exceeds pure-JS decode limit (${MAX_DECODE_FILE_BYTES} bytes).`,
-    );
+  checkNode(filePath);
+  const buf = readDecodeBuffer(filePath);
+  if (expected?.sha256 && sha256Buffer(buf) !== expected.sha256) {
+    throw new Error("Immutable blob corruption: SHA-256 mismatch before decoding. Run verify.");
   }
-  const buf = fs.readFileSync(filePath);
   const hdr = parseImageHeader(buf);
   requirePixelOps({ ...hdr, bytes: buf.length });
   if (format !== hdr.format || (expected && (hdr.width !== expected.width || hdr.height !== expected.height))) {
     throw new Error("Image header does not match vault metadata. Run verify.");
   }
   if (format === "png") {
+    assertPngStructure(buf);
     const png = PNG.sync.read(buf);
     return { width: png.width, height: png.height, data: png.data };
   }
@@ -115,7 +118,7 @@ export function renderAreaWindow(src, { p, q, dstX = 0, dstY = 0, dstW, dstH }) 
     return { width, height, data };
   }
   if (p === 1) return integerWindow(src, q, dstX, dstY, dstW, dstH);
-  return areaWindow(src, { dstX, dstY, dstW, dstH, unit: p, stepX: q, stepY: q });
+  return areaWindow(src, { dstX, dstY, dstW, dstH, unitX: p, unitY: p, stepX: q, stepY: q });
 }
 
 function integerWindow(src, k, dstX, dstY, dstW, dstH) {
@@ -167,17 +170,17 @@ function integerWindow(src, k, dstX, dstY, dstW, dstH) {
  * Without one, fit the full source extent to each destination dimension.
  */
 export function downscaleArea(src, dstW, dstH, ratio = null) {
-  // Keep v3 single-image rounding identical to pre-existing cache entries.
+  // Area-fit uses independent exact fractions for the two fitted axes.
   return areaWindow(src, {
     dstW, dstH, stepX: ratio?.q ?? src.width, stepY: ratio?.q ?? src.height,
-    divX: ratio?.p ?? dstW, divY: ratio?.p ?? dstH,
+    unitX: ratio?.p ?? dstW, unitY: ratio?.p ?? dstH,
   });
 }
 
 // For global windows a source pixel spans p units and an output pixel spans q.
 // All weights are integer numerators; the denominator cancels on normalization.
 function areaWindow(src, {
-  dstX = 0, dstY = 0, dstW, dstH, unit = 1, stepX, stepY, divX = 1, divY = 1,
+  dstX = 0, dstY = 0, dstW, dstH, unitX, unitY, stepX, stepY,
 }) {
   const out = new Uint8Array(dstW * dstH * 4);
   const srcData = src.data;
@@ -186,16 +189,16 @@ function areaWindow(src, {
   const stride = src.stride ?? srcW;
 
   for (let dy = 0; dy < dstH; dy++) {
-    const syStart = ((dstY + dy) * stepY) / divY;
-    const syEnd = Math.min(srcH * unit, ((dstY + dy + 1) * stepY) / divY);
-    const iyStart = Math.floor(syStart / unit);
-    const iyEnd = Math.ceil(syEnd / unit);
+    const syStart = (dstY + dy) * stepY;
+    const syEnd = Math.min(srcH * unitY, syStart + stepY);
+    const iyStart = Math.floor(syStart / unitY);
+    const iyEnd = Math.ceil(syEnd / unitY);
 
     for (let dx = 0; dx < dstW; dx++) {
-      const sxStart = ((dstX + dx) * stepX) / divX;
-      const sxEnd = Math.min(srcW * unit, ((dstX + dx + 1) * stepX) / divX);
-      const ixStart = Math.floor(sxStart / unit);
-      const ixEnd = Math.ceil(sxEnd / unit);
+      const sxStart = (dstX + dx) * stepX;
+      const sxEnd = Math.min(srcW * unitX, sxStart + stepX);
+      const ixStart = Math.floor(sxStart / unitX);
+      const ixEnd = Math.ceil(sxEnd / unitX);
 
       let rSum = 0;
       let gSum = 0;
@@ -204,10 +207,10 @@ function areaWindow(src, {
       let wSum = 0;
 
       for (let iy = iyStart; iy < iyEnd; iy++) {
-        const wy = Math.min(syEnd, (iy + 1) * unit) - Math.max(syStart, iy * unit);
+        const wy = Math.min(syEnd, (iy + 1) * unitY) - Math.max(syStart, iy * unitY);
         const rowBase = iy * stride;
         for (let ix = ixStart; ix < ixEnd; ix++) {
-          const wx = Math.min(sxEnd, (ix + 1) * unit) - Math.max(sxStart, ix * unit);
+          const wx = Math.min(sxEnd, (ix + 1) * unitX) - Math.max(sxStart, ix * unitX);
           const w = wx * wy;
           const off = (rowBase + ix) * 4;
           const a = srcData[off + 3];
@@ -275,17 +278,6 @@ function drawText5x7(data, width, height, x, y, text, r, g, b) {
   }
 }
 
-// Preserve the v3 single-image tick positions, including the 5000px ceiling.
-function chooseTickStep(origSpan, renderedSpan) {
-  const candidates = [50, 100, 200, 250, 500, 1000, 2000, 5000];
-  const minPxSpacing = 76;
-  for (const step of candidates) {
-    const px = (step / origSpan) * renderedSpan;
-    if (px >= minPxSpacing) return step;
-  }
-  return 5000;
-}
-
 /**
  * Wrap a rendered overview image with an outer-margin pixel coordinate ruler
  * labeled in ORIGINAL 0-based pixel coordinates (ticks strictly < origW / origH).
@@ -314,9 +306,7 @@ export function addOuterPixelRuler(img, origW, origH, ratio = null, { x = 0, y =
   const mapTick = (pixel, original, rendered) => ratio
     ? Math.floor((pixel * ratio.p) / ratio.q)
     : Math.floor((pixel * rendered) / original);
-  const folded = label !== "PX";
   const tickStep = (start, span, rendered) => {
-    if (!folded) return chooseTickStep(span, rendered);
     // Reserve two label widths: the last tick's label may be shifted left at the edge.
     const spacing = Math.max(76, String(start + span - 1).length * 12 + 4);
     const minimum = ratio ? spacing * ratio.q / ratio.p : spacing * span / rendered;
@@ -342,7 +332,7 @@ export function addOuterPixelRuler(img, origW, origH, ratio = null, { x = 0, y =
     const labelW = label.length * 6 - 1;
     const tx = Math.max(2, RULER_LEFT - 10 - labelW);
     const ty = Math.min(outH - 8, Math.max(RULER_TOP + 2, ry - 3));
-    const tickW = folded ? Math.min(7, RULER_LEFT - tx - labelW - 1) : 7;
+    const tickW = Math.max(1, Math.min(7, RULER_LEFT - tx - labelW - 1));
     fillRect(out, outW, outH, RULER_LEFT - tickW, ry, tickW, 1, 55, 65, 81, 255);
     drawText5x7(out, outW, outH, tx, ty, label, 17, 24, 39);
   }
@@ -411,7 +401,7 @@ function reduced(p, q) {
   return { p: p / d, q: q / d };
 }
 
-/** Keep the single v3 planner independent of layout selection and cache limits. */
+/** Keep the single planner independent of layout selection and cache limits. */
 export function planOverviewScale(origW, origH, opts = {}) {
   const target = clampMaxSide(opts.maxSide);
   const ruler = opts.ruler !== false;
@@ -432,7 +422,7 @@ export function planIntervals(total, count, overlap = 0) {
   return Array.from({ length: count }, (_, i) => [t(i), t(i + 1) + overlap]);
 }
 
-function layoutOptions(opts) {
+export function layoutOptions(opts) {
   const { layout = "auto", mode = "auto", ruler = layout !== "pages", overlap = DEFAULT_STRIP_OVERLAP } = opts;
   if (!["auto", "single", "fold", "pages"].includes(layout)) throw new InvalidParamsError("Invalid overview layout");
   if (!["auto", "integer"].includes(mode)) throw new InvalidParamsError("Invalid overview mode");
@@ -454,6 +444,11 @@ function layoutOptions(opts) {
 
 function evidence(pixelExact) {
   return { pixelExact, maxNoteLevel: pixelExact ? "verified-1:1" : "overview" };
+}
+
+// Passing through the original is a transport choice, not a precision claim.
+export function fitsDirect({ width, height, format }) {
+  return Math.max(width, height) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE && ["png", "jpeg", "webp"].includes(format);
 }
 
 // First calculate the virtual extent and page count only. Fold navigation
@@ -550,8 +545,8 @@ function selectLayout(item, options, maxCrops) {
   const long = Math.max(width, height);
   const bounds = { ...options, axis, short, long };
   const limit = Math.min(maxCrops, MAX_TILES_PER_CALL);
-  const direct = layout !== "pages" && !ruler && long <= maxSide;
-  if (!direct) {
+  const directBlob = layout !== "pages" && !ruler && long <= maxSide;
+  if (!directBlob) {
     if (item.format !== undefined) requirePixelOps(item);
     else if (width * height > MAX_DECODE_PIXELS || item.bytes > MAX_DECODE_FILE_BYTES) {
       // Even size-only planning must not suggest an impossible crop or fold.
@@ -579,7 +574,9 @@ function selectLayout(item, options, maxCrops) {
       return foldLayout(bounds, fold, limit);
     }
   }
-  return { ...single, layout: "single", ...evidence(direct) };
+  // Size-only planning describes geometry. Real images must pass the format gate too.
+  const pixelExact = directBlob && (item.format === undefined || fitsDirect(item));
+  return { ...single, layout: "single", directBlob, ...evidence(pixelExact) };
 }
 
 export function planOverviewLayout(itemOrSize, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
@@ -587,15 +584,92 @@ export function planOverviewLayout(itemOrSize, opts = {}, maxCrops = MAX_TILES_P
   return selectLayout(item, layoutOptions(opts), maxCrops);
 }
 
-// Reserve the entire batch under the vault lock. The closing pass renews its
-// short-lived protection even if the first file took a long time to render.
-function withCacheBatch(vault, paths, render) {
-  return vault.withLock(() => {
-    vault.pruneCrops(paths);
+function cacheHash(file) {
+  return createHash("sha256").update(path.basename(file)).update("\0");
+}
+
+// Validate the exact cache identity and bytes, without inflating the PNG.
+// Chunked hashing also bounds the scratch space for large autoTile:false crops.
+export function validCache(vault, file, width, height) {
+  const png = checkNode(vault.absPath(file));
+  const sidecar = vault.absPath(file + ".sha256");
+  if (!png || png.size < 33 || checkNode(sidecar)?.size !== 64) return false;
+  const digest = fs.readFileSync(sidecar, "utf8");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(png.size, 256 * 1024));
+    const hash = cacheHash(file);
+    for (let pos = 0; pos < png.size;) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, png.size - pos), pos);
+      if (!n) return false;
+      if (!pos) {
+        if (n < 33) return false;
+        let header;
+        try { header = parseImageHeader(buf.subarray(0, 33)); } catch { return false; }
+        if (header.format !== "png" || header.bitDepth !== 8 || header.interlace !== 0 ||
+            (width && (header.width !== width || header.height !== height))) return false;
+      }
+      hash.update(buf.subarray(0, n));
+      pos += n;
+    }
+    return fs.fstatSync(fd).size === png.size && hash.digest("hex") === digest;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function saveCache(vault, file, image) {
+  const png = encodePng(image);
+  const digest = cacheHash(file).update(png).digest("hex");
+  atomicWriteFile(vault.absPath(file), png, { durable: false });
+  atomicWriteFile(vault.absPath(file + ".sha256"), digest, { durable: false });
+}
+
+// Only successful reservations become promises to later requests in a batch.
+function withCacheBatch(vault, paths, protectedPaths, render) {
+  const reserved = new Set([...(protectedPaths ?? []), ...paths]);
+  const result = vault.withLock(() => {
+    vault.directory(vault.cropsDir, true);
+    vault.pruneCrops(reserved);
     const result = render();
-    vault.pruneCrops(paths);
+    vault.pruneCrops(reserved);
     return result;
   });
+  for (const file of paths) protectedPaths?.add(file);
+  return result;
+}
+
+// Planning is side-effect free. A late cache failure, unlike a planning
+// failure, can follow a completed archive write and must not invite replay.
+function renderRef(item, prepare, render) {
+  const status = {};
+  for (const key of ["archiveCommitted", "deduplicated", "noteCommitted", "indexUpdated", "pendingRecovery",
+    "pendingError", "indexError", "recovery", "lockReleased", "lockRecovery", "lockError", "retryable"]) {
+    if (item[key] !== undefined) status[key] = item[key];
+  }
+  // SHA planning follows resolution (and possibly recovery). Keep the
+  // original parameter error and its details, not a render/retry error.
+  let plan;
+  try {
+    plan = prepare();
+  } catch (err) {
+    if (item.lockReleased === false) err.details = { ...err.details, ...status };
+    throw err;
+  }
+  try {
+    if (item.indexUpdated === false || item.lockReleased === false) {
+      const code = item.indexUpdated === false ? "INDEX_RECOVERY_REQUIRED" : "LOCK_RECOVERY_REQUIRED";
+      throw Object.assign(new Error(code), { details: { code } });
+    }
+    return { ...status, ...render(plan) };
+  } catch (err) {
+    err.details = {
+      code: "RENDER_FAILED", sha256: item.sha256, archiveCommitted: false, renderCompleted: false,
+      ...(item.indexUpdated !== false && item.lockReleased !== false && { retryBy: "sha256" }),
+      ...status, ...err.details,
+    };
+    throw err;
+  }
 }
 
 // Use a strided view of the original matrix. Only the rendered strip and its
@@ -630,13 +704,13 @@ function renderSingle(src, plan) {
   return plan.ruler ? addOuterPixelRuler(rendered, src.width, src.height, plan.ratio) : rendered;
 }
 
-function renderPages(vault, item, plan, filePrefix) {
+function renderPages(vault, item, plan, filePrefix, protectedPaths) {
   const paths = plan.pages.map(page => path.join(vault.cropsDir, filePrefix + page.suffix));
-  withCacheBatch(vault, new Set(paths), () => {
+  return withCacheBatch(vault, paths, protectedPaths, () => {
     let src;
     for (const page of plan.pages) {
       const file = paths[page.page - 1];
-      page.cached = fs.existsSync(file);
+      page.cached = validCache(vault, file, ...page.size);
       if (page.cached) continue;
       src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
       const image = renderAreaWindow(src, {
@@ -645,10 +719,10 @@ function renderPages(vault, item, plan, filePrefix) {
         dstY: plan.axis === "y" ? page.u : 0,
         dstW: page.size[0], dstH: page.size[1],
       });
-      atomicWriteFile(file, encodePng(image));
+      saveCache(vault, file, image);
     }
+    return { ...plan, cropsDir: vault.cropsDir, filePrefix };
   });
-  return { ...plan, cropsDir: vault.cropsDir, filePrefix };
 }
 
 function renderOverview(vault, item, options, plan, protectedPaths) {
@@ -662,15 +736,17 @@ function renderOverview(vault, item, options, plan, protectedPaths) {
   const tag = `m${maxSide}_o${overlap}_${mode === "integer" ? "i" : "a"}`;
   const prefix = `${sha256}_ov_${ALGO_VERSION}_`;
   if (plan.layout === "pages") {
-    return { ...identity, ...renderPages(vault, item, plan, `${prefix}${PAGES_VERSION}_${tag}_`) };
+    return { ...identity, ...renderPages(vault, item, plan, `${prefix}${PAGES_VERSION}_${tag}_`, protectedPaths) };
   }
 
   const originalSize = `${width}x${height}`;
   const blobPath = vault.absPath(item.blobRelPath);
-  if (plan.pixelExact) {
+  if (plan.directBlob) {
+    const actual = vault.verifyBlob(item);
     return {
       ...identity, layout: "single", originalSize, outputSize: originalSize, strategy: "direct-blob",
-      divisor: 1, ruler: false, cached: true, outputPath: blobPath, ...evidence(true),
+      divisor: 1, ruler: false, cached: true, outputPath: blobPath,
+      ...evidence(fitsDirect(actual)),
     };
   }
 
@@ -678,18 +754,16 @@ function renderOverview(vault, item, options, plan, protectedPaths) {
   const key = folded ? `${FOLD_VERSION}_${tag}_k${plan.foldCount}`
     : `${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${maxSide}_r${plan.ruler ? 1 : 0}`;
   const outputPath = path.join(vault.cropsDir, prefix + key + ".png");
-  const reserved = new Set(protectedPaths);
-  reserved.add(outputPath);
-  const cached = withCacheBatch(vault, reserved, () => {
-    if (fs.existsSync(outputPath)) return true;
-    const src = decodeImageFile(blobPath, item.format, item);
+  const cache = withCacheBatch(vault, [outputPath], protectedPaths, () => {
+    if (validCache(vault, outputPath, plan.finalWidth, plan.finalHeight)) return { cached: true };
+    const src = decodeImageFile(vault.absPath(blobPath), item.format, item);
     const image = folded ? renderFold(src, plan) : renderSingle(src, plan);
-    atomicWriteFile(outputPath, encodePng(image));
-    return false;
+    saveCache(vault, outputPath, image);
+    return { cached: false };
   });
   const result = {
     ...identity, originalSize, outputSize: `${plan.finalWidth}x${plan.finalHeight}`,
-    outputPath, cached, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
+    outputPath, ...cache, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
   };
   if (folded) {
     return {
@@ -716,12 +790,14 @@ export function overviewRef(vault, ref, opts = {}, meta = {}) {
   let plan;
   const item = vault.resolveRef(ref, {
     ...meta, autoIngest: true,
+    decode: options.ruler || options.layout === "pages" ||
+      (header => Math.max(header.width, header.height) > options.maxSide),
     beforeIngest(snapshot) {
       plan = selectLayout(snapshot, options, vault.maxCrops);
     },
   });
-  plan ??= selectLayout(item, options, vault.maxCrops);
-  return renderOverview(vault, item, options, plan, opts.protectedPaths);
+  return renderRef(item, () => plan ?? selectLayout(item, options, vault.maxCrops),
+    selected => renderOverview(vault, item, options, selected, opts.protectedPaths));
 }
 
 /**
@@ -893,47 +969,49 @@ export function cropRef(vault, ref, opts = {}, meta = {}) {
   let boxes;
   const item = vault.resolveRef(ref, {
     ...meta,
-    autoIngest: true,
+    autoIngest: true, decode: true,
     beforeIngest(snapshot) {
       boxes = planCrops(snapshot, opts, vault.maxCrops);
     },
   });
-  return renderCrops(vault, item, boxes ?? planCrops(item, opts, vault.maxCrops));
+  return renderRef(item, () => boxes ?? planCrops(item, opts, vault.maxCrops),
+    selected => renderCrops(vault, item, selected, opts.protectedPaths));
 }
 
 export function generateCrops(vault, item, opts = {}) {
-  return renderCrops(vault, item, planCrops(item, opts, vault.maxCrops));
+  return renderCrops(vault, item, planCrops(item, opts, vault.maxCrops), opts.protectedPaths);
 }
 
-function renderCrops(vault, item, boxes) {
+function renderCrops(vault, item, boxes, protectedPaths) {
   const paths = boxes.map((box) =>
     path.join(vault.cropsDir, `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`),
   );
-  const outputs = withCacheBatch(vault, new Set(paths), () => {
+  const batch = withCacheBatch(vault, paths, protectedPaths, () => {
     let src;
-    return boxes.map(({ x, y, w, h, label }, i) => {
+    const crops = boxes.map(({ x, y, w, h, label }, i) => {
       const outputPath = paths[i];
-      const cached = fs.existsSync(outputPath);
+      const cached = validCache(vault, outputPath, w, h);
       if (!cached) {
         src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
-        atomicWriteFile(outputPath, encodePng(cropRgba(src, x, y, w, h)));
+        saveCache(vault, outputPath, cropRgba(src, x, y, w, h));
       }
       return {
         label,
         region: { x, y, w, h },
         size: `${w}x${h}`,
+        fitsReadFileSize: Math.max(w, h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
         fitsLosslessReadFile: Math.max(w, h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
         cached,
         outputPath,
       };
     });
+    return { crops, count: crops.length };
   });
 
   return {
     sha256: item.sha256,
     shortId: item.sha256.slice(0, 12),
     originalSize: `${item.width}x${item.height}`,
-    count: outputs.length,
-    crops: outputs,
+    ...batch,
   };
 }

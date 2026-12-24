@@ -4,9 +4,9 @@
  * Shares core vault/imaging/action-resolution logic with the Stdio MCP server.
  */
 
-import { cropRef, overviewRef } from "./imaging.mjs";
-import { SERVER_INFO, resolveNoteAction, startStdioServer } from "./mcp-server.mjs";
-import { InvalidParamsError, IrisVault } from "./vault.mjs";
+import { cropRef, overviewRef, layoutOptions } from "./imaging.mjs";
+import { SERVER_INFO, inspectReport, isDirectExecution, needsRecovery, resolveNoteAction, startStdioServer, toolError } from "./mcp-server.mjs";
+import { IrisVault } from "./vault.mjs";
 
 function printHelp() {
   console.log(`agy-iris v${SERVER_INFO.version} — Immutable Raw Image Store for Antigravity (CLI & Stdio MCP)
@@ -24,6 +24,10 @@ Usage:
   agy-iris rebuild-index [--vault <dir>]
   agy-iris mcp [--vault <dir>]
 
+Options also accept --name=value. Use -- to end options.
+Crop overlap always defaults to 60 px (120 suggested for long strips).
+Grid extends each internal edge by overlap, sharing 2×overlap.
+
 Environment:
   AGY_IRIS_VAULT      Override default vault directory (default: D:\\agy-iris-vault)
   AGY_IRIS_MAX_CROPS  LRU limit for managed derived files in crops/ (default: 120)
@@ -32,8 +36,8 @@ Environment:
 }
 
 function parseBoxString(raw) {
-  const parts = String(raw).split(",").map((s) => Number(s.trim()));
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+  const parts = raw.split(",").map(s => s.trim() ? Number(s) : NaN);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n)) || parts[2] <= 0 || parts[3] <= 0) {
     throw new Error(`Invalid box "${raw}" — expected "x,y,w,h"`);
   }
   return { x: parts[0], y: parts[1], w: parts[2], h: parts[3] };
@@ -45,254 +49,170 @@ function parseGridString(raw) {
   return { cols: Number(m[1]), rows: Number(m[2]) };
 }
 
+// Every accepted flag has one spelling, scope and conversion rule. Repeated
+// options are permitted only for lists; aliases share the same destination.
+const sourceCommands = "inspect overview crop note";
+const definitions = {
+  "--help": ["help", "*", true], "-h": ["help", "*", true],
+  "--vault": ["vault", "*"],
+  "--client": ["client", sourceCommands + " index"],
+  "--conversation-id": ["conversationId", sourceCommands + " index"],
+  "--project": ["project", sourceCommands + " index"],
+  "--via": ["via", "inspect"],
+  "--tag": ["tags", "inspect note index", String, true],
+  "--user-title": ["userTitle", "inspect note"],
+  "--overview": ["overview", "inspect", true], "--no-overview": ["overview", "inspect", false],
+  "--ruler": ["ruler", "overview", true], "--no-ruler": ["ruler", "overview", false],
+  "--layout": ["layout", "overview"], "--mode": ["mode", "overview"],
+  "--max-side": ["maxSide", "overview", integer],
+  "--overlap": ["overlap", "overview crop", integer],
+  "--box": ["boxes", "crop", parseBoxString, true], "--grid": ["grid", "crop", parseGridString],
+  "--no-auto-tile": ["autoTile", "crop", false],
+  "--read": ["read", "note", true], "--meta": ["meta", "note", true],
+  "--full": ["region", "note", "full"],
+  "--region": ["region", "note", raw => raw === "full" ? raw : parseBoxString(raw)],
+  "--text": ["text", "note"], "--level": ["level", "note"], "--model": ["model", "note"],
+  "--ai-title": ["aiTitle", "note"], "--summary": ["summary", "note"],
+  "--status": ["status", "index"], "--sort-by": ["sortBy", "index"],
+  "--limit": ["limit", "index", integer], "--query": ["query", "index"],
+};
+
+function integer(raw, name) {
+  if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error("Invalid " + name);
+  return Number(raw);
+}
+
+function takeValue(name, inline, next) {
+  // A leading minus is valid for crop coordinates. A literal option-like
+  // string must be attached with "=", never consumed from another switch.
+  if (inline === undefined && (next === undefined || next.startsWith("--") || next === "-h")) {
+    throw new Error("Missing value for " + name);
+  }
+  const value = inline ?? next;
+  if (!value.trim() && name !== "--user-title") throw new Error("Empty value for " + name);
+  return value;
+}
+
+const arity = { overview: 1, crop: 1, note: 1, index: 0, verify: 0, "rebuild-index": 0, mcp: 0, help: 0 };
+
 export function parseArgs(argv) {
-  const positionals = [];
-  const flags = {
-    tags: [],
-    boxes: [],
-  };
+  const positionals = [], used = [];
+  const flags = {};
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--help" || a === "-h") {
-      flags.help = true;
-    } else if (a === "--overview" || a === "--no-overview") {
-      if (flags.overview !== undefined) throw new Error("Specify only one overview flag");
-      flags.overview = a === "--overview";
-    } else if (a === "--ruler" || a === "--no-ruler") {
-      if (flags.ruler !== undefined) throw new Error("Specify only one ruler flag");
-      flags.ruler = a === "--ruler";
-    } else if (a === "--layout" && i + 1 < argv.length) {
-      flags.layout = argv[++i];
-    } else if (a === "--no-auto-tile") {
-      flags.autoTile = false;
-    } else if (a === "--read") {
-      flags.read = true;
-    } else if (a === "--meta") {
-      flags.meta = true;
-    } else if (a === "--full") {
-      if (flags.region !== undefined) throw new Error("--full and --region are mutually exclusive");
-      flags.region = "full";
-    } else if (a === "--vault" && i + 1 < argv.length) {
-      flags.vault = argv[++i];
-    } else if (a === "--client" && i + 1 < argv.length) {
-      flags.client = argv[++i];
-    } else if (a === "--via" && i + 1 < argv.length) {
-      flags.via = argv[++i];
-    } else if (a === "--conversation-id" && i + 1 < argv.length) {
-      flags.conversationId = argv[++i];
-    } else if (a === "--model" && i + 1 < argv.length) {
-      flags.model = argv[++i];
-    } else if (a === "--project" && i + 1 < argv.length) {
-      flags.project = argv[++i];
-    } else if (a === "--tag" && i + 1 < argv.length) {
-      flags.tags.push(argv[++i]);
-    } else if (a === "--mode" && i + 1 < argv.length) {
-      flags.mode = argv[++i];
-    } else if (a === "--max-side" && i + 1 < argv.length) {
-      flags.maxSide = Number(argv[++i]);
-    } else if (a === "--box" && i + 1 < argv.length) {
-      flags.boxes.push(parseBoxString(argv[++i]));
-    } else if (a === "--grid" && i + 1 < argv.length) {
-      flags.grid = parseGridString(argv[++i]);
-    } else if (a === "--overlap" && i + 1 < argv.length) {
-      const overlap = argv[++i];
-      if (!overlap.trim() || !Number.isSafeInteger(Number(overlap))) throw new Error("Invalid --overlap");
-      flags.overlap = Number(overlap);
-    } else if (a === "--level" && i + 1 < argv.length) {
-      flags.level = argv[++i];
-    } else if (a === "--text" && i + 1 < argv.length) {
-      flags.text = argv[++i];
-    } else if (a === "--region" && i + 1 < argv.length) {
-      if (flags.region !== undefined) throw new Error("--full and --region are mutually exclusive");
-      const val = argv[++i];
-      flags.region = val === "full" ? "full" : parseBoxString(val);
-    } else if (a === "--ai-title" && i + 1 < argv.length) {
-      flags.aiTitle = argv[++i];
-    } else if (a === "--user-title" && i + 1 < argv.length) {
-      flags.userTitle = argv[++i];
-    } else if (a === "--summary" && i + 1 < argv.length) {
-      flags.summary = argv[++i];
-    } else if (a === "--status" && i + 1 < argv.length) {
-      flags.status = argv[++i];
-    } else if (a === "--query" && i + 1 < argv.length) {
-      flags.query = argv[++i];
-    } else if (a === "--sort-by" && i + 1 < argv.length) {
-      flags.sortBy = argv[++i];
-    } else if (a === "--limit" && i + 1 < argv.length) {
-      flags.limit = Number(argv[++i]);
-    } else if (a.startsWith("-")) {
-      throw new Error(`Unknown option: ${a}`);
-    } else {
-      positionals.push(a);
+    const token = argv[i];
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!token.startsWith("-")) {
+      positionals.push(token);
+      continue;
+    }
+    const eq = token.indexOf("=");
+    const name = eq < 0 ? token : token.slice(0, eq);
+    if (!Object.hasOwn(definitions, name)) throw new Error("Unknown option: " + name);
+    const [key, scope, convert = String, repeat] = definitions[name];
+    used.push([name, scope]);
+    if (!repeat && Object.hasOwn(flags, key)) throw new Error("Duplicate or conflicting option: " + name);
+    let value = convert;
+    if (typeof convert === "function") {
+      const raw = takeValue(name, eq < 0 ? undefined : token.slice(eq + 1), argv[i + 1]);
+      if (eq < 0) i++;
+      value = convert(raw, name);
+    } else if (eq >= 0) throw new Error("Unexpected value for " + name);
+    if (repeat) (flags[key] ??= []).push(value);
+    else flags[key] = value;
+  }
+  const [command = "", ...rest] = positionals;
+  for (const [name, scope] of used) {
+    if (scope !== "*" && !scope.split(" ").includes(command)) {
+      throw new Error(name + " only applies to " + scope.replaceAll(" ", " and "));
     }
   }
-  const command = positionals[0] || "";
-  if (command !== "overview") {
-    if (flags.ruler !== undefined) throw new Error(`${flags.ruler ? "--ruler" : "--no-ruler"} only applies to overview`);
-    if (flags.layout !== undefined) throw new Error("--layout only applies to overview");
+  if (!flags.help && command) {
+    if (command === "inspect") {
+      if (!rest.length || rest.length > 20 || (flags.overview && rest.length > 3)) {
+        throw new Error("inspect requires 1..20 refs (at most 3 with --overview)");
+      }
+    } else {
+      if (!Object.hasOwn(arity, command)) throw new Error("Unknown command: " + command);
+      if (rest.length !== arity[command]) throw new Error(command + " expects " + arity[command] + " positional arguments");
+    }
+    if (rest.some(ref => !ref.trim())) throw new Error("Expected a non-empty image reference");
+    if (command === "overview") layoutOptions(flags);
+    if (command === "crop") {
+      const { boxes, grid, overlap } = flags;
+      if (!!boxes === !!grid || boxes?.length > 32) throw new Error("Provide 1..32 --box values or one --grid");
+      if (overlap < 0) throw new Error("Invalid --overlap");
+      if (grid && (grid.cols < 1 || grid.cols > 8 || grid.rows < 1 || grid.rows > 8 || grid.cols * grid.rows > 32)) {
+        throw new Error("Invalid --grid");
+      }
+    }
+    if (command === "note") {
+      const action = resolveNoteAction(flags);
+      if (action === "append") {
+        if (flags.meta || !["overview", "verified-1:1"].includes(flags.level)) {
+          throw new Error("--text requires --level overview|verified-1:1 and excludes --meta");
+        }
+        const region = flags.region;
+        if (region && region !== "full" && (region.x < 0 || region.y < 0 || !Object.values(region).every(Number.isSafeInteger))) {
+          throw new Error("Invalid --region");
+        }
+      } else if (flags.level || flags.region || flags.model) {
+        throw new Error("--level, --region, --full and --model require --text");
+      }
+    }
+    if (command === "index") {
+      if (flags.status && !["none", "overview", "verified-1:1"].includes(flags.status)) throw new Error("Invalid --status");
+      if (flags.sortBy && !["lastSeenAt", "fileMtime"].includes(flags.sortBy)) throw new Error("Invalid --sort-by");
+      if (flags.tags?.length > 1 || flags.limit < 1 || flags.limit > 100) throw new Error("Expected one --tag and --limit 1..100");
+    }
   }
-  if (flags.overlap !== undefined && command !== "overview" && command !== "crop") {
-    throw new Error("--overlap only applies to overview and crop");
-  }
-  if (flags.overview !== undefined && command !== "inspect") {
-    throw new Error("--overview and --no-overview only apply to inspect");
-  }
-  return { command, rest: positionals.slice(1), flags };
+  return { command, rest, flags };
 }
 
 function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
-  if (!command || flags.help || command === "help") {
-    printHelp();
-    process.exit(0);
-  }
-
+  if (!command || flags.help || command === "help") return printHelp();
   if (command === "mcp") {
     if (flags.vault) process.env.AGY_IRIS_VAULT = flags.vault;
-    startStdioServer();
-    return;
+    return startStdioServer();
   }
-
   const vault = new IrisVault(flags.vault);
-
+  const ref = rest[0];
+  const meta = {
+    client: flags.client || "cli", conversationId: flags.conversationId, project: flags.project,
+    tags: flags.tags, via: flags.via, aiTitle: flags.aiTitle, summary: flags.summary,
+    userTitle: flags.userTitle, allowOverwriteUserTitle: flags.userTitle !== undefined,
+  };
+  let result;
   if (command === "inspect") {
-    if (rest.length === 0) throw new Error("inspect requires at least one file path or sha256 ref");
-    const meta = {
-      client: flags.client || "cli", via: flags.via, conversationId: flags.conversationId,
-      project: flags.project, tags: flags.tags, userTitle: flags.userTitle,
-      allowOverwriteUserTitle: flags.userTitle !== undefined,
-    };
-    const items = vault.inspect(rest, { ...meta, overview: flags.overview });
-    console.log(JSON.stringify({ vaultDir: vault.root, count: items.length, items }, null, 2));
-    if (items.some(item => item.error)) process.exitCode = 1;
-    return;
-  }
-
-  if (command === "overview") {
-    if (!rest[0]) throw new Error("overview requires a sha256 ref or file path");
-    if (flags.mode !== undefined && !["integer", "auto"].includes(flags.mode)) throw new Error("Invalid --mode");
-    if (flags.maxSide !== undefined && !Number.isSafeInteger(flags.maxSide)) throw new Error("Invalid --max-side");
-    const res = overviewRef(vault, rest[0], {
-      layout: flags.layout,
-      overlap: flags.overlap,
-      ruler: flags.ruler,
-      mode: flags.mode,
-      maxSide: flags.maxSide,
-    }, {
-      client: flags.client || "cli",
-      conversationId: flags.conversationId,
-      project: flags.project,
+    result = inspectReport(vault, vault.inspect(rest, { ...meta, overview: flags.overview }));
+  } else if (command === "overview") {
+    result = overviewRef(vault, ref, flags, meta);
+  } else if (command === "crop") {
+    result = cropRef(vault, ref, flags, meta);
+  } else if (command === "note") {
+    const action = resolveNoteAction(flags);
+    if (action === "read") result = vault.readNote(ref);
+    else if (action === "meta") result = vault.updateMeta(ref, meta);
+    else result = vault.appendNote(ref, {
+      ...meta, level: flags.level, content: flags.text, region: flags.region, model: flags.model,
     });
-    console.log(JSON.stringify(res, null, 2));
-    return;
-  }
+  } else if (command === "index") {
+    result = vault.queryIndex({ ...flags, tag: flags.tags?.[0], noteStatus: flags.status });
+  } else if (command === "verify") result = vault.verify();
+  else if (command === "rebuild-index") result = vault.rebuildIndex();
 
-  if (command === "crop") {
-    if (!rest[0]) throw new Error("crop requires a sha256 ref or file path");
-    const res = cropRef(vault, rest[0], {
-      boxes: flags.boxes.length > 0 ? flags.boxes : undefined,
-      grid: flags.grid,
-      ...(flags.overlap !== undefined && { overlap: flags.overlap }),
-      autoTile: flags.autoTile !== false,
-    }, {
-      client: flags.client || "cli",
-      conversationId: flags.conversationId,
-      project: flags.project,
-    });
-    console.log(JSON.stringify(res, null, 2));
-    return;
-  }
-
-  if (command === "note") {
-    if (!rest[0]) throw new Error("note requires a sha256 ref or file path");
-    const action = resolveNoteAction({
-      read: flags.read,
-      meta: flags.meta,
-      text: flags.text,
-      aiTitle: flags.aiTitle,
-      userTitle: flags.userTitle,
-      summary: flags.summary,
-      tags: flags.tags,
-      project: flags.project,
-    });
-    if (action !== "append" && (flags.level !== undefined || flags.region !== undefined || flags.text !== undefined)) {
-      throw new Error("--level, --region and --full require a note with --text");
-    }
-    if (action === "read") {
-      const res = vault.readNote(rest[0]);
-      console.log(JSON.stringify(res, null, 2));
-      return;
-    }
-    if (action === "meta") {
-      const res = vault.updateMeta(rest[0], {
-        userTitle: flags.userTitle,
-        aiTitle: flags.aiTitle,
-        summary: flags.summary,
-        tags: flags.tags,
-        project: flags.project,
-        client: flags.client || "cli",
-        conversationId: flags.conversationId,
-        allowOverwriteUserTitle: flags.userTitle !== undefined,
-      });
-      console.log(JSON.stringify(res, null, 2));
-      if (res.indexUpdated === false) process.exitCode = 1;
-      return;
-    }
-    const res = vault.appendNote(rest[0], {
-      level: flags.level,
-      content: flags.text,
-      region: flags.region,
-      userTitle: flags.userTitle,
-      aiTitle: flags.aiTitle,
-      summary: flags.summary,
-      tags: flags.tags,
-      project: flags.project,
-      client: flags.client || "cli",
-      model: flags.model,
-      conversationId: flags.conversationId,
-      allowOverwriteUserTitle: flags.userTitle !== undefined,
-    });
-    console.log(JSON.stringify(res, null, 2));
-    if (res.indexUpdated === false) process.exitCode = 1;
-    return;
-  }
-
-  if (command === "index") {
-    const res = vault.queryIndex({
-      client: flags.client,
-      project: flags.project,
-      tag: flags.tags[0],
-      noteStatus: flags.status,
-      conversationId: flags.conversationId,
-      query: flags.query,
-      sortBy: flags.sortBy,
-      limit: flags.limit,
-    });
-    console.log(JSON.stringify(res, null, 2));
-    return;
-  }
-
-  if (command === "verify") {
-    const res = vault.verify();
-    console.log(JSON.stringify(res, null, 2));
-    if (!res.ok) process.exit(1);
-    return;
-  }
-
-  if (command === "rebuild-index") {
-    const res = vault.rebuildIndex();
-    console.log(JSON.stringify(res, null, 2));
-    return;
-  }
-
-  throw new Error(`Unknown command: ${command}`);
+  console.log(JSON.stringify(result, null, 2));
+  if (result.ok === false || result.failed || result.partial || needsRecovery(result)) process.exitCode = 1;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(err instanceof InvalidParamsError && err.details
-    ? JSON.stringify(err.details)
-    : `agy-iris error: ${err.message}`);
-  process.exit(1);
+if (isDirectExecution(import.meta.url)) {
+  try {
+    main();
+  } catch (err) {
+    console.error(JSON.stringify(toolError(err)));
+    process.exitCode = 1;
+  }
 }

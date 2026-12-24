@@ -9,14 +9,18 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { MIME_BY_FORMAT, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
-import { generateOverview, planOverviewScale } from "./imaging.mjs";
+import { isDeepStrictEqual } from "node:util";
+import {
+  MIME_BY_FORMAT, needsImageProbe, parseImageHeader, pixelOpsReason, pixelOpsSupported, probeImageFile,
+} from "./headers.mjs";
+import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
 import {
   ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, TRANSIENT_FS_CODES,
-  atomicWriteFile, retryTransient, sleepSync,
+  atomicWriteFile, checkNode, managedPath, physicalKey, physicalRoot, retryTransient,
+  sha256Buffer, sleepSync, syncDirectory, writeTemp,
 } from "./shared.mjs";
 
-export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile };
+export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, sha256Buffer };
 
 export const DEFAULT_VAULT_DIR = "D:\\agy-iris-vault";
 export const INDEX_SCHEMA_VERSION = 1;
@@ -29,10 +33,11 @@ const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
 const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
 const CROP_GRACE_MS = 5000;
+const DELIVERY_LOCK_TIMEOUT_MS = 1000;
 
 export function resolveVaultDir(explicitDir) {
   const dir = explicitDir || process.env.AGY_IRIS_VAULT || DEFAULT_VAULT_DIR;
-  return path.resolve(dir);
+  return physicalRoot(dir);
 }
 
 export function resolveMaxCrops(explicitMax) {
@@ -42,12 +47,38 @@ export function resolveMaxCrops(explicitMax) {
   return DEFAULT_MAX_CROPS;
 }
 
-export function sha256Buffer(buf) {
-  return crypto.createHash("sha256").update(buf).digest("hex");
+const PROBE_KEYS = ["interlace", "supportedJPEG", "estimatedDecoderBytes"];
+
+function validProbe(data) {
+  return (data.interlace === undefined || (data.format === "png" && [0, 1].includes(data.interlace))) &&
+    (data.supportedJPEG === undefined || (data.format === "jpeg" && typeof data.supportedJPEG === "boolean")) &&
+    (data.estimatedDecoderBytes === undefined || (data.format === "jpeg" &&
+      Number.isSafeInteger(data.estimatedDecoderBytes) && data.estimatedDecoderBytes > 0));
 }
 
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true });
+function digestNote(note) {
+  return sha256Buffer(JSON.stringify(note));
+}
+
+function cleanupTemp(tmp) {
+  if (!tmp) return;
+  try { retryTransient(() => fs.unlinkSync(tmp)); } catch { /* never undo publication */ }
+}
+
+function lockFailure(err) {
+  return {
+    lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+    lockError: shorten(err.message, 240),
+  };
+}
+
+function releaseStatus(result) {
+  return result.lockReleased === false ? lockFailure(new Error(result.lockError)) : {};
+}
+
+function commitStatus(result) {
+  const { item, pending, sourcesCount, notePath, ...status } = result;
+  return status;
 }
 
 function isPlainObject(v) {
@@ -56,6 +87,7 @@ function isPlainObject(v) {
 
 // Hash one file at a time. The parser can seek to individual JPEG/RIFF segments.
 function readBlobInfo(filePath, expectedSha, needHeader = true) {
+  checkNode(filePath);
   const fd = fs.openSync(filePath, "r");
   try {
     const size = fs.fstatSync(fd).size;
@@ -86,34 +118,14 @@ function readBlobInfo(filePath, expectedSha, needHeader = true) {
   }
 }
 
-// No overwrite-capable fallback. A hard link is the commit point; cleanup is not publication.
-function publishImmutableBlob(absBlob, buf, expectedSha256, verifyStaged) {
-  const verifyExisting = () => {
-    readBlobInfo(absBlob, expectedSha256, false);
-    return true;
-  };
-  if (fs.existsSync(absBlob)) return verifyExisting();
-  const dir = path.dirname(absBlob);
-  ensureDir(dir);
-  const tmpPath = path.join(dir, `.${expectedSha256}.${crypto.randomUUID()}.tmp`);
+// Link the already verified inode. An EEXIST race never authorizes replacement.
+function publishImmutableBlob(staged, absBlob, sha) {
+  checkNode(absBlob);
   try {
-    fs.writeFileSync(tmpPath, buf, { flag: "wx" });
-    // Verify the staged inode, not the final name: a failed read-back must
-    // leave only the disposable temp file for the finally block.
-    if (verifyStaged) readBlobInfo(tmpPath, expectedSha256);
-    try {
-      fs.linkSync(tmpPath, absBlob);
-    } catch (err) {
-      if (err.code === "EEXIST") return verifyExisting();
-      throw new Error(`Cannot publish immutable blob by hard link (${err.code}): ${err.message}`, { cause: err });
-    }
-    return false;
-  } finally {
-    try {
-      retryTransient(() => fs.unlinkSync(tmpPath));
-    } catch {
-      // A leftover hidden temporary link is safer than changing the published file.
-    }
+    fs.linkSync(staged, absBlob);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw new Error(`Cannot publish immutable blob by hard link (${err.code}): ${err.message}`, { cause: err });
+    readBlobInfo(absBlob, sha, false);
   }
 }
 
@@ -220,7 +232,8 @@ function computeNoteStatus(observations) {
 
 const OBSERVATION_FIELDS = ["level", "content", "region", "full"];
 
-function prepareObservations(entry, { width, height }) {
+function prepareObservations(entry, image) {
+  const { width, height } = image;
   const batch = Object.hasOwn(entry, "observations");
   if (batch && OBSERVATION_FIELDS.some(key => Object.hasOwn(entry, key))) {
     throw new InvalidParamsError("observations and flat observation fields are mutually exclusive");
@@ -229,7 +242,7 @@ function prepareObservations(entry, { width, height }) {
   if (!Array.isArray(rows) || rows.length < 1 || rows.length > 32) {
     throw new InvalidParamsError("observations must contain 1..32 items");
   }
-  const large = Math.max(width, height) > ANTIGRAVITY_LOSSLESS_MAX_SIDE;
+  const requiresRegion = !fitsDirect(image);
   return Array.from(rows, (row, i) => {
     const fail = message => { throw new InvalidParamsError(`observations[${i}]: ${message}`); };
     if (!isPlainObject(row) || (batch && Object.keys(row).some(k => !OBSERVATION_FIELDS.includes(k)))) {
@@ -241,8 +254,8 @@ function prepareObservations(entry, { width, height }) {
     if (row.full && row.region !== undefined) fail("full and region are mutually exclusive");
     if (batch && row.region === "full") fail("Use full: true in a batch");
     const explicit = row.full ? "full" : row.region;
-    if (explicit === undefined && row.level === "verified-1:1" && large) {
-      fail("Large verified-1:1 notes require an explicit pixel region or full=true after reading all tiles");
+    if (explicit === undefined && row.level === "verified-1:1" && requiresRegion) {
+      fail("Large or uncalibrated verified-1:1 notes require an explicit pixel region or full=true after reading all tiles");
     }
     const region = explicit === undefined ? "full" : validateRegion(explicit, width, height);
     if (!region) fail(`Invalid or out-of-bounds region for ${width}x${height} image`);
@@ -263,22 +276,23 @@ function appendPrepared(note, pending, provenance) {
   }
 }
 
-function noteReceipt({ item, notePath, pending, indexUpdated }) {
+function noteReceipt({ item, notePath, pending, indexUpdated, deduplicated, archiveCommitted, sourcesCount, ...status }) {
   const { sha256, noteStatus, userTitle, aiTitle, summary, tags, clients } = item;
   return {
     shortId: sha256.slice(0, 12), sha256, appended: pending.length,
     firstId: pending[0]?.id ?? null, lastId: pending.at(-1)?.id ?? null,
     noteStatus, noteCommitted: true, indexUpdated,
-    ...(!indexUpdated && { recovery: "rebuild-index" }),
+    ...status,
     userTitle, aiTitle, summary, tags, clients, notePath,
   };
 }
 
 function hasAnyFilesRecursive(dir) {
-  if (!fs.existsSync(dir)) return false;
+  if (!checkNode(dir, "dir")) return false;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name.startsWith(".")) continue;
     const full = path.join(dir, ent.name);
+    checkNode(full, ent.isDirectory() ? "dir" : "file");
+    if (ent.name.startsWith(".") && ent.name.endsWith(".tmp")) continue;
     if (ent.isFile()) return true;
     if (ent.isDirectory() && hasAnyFilesRecursive(full)) return true;
   }
@@ -325,7 +339,7 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
 
   const spec = typeof doc.image?.format === "string" && Object.hasOwn(MIME_BY_FORMAT, doc.image.format)
     && MIME_BY_FORMAT[doc.image.format];
-  if (!spec || spec.mimeType !== doc.image?.mimeType ||
+  if (!spec || !validProbe(doc.image) || spec.mimeType !== doc.image?.mimeType ||
       doc.blobRelPath !== `blobs/${String(doc.sha256).slice(0, 2)}/${doc.sha256}.${spec.ext}`) {
     errors.push("Invalid note format, mimeType or blobRelPath");
   }
@@ -409,7 +423,7 @@ export function validateIndexItem(sha256, item) {
     errors.push(`Invalid noteStatus for ${sha256.slice(0, 12)}: ${item.noteStatus}`);
   }
   const format = typeof item.format === "string" && Object.hasOwn(MIME_BY_FORMAT, item.format) && MIME_BY_FORMAT[item.format];
-  if (!format || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item) ||
+  if (!format || !validProbe(item) || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item) ||
       (item.fileMtime != null && !validDate(item.fileMtime)) ||
       (item.bitDepth !== undefined && (!Number.isInteger(item.bitDepth) || item.bitDepth <= 0)) ||
       (item.exifOrientation !== undefined && (!Number.isInteger(item.exifOrientation) ||
@@ -439,13 +453,22 @@ export function validateIndexItem(sha256, item) {
 }
 
 // Only missing legacy fields can be inferred. Never normalize a contradictory header.
-function bindImage(doc, image, previous = null) {
+function bindHeader(doc, image) {
   for (const key of ["format", "mimeType", "width", "height", "bytes", "bitDepth", "exifOrientation"]) {
     if (doc.image[key] === undefined && (key === "bitDepth" || key === "exifOrientation")) {
       doc.image[key] = image[key];
     }
     if (doc.image[key] !== image[key]) throw new Error(`Image ${key} mismatch for ${doc.sha256}`);
   }
+  for (const key of PROBE_KEYS) {
+    if (image[key] === undefined) continue;
+    if (doc.image[key] !== undefined && doc.image[key] !== image[key]) throw new Error(`Image ${key} mismatch for ${doc.sha256}`);
+    doc.image[key] = image[key];
+  }
+}
+
+function bindImage(doc, image, previous = null) {
+  bindHeader(doc, image);
   if (!validStats(doc)) {
     const old = previous?.sha256 === doc.sha256 && validStats(previous) ? previous : null;
     const dates = [...doc.sources, ...doc.observations].map(e => e.recordedAt).filter(validDate).sort();
@@ -468,6 +491,7 @@ function projectIndexItemFromNote(noteDoc) {
     bytes: noteDoc.image.bytes,
     bitDepth: noteDoc.image.bitDepth,
     exifOrientation: noteDoc.image.exifOrientation,
+    ...Object.fromEntries(PROBE_KEYS.filter(k => noteDoc.image[k] !== undefined).map(k => [k, noteDoc.image[k]])),
     blobRelPath: noteDoc.blobRelPath,
     noteRelPath: toPosixRel(path.join("notes", noteDoc.sha256.slice(0, 2), `${noteDoc.sha256}.json`)),
     noteStatus: computeNoteStatus(noteDoc.observations),
@@ -489,6 +513,7 @@ function recommend(item) {
   if (item.overviewError) return "Archive saved. Check overviewError before attempting pixel reads.";
   if (item.noteStatus === "verified-1:1" && item.notePath) return "Read notePath first. Load pixels only for uncovered details.";
   if (item.fitsLosslessReadFile) return "Read blobPath directly.";
+  if (item.fitsReadFileSize) return "Size fits read_file, but this format is uncalibrated. Do not infer verified 1:1 evidence.";
   if (!item.pixelOpsSupported) return "No local pixel operations. Use blobPath for orientation only, not verbatim text.";
   if (item.overviewLayout === "fold") {
     const reading = item.bandsOmitted
@@ -503,27 +528,6 @@ function recommend(item) {
   return `${first}. Stop if legible; crop 1:1 only for unclear text or fine detail.`;
 }
 
-// An unrelated writer can run between items. Renew only this batch's successful
-// previews, and never advertise a path that disappeared during that gap.
-function refreshPreviews(vault, previews) {
-  const fail = (sha, err) => previews.set(sha, { overviewError: shorten(err.message, 240) });
-  try {
-    vault.withLock(() => {
-      const now = new Date();
-      for (const [sha, preview] of previews) {
-        if (!preview.overviewPath) continue;
-        try {
-          fs.utimesSync(preview.overviewPath, now, now);
-        } catch (err) {
-          fail(sha, err);
-        }
-      }
-    });
-  } catch (err) {
-    for (const [sha, preview] of previews) if (preview.overviewPath) fail(sha, err);
-  }
-}
-
 export class IrisVault {
   /**
    * @param {string} [vaultDir]
@@ -531,6 +535,8 @@ export class IrisVault {
    */
   constructor(vaultDir, opts = {}) {
     this.root = resolveVaultDir(vaultDir);
+    this.physicalKey = physicalKey(this.root);
+    this.pendingDir = path.join(this.root, ".pending");
     this.blobsDir = path.join(this.root, "blobs");
     this.notesDir = path.join(this.root, "notes");
     this.cropsDir = path.join(this.root, "crops");
@@ -541,25 +547,43 @@ export class IrisVault {
     this._lockDepth = 0;
   }
 
+  directory(dir, create = false) {
+    return managedPath(this.root, dir, { directory: true, create });
+  }
+
+  syncDir(dir) {
+    syncDirectory(this.directory(dir));
+  }
+
+  #writeDocument(file, doc, { exclusive = false, indent } = {}) {
+    atomicWriteFile(file, JSON.stringify(doc, null, indent) + "\n", {
+      durable: true, exclusive, syncDir: dir => this.syncDir(dir),
+    });
+  }
+
   ensureLayout() {
-    ensureDir(this.blobsDir);
-    ensureDir(this.notesDir);
-    ensureDir(this.cropsDir);
+    for (const dir of [this.blobsDir, this.notesDir, this.cropsDir, this.pendingDir]) this.directory(dir, true);
+  }
+
+  checkLayout() {
+    for (const dir of [this.blobsDir, this.notesDir, this.cropsDir, this.pendingDir, this.lockPath]) this.directory(dir);
+    this.absPath("index.json");
   }
 
   // Synchronous, reentrant per instance. Never steal based on time, PID or a stale stat.
   // A crashed owner's directory must be removed offline with all writers stopped.
-  withLock(fn) {
-    if (this._lockDepth) return fn();
-    ensureDir(this.root);
+  #acquireLock(createRoot, waitUntil = Infinity) {
+    this.directory(this.root, createRoot);
+    this.directory(this.lockPath);
     const owner = path.join(this.lockPath, `${process.pid}-${crypto.randomUUID()}`);
-    const deadline = performance.now() + this.lockTimeoutMs;
+    const deadline = Math.min(waitUntil, performance.now() + this.lockTimeoutMs);
     for (;;) {
       try {
         fs.mkdirSync(this.lockPath);
         break;
       } catch (err) {
         if (err.code !== "EEXIST" && !TRANSIENT_FS_CODES.has(err.code)) throw err;
+        checkNode(this.lockPath, "dir");
         const remaining = deadline - performance.now();
         if (remaining > 0) sleepSync(Math.min(20, remaining));
         if (performance.now() >= deadline) {
@@ -569,23 +593,45 @@ export class IrisVault {
     }
 
     try {
+      this.directory(this.lockPath);
       fs.mkdirSync(owner);
+      this.directory(owner);
     } catch (err) {
       try { fs.rmdirSync(this.lockPath); } catch { /* leave nonempty locks alone */ }
       throw err;
     }
     this._lockDepth = 1;
-    try {
-      return fn();
-    } finally {
+    return () => {
       this._lockDepth = 0;
-      // Remove our own token by name, not by read-then-unlink. Never recursively remove a lock.
+      this.directory(owner);
       retryTransient(() => fs.rmdirSync(owner));
       retryTransient(() => fs.rmdirSync(this.lockPath));
-    }
+    };
   }
 
-  loadIndex() {
+  withLock(fn, { createRoot = true } = {}) {
+    if (this._lockDepth) return fn();
+    const release = this.#acquireLock(createRoot);
+    let result, failure;
+    try {
+      result = fn();
+    } catch (err) {
+      failure = err;
+    }
+    try {
+      release();
+    } catch (err) {
+      const diagnostic = lockFailure(err);
+      if (failure) failure.details = { ...failure.details, ...diagnostic };
+      else if (result && typeof result === "object") Object.assign(result, diagnostic);
+      else throw Object.assign(err, { details: diagnostic });
+    }
+    if (failure) throw failure;
+    return result;
+  }
+
+  loadIndexRaw() {
+    this.checkLayout();
     if (!fs.existsSync(this.indexPath)) {
       if (hasAnyFilesRecursive(this.blobsDir) || hasAnyFilesRecursive(this.notesDir)) {
         throw new Error(
@@ -595,7 +641,10 @@ export class IrisVault {
       }
       return emptyIndex();
     }
-    const index = this.readIndexMap();
+    return this.validateIndexMap(this.readIndexMap());
+  }
+
+  validateIndexMap(index) {
     for (const [sha, item] of Object.entries(index.items)) {
       const errors = validateIndexItem(sha, item);
       if (errors.length) throw new Error(`Corrupt index.json: ${errors.join("; ")}. Run rebuild-index.`);
@@ -603,9 +652,135 @@ export class IrisVault {
     return index;
   }
 
+  pendingFiles(onTemp) {
+    this.directory(this.pendingDir);
+    if (!fs.existsSync(this.pendingDir)) return [];
+    const pending = [];
+    for (const name of fs.readdirSync(this.pendingDir)) {
+      const file = this.absPath(path.join(".pending", name));
+      if (name.startsWith(".") && name.endsWith(".tmp")) {
+        onTemp?.(file, checkNode(file).size);
+        continue; // interrupted atomic write, never a commit intent
+      }
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) throw new Error(`Invalid pending filename: ${name}`);
+      pending.push(file);
+    }
+    return pending;
+  }
+
+  loadIndex() {
+    // Fast readers never create a lock or write a projection. Recheck under
+    // the writer lock; a live writer may already have finished its intent.
+    if (!this.pendingFiles().length) return this.loadIndexRaw();
+    const recover = () => {
+      this.recoverPendingLocked();
+      return this.loadIndexRaw();
+    };
+    return this._lockDepth ? recover() : this.withLock(recover);
+  }
+
+  readIntent(file) {
+    const intent = JSON.parse(fs.readFileSync(this.absPath(file), "utf8"));
+    const sha = path.basename(file, ".json");
+    if (!isPlainObject(intent) || intent.schemaVersion !== 1 || intent.sha256 !== sha ||
+        !SHA256_RE.test(sha) || !["create", "reindex"].includes(intent.kind) ||
+        typeof intent.operationId !== "string" || !intent.operationId.trim() ||
+        Object.keys(intent).length !== (intent.kind === "create" ? 6 : 4)) {
+      throw new Error(`Invalid pending intent: ${file}`);
+    }
+    if (intent.kind === "create") {
+      const { note, noteDigest } = intent;
+      const errors = validateNoteDocument(note, sha);
+      if (errors.length || !validStats(note) || needsImageProbe(note.image) || digestNote(note) !== noteDigest) {
+        throw new Error(`Invalid pending note or digest for ${sha}: ${errors.join("; ")}`);
+      }
+    }
+    return intent;
+  }
+
+  removeIntent(file) {
+    retryTransient(() => fs.unlinkSync(this.absPath(file)));
+    this.syncDir(this.pendingDir);
+  }
+
+  // A previous link/rename may be visible despite a failed directory flush.
+  // Complete the barrier for *every* pair before unlinking even one intent.
+  #syncRecovery({ files, shards }) {
+    if (!files.length) return;
+    try {
+      for (const dir of shards) this.syncDir(dir);
+      this.syncDir(path.dirname(this.indexPath));
+    } catch (err) {
+      err.details = { ...err.details, pendingRecovery: true, retryable: false };
+      throw err;
+    }
+  }
+
+  // A reindex record has no replayable payload. A create draft may only
+  // complete a missing note for its own verified immutable blob.
+  recoverPendingLocked({ rebuilding = false } = {}) {
+    if (!this._lockDepth) throw new Error("Pending recovery requires the vault lock");
+    const files = this.pendingFiles();
+    const recovery = { files, shards: new Set() };
+    if (!files.length) return recovery;
+    const missingIndex = !checkNode(this.absPath("index.json"));
+    // A broken *projection* for a reindex intent does not invalidate the
+    // authoritative pair. Validate the resulting map, not that stale value.
+    const index = missingIndex ? emptyIndex() : this.readIndexMap();
+    const additions = [];
+    let changed = false;
+    for (const file of files) {
+      const { kind, sha256: sha, note: draft } = this.readIntent(file);
+      const notePath = this.absPath(this.noteRelPath(sha));
+      const noteExists = !!checkNode(notePath);
+      const indexed = index.items[sha];
+      const inIndex = Object.hasOwn(index.items, sha);
+      if (kind === "reindex" && !noteExists) throw new Error(`Missing authoritative note for pending reindex: ${sha}`);
+      const note = noteExists ? this.loadNoteDoc(sha) : draft;
+      const ext = MIME_BY_FORMAT[note.image.format].ext;
+      const blob = this.absPath(this.blobRelPath(sha, ext));
+      const published = !!checkNode(blob);
+      this.checkBlobNames(sha, ext);
+      if (!published && !noteExists && !inIndex) continue; // 000: nothing was published
+      if (!published || (!noteExists && inIndex)) throw new Error(`Inconsistent pending blob/note/index state: ${sha}`);
+      recovery.shards.add(path.dirname(blob));
+      recovery.shards.add(path.dirname(notePath));
+      const image = readBlobInfo(blob, sha);
+      if (draft && draft !== note) bindImage(draft, image);
+      bindImage(note, image, indexed);
+      if (!noteExists) additions.push(note); // 100
+      const item = projectIndexItemFromNote(note);
+      if (kind === "create" && inIndex) {
+        if (!isDeepStrictEqual(indexed, item)) throw new Error(`Inconsistent pending index projection for ${sha}`);
+        continue; // 111
+      }
+      index.items[sha] = item; // 110 or reindex
+      changed = true;
+    }
+    if (!rebuilding) this.validateIndexMap(index);
+    for (const note of additions) this.saveNoteDoc(note, { exclusive: true });
+    if (rebuilding) return recovery; // caller audits the entire vault before replacing index or clearing intents
+    if (missingIndex) {
+      // Never replace the entire vault by the (possibly tiny) pending subset.
+      const { candidate, errors } = this.audit(emptyIndex(), true);
+      if (errors.length) throw new Error(`Pending recovery aborted: ${errors.join(" | ")}`);
+      if (Object.keys(candidate.items).length) this.saveIndex(candidate);
+    } else if (changed) this.saveIndex(index);
+    this.#syncRecovery(recovery);
+    for (const file of files) this.removeIntent(file);
+  }
+
+  checkBlobNames(sha, ext) {
+    const dir = this.directory(path.join(this.blobsDir, sha.slice(0, 2)));
+    if (fs.existsSync(dir) && fs.readdirSync(dir).some(name =>
+      name.toLowerCase().startsWith(sha + ".") && name !== `${sha}.${ext}`)) {
+      throw new Error(`Unexpected blob extension or duplicate for ${sha}`);
+    }
+  }
+
   // Recovery consults the old key set even when individual projections are wrong.
   readIndexMap() {
-    const raw = fs.readFileSync(this.indexPath, "utf8");
+    const raw = fs.readFileSync(this.absPath("index.json"), "utf8");
     const parsed = JSON.parse(raw);
     if (!isPlainObject(parsed) || parsed.schemaVersion !== INDEX_SCHEMA_VERSION || !isPlainObject(parsed.items)) {
       throw new Error(`Unsupported or corrupt index.json at ${this.indexPath} (expected object items map)`);
@@ -617,7 +792,7 @@ export class IrisVault {
     this.ensureLayout();
     index.schemaVersion = INDEX_SCHEMA_VERSION;
     index.updatedAt = new Date().toISOString();
-    atomicWriteFile(this.indexPath, JSON.stringify(index, null, 2) + "\n");
+    this.#writeDocument(this.absPath("index.json"), index, { indent: 2 });
   }
 
   blobRelPath(sha256, ext) {
@@ -629,12 +804,19 @@ export class IrisVault {
   }
 
   absPath(relPath) {
-    const resolved = path.resolve(this.root, relPath);
-    const rel = path.relative(this.root, resolved);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new Error(`Path escapes vault root: ${relPath}`);
+    return managedPath(this.root, path.resolve(this.root, relPath));
+  }
+
+  // A direct read bypasses decoding, not the immutable-blob contract.
+  verifyBlob(item) {
+    const { sha256, format, blobRelPath } = item;
+    if (!SHA256_RE.test(sha256) || !Object.hasOwn(MIME_BY_FORMAT, format) ||
+        blobRelPath !== this.blobRelPath(sha256, MIME_BY_FORMAT[format].ext)) {
+      throw new Error("Invalid direct-blob identity or noncanonical path");
     }
-    return resolved;
+    const actual = readBlobInfo(this.absPath(blobRelPath), sha256);
+    bindHeader({ sha256, image: { ...item } }, actual);
+    return actual;
   }
 
   /**
@@ -658,35 +840,32 @@ export class IrisVault {
     return template;
   }
 
-  saveNoteDoc(noteDoc) {
+  saveNoteDoc(noteDoc, { exclusive = false } = {}) {
     const errs = validateNoteDocument(noteDoc, noteDoc.sha256);
     if (errs.length > 0) {
       throw new Error(`Refusing to write invalid note document: ${errs.join("; ")}`);
     }
     const relNote = this.noteRelPath(noteDoc.sha256);
+    this.directory(path.dirname(path.join(this.root, relNote)), true);
     const absNote = this.absPath(relNote);
-    atomicWriteFile(absNote, JSON.stringify(noteDoc, null, 2) + "\n");
+    this.#writeDocument(absNote, noteDoc, { indent: 2, exclusive });
     return { relNote, absNote };
   }
 
   /**
-   * Read local image file and parse header WITHOUT mutating the vault.
+   * Read-only unless the caller explicitly requests large-file staging.
    */
-  probeLocalFile(filePath) {
-    if (!filePath || typeof filePath !== "string") {
-      throw new Error("Image file path is required");
+  probeLocalFile(filePath, { decode = false, stage = false } = {}) {
+    if (typeof filePath !== "string" || !filePath.trim()) throw new InvalidParamsError("Image file path is required");
+    const relative = path.relative(this.root, path.resolve(filePath));
+    if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
+      this.absPath(relative); // Explicit paths into the managed tree still obey the same boundary.
     }
-    const absInput = path.resolve(filePath);
-    const fd = fs.openSync(absInput, "r");
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) throw new Error(`Path is not a regular file: ${absInput}`);
-      const buf = fs.readFileSync(fd);
-      const header = parseImageHeader(buf);
-      return { absInput, stat, buf, header, sha256: sha256Buffer(buf) };
-    } finally {
-      fs.closeSync(fd);
-    }
+    const stagePath = stage ? () => {
+      this.directory(this.blobsDir, true);
+      return path.join(this.blobsDir, `.${crypto.randomUUID()}.tmp`);
+    } : undefined;
+    return probeImageFile(filePath, { decode, stagePath });
   }
 
   // SHA keys and prefixes win over bare filenames. Prefix a hex filename with ./ to force a path.
@@ -702,28 +881,37 @@ export class IrisVault {
 
   resolveRef(ref, opts = {}) {
     const index = this.loadIndex();
-    const item = this.findRef(index, ref);
-    if (item) {
-      if (item.bitDepth === undefined || item.exifOrientation === undefined) {
-        const actual = readBlobInfo(this.absPath(item.blobRelPath), item.sha256);
-        return { ...item, ...actual };
+    // Recovery can succeed but leave its lock behind. Notify the batch
+    // before any SHA lookup or layout validation can throw.
+    if (index.lockReleased === false) opts.onRecoveryLockFailure?.(releaseStatus(index));
+    let item = this.findRef(index, ref);
+    if (!item) {
+      const stage = opts.autoIngest !== false;
+      if (stage && index.lockReleased === false) {
+        throw Object.assign(new Error("Pending recovered; vault needs offline lock recovery"), {
+          details: { code: "LOCK_RECOVERY_REQUIRED", ...releaseStatus(index) },
+        });
       }
-      return item;
+      const snapshot = this.probeLocalFile(ref, { decode: opts.decode, stage });
+      if (stage) {
+        const result = this.edit(ref, opts, { snapshot });
+        return { ...result.item, ...commitStatus(result) };
+      }
+      item = index.items[snapshot.sha256];
+      if (!item) throw new Error(`Image reference not found in vault: ${ref}`);
     }
-    const snapshot = this.probeLocalFile(ref.trim());
-    if (opts.autoIngest === false) {
-      const existing = index.items[snapshot.sha256];
-      if (!existing) throw new Error(`Image reference not found in vault: ${ref}`);
-      return existing;
-    }
-    return this.edit(ref, opts, { snapshot }).item;
+    this.absPath(item.blobRelPath);
+    this.absPath(item.noteRelPath);
+    if (needsImageProbe(item)) item = { ...item, ...this.verifyBlob(item) };
+    if (index.lockReleased === false) return { ...item, ...releaseStatus(index) };
+    return item;
   }
 
   // Keep the projected item until rendering finishes. Each edit and each cache
   // operation takes its own lock; no lock spans this batch.
   inspect(paths, meta = {}) {
-    if (!Array.isArray(paths) || !paths.length || paths.some(p => typeof p !== "string" || !p.trim())) {
-      throw new InvalidParamsError("Expected non-empty image paths or SHA references");
+    if (!Array.isArray(paths) || !paths.length || paths.length > 20 || paths.some(p => typeof p !== "string" || !p.trim())) {
+      throw new InvalidParamsError("Expected 1..20 non-empty image paths or SHA references");
     }
     if (meta.overview !== undefined && typeof meta.overview !== "boolean") {
       throw new InvalidParamsError("overview must be a boolean");
@@ -732,21 +920,30 @@ export class IrisVault {
       throw new InvalidParamsError("overview=true accepts at most 3 items");
     }
     const previews = new Map();
-    const protectedPaths = new Set();
+    const protectedPaths = meta.protectedPaths ?? new Set();
     const auto = meta.overview === undefined && paths.length === 1;
+    let offline = false;
     const items = paths.map(ref => {
+      if (offline) return {
+        input: shorten(ref, 240), code: "LOCK_RECOVERY_REQUIRED", error: "Vault requires offline lock recovery",
+        lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+      };
       try {
         const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
-        const { item, deduplicated, sourcesCount } = this.inspectRecord(ref, meta, bySha);
-        const result = this.buildInspectResult(item, { deduplicated, sourcesCount });
-        const eligible = auto && !result.fitsLosslessReadFile && result.noteStatus !== "verified-1:1";
+        const record = this.inspectRecord(ref, meta, bySha);
+        offline = record.lockReleased === false;
+        const { item } = record;
+        const result = this.buildInspectResult(item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
+        if (result.indexUpdated === false || result.lockReleased === false || result.pendingRecovery) return result;
+        const eligible = auto && !result.fitsReadFileSize && result.noteStatus !== "verified-1:1";
         if (!result.pixelOpsSupported || !(meta.overview || eligible)) return result;
 
         if (!previews.has(item.sha256)) {
           try {
             const ov = generateOverview(this, item, { layout: "auto", protectedPaths });
-            protectedPaths.add(ov.outputPath);
+            offline = ov.lockReleased === false;
             const preview = {
+              ...releaseStatus(ov),
               overviewPath: ov.outputPath, overviewSize: ov.outputSize,
               overviewStrategy: ov.strategy, overviewCached: ov.cached,
               overviewLayout: ov.layout, pixelExact: ov.pixelExact, maxNoteLevel: ov.maxNoteLevel,
@@ -767,18 +964,31 @@ export class IrisVault {
             }
             previews.set(item.sha256, preview);
           } catch (err) {
-            previews.set(item.sha256, { overviewError: shorten(err.message, 240) });
+            offline = err.details?.lockReleased === false;
+            previews.set(item.sha256, {
+              code: "RENDER_FAILED", renderCompleted: false, retryBy: "sha256",
+              ...err.details, overviewError: shorten(err.message, 240),
+            });
           }
         }
         return result;
       } catch (err) {
-        return { input: shorten(ref, 240), error: shorten(err.message, 240) };
+        offline = err.details?.lockReleased === false;
+        return { input: shorten(ref, 240), code: err.code || "INSPECT_FAILED", ...err.details, error: shorten(err.message, 240) };
       }
     });
-    if (paths.length > 1 && protectedPaths.size) refreshPreviews(this, previews);
+    if (paths.length > 1 && !meta.protectedPaths && protectedPaths.size && !offline) {
+      const refresh = this.refreshOutputs(protectedPaths);
+      for (const [sha, preview] of previews) {
+        if (refresh.expired.has(preview.overviewPath)) {
+          previews.set(sha, { code: "OUTPUT_EXPIRED", overviewError: "OUTPUT_EXPIRED", renderCompleted: false, retryBy: "sha256" });
+        }
+        Object.assign(previews.get(sha), releaseStatus(refresh));
+      }
+    }
     for (const item of items) {
       const preview = previews.get(item.sha256);
-      if (!preview) continue;
+      if (!preview || item.error || item.indexUpdated === false || item.pendingRecovery) continue;
       Object.assign(item, preview);
       item.recommendation = recommend(item);
       if (preview.overviewPath) preview.overviewCached = true; // later references reuse this result
@@ -787,130 +997,207 @@ export class IrisVault {
   }
 
   inspectRecord(ref, meta, bySha) {
-    if (!bySha) {
-      const snapshot = this.probeLocalFile(ref);
-      return this.edit(ref, meta, { snapshot });
-    }
+    if (!bySha) return this.edit(ref, meta, { forcePath: true });
     if (!meta.project && !meta.tags?.length && meta.userTitle === undefined && !normalizeConversationId(meta.conversationId)) {
-      return { item: this.resolveRef(ref, { autoIngest: false }), deduplicated: true };
+      const item = this.resolveRef(ref, { autoIngest: false });
+      return { item, deduplicated: true, ...releaseStatus(item) };
     }
     return this.edit(ref, meta, { bySha: true });
   }
 
   ingestFile(filePath, meta = {}) {
-    const { item, deduplicated, sourcesCount } = this.inspectRecord(filePath, meta, false);
-    return this.buildInspectResult(item, { deduplicated, sourcesCount });
+    const record = this.inspectRecord(filePath, meta, false);
+    return this.buildInspectResult(record.item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
   }
 
   inspectRef(ref, meta = {}) {
-    const { item, sourcesCount } = this.inspectRecord(ref, meta, true);
-    return this.buildInspectResult(item, { deduplicated: true, sourcesCount });
+    const record = this.inspectRecord(ref, meta, true);
+    return this.buildInspectResult(record.item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
   }
 
-  // A path is read once. Validate against the exact bytes that will be published;
-  // a metadata change or observation is part of that same write, not a second ingest.
-  edit(ref, meta, { snapshot = null, bySha = false, noteAction = null } = {}) {
-    // Layout and quota depend only on this immutable snapshot. Reject them
-    // before even creating a lock directory in a fresh vault.
-    if (snapshot) meta.beforeIngest?.({
-      ...snapshot.header, sha256: snapshot.sha256, bytes: snapshot.buf.length,
-      fileMtime: snapshot.stat.mtime.toISOString(),
-    });
-    return this.withLock(() => {
-      const index = this.loadIndex();
-      const match = snapshot ? null : this.findRef(index, ref);
-      if (!snapshot && !match) {
-        if (bySha) throw new Error(`Unknown sha256 reference: ${ref}`);
-        snapshot = this.probeLocalFile(ref.trim());
-      }
-      const previous = snapshot ? index.items[snapshot.sha256] : match;
-      const sha = snapshot?.sha256 ?? previous.sha256;
-      const now = new Date().toISOString();
-      const client = normalizeClient(meta.client);
-      const conversationId = normalizeConversationId(meta.conversationId);
-      const notePath = this.absPath(this.noteRelPath(sha));
-      if (previous && !fs.existsSync(notePath)) {
-        throw new Error(`Note file missing on disk for already-indexed image ${sha}: ${notePath}`);
-      }
-
-      let image, template;
-      if (snapshot) {
-        const { ext, ...header } = snapshot.header;
-        image = { ...header, bytes: snapshot.buf.length, fileMtime: snapshot.stat.mtime.toISOString() };
-        template = {
-          schemaVersion: NOTE_SCHEMA_VERSION, sha256: sha, blobRelPath: this.blobRelPath(sha, ext),
-          image, userTitle: "", aiTitle: "", summary: "", tags: [], projects: [], clients: [],
-          originalNames: [], sources: [], observations: [], firstSeenAt: now, lastSeenAt: now, seenCount: 1,
-        };
-      } else {
-        image = previous;
-      }
-      const note = this.loadNoteDoc(sha, { allowCreate: !previous, template });
-      const blobPath = this.absPath(note.blobRelPath);
-      const pending = noteAction === "append" ? prepareObservations(meta, note.image) : [];
-      const verified = pending.some(row => row.level === "verified-1:1");
-      if (!snapshot && (verified || image.bitDepth === undefined || image.exifOrientation === undefined ||
-          note.image.bitDepth === undefined || note.image.exifOrientation === undefined)) {
-        image = readBlobInfo(blobPath, sha);
-      }
-      bindImage(note, image, previous);
-      if (pending.length) {
-        const model = typeof meta.model === "string" ? meta.model.trim() || null : null;
-        appendPrepared(note, pending, { recordedAt: now, client, conversationId, model });
-      }
-      if (typeof meta.userTitle === "string") {
-        const title = shorten(meta.userTitle, 160);
-        if (meta.allowOverwriteUserTitle !== true && (!snapshot || note.userTitle || noteAction)) {
-          throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
+  edit(ref, meta, { snapshot = null, bySha = false, forcePath = false, noteAction = null } = {}) {
+    try {
+      // Reject deterministic render failures before a fresh vault exists.
+      if (snapshot) meta.beforeIngest?.({
+        ...snapshot.header, sha256: snapshot.sha256, bytes: snapshot.bytes,
+        fileMtime: snapshot.stat.mtime.toISOString(),
+      });
+      return this.withLock(() => {
+        const index = this.loadIndex();
+        const match = snapshot || forcePath ? null : this.findRef(index, ref);
+        if (!snapshot && !match) {
+          if (bySha) throw new Error(`Unknown sha256 reference: ${ref}`);
+          snapshot = this.probeLocalFile(ref, { stage: true });
         }
-        note.userTitle = title;
+        return this.editLocked(index, match, snapshot, meta, bySha, noteAction);
+      });
+    } finally {
+      cleanupTemp(snapshot?.stagedPath);
+    }
+  }
+
+  editLocked(index, match, snapshot, meta, bySha, noteAction) {
+    const previous = snapshot ? index.items[snapshot.sha256] : match;
+    const sha = snapshot?.sha256 ?? previous.sha256;
+    const now = new Date().toISOString();
+    const client = normalizeClient(meta.client);
+    const conversationId = normalizeConversationId(meta.conversationId);
+    const notePath = this.absPath(this.noteRelPath(sha));
+    if (previous && !fs.existsSync(notePath)) {
+      throw new Error(`Note file missing on disk for already-indexed image ${sha}: ${notePath}`);
+    }
+
+    let image, template;
+    if (snapshot) {
+      const { ext, ...header } = snapshot.header;
+      image = { ...header, bytes: snapshot.bytes, fileMtime: snapshot.stat.mtime.toISOString() };
+      template = {
+        schemaVersion: NOTE_SCHEMA_VERSION, sha256: sha, blobRelPath: this.blobRelPath(sha, ext),
+        image, userTitle: "", aiTitle: "", summary: "", tags: [], projects: [], clients: [],
+        originalNames: [], sources: [], observations: [], firstSeenAt: now, lastSeenAt: now, seenCount: 1,
+      };
+    } else {
+      image = previous;
+    }
+    if (!previous) {
+      this.checkBlobNames(sha, snapshot.header.ext);
+      if (checkNode(notePath) || checkNode(this.absPath(template.blobRelPath))) {
+        throw new Error(`Unindexed note or orphan blob without valid pending intent: ${sha}. Run verify.`);
       }
-      if (typeof meta.aiTitle === "string" && meta.aiTitle.trim()) note.aiTitle = shorten(meta.aiTitle, 160);
-      if (typeof meta.summary === "string" && meta.summary.trim()) note.summary = shorten(meta.summary, 240);
-      dedupePush(note.projects, meta.project);
-      if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
-      if (snapshot || meta.client || pending.length || bySha) dedupePush(note.clients, client);
+    }
+    const note = this.loadNoteDoc(sha, { allowCreate: !previous, template });
+    const blobPath = this.absPath(note.blobRelPath);
+    const pending = noteAction === "append" ? prepareObservations(meta, note.image) : [];
+    const verified = pending.some(row => row.level === "verified-1:1");
+    if (previous && !checkNode(blobPath)) throw new Error(`Missing blob for ${sha}`);
+    if (previous && (snapshot || verified || needsImageProbe(image) || needsImageProbe(note.image))) {
+      image = readBlobInfo(blobPath, sha);
+    }
+    bindImage(note, image, previous);
+    if (pending.length) {
+      const model = typeof meta.model === "string" ? meta.model.trim() || null : null;
+      appendPrepared(note, pending, { recordedAt: now, client, conversationId, model });
+    }
+    if (typeof meta.userTitle === "string") {
+      const title = shorten(meta.userTitle, 160);
+      if (meta.allowOverwriteUserTitle !== true && (!snapshot || note.userTitle || noteAction)) {
+        throw new InvalidParamsError("Modifying userTitle is restricted to explicit user/CLI actions");
+      }
+      note.userTitle = title;
+    }
+    if (typeof meta.aiTitle === "string" && meta.aiTitle.trim()) note.aiTitle = shorten(meta.aiTitle, 160);
+    if (typeof meta.summary === "string" && meta.summary.trim()) note.summary = shorten(meta.summary, 240);
+    dedupePush(note.projects, meta.project);
+    if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
+    if (snapshot || meta.client || pending.length || bySha) dedupePush(note.clients, client);
+    if (snapshot) {
+      dedupePush(note.originalNames, path.basename(snapshot.absInput));
+      note.image.fileMtime ??= image.fileMtime;
+    }
+    if (snapshot || (bySha && conversationId)) {
+      addSourceRecord(note.sources, {
+        client, conversationId, via: normalizeVia(meta.via || (snapshot ? "local-path" : "sha-ref")),
+        path: snapshot?.absInput ?? null, recordedAt: now,
+      });
+      if (note !== template) note.seenCount++;
+    }
+    note.lastSeenAt = now;
+    const errors = validateNoteDocument(note, sha);
+    if (errors.length) throw new Error(`Invalid note: ${errors.join("; ")}`);
+    const item = projectIndexItemFromNote(note);
+    return this.commitLocked(index, note, item, pending, previous ? null : snapshot, blobPath, notePath);
+  }
+
+  commitLocked(index, note, item, pending, snapshot, blobPath, notePath) {
+    const sha = note.sha256;
+    const intent = {
+      schemaVersion: 1, kind: snapshot ? "create" : "reindex", sha256: sha, operationId: crypto.randomUUID(),
+      ...(snapshot && { noteDigest: digestNote(note), note }),
+    };
+    this.directory(this.pendingDir, true);
+    const file = this.absPath(path.join(".pending", sha + ".json"));
+    let staged;
+    try {
       if (snapshot) {
-        dedupePush(note.originalNames, path.basename(snapshot.absInput));
-        note.image.fileMtime ??= image.fileMtime;
+        this.directory(path.dirname(blobPath), true);
+        staged = snapshot.stagedPath ?? path.join(path.dirname(blobPath), `.${sha}.${crypto.randomUUID()}.tmp`);
+        if (!snapshot.stagedPath) writeTemp(staged, snapshot.buf, true);
+        bindImage(note, readBlobInfo(this.absPath(staged), sha));
       }
-      if (snapshot || (bySha && conversationId)) {
-        addSourceRecord(note.sources, {
-          client, conversationId, via: normalizeVia(meta.via || (snapshot ? "local-path" : "sha-ref")),
-          path: snapshot?.absInput ?? null, recordedAt: now,
-        });
-        if (note !== template) note.seenCount++;
+      this.#writeDocument(file, intent);
+      let durabilityError;
+      try {
+        if (snapshot) {
+          publishImmutableBlob(staged, this.absPath(blobPath), sha);
+          this.syncDir(path.dirname(blobPath));
+        }
+        // First publication must not overwrite a note that appeared since
+        // preflight. Only edits to an existing authority use replace-rename.
+        this.saveNoteDoc(note, { exclusive: !!snapshot });
+      } catch (err) {
+        // A system call may have completed before the failure was reported.
+        // Read back the exact state, never replay an append or a seenCount.
+        let committed = false;
+        try { committed = isDeepStrictEqual(this.loadNoteDoc(sha), note); } catch { /* absent or invalid */ }
+        if (!committed) {
+          let published = false;
+          if (snapshot) {
+            try {
+              readBlobInfo(this.absPath(blobPath), sha, false);
+              published = true;
+            } catch { /* an unverified EEXIST is not proof of publication */ }
+          }
+          err.details = {
+            code: "NOTE_COMMIT_FAILED", sha256: sha, noteCommitted: false, pendingRecovery: true,
+            ...(snapshot && { blobPublished: published }), retryable: false,
+          };
+          throw err;
+        }
+        if (err.directorySyncFailed) durabilityError = err;
       }
-      note.lastSeenAt = now;
-      const errors = validateNoteDocument(note, sha);
-      if (errors.length) throw new Error(`Invalid note: ${errors.join("; ")}`);
-      const item = projectIndexItemFromNote(note);
-      const deduplicated = snapshot ? publishImmutableBlob(blobPath, snapshot.buf, sha, verified) : true;
-      this.saveNoteDoc(note);
+      const result = {
+        item, notePath, pending, sourcesCount: note.sources.length, deduplicated: !snapshot,
+        archiveCommitted: true, noteCommitted: true, indexUpdated: true,
+      };
+      if (durabilityError) return {
+        ...result, indexUpdated: false, recovery: "rebuild-index", pendingRecovery: true, retryable: false,
+        pendingError: shorten(durabilityError.message, 240),
+      };
       index.items[sha] = item;
-      let indexUpdated = true;
       try {
         this.saveIndex(index);
       } catch (err) {
-        if (!noteAction) {
-          throw new Error(`Note already saved; run rebuild-index instead of repeating the write: ${err.message}`, { cause: err });
-        }
-        indexUpdated = false;
+        let updated = false;
+        try { updated = isDeepStrictEqual(this.readIndexMap(), index); } catch { /* incomplete projection */ }
+        if (!updated) return {
+          ...result, indexUpdated: false, pendingRecovery: true, recovery: "rebuild-index", retryable: false,
+          indexError: shorten(err.message, 240),
+        };
+        if (err.directorySyncFailed) return {
+          ...result, pendingRecovery: true, retryable: false, pendingError: shorten(err.message, 240),
+        };
       }
-      return { item, notePath, pending, indexUpdated, deduplicated, sourcesCount: note.sources.length };
-    });
+      try {
+        this.removeIntent(file);
+      } catch (err) {
+        return { ...result, pendingRecovery: true, retryable: false, pendingError: shorten(err.message, 240) };
+      }
+      return result;
+    } finally {
+      if (!snapshot?.stagedPath) cleanupTemp(staged);
+    }
   }
 
   buildInspectResult(item, extra = {}) {
     const absBlob = this.absPath(item.blobRelPath);
     const absNote = this.absPath(item.noteRelPath);
     const maxSide = Math.max(item.width, item.height);
-    const fitsLossless = maxSide <= ANTIGRAVITY_LOSSLESS_MAX_SIDE;
+    const fitsReadFileSize = maxSide <= ANTIGRAVITY_LOSSLESS_MAX_SIDE;
     const supported = pixelOpsSupported(item);
     const exifOrientation = item.exifOrientation ?? 1;
 
     const plan = planOverviewScale(item.width, item.height);
-    const isLongStrip = !fitsLossless && maxSide >= 3 * Math.min(item.width, item.height) &&
+    const isLongStrip = !fitsReadFileSize && maxSide >= 3 * Math.min(item.width, item.height) &&
       Math.min(plan.renderedWidth, plan.renderedHeight) < 500;
 
     const res = {
@@ -924,7 +1211,9 @@ export class IrisVault {
       bitDepth: item.bitDepth,
       exifOrientation,
       fileMtime: item.fileMtime || null,
-      fitsLosslessReadFile: fitsLossless,
+      fitsReadFileSize,
+      fitsLosslessReadFile: fitsDirect(item),
+      ...(!supported && { pixelOpsReason: pixelOpsReason(item) }),
       pixelOpsSupported: supported,
       isLongStrip,
       blobPath: absBlob,
@@ -956,6 +1245,7 @@ export class IrisVault {
       shortId: item.sha256.slice(0, 12),
       noteStatus: computeNoteStatus(noteDoc.observations),
       notePath: absNote,
+      ...releaseStatus(item),
       note: noteDoc,
     };
   }
@@ -980,22 +1270,25 @@ export class IrisVault {
     return { ...receipt, observationId: obs.id, levelRecorded: obs.level, region: obs.region };
   }
 
-  // Both recovery and verification validate physical pairs, including entries not in the index.
-  audit(previous, rebuilding) {
+  // Inventory independently of index validity. A broken index or pending
+  // intent must not hide remnants left behind by an interrupted write.
+  #inventory(onTemp) {
+    this.checkLayout();
     const errors = [];
-    const candidate = emptyIndex();
-    const migrations = [];
-    let checkedBlobs = 0, checkedNotes = 0, totalBytes = 0;
     const collect = (root, pattern) => {
       const files = new Map();
       const walk = dir => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, entry.name);
+          const stat = checkNode(full, entry.isDirectory() ? "dir" : "file");
           if (entry.isDirectory()) {
             walk(full);
             continue;
           }
-          if (entry.name.startsWith(".") && entry.name.endsWith(".tmp")) continue;
+          if (entry.name.startsWith(".") && entry.name.endsWith(".tmp")) {
+            onTemp?.(full, stat.size);
+            continue;
+          }
           const match = pattern.exec(entry.name);
           if (!entry.isFile() || !match || files.has(match[1])) {
             errors.push(`Unexpected or duplicate archive file: ${full}`);
@@ -1009,6 +1302,14 @@ export class IrisVault {
     };
     const blobs = collect(this.blobsDir, /^([a-f0-9]{64})\.[a-z0-9]+$/);
     const notes = collect(this.notesDir, /^([a-f0-9]{64})\.json$/);
+    return { blobs, notes, errors };
+  }
+
+  // Both recovery and verification validate physical pairs, including entries not in the index.
+  audit(previous, rebuilding, { blobs, notes, errors } = this.#inventory()) {
+    const candidate = emptyIndex();
+    const migrations = [];
+    let checkedBlobs = 0, checkedNotes = 0, totalBytes = 0;
     const keys = new Set([...Object.keys(previous.items), ...blobs.keys(), ...notes.keys()]);
     for (const sha of keys) {
       const old = previous.items[sha];
@@ -1034,6 +1335,7 @@ export class IrisVault {
         if (!rebuilding) {
           if (!old) throw new Error("Unindexed pair; run rebuild-index");
           for (const [key, value] of Object.entries(projected)) {
+            if (PROBE_KEYS.includes(key) && old[key] === undefined) continue;
             if (Array.isArray(value) ? arraysEqual(old[key], value) : value === old[key]) continue;
             const label = ["userTitle", "aiTitle", "summary"].includes(key) ? "Title/summary" : key;
             throw new Error(`${label} drift between index.json and note`);
@@ -1050,6 +1352,8 @@ export class IrisVault {
 
   rebuildIndex() {
     return this.withLock(() => {
+      this.checkLayout();
+      const pending = this.recoverPendingLocked({ rebuilding: true });
       const previous = fs.existsSync(this.indexPath) ? this.readIndexMap() : emptyIndex();
       const { candidate, migrations, errors, checkedNotes } = this.audit(previous, true);
       if (errors.length) throw new Error(`rebuild-index aborted: ${errors.join(" | ")}`);
@@ -1061,7 +1365,14 @@ export class IrisVault {
         this.saveNoteDoc(note);
       }
       this.saveIndex(candidate);
-      return { ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: migrations.length };
+      this.#syncRecovery(pending);
+      const result = { ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: migrations.length };
+      try {
+        for (const file of pending.files) this.removeIntent(file);
+      } catch (err) {
+        return { ...result, indexUpdated: true, pendingRecovery: true, retryable: false, pendingError: shorten(err.message, 240) };
+      }
+      return result;
     });
   }
 
@@ -1137,6 +1448,7 @@ export class IrisVault {
       vaultDir: this.root,
       indexPath: this.indexPath,
       totalItems: allItems.length,
+      ...releaseStatus(index),
       totalBlobBytes: totalBytes,
       byNoteStatus: byStatus,
       byClient,
@@ -1163,19 +1475,101 @@ export class IrisVault {
     };
   }
 
+  // Recheck promised paths before a batch response is serialized. Never
+  // regenerate a missing output from an input path, which would repeat ingestion.
+  refreshOutputs(paths, { deferTouch = false } = {}) {
+    try {
+      return this.withLock(() => {
+        const expired = new Set();
+        for (const file of paths) {
+          try {
+            if (!validCache(this, file)) expired.add(file);
+          } catch { expired.add(file); }
+        }
+        if (!deferTouch) this.#touchOutputs(paths, expired, new Date());
+        return { expired };
+      }, { createRoot: false });
+    } catch (err) {
+      return { expired: new Set(paths), ...err.details };
+    }
+  }
+
+  #touchOutputs(paths, expired, now) {
+    for (const file of paths) {
+      if (expired.has(file)) continue;
+      try { fs.utimesSync(this.absPath(file), now, now); }
+      catch { expired.add(file); }
+    }
+  }
+
+  // One entry per physical vault. Only the final delivery check spans locks;
+  // acquisition order is independent of RPC order, release runs in reverse.
+  static refreshOutputGroups(groups) {
+    const held = [];
+    // One monotonic wait budget for this entire delivery, not one per vault.
+    // After it runs out, mkdir still gets one non-blocking try for free roots.
+    const waitUntil = performance.now() + DELIVERY_LOCK_TIMEOUT_MS;
+    let refreshedAt;
+    const refuse = (group, err) => {
+      group.review = { ...err.details, expired: new Set(group.paths) };
+    };
+    try {
+      for (const key of [...groups.keys()].sort()) {
+        const group = groups.get(key);
+        try {
+          const release = group.vault.#acquireLock(false, waitUntil);
+          held.push({ group, release });
+        } catch (err) { refuse(group, err); }
+      }
+      for (const { group } of held) {
+        try { group.review = group.vault.refreshOutputs(group.paths, { deferTouch: true }); }
+        catch (err) { refuse(group, err); }
+      }
+      // Hashing even a single large batch may exceed the full grace window.
+      const now = new Date();
+      refreshedAt = now.getTime();
+      for (const { group } of held) {
+        try { group.vault.#touchOutputs(group.paths, group.review.expired, now); }
+        catch (err) { refuse(group, err); }
+      }
+    } finally {
+      for (const { group, release } of held.reverse()) {
+        try { release(); }
+        catch (err) { Object.assign(group.review, lockFailure(err)); }
+      }
+    }
+    // A peer can evict an early release while later unlocks are still in
+    // progress. Do not advertise paths outside a provable grace window.
+    const age = Date.now() - refreshedAt;
+    if (!(age >= 0 && age < CROP_GRACE_MS)) {
+      for (const { group } of held) group.review.expired = new Set(group.paths);
+    }
+  }
+
   // Reserve space for all planned paths before publishing. The same lock covers the
   // caller's generation step. Leave a short read window for other completed batches.
   pruneCrops(protectedPaths = new Set()) {
     return this.withLock(() => {
       const planned = new Set([...protectedPaths].map(p => path.resolve(p)));
-      if (planned.size > this.maxCrops) throw new Error(`Batch exceeds cache capacity (maxCrops=${this.maxCrops})`);
+      if (planned.size > this.maxCrops) {
+        throw Object.assign(new Error(`Batch exceeds cache capacity (maxCrops=${this.maxCrops})`), {
+          details: { code: "CACHE_BUSY" },
+        });
+      }
+      this.directory(this.cropsDir);
       if (!fs.existsSync(this.cropsDir)) return 0;
       const now = new Date();
       const evictable = [];
       let count = planned.size;
       for (const ent of fs.readdirSync(this.cropsDir, { withFileTypes: true })) {
-        if (!ent.isFile() || !MANAGED_CROP_RE.test(ent.name)) continue;
         const fp = path.join(this.cropsDir, ent.name);
+        checkNode(fp, ent.isDirectory() ? "dir" : "file");
+        if (!ent.isFile()) continue;
+        if (ent.name.endsWith(".sha256") && MANAGED_CROP_RE.test(ent.name.slice(0, -7))) {
+          if (!checkNode(fp.slice(0, -7))) fs.rmSync(fp, { force: true });
+          continue;
+        }
+        if (!MANAGED_CROP_RE.test(ent.name)) continue;
         try {
           if (planned.has(fp)) {
             fs.utimesSync(fp, now, now);
@@ -1190,12 +1584,18 @@ export class IrisVault {
       }
       const needed = count - this.maxCrops;
       if (needed <= 0) return 0;
-      if (needed > evictable.length) throw new Error("Crop cache busy: recent results protected for 5s; retry later");
+      if (needed > evictable.length) {
+        throw Object.assign(new Error("Crop cache busy: recent results protected for 5s; retry later"), {
+          details: { code: "CACHE_BUSY", retryAfterMs: CROP_GRACE_MS },
+        });
+      }
       evictable.sort((a, b) => a.mtimeMs - b.mtimeMs);
       let removed = 0;
       for (const { fp } of evictable.slice(0, needed)) {
         try {
+          const digest = this.absPath(fp + ".sha256");
           fs.unlinkSync(fp);
+          if (checkNode(digest)) fs.unlinkSync(digest);
           removed++;
         } catch (err) {
           if (err.code !== "ENOENT") throw err;
@@ -1206,14 +1606,32 @@ export class IrisVault {
   }
 
   verify() {
-    const result = { vaultDir: this.root, warnings: [], checkedBlobs: 0, checkedNotes: 0, totalBytes: 0 };
+    const result = {
+      vaultDir: this.root, warnings: [], temporaryFiles: [], checkedBlobs: 0, checkedNotes: 0, totalBytes: 0,
+    };
     try {
+      if (!checkNode(this.root, "dir")) {
+        return { ...result, ok: false, code: "VAULT_NOT_FOUND", errors: [`Vault does not exist: ${this.root}`] };
+      }
       return this.withLock(() => {
-        const { errors, checkedBlobs, checkedNotes, totalBytes } = this.audit(this.loadIndex(), false);
+        const onTemp = (file, bytes) => {
+          result.temporaryFiles.push({ path: file, bytes });
+          result.warnings.push(`Temporary file left in vault: ${file} (${bytes} bytes)`);
+        };
+        const inventory = this.#inventory(onTemp);
+        const pending = this.pendingFiles(onTemp);
+        if (pending.length) {
+          const errors = pending.map(file => {
+            try { return `Pending ${this.readIntent(file).kind}: ${file}`; }
+            catch (err) { return `Pending error: ${err.message}`; }
+          });
+          return { ...result, ok: false, errors };
+        }
+        const { errors, checkedBlobs, checkedNotes, totalBytes } = this.audit(this.loadIndexRaw(), false, inventory);
         return { ...result, checkedBlobs, checkedNotes, totalBytes, errors, ok: !errors.length };
-      });
+      }, { createRoot: false });
     } catch (err) {
-      return { ...result, errors: [err.message], ok: false };
+      return { ...result, ...err.details, errors: [err.message], ok: false };
     }
   }
 }

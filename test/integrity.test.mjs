@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { PNG } from "pngjs";
+import { IrisVault } from "../src/vault.mjs";
+import { cropRef, overviewRef } from "../src/imaging.mjs";
+
+function setup(t, maxCrops = 20) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-integrity-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, "src.png");
+  const png = new PNG({ width: 30, height: 390 });
+  png.data.fill(181);
+  fs.writeFileSync(file, PNG.sync.write(png));
+  const vault = new IrisVault(path.join(tmp, "vault"), { maxCrops, lockTimeoutMs: 40 });
+  return { tmp, file, vault, ...vault.ingestFile(file) };
+}
+
+const boxes = [{ x: 1, y: 1, w: 5, h: 7 }];
+const sidecar = file => file + ".sha256";
+const checksum = file => createHash("sha256").update(path.basename(file)).update("\0").update(fs.readFileSync(file)).digest("hex");
+
+test("all v4 channels validate companion, identity, dimensions and content without inflating a hit", t => {
+  const { vault, sha256 } = setup(t);
+  const render = (layout) => {
+    if (layout === "crop") return cropRef(vault, sha256, { boxes }).crops[0];
+    const result = overviewRef(vault, sha256, { layout, maxSide: 256 });
+    if (result.pages) {
+      const [first] = result.pages;
+      return { cached: first.cached, outputPath: path.join(result.cropsDir, result.filePrefix + first.suffix) };
+    }
+    return result;
+  };
+  const read = t.mock.method(PNG.sync, "read");
+  for (const layout of ["single", "fold", "pages", "crop"]) {
+    const first = render(layout);
+    assert.equal(first.cached, false);
+    const file = first.outputPath;
+    const digest = sidecar(file);
+    const saved = fs.readFileSync(file);
+    assert.equal(fs.readFileSync(digest, "utf8"), checksum(file));
+    const before = read.mock.callCount();
+    assert.equal(render(layout).cached, true);
+    assert.equal(read.mock.callCount(), before);
+    for (const sabotage of [
+      () => fs.unlinkSync(digest),
+      () => fs.writeFileSync(digest, createHash("sha256").update(saved).digest("hex")),
+      () => { const bad = Buffer.from(saved); bad[bad.length - 1] ^= 1; fs.writeFileSync(file, bad); },
+      () => {
+        fs.writeFileSync(file, PNG.sync.write(new PNG({ width: 2, height: 2 })));
+        fs.writeFileSync(digest, checksum(file)); // consistent bytes but impossible planned size
+      },
+      () => fs.unlinkSync(file),
+    ]) {
+      sabotage();
+      assert.equal(render(layout).cached, false, layout);
+      assert.deepEqual(fs.readFileSync(file), saved);
+      assert.equal(fs.readFileSync(digest, "utf8"), checksum(file));
+    }
+  }
+});
+
+test("decode checks the very buffer passed to pngjs; a matching header alone cannot authorize pixels", t => {
+  const { vault, sha256, blobPath } = setup(t);
+  const buf = fs.readFileSync(blobPath);
+  buf[buf.length - 2] ^= 1;
+  fs.writeFileSync(blobPath, buf);
+  const decode = t.mock.method(PNG.sync, "read");
+  for (const render of [() => overviewRef(vault, sha256), () => cropRef(vault, sha256, { boxes })]) {
+    assert.throws(render, err => /SHA-256 mismatch/.test(err.message) && err.details.archiveCommitted === false);
+  }
+  assert.equal(decode.mock.callCount(), 0);
+});
+
+test("logical LRU handles legacy v3 PNGs, stale companions, quota failures and grace separately", t => {
+  const { vault, file, sha256 } = setup(t, 1);
+  const legacy = path.join(vault.cropsDir, sha256 + "_c_v3_2_2_3x3.png");
+  fs.copyFileSync(file, legacy);
+  fs.utimesSync(legacy, 0, 0);
+  const protectedPaths = new Set();
+  const first = cropRef(vault, sha256, { boxes, protectedPaths }).crops[0].outputPath;
+  assert.equal(fs.existsSync(legacy), false);
+  assert.deepEqual([...protectedPaths], [first]);
+  assert.throws(() => overviewRef(vault, file, { protectedPaths }), err =>
+    err.details.code === "CACHE_BUSY" && err.details.deduplicated === true &&
+    err.details.archiveCommitted && !("retryAfterMs" in err.details));
+  assert.throws(() => overviewRef(vault, file), err =>
+    err.details.code === "CACHE_BUSY" && err.details.retryAfterMs === 5000 && err.details.sha256 === sha256 &&
+    err.details.archiveCommitted && err.details.renderCompleted === false && err.details.retryBy === "sha256");
+  assert.equal(vault.readNote(sha256).note.seenCount, 3);
+  fs.unlinkSync(first);
+  assert.equal(vault.pruneCrops(), 0);
+  assert.ok(!fs.existsSync(sidecar(first)));
+  overviewRef(vault, sha256);
+  assert.equal(vault.readNote(sha256).note.seenCount, 3);
+});
+
+test("render failures preserve new-vs-updated archive status and a failed digest write is repairable", t => {
+  const { vault, file } = setup(t);
+  fs.writeFileSync(file, PNG.sync.write(new PNG({ width: 10, height: 10 })));
+  const rename = fs.renameSync;
+  let sha;
+  const fault = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (dst.endsWith(".sha256")) throw new Error("digest interrupted");
+    rename(src, dst);
+  });
+  for (const deduplicated of [false, true]) {
+    assert.throws(() => cropRef(vault, file, { boxes }), err => {
+      sha = err.details.sha256;
+      return err.details.archiveCommitted && err.details.noteCommitted && err.details.indexUpdated &&
+        err.details.deduplicated === deduplicated && err.details.retryBy === "sha256" &&
+        err.details.code === "RENDER_FAILED" && !("retryAfterMs" in err.details);
+    });
+  }
+  fault.mock.restore();
+  assert.equal(cropRef(vault, sha, { boxes }).crops[0].cached, false);
+  assert.equal(vault.readNote(sha).note.seenCount, 2);
+});
+
+test("managed directories, both shards, lock and all managed leaves reject junctions before traversal", t => {
+  const { vault, tmp, file, sha256, notePath, blobPath } = setup(t);
+  const external = path.join(tmp, "external");
+  fs.mkdirSync(external);
+  const crop = cropRef(vault, sha256, { boxes }).crops[0].outputPath;
+  const sentinel = path.join(external, "untouched");
+  fs.writeFileSync(sentinel, "outside");
+  const paths = [
+    vault.notesDir, vault.blobsDir, vault.cropsDir, vault.pendingDir, vault.lockPath, vault.indexPath,
+    path.dirname(blobPath), path.dirname(notePath), blobPath, notePath, crop, sidecar(crop),
+  ];
+  for (const location of paths) {
+    const saved = location + ".orig";
+    const existed = fs.existsSync(location);
+    if (existed) fs.renameSync(location, saved);
+    fs.symlinkSync(external, location, "junction");
+    try {
+      const cacheLeaf = location === crop || location === sidecar(crop);
+      assert.throws(() => cacheLeaf ? cropRef(vault, sha256, { boxes }) : vault.ingestFile(file), /Unsafe vault node/, location);
+      assert.equal(fs.readFileSync(sentinel, "utf8"), "outside");
+      assert.deepEqual(fs.readdirSync(external), ["untouched"]);
+    } finally {
+      fs.unlinkSync(location);
+      if (existed) fs.renameSync(saved, location);
+    }
+  }
+  assert.equal(vault.verify().ok, true);
+});
+
+test("physical aliases share a lock and key before a missing descendant exists; reads never lock without intent", t => {
+  const { tmp, vault, sha256 } = setup(t);
+  const link = path.join(tmp, "via-link");
+  fs.symlinkSync(vault.root, link, "junction");
+  assert.equal(new IrisVault(path.join(link, "a", "b")).physicalKey,
+    new IrisVault(path.join(vault.root, "a", "b")).physicalKey);
+  const alias = new IrisVault(link, { lockTimeoutMs: 40 });
+  const locks = t.mock.method(alias, "withLock");
+  vault.withLock(() => {
+    assert.equal(alias.readNote(sha256).sha256, sha256);
+    assert.equal(locks.mock.callCount(), 0);
+    assert.throws(() => alias.updateMeta(sha256, { summary: "other" }), /Timed out/);
+  });
+  assert.throws(() => alias.recoverPendingLocked(), /lock/);
+});
+
+test("only archive commits fsync their temporary files; SHA lookup trims but a physical path remains exact", t => {
+  const { vault, file, sha256, tmp } = setup(t);
+  const physical = path.join(tmp, "second.png");
+  fs.writeFileSync(physical, PNG.sync.write(new PNG({ width: 19, height: 8 })));
+  const original = vault.probeLocalFile.bind(vault);
+  const literal = "  image with significant spaces  ";
+  const probe = t.mock.method(vault, "probeLocalFile", (ref, options) => original(ref === literal ? physical : ref, options));
+  const flushed = [];
+  const sync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", fd => {
+    if (fs.fstatSync(fd).isFile()) flushed.push(fd);
+    sync(fd);
+  });
+  assert.equal(vault.resolveRef(" " + sha256 + " ").sha256, sha256);
+  const next = vault.resolveRef(literal);
+  assert.equal(probe.mock.calls[0].arguments[0], literal);
+  assert.equal(flushed.length, 4); // staged blob, pending, note, index
+  vault.appendNote(literal, { level: "overview", content: "new" });
+  assert.equal(probe.mock.calls[1].arguments[0], literal);
+  assert.equal(flushed.length, 7);
+  cropRef(vault, next.sha256, { boxes });
+  assert.equal(flushed.length, 7); // PNG and companion are rebuildable
+  assert.ok(fs.existsSync(file));
+});

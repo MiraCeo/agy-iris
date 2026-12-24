@@ -29,7 +29,85 @@ export function retryTransient(op, maxRetries = 6) {
   }
 }
 
-export function atomicWriteFile(filePath, content) {
+export function sha256Buffer(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+export function physicalKey(file) {
+  return process.platform === "win32" ? file.toLowerCase() : file;
+}
+
+// Resolve aliases of the root, even if only an ancestor exists. Below that
+// boundary links (including junctions and broken links) are never followed.
+export function physicalRoot(dir) {
+  let parent = path.resolve(dir);
+  const missing = [];
+  while (!fs.lstatSync(parent, { throwIfNoEntry: false })) {
+    if (parent === path.dirname(parent)) throw new Error(`Missing volume: ${parent}`);
+    missing.push(path.basename(parent));
+    parent = path.dirname(parent);
+  }
+  const real = fs.realpathSync.native(parent);
+  if (!fs.statSync(real).isDirectory()) throw new Error(`Not a directory: ${parent}`);
+  return path.join(real, ...missing.reverse());
+}
+
+export function checkNode(file, type = "file") {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !(type === "dir" ? stat.isDirectory() : stat.isFile()))) {
+    throw new Error(`Unsafe vault node (link or unexpected type): ${file}`);
+  }
+  return stat;
+}
+
+export function managedPath(root, file, { directory = false, create = false } = {}) {
+  const relative = path.relative(root, file);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error(`Path escapes vault root: ${file}`);
+  }
+  if (physicalKey(physicalRoot(root)) !== physicalKey(root)) throw new Error(`Vault root changed: ${root}`);
+  const parts = relative ? relative.split(path.sep) : [];
+  let current = root;
+  for (let i = 0; i <= parts.length; i++) {
+    if (i) current = path.join(current, parts[i - 1]);
+    const isDir = !i || i < parts.length || directory;
+    if (!checkNode(current, isDir ? "dir" : "file")) {
+      if (!create || !isDir) break;
+      try { fs.mkdirSync(current, { recursive: !i }); }
+      catch (err) { if (err.code !== "EEXIST") throw err; }
+      if (!checkNode(current, "dir") || physicalKey(fs.realpathSync.native(current)) !== physicalKey(current)) {
+        throw new Error(`Unsafe directory location: ${current}`);
+      }
+      syncDirectory(path.dirname(current));
+    }
+  }
+  return path.resolve(root, relative);
+}
+
+export function syncDirectory(dir) {
+  if (process.platform === "win32") return; // no directory handles through fs.openSync
+  let fd;
+  try {
+    fd = fs.openSync(dir, "r");
+    fs.fsyncSync(fd);
+  } catch (err) {
+    if (!["EINVAL", "ENOTSUP", "EISDIR", "ENOSYS"].includes(err.code)) throw err;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function writeTemp(file, content, durable) {
+  const fd = fs.openSync(file, "wx");
+  try {
+    fs.writeFileSync(fd, content);
+    if (durable) fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function atomicWriteFile(filePath, content, { durable = false, exclusive = false, syncDir = syncDirectory } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -37,14 +115,18 @@ export function atomicWriteFile(filePath, content) {
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
   );
   try {
-    fs.writeFileSync(tmpPath, content, { flag: "wx" });
-    retryTransient(() => fs.renameSync(tmpPath, filePath));
-  } catch (err) {
+    writeTemp(tmpPath, content, durable);
+    if (exclusive) fs.linkSync(tmpPath, filePath);
+    else retryTransient(() => fs.renameSync(tmpPath, filePath));
+    if (durable) {
+      try { syncDir(dir); }
+      catch (err) { err.directorySyncFailed = true; throw err; }
+    }
+  } finally {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       /* best-effort cleanup */
     }
-    throw err;
   }
 }

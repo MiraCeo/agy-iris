@@ -48,13 +48,14 @@ test("a failed hardlink must never publish by rename; cleanup failure is not a f
   link.mock.restore();
 
   const unlink = fs.unlinkSync;
-  t.mock.method(fs, "unlinkSync", (p) => {
-    if (path.dirname(p) === path.dirname(destination)) {
+  const cleanup = t.mock.method(fs, "unlinkSync", (p) => {
+    if (typeof p === "string" && path.dirname(p) === path.dirname(destination)) {
       throw Object.assign(new Error("temporary file busy"), { code: "EBUSY" });
     }
     return unlink(p);
   });
   const published = vault.ingestFile(img);
+  cleanup.mock.restore(); // Node 20's recursive fixture cleanup calls unlinkSync with Buffer paths.
   assert.equal(published.deduplicated, false);
   assert.deepEqual(fs.readFileSync(published.blobPath), fs.readFileSync(img));
 });
@@ -64,10 +65,18 @@ test("first verified write rejects a damaged staging file before publishing to a
   const entry = { level: "verified-1:1", content: "checked" };
   const link = t.mock.method(fs, "linkSync");
   const write = fs.writeFileSync;
-  let staged;
-  const fault = t.mock.method(fs, "writeFileSync", (file, data, options) => {
-    if (file.startsWith(vault.blobsDir + path.sep) && file.endsWith(".tmp")) {
+  let staged, stagedFd;
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    const fd = open(file, ...args);
+    if (typeof file === "string" && file.startsWith(vault.blobsDir + path.sep) && file.endsWith(".tmp")) {
       staged = file;
+      stagedFd = fd;
+    }
+    return fd;
+  });
+  const fault = t.mock.method(fs, "writeFileSync", (file, data, options) => {
+    if (file === stagedFd) {
       data = Buffer.from(data);
       data[data.length - 1] ^= 1; // header and byte count still match, digest does not
     }
@@ -512,7 +521,7 @@ test("transient rename failures retry; an interrupted projection recovers the co
     aiTitle: "saved",
   });
   fault.mock.restore();
-  assert.equal(transient, 3);
+  assert.equal(transient, 4); // two retries plus pending and note publication
   assert.equal(receipt.noteCommitted, true);
   assert.equal(receipt.indexUpdated, false);
   assert.equal(receipt.recovery, "rebuild-index");
