@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>IRIS Vault</title>
   <style>/* IRIS_CSS */</style>
@@ -10,12 +11,10 @@
   <header id="top">
     <div class="wrap top-inner">
       <h1>
-        <svg aria-hidden="true" class="iris" width="32" height="32" viewBox="0 0 32 32">
-          <rect width="32" height="32" rx="9" fill="var(--fg)"/>
-          <path d="M4 16Q16 0 28 16Q16 32 4 16" fill="var(--panel)"/>
-          <circle cx="16" cy="16" r="6.6" fill="var(--accent)"/>
-          <circle cx="16" cy="16" r="3.8" fill="var(--fg)"/>
-          <circle cx="18" cy="14" r="1.4" fill="var(--panel)"/>
+        <svg aria-hidden="true" class="iris" width="28" height="28" viewBox="0 0 24 24"
+             fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7V4h3m12 0h3v3M3 17v3h3m12 0h3v-3M2 12Q12 0 22 12Q12 24 2 12Z"/>
+          <circle cx="12" cy="12" r="3.2"/>
         </svg>
         IRIS Vault
       </h1>
@@ -27,7 +26,7 @@
     </div>
   </header>
   <main class="wrap">
-    <section id="capture" aria-label="投递与待发送药丸" hidden></section>
+    <section id="capture" aria-label="投递与待发送图片" hidden></section>
     <section id="viewer" aria-label="图片检验工作台" hidden></section>
     <section id="gallery" aria-label="图库" hidden>
       <div class="tools">

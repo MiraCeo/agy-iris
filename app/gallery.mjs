@@ -114,13 +114,36 @@ export function createThumbnails(loadImage) {
 
 const time = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
-function imageCard(item, { open, call, notify, copyPath, thumbs }) {
+function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs }) {
   const { sha256, format, width, height, noteStatus } = item;
   const name = item.title || item.userTitle || item.aiTitle || item.originalNames?.[0] || sha256.slice(0, 12);
   const tile = el("article", "tile"), main = el("button", "tile-open");
-  main.setAttribute("aria-label", "检验 " + name + " · " + titles[noteStatus]);
-  main.onclick = () => open(sha256);
+  // The thumbnail may be released while the selection stays active. Keep
+  // both indicators outside the replaceable bitmap, not in the URL cache.
+  const frame = el("span", "tile-frame");
   const cover = el("span", "tile-cover");
+  const number = el("span", "tile-number"), regions = el("span", "tile-regions");
+  frame.append(cover);
+  if (aux) frame.append(number, regions);
+  let preview;
+  function refreshSelection() {
+    const { canAttach, fullIndex, regionCount } = aux ? selection(sha256) : {};
+    const action = !canAttach ? "查看详情" : fullIndex ? "取消整图" : "加入整图";
+    number.hidden = !fullIndex;
+    number.textContent = fullIndex ? String(fullIndex) : "";
+    regions.hidden = !regionCount;
+    regions.textContent = regionCount ? regionCount + " 个区域" : "";
+    main.title = action;
+    main.setAttribute("aria-label", [action, name, titles[noteStatus], regions.textContent].filter(Boolean).join(" · "));
+    if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
+    else main.removeAttribute("aria-pressed");
+  }
+  refreshSelection();
+  main.onclick = async () => {
+    if (!aux || !selection(sha256).canAttach) return open(sha256);
+    try { await toggleFull(item, preview); }
+    catch { notify("添加失败，请重试"); }
+  };
   const info = el("span", "tile-meta");
   const title = el("bdi", "tile-title", name);
   title.title = name;
@@ -132,7 +155,8 @@ function imageCard(item, { open, call, notify, copyPath, thumbs }) {
   const badge = el("span", "tile-badge", titles[noteStatus]);
   badge.dataset.level = noteStatus;
   if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
-  main.append(cover, info, badge);
+  info.append(badge);
+  main.append(frame, info);
   const actions = el("div", "tile-actions");
   function shortcut(glyph, label, run) {
     const control = button(glyph, label, async () => {
@@ -143,8 +167,11 @@ function imageCard(item, { open, call, notify, copyPath, thumbs }) {
     });
     actions.append(control);
   }
-  shortcut("folder", "Explorer 定位", () => call("reveal", { sha256 }));
-  shortcut("copy", "复制原图路径", async () => copyPath((await call("detail", { sha256, obsLimit: 1 })).blobPath));
+  if (aux) shortcut("maximize", "查看详情", () => open(sha256));
+  shortcut("folder", "打开原图位置", async () => {
+    await call("reveal", { sha256 });
+    notify("已请求打开原图位置");
+  });
   tile.append(main, actions);
   function placeholder(text) {
     const note = el("span", "tile-placeholder");
@@ -152,15 +179,20 @@ function imageCard(item, { open, call, notify, copyPath, thumbs }) {
     cover.replaceChildren(note);
   }
   const card = {
-    item, tile, tier: previewTier(item),
+    item, tile, refreshSelection, tier: previewTier(item),
     show(meta, url, revoke) {
       const img = el("img");
       img.alt = "";
       img.draggable = false;
       img.decoding = "async";
-      const matrix = imageMatrix({ originalSize: item, ...meta });
+      const { renderedSize, scale, exifOrientation } = meta;
+      const transform = { originalSize: item, renderedSize, scale, exifOrientation };
+      const matrix = imageMatrix(transform);
       img.style.transform = "matrix(" + [...matrix.slice(0, 4), 0, 0].join(",") + ")";
       if (!matrix[0]) img.classList.add("swap");
+      img.onload = () => {
+        if (img.parentNode === cover) preview = { img, transform };
+      };
       img.onerror = () => {
         if (img.parentNode !== cover) return;
         revoke();
@@ -170,6 +202,7 @@ function imageCard(item, { open, call, notify, copyPath, thumbs }) {
       img.src = url;
     },
     release(evicted) {
+      preview = undefined;
       cover.replaceChildren();
       // Re-entering the viewport must never start an animation by itself.
       if (format === "gif") animate();
@@ -194,7 +227,7 @@ function imageCard(item, { open, call, notify, copyPath, thumbs }) {
   return card;
 }
 
-export function createGallery({ aux, call, loadImage, open, notify, copyPath }) {
+export function createGallery({ aux, call, loadImage, open, notify, selection, toggleFull }) {
   const get = id => document.getElementById(id);
   const images = get("images"), empty = get("empty"), search = get("query");
   const previous = get("previous"), more = get("more"), pages = get("pages");
@@ -275,12 +308,12 @@ export function createGallery({ aux, call, loadImage, open, notify, copyPath }) 
         if (scope === "conversation" && !data.conversationScoped) {
           message("尚未关联对话", "切换到有对话的窗口，或选择「全部图片」浏览资料库。");
         } else if (filtered) message("没有匹配的图片", "尝试其他关键词，或清除当前筛选条件。", reset, "清除筛选");
-        else if (scope === "conversation") message("当前对话还没有图片", "拖入图片或粘贴截图，即可无损入库并挂载。");
+        else if (scope === "conversation") message("当前对话还没有图片", "拖入图片或粘贴截图，即可无损保存并添加到输入框。");
         else message("资料库还没有图片", "在对话辅栏投递图片，或使用 iris_inspect 归档本地原件。");
         return;
       }
       for (const item of data.items) {
-        const card = imageCard(item, { open, call, notify, copyPath, thumbs });
+        const card = imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs });
         cards.set(card.tile, card);
         images.append(card.tile);
         observer.observe(card.tile);
@@ -347,6 +380,7 @@ export function createGallery({ aux, call, loadImage, open, notify, copyPath }) 
   get("gallery").hidden = false;
   return {
     refresh,
+    refreshSelection() { for (const card of cards.values()) card.refreshSelection(); },
     setHidden(value) { hidden = value; visibility(); },
     destroy() {
       listing?.abort();

@@ -28,8 +28,15 @@ if (outputFiles.length !== 2 || !js || !css || /<\/script/i.test(js) || /<\/styl
     ["/* IRIS_APP */", "/* IRIS_CSS */"].some(mark => template.split(mark).length !== 2)) {
   throw new Error("Expected a self-contained App script and stylesheet");
 }
-const html = template.replace("/* IRIS_CSS */", () => css).replace("/* IRIS_APP */", () => js);
-if (Buffer.byteLength(html) > 384 * 1024 || /sourceMappingURL|localStorage|indexedDB|<link\b|<(?:script|img|iframe)\b[^>]*\bsrc\s*=/i.test(html)) {
+// The locked SDK contains an example origin, JSON Schema identifiers and
+// an IPv6 parser template. Drop the example; serialize only known non-fetch
+// identifiers with JSON slash escapes (the SVG namespace must remain exact).
+// Anything else fails the build. The document CSP also blocks network I/O.
+const inline = js.replaceAll("https://*.example.com", "*.example.com")
+  .replace(/https?:\/\/(?=json-schema\.org\/draft(?:\/2019-09|\/2020-12|-07|-04)\/schema#?"|www\.w3\.org\/2000\/svg"|\[\$\{\w+\}\])/g,
+    uri => uri.replaceAll("/", "\\/"));
+const html = template.replace("/* IRIS_CSS */", () => css).replace("/* IRIS_APP */", () => inline);
+if (Buffer.byteLength(html) > 384 * 1024 || /(?:https?|wss?|ftp):\/\/|sourceMappingURL|localStorage|indexedDB|<link\b|<(?:script|img|iframe)\b[^>]*\bsrc\s*=/i.test(html)) {
   throw new Error("IRIS App exceeds its size, inline-only or storage budget");
 }
 atomicWriteFile(fileURLToPath(new URL("assets/app.html", root)), html);

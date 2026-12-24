@@ -15,7 +15,8 @@ import {
   AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
-import { cropRef, overviewRef } from "./imaging.mjs";
+import { consumption, conversationField, conversationKey } from "./consumption.mjs";
+import { cropRef, intersectBox, overviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { recordResult } from "./operation-log.mjs";
 import { cleanUnicode, physicalKey, truncateUtf8Safe } from "./shared.mjs";
@@ -25,7 +26,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.2.1",
+  version: "0.2.2",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -733,7 +734,7 @@ function reviewOutput({ vault, name, data, paths, result }, { expired, ...releas
     out = renderResult(name, vault, data);
   } else if (missing) {
     out = { text: serializeReceipt(expiredOutput({ ...data, ...release })), isError: true };
-  } else out = renderResult(name, vault, { ...data, ...release });
+  } else out = renderResult(name, vault, Object.assign(data, release));
   result.content[0].text = out.text;
   result.isError = out.isError ?? false;
 }
@@ -770,6 +771,7 @@ class OutputBatch {
   constructor(single = false) { this.single = single; }
   responses = [];
   events = [];
+  reads = [];
   protectedByVault = new Map();
   pending = new Map();
   offline = new Map();
@@ -793,9 +795,16 @@ class OutputBatch {
     return this.protectedByVault.get(key);
   }
 
-  record({ vault, data }, name, result) {
+  record({ vault, data, startedSeq }, { name, arguments: args, _meta }, result) {
     if (!vault || !data) return;
     const key = vault.physicalKey;
+    if (name === "iris_inspect" || name === "iris_overview" || (name === "iris_crop" && args.boxes)) {
+      const host = _meta?.[conversationField];
+      const conversation = conversationKey(host === undefined ? args.conversationId : host);
+      // Retain references to the rows reviewed in finish(), including full
+      // digests that may not fit in a bounded, multi-item inspect receipt.
+      if (conversation) this.reads.push({ key, conversation, startedSeq, name, data, result, boxes: args.boxes });
+    }
     const paths = outputPaths(data);
     if (!paths.length) return;
     if (!this.pending.has(key)) this.pending.set(key, []);
@@ -824,6 +833,25 @@ class OutputBatch {
 
   log(transportFailed = false) {
     for (const event of this.events) logModelResult(event, transportFailed);
+  }
+
+  confirmDelivery() {
+    for (const { key, conversation, startedSeq, name, data, result, boxes } of this.reads) {
+      if (result.isError || needsRecovery(data)) continue;
+      try {
+        let items;
+        if (name === "iris_inspect") {
+          items = data.filter(row => !row.error && !row.overviewError && row.noteCommitted !== false &&
+            row.renderCompleted !== false && !needsRecovery(row));
+        } else if (name === "iris_crop") {
+          // The renderer may have split one box into overlapping tiles.
+          // Repeat its exact clipping/rounding on the original request only.
+          const [width, height] = data.originalSize.split("x").map(Number);
+          items = boxes.map(box => ({ sha256: data.sha256, region: intersectBox(box, width, height) }));
+        } else items = [data];
+        consumption.record(key, conversation, startedSeq, items);
+      } catch { /* A best-effort watermark must not affect stdio delivery. */ }
+    }
   }
 }
 
@@ -935,7 +963,7 @@ export function createMcpHandler({ queueImage, indexQueries = new IndexQueries()
     }
     const started = performance.now();
     let out, failure;
-    const context = batch ? { batch } : null;
+    const context = batch ? { batch, startedSeq: consumption.start() } : null;
     try {
       out = executeTool(params.name, params.arguments, context, indexQueries);
     } catch (err) { failure = err; }
@@ -951,7 +979,7 @@ export function createMcpHandler({ queueImage, indexQueries = new IndexQueries()
       out = { isError: true, text: serializeReceipt(toolError(failure)) };
     }
     const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
-    batch?.record(context, params.name, result);
+    batch?.record(context, params, result);
     if (params.name !== "iris_index") {
       const event = { name: params.name, started, result };
       if (batch) batch.events.push({ ...event, vault: context.vault });
@@ -1054,6 +1082,7 @@ export async function startStdioServer({ input = process.stdin, output = process
         // true means below highWaterMark, not delivered. A drain error also
         // must not allow teardown to race the completion callback.
         await Promise.allSettled([written, drain]);
+        if (!writeFailure) batch?.confirmDelivery();
       } catch (err) {
         stop(err);
       } finally {

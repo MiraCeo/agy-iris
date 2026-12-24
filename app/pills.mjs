@@ -1,6 +1,7 @@
 // A host context update replaces the entire previous set. Keep the desired
-// draft separate from its delivery status; no context retry ever calls a tool.
+// draft separate from its delivery status. A retry never repeats an upload.
 export const MAX_PILLS = 8;
+const pillKey = (sha256, regionKey = "full") => sha256 + ":" + regionKey;
 
 function clean(value) {
   return typeof value === "string"
@@ -9,7 +10,7 @@ function clean(value) {
 }
 
 export function pillLabel(item, number = 0) {
-  const title = [item.userTitle, item.aiTitle, item.originalName, item.originalNames?.[0], item.shortId]
+  const title = [item.userTitle, item.aiTitle, item.originalName, item.originalNames?.[0], item.title, item.shortId]
     .map(clean).find(Boolean) || item.sha256.slice(0, 12);
   const prefix = number ? "▣ " : "🖼 ";
   const suffix = number ? " · 区域" + number : "";
@@ -34,16 +35,26 @@ export function makePill(item, region = null, number = 1) {
   const text = box
     ? "[agy-iris] Original 0-based unrotated pixels.\nref=" + sha256 + "\niris_crop boxes=" + JSON.stringify([box])
     : "[agy-iris] Original image " + width + "×" + height + '.\nref=' + sha256 + '\nUse iris_inspect; use layout:"pages" for full reading.';
-  return { key: sha256 + JSON.stringify(box), label, text };
+  const regionKey = box ? "roi:" + [box.x, box.y, box.w, box.h].join(",") : "full";
+  return {
+    key: pillKey(sha256, regionKey), regionKey, sha256, region: box && Object.freeze(box),
+    number: box ? number : 0, width, height, format: (item.image ?? item).format,
+    browserPreviewEligible: item.browserPreviewEligible ?? item.nativePreviewEligible,
+    pixelOpsSupported: item.pixelOpsSupported, label, text,
+  };
 }
 
 export class PillSet {
   #drafts = new Map();
   #autoPending = new Set();
+  #waitingAdds = new Map();
+  #checks = new Map();
   #tail = Promise.resolve();
   #revision = 0;
   #lastSwitch = 0;
   #generation = 0;
+  #nextInstance = 0;
+  #read;
   #conversationId = null;
   #draft = null;
   #update;
@@ -51,19 +62,33 @@ export class PillSet {
   #onChange;
   #status = "idle";
 
-  constructor({ updateModelContext, syncConversation, onChange = () => {} }) {
+  constructor({ updateModelContext, syncConversation, readConsumption, onChange = () => {} }) {
     this.#update = updateModelContext;
     this.#sync = syncConversation;
+    this.#read = readConsumption;
     this.#onChange = onChange;
   }
 
   get generation() { return this.#generation; }
   get conversationId() { return this.#conversationId; }
   get status() { return this.#status; }
-  get items() { return this.#draft ? Array.from(this.#draft.pills.values()) : []; }
+  get items() { return this.#draft ? Array.from(this.#draft.pills.values(), item => ({ ...item })) : []; }
+  get size() { return this.#draft?.pills.size ?? 0; }
 
-  #publish(status) {
-    this.#status = status;
+  selection(sha256) {
+    let fullIndex = 0, regionCount = 0, index = 0;
+    for (const item of this.#draft?.pills.values() ?? []) {
+      index++;
+      if (item.sha256 !== sha256) continue;
+      if (item.region) regionCount++;
+      else fullIndex = index;
+    }
+    return { fullIndex, regionCount, canAttach: !!this.#conversationId };
+  }
+
+  #publish(status = this.#status) {
+    // An empty draft needs a retry only for an outstanding user removal.
+    this.#status = this.size || this.#draft?.removalPending ? status : "idle";
     this.#onChange();
   }
 
@@ -80,13 +105,13 @@ export class PillSet {
     this.#conversationId = key;
     this.#draft = null;
     if (key) {
-      this.#draft = this.#drafts.get(key) ?? { pills: new Map(), nextRegion: 1 };
+      this.#draft = this.#drafts.get(key) ?? { pills: new Map(), nextRegion: 1, removalPending: false };
       this.#drafts.delete(key);
       this.#drafts.set(key, this.#draft);
       if (this.#drafts.size > 32) this.#drafts.delete(this.#drafts.keys().next().value);
     }
     // Never push an old draft into a freshly switched composer.
-    this.#publish(this.#draft?.pills.size ? "pending" : "idle");
+    this.#publish("pending");
   }
 
   ticket() { return { conversationId: this.#conversationId, generation: this.#generation }; }
@@ -100,24 +125,69 @@ export class PillSet {
     return null;
   }
 
-  async add(item, region = null, ticket = this.ticket(), receipt) {
+  async toggleFull(item, preview) {
+    const key = pillKey(item.sha256);
+    if (!this.#draft?.pills.has(key)) return this.add(item, null, this.ticket(), undefined, preview);
+    const result = await this.remove(key);
+    return ["idle", "attached"].includes(result) ? "removed" : result;
+  }
+
+  // Receipt detail and capacity checks may overlap. Only an explicit remove
+  // invalidates earlier waits for this key, never a poll or an unrelated edit.
+  watchRemoval(sha256, regionKey) {
+    const key = pillKey(sha256, regionKey);
+    const edits = this.#waitingAdds.get(key) ?? { waiters: 0, removals: 0 };
+    const version = edits.removals;
+    this.#waitingAdds.set(key, edits);
+    edits.waiters++;
+    return {
+      get removed() { return edits.removals !== version; },
+      release: () => { if (--edits.waiters === 0) this.#waitingAdds.delete(key); },
+    };
+  }
+
+  async add(item, region = null, ticket = this.ticket(), receipt, preview) {
     const reason = this.blocked(ticket, receipt);
     if (reason) return reason;
     if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
     const { pills, nextRegion } = this.#draft;
     const pill = makePill(item, region, nextRegion);
+    // A consumed item must not occupy the last slot or block a manual re-add.
+    // Ordinary edits are checked in #send, just before the actual dispatch.
+    if (this.#read && (pills.has(pill.key) || pills.size >= MAX_PILLS)) {
+      const wait = this.watchRemoval(pill.sha256, pill.regionKey);
+      try { await this.checkConsumption(); } catch { /* retain on uncertain delivery */ }
+      finally { wait.release(); }
+      const changed = this.blocked(ticket, receipt);
+      if (changed) return changed;
+      if (wait.removed) return "superseded";
+    }
     if (pills.has(pill.key)) return "duplicate";
     if (pills.size >= MAX_PILLS) return "full";
-    if (region) this.#draft.nextRegion++;
-    pills.set(pill.key, pill);
+    if (region) {
+      // Another ROI may have been added during the capacity check.
+      pill.number = this.#draft.nextRegion++;
+      if (pill.number !== nextRegion) pill.label = pillLabel(item, pill.number);
+    }
+    const entry = { ...pill, instanceId: ++this.#nextInstance,
+      attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
+    pills.set(pill.key, entry);
     if (receipt) this.#autoPending.add(pill.key);
-    return this.#send(ticket, receipt);
+    const sent = this.#send(ticket, receipt);
+    // The first synchronous render hands the source to the preview cache.
+    // Never retain a File or decoded bitmap in a conversation draft.
+    delete entry.preview;
+    return sent;
   }
 
   async remove(key) {
     if (!this.#draft?.pills.delete(key)) return "absent";
+    const waiting = this.#waitingAdds.get(key);
+    if (waiting) waiting.removals++;
     this.#autoPending.delete(key);
-    return this.#draft.pills.size ? this.#send() : this.clear();
+    if (!this.size) return this.clear();
+    this.#draft.removalPending = true;
+    return this.#send();
   }
 
   async clear() {
@@ -126,15 +196,94 @@ export class PillSet {
     this.#draft.pills.clear();
     this.#autoPending.clear();
     this.#draft.nextRegion = 1;
+    this.#draft.removalPending = true;
     return this.#send();
   }
 
-  retry() { return this.#send(); }
+  retry() { return this.#draft ? this.#send() : Promise.resolve("missing"); }
+
+  async #watermark(ticket, items, justAckedAuto = []) {
+    const result = await this.#read({ items: items.map(({ sha256, region }) => ({ sha256, region })) });
+    // A read can be the only evidence of a hidden A → B → A switch. Never
+    // adopt B from a delayed response, but invalidate A's outstanding upload
+    // tickets before asking open for the latest identity. Transport errors
+    // and malformed envelopes are not evidence of a switch.
+    if (result?.conversationId !== ticket.conversationId &&
+        (typeof result?.conversationId === "string" || (result?.conversationId === null && result.epoch === null))) {
+      // open(B) may already have switched away from A. The conflicting ACK
+      // still belongs to A's original instances, not to the current view.
+      const origin = this.#drafts.get(ticket.conversationId);
+      let removed = false;
+      for (const item of justAckedAuto) {
+        if (origin?.pills.get(item.key) !== item) continue;
+        origin.pills.delete(item.key);
+        removed = true;
+      }
+      if (this.blocked(ticket)) {
+        // A late sample cannot rebind the host. Refresh only if A is back.
+        if (removed && origin === this.#draft) this.#publish();
+      } else if (this.#sync) {
+        this.setConversation(null);
+        const generation = this.#generation;
+        const current = await this.#sync();
+        if (this.#generation === generation) this.setConversation(current);
+      }
+      throw new Error("对话已切换");
+    }
+    if (result?.conversationId !== ticket.conversationId || !result.vaultKey ||
+        typeof result.epoch !== "string" || !result.epoch || !Number.isSafeInteger(result.seq) || result.seq < 0 ||
+        !Array.isArray(result.consumed) || result.consumed.length !== items.length ||
+        !result.consumed.every(n => n === null || (Number.isSafeInteger(n) && n > 0 && n <= result.seq))) {
+      throw new Error("无法确认当前对话的图片状态");
+    }
+    return result;
+  }
+
+  checkConsumption() {
+    if (!this.#read || !this.size) return Promise.resolve();
+    const ticket = this.ticket();
+    const items = this.items.filter(item => item.attachedSeq !== null);
+    if (!items.length) return Promise.resolve();
+    // Instance IDs are unique, immutable and always in insertion order.
+    // Only identical nonempty projections share a read and its one prune.
+    const key = JSON.stringify([ticket.conversationId, ticket.generation, items.map(item => item.instanceId)]);
+    if (!this.#checks.has(key)) {
+      const flight = this.#checkItems(ticket, items).finally(() => this.#checks.delete(key));
+      this.#checks.set(key, flight);
+    }
+    return this.#checks.get(key);
+  }
+
+  async #checkItems(ticket, items) {
+    const { epoch, vaultKey, consumed } = await this.#watermark(ticket, items);
+    if (this.blocked(ticket)) return;
+    if (items.some(item => item.vaultKey !== vaultKey)) throw new Error("当前资料库已切换");
+    this.pruneConsumed(items.map(({ key, regionKey, instanceId }, i) => ({
+      ...ticket, key, regionKey, instanceId, vaultKey, epoch, consumedSeq: consumed[i],
+    })));
+  }
+
+  // This is local acknowledgement, not a user edit. In particular the last
+  // removal must not clear the composer or invalidate an in-flight upload.
+  pruneConsumed(matches) {
+    let removed = 0;
+    for (const match of matches) {
+      const item = this.#draft?.pills.get(match.key);
+      if (!item || match.generation !== this.#generation || match.conversationId !== this.#conversationId ||
+          match.instanceId !== item.instanceId || match.regionKey !== item.regionKey ||
+          match.vaultKey !== item.vaultKey || match.epoch !== item.serverEpoch ||
+          item.attachedSeq === null || !Number.isSafeInteger(match.consumedSeq) ||
+          match.consumedSeq <= item.attachedSeq) continue;
+      this.#draft.pills.delete(item.key);
+      removed++;
+    }
+    if (removed) this.#publish();
+    return removed;
+  }
 
   #send(ticket = this.ticket(), receipt) {
     const revision = ++this.#revision;
-    const items = this.items;
-    const content = items.map(({ text, label }) => ({ type: "text", text, _meta: { label } }));
+    const snapshot = Array.from(this.#draft.pills.values());
     this.#publish("syncing");
     this.#tail = this.#tail.then(async () => {
       // The host replaces its whole context. Only the newest unsent
@@ -143,6 +292,10 @@ export class PillSet {
       if (stale()) return stale();
       let status;
       try {
+        if (this.#read && snapshot.length) {
+          await this.checkConsumption();
+          if (stale()) return stale();
+        }
         // A queued snapshot may have been waiting for the previous host ACK.
         if (this.#sync) {
           const id = await this.#sync();
@@ -151,15 +304,47 @@ export class PillSet {
         // Cross-check the queued identity, the server's begin binding and
         // the latest host-confirmed identity immediately before sending.
         if (stale()) return stale();
+        // A poll can prune during either await without creating a new revision.
+        // A removal is still a host edit if the last survivor was consumed.
+        // Retrying a fully consumed draft without such an edit stays local.
+        const items = snapshot.filter(item => this.#draft.pills.get(item.key) === item);
+        if (!items.length && !this.#draft.removalPending) {
+          this.#publish("idle");
+          return "idle";
+        }
+        const content = items.map(({ text, label }) => ({
+          type: "text", text, _meta: { "com.google.antigravity/ui": { label } },
+        }));
         const reply = await this.#update({ content });
-        status = reply?.isError ? "failed" : content.length ? "attached" : "idle";
-        // Submitting a snapshot is not an ACK. A late success must not
-        // acknowledge a replacement with the same SHA in a new draft.
         if (!reply?.isError && !this.blocked(ticket, receipt)) {
+          if (revision === this.#revision) this.#draft.removalPending = false;
+          // ACK and baseline binding are separate. A transport failure after
+          // ACK leaves a retryable draft, not an unacknowledged auto-upload.
+          const justAckedAuto = [], unbound = [];
           for (const item of items) {
-            if (this.#draft.pills.get(item.key) === item) this.#autoPending.delete(item.key);
+            if (this.#draft.pills.get(item.key) !== item) continue;
+            if (this.#autoPending.delete(item.key)) justAckedAuto.push(item);
+            if (item.attachedSeq === null) unbound.push(item);
+          }
+          // Reserve the boundary *after* ACK: reads from an older turn may
+          // start while open or updateModelContext is still in flight.
+          // A newer revision can retain some instances of this very ACK.
+          if (this.#read && unbound.length) {
+            const baseline = await this.#watermark(ticket, [], justAckedAuto);
+            const changed = this.blocked(ticket, receipt);
+            if (changed) return changed;
+            if (items.some(item => item.vaultKey && item.vaultKey !== baseline.vaultKey)) {
+              throw new Error("当前资料库已切换");
+            }
+            for (const item of unbound) {
+              if (this.#draft.pills.get(item.key) !== item || item.attachedSeq !== null) continue;
+              item.attachedSeq = baseline.seq;
+              item.serverEpoch = baseline.epoch;
+              item.vaultKey = baseline.vaultKey;
+            }
           }
         }
+        status = reply?.isError ? "failed" : this.size ? "attached" : "idle";
       } catch {
         status = "failed";
       }

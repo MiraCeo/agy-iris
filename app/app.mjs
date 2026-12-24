@@ -52,10 +52,12 @@ async function syncConversation() {
     const { conversationId } = await call("open");
     const current = typeof conversationId === "string" ? conversationId.trim() || null : null;
     if (disposed) return null;
+    // Also rebind after an interrupted consumption check invalidated its
+    // tickets while the host still reports the last known identity.
+    capture?.setConversation(current);
     if (conversation !== current) {
       const changed = conversation !== undefined;
       conversation = current;
-      capture?.setConversation(current);
       if (changed) {
         viewer?.close();
         gallery?.refresh();
@@ -75,8 +77,12 @@ async function syncConversation() {
 }
 
 async function start() {
-  const contextChanged = () => {
-    if (capture && !document.hidden) syncConversation().catch(() => notify("无法确认当前对话，请刷新重试"));
+  const contextChanged = event => {
+    if (!capture || disposed) return;
+    if (event?.type === "visibilitychange" && document.hidden) return capture.checkConsumption();
+    // Observe host switches even in the background (A → B → A). The monitor
+    // itself never polls a hidden panel, even on an explicit host event.
+    syncConversation().catch(() => notify("无法确认当前对话，请刷新重试")).then(capture.checkConsumption);
   };
   app.onhostcontextchanged = ctx => {
     applyTheme(ctx);
@@ -91,11 +97,15 @@ async function start() {
 
   if (aux) {
     capture = createCapture({
-      root: get("capture"), call, updateModelContext: params => app.updateModelContext(params),
+      root: get("capture"), call, loadImage, open, updateModelContext: params => app.updateModelContext(params),
       syncConversation, refresh: () => gallery.refresh(), notify,
+      onSelection() {
+        gallery?.refreshSelection();
+        viewer?.refreshSelection();
+      },
     });
     await syncConversation();
-    get("capture").hidden = false;
+    capture.setHidden(false);
     document.addEventListener("visibilitychange", contextChanged);
     window.addEventListener("focus", contextChanged);
   } else {
@@ -105,23 +115,27 @@ async function start() {
   }
 
   viewer = createViewer({
-    root: view, aux, call, loadImage, copyPath, notify,
+    root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
     fileView: detail => openFileView(app, detail),
-    attach: (detail, region) => capture.attach(detail, region),
+    attach: capture?.attach,
   });
 
-  async function open(sha256) {
-    active = { sha256, focus: document.activeElement, scroll: window.scrollY };
+  async function open(sha256, region = null) {
+    get("toast").hidden = true;
+    active = { sha256, region, focus: document.activeElement, scroll: window.scrollY };
+    capture?.setHidden(true);
     gallery.setHidden(true);
-    await viewer.open(sha256);
+    await viewer.open(sha256, region);
     if (active?.sha256 === sha256 && !view.hidden) view.scrollIntoView({ block: "start" });
   }
-  gallery = createGallery({ aux, call, loadImage, open, copyPath, notify });
+  gallery = createGallery({ aux, call, loadImage, open, notify,
+    selection: capture?.selection, toggleFull: capture?.toggleFull });
   const observer = new MutationObserver(() => {
     if (!view.hidden || !active) return;
     const previous = active;
     active = null;
     gallery.setHidden(false);
+    capture?.setHidden(false);
     window.scrollTo(0, previous.scroll);
     previous.focus?.focus({ preventScroll: true });
   });
@@ -139,8 +153,11 @@ async function start() {
   refresh.onclick = async () => {
     refresh.disabled = true;
     try {
-      if (aux) await syncConversation();
-      if (active && !view.hidden) await viewer.open(active.sha256);
+      if (aux) {
+        await syncConversation();
+        await capture.checkConsumption();
+      }
+      if (active && !view.hidden) await viewer.open(active.sha256, active.region);
       await gallery.refresh();
     } catch { notify("刷新失败，请稍后重试"); }
     finally { refresh.disabled = false; }

@@ -4,6 +4,8 @@ import { setImmediate as tick } from "node:timers/promises";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller, openFileView, applyTheme, readImage } from "../app/bridge.mjs";
 import { createGallery, createThumbnails, previewTier, UrlCache } from "../app/gallery.mjs";
+import { PillSet } from "../app/pills.mjs";
+import { createViewer } from "../app/viewer.mjs";
 
 test("fileView: the installed SDK accepts the lightweight extension schema, validates replies and handles -32601", async t => {
   const app = new App({ name: "IRIS test", version: "1" }, {}, { autoResize: false, webMcpBridge: false });
@@ -160,20 +162,190 @@ test("P2-11: queued abort rejects before any of four occupied slots is released"
 function galleryDOM(t) {
   const nodes = {};
   const element = () => ({
-    value: "", dataset: {}, lastChild: {}, classList: { toggle() {} },
-    setAttribute() {}, removeAttribute() {}, append() {}, replaceChildren() {}, scrollIntoView() {},
+    value: "", dataset: {}, lastChild: {}, classList: { add() {}, toggle() {} },
+    attributes: {}, children: [], style: {}, clientWidth: 384, clientHeight: 304,
+    setAttribute(key, value) { this.attributes[key] = value; },
+    removeAttribute(key) { delete this.attributes[key]; },
+    append(...children) {
+      this.children.push(...children);
+      for (const child of children) if (typeof child === "object") child.parentNode = this;
+    },
+    prepend(...children) { this.children.unshift(...children); },
+    replaceChildren(...children) {
+      for (const child of this.children) if (typeof child === "object") child.parentNode = null;
+      this.children = [];
+      this.append(...children);
+    },
+    focus() {}, scrollIntoView() {}, remove() {}, setPointerCapture() {}, closest() {}, async decode() {},
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: this.clientHeight }; },
   });
   const document = {
     getElementById: id => nodes[id] ??= element(),
     addEventListener() {}, removeEventListener() {}, createElement: element, createElementNS: element,
   };
-  for (const [key, value] of Object.entries({ document, IntersectionObserver: class { disconnect() {} observe() {} } })) {
+  for (const [key, value] of Object.entries({
+    document,
+    IntersectionObserver: class {
+      constructor(callback) { nodes.visibility = (target, isIntersecting) => callback([{ target, isIntersecting }]); }
+      disconnect() {} observe() {}
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: callback => { queueMicrotask(callback); return 1; },
+    cancelAnimationFrame: () => {},
+  })) {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key]);
   }
   return nodes;
 }
+
+const descendants = el => [el, ...(el.children ?? []).flatMap(descendants)];
+const image = {
+  format: "jpeg", sha256: "a".repeat(64), width: 2400, height: 1200, bytes: 8192,
+  title: "测试图片", noteStatus: "verified-1:1", pixelOpsSupported: true,
+};
+const region = { x: 800, y: 300, w: 160, h: 80 };
+const bitmap = () => ({
+  blob: new Blob(["preview"]), renderedSize: { width: 1200, height: 600 }, scale: { p: 1, q: 2 }, exifOrientation: 6,
+});
+
+test("aux gallery toggles only the full image directly from list rows and keeps both indicators independent of the thumbnail", async t => {
+  const nodes = galleryDOM(t), calls = [], opened = [], attached = [], sources = [], notices = [];
+  let gallery;
+  const pills = new PillSet({
+    updateModelContext: async ({ content }) => { attached.push(content); },
+    onChange: () => gallery?.refreshSelection(),
+  });
+  pills.setConversation("A");
+  await pills.add(image, region);
+  gallery = createGallery({
+    aux: true, open: sha => opened.push(sha), selection: sha => pills.selection(sha),
+    toggleFull(item, source) {
+      sources.push({ item, source });
+      return pills.toggleFull(item, source);
+    },
+    loadImage: async () => bitmap(),
+    notify: text => notices.push(text),
+    call: async (name, args) => {
+      calls.push({ name, args });
+      return { items: [image], total: 1 };
+    },
+  });
+  await gallery.refresh();
+  const tile = nodes.images.children[0];
+  const part = name => descendants(tile).find(el => el.className === "tile-" + name);
+  const main = part("open"), order = part("number"), regions = part("regions");
+  assert.equal(part("badge").parentNode, part("meta"));
+  assert.equal(order.hidden, true);
+  assert.equal(regions.textContent, "1 个区域");
+  assert.equal(main.attributes["aria-pressed"], "false");
+  nodes.visibility(tile, true);
+  await tick();
+  const img = part("cover").children[0];
+  img.onload();
+  await main.onclick();
+  assert.equal(main.attributes["aria-pressed"], "true");
+  assert.equal(String(order.textContent), "2");
+  assert.equal(order.hidden, false);
+  assert.equal(sources[0].item, image);
+  assert.equal(sources[0].source.img, img);
+  assert.equal(sources[0].source.transform.exifOrientation, 6);
+  assert.equal(attached.at(-1).length, 2);
+  nodes.visibility(tile, false);
+  assert.equal(part("cover").children.length, 0);
+  assert.equal(order.hidden, false);
+  await main.onclick();
+  assert.equal(order.hidden, true);
+  assert.equal(sources[1].source, undefined);
+  assert.equal(regions.hidden, false);
+  assert.deepEqual(attached.at(-1), attached[0]);
+  assert.equal(opened.length, 0);
+  assert.deepEqual(calls.map(c => c.name), ["list"]);
+  const [detail, reveal] = part("actions").children;
+  assert.deepEqual(part("actions").children.map(b => b.title), ["查看详情", "打开原图位置"]);
+  await detail.onclick();
+  await reveal.onclick();
+  assert.deepEqual(calls[1], { name: "reveal", args: { sha256: image.sha256 } });
+  assert.deepEqual(notices, ["已请求打开原图位置"]);
+  pills.setConversation(null);
+  assert.equal(regions.hidden, true);
+  assert.equal(main.attributes["aria-pressed"], undefined);
+  await main.onclick();
+  assert.deepEqual(opened, [image.sha256, image.sha256]);
+  assert.equal(sources.length, 2);
+  gallery.destroy();
+});
+
+test("global gallery cards only open details and have one location shortcut", async t => {
+  const nodes = galleryDOM(t), opened = [];
+  const gallery = createGallery({
+    aux: false, open: sha => opened.push(sha),
+    call: async () => ({ items: [image], total: 1 }),
+  });
+  await gallery.refresh();
+  const [main, actions] = nodes.images.children[0].children;
+  await main.onclick();
+  assert.deepEqual(opened, [image.sha256]);
+  assert.deepEqual(actions.children.map(b => b.title), ["打开原图位置"]);
+  assert.equal(main.attributes["aria-pressed"], undefined);
+  gallery.destroy();
+});
+
+test("both viewers default to pan; a queued ROI is centered after EXIF and reused unrotated without a region request", async t => {
+  galleryDOM(t);
+  for (const aux of [false, true]) {
+    const root = document.createElement("div"), reads = [], sends = [];
+    let canAttach = true;
+    const detail = { ...image, image, sources: [], observations: [], obsTotal: 0 };
+    const viewer = createViewer({
+      root, aux, call: async () => detail, selection: () => ({ canAttach }),
+      attach: (...args) => sends.push(args),
+      loadImage: async args => { reads.push(args); return bitmap(); },
+    });
+    await viewer.open(image.sha256, aux ? region : null);
+    await tick();
+    const nodes = descendants(root);
+    const control = label => nodes.find(el => el.title === label);
+    const stage = nodes.find(el => el.className === "viewer-stage");
+    const outline = nodes.find(el => el.className === "viewer-outline");
+    assert.equal(stage.dataset.mode, "pan");
+    assert.equal(control("平移").attributes["aria-pressed"], "true");
+    assert.equal(outline.hidden, !aux);
+    if (aux) {
+      // Original 160x80 → sampled 80x40 → rotated 40x80 → centered 120x240.
+      assert.deepEqual(outline.style, { width: "120px", height: "240px", transform: "translate(132px,32px)" });
+      const add = control("加入选区");
+      assert.equal(add.disabled, false);
+      await add.onclick({ currentTarget: add });
+      const [item, box, source] = sends[0];
+      assert.equal(item, detail);
+      assert.deepEqual(box, region);
+      assert.equal(source.img, nodes.find(el => el.className === "viewer-image"));
+      assert.equal(source.transform.exifOrientation, 6);
+      assert.equal(source.transform.zoom, 1);
+      canAttach = false;
+      viewer.refreshSelection();
+      assert.ok(add.disabled && control("加入整图").disabled);
+      await add.onclick({ currentTarget: add });
+      assert.equal(sends.length, 1);
+    } else assert.ok(!control("加入选区") && !control("加入整图"));
+    const drag = (button, shiftKey, expected) => {
+      const e = { button, shiftKey, pointerId: 1, target: stage, clientX: 20, clientY: 30, preventDefault() {} };
+      stage.onpointerdown(e);
+      assert.equal(stage.dataset.drag, expected);
+      stage.onpointerup(e);
+    };
+    drag(0, false, "pan");
+    drag(0, true, "box");
+    assert.equal(stage.dataset.mode, "pan");
+    control("框选").onclick();
+    drag(0, false, "box");
+    drag(1, true, "pan");
+    assert.deepEqual(reads, [{ sha256: image.sha256, tier: "preview" }]);
+    viewer.close();
+  }
+});
 
 test("P2-11: refreshing and typing cancel stale lists immediately; late responses cannot overwrite the latest result", async t => {
   const nodes = galleryDOM(t);

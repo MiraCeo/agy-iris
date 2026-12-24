@@ -80,6 +80,10 @@
   --ink: var(--accent);
   outline: 1px dashed var(--panel); outline-offset: -2px; pointer-events: none;
 }
+.viewer-outline[data-small="true"]::after {
+  content: ""; position: absolute; inset: -6px;
+  border: 2px solid var(--ink); outline: 1px solid var(--panel);
+}
 .viewer-reading, .viewer-status, .viewer-card-title, .viewer-specs, .viewer-sub {
   font-size: 12px; font-variant-numeric: tabular-nums;
 }
@@ -138,7 +142,10 @@
 .viewer-pixels .viewer-image { margin: auto; width: auto; height: auto; }
 @container (max-width: 800px) {
   .viewer-body { grid-template-columns: minmax(0, 1fr); height: auto; }
-  .viewer-pane { grid-template-rows: auto clamp(236px, 48dvh, 570px) auto; }
+  .viewer-pane {
+    min-height: calc(var(--work-height) - 56px);
+    grid-template-rows: auto minmax(210px, 1fr) auto;
+  }
   .viewer-info { overflow: visible; border-left: 0; border-top: 1px solid var(--line); }
   .viewer-section { padding: 14px; }
   .viewer-header, .viewer-toolbar, .viewer-footer { padding: 8px; gap: 5px; }

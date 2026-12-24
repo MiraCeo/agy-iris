@@ -5,7 +5,7 @@ import test from "node:test";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "../app/coords.mjs";
 import { makePill, pillLabel, PillSet } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
-import { createCapture } from "../app/capture.mjs";
+import { createCapture, monitorConsumption } from "../app/capture.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { setImmediate as tick } from "node:timers/promises";
 
@@ -140,7 +140,8 @@ test("pills: up to eight ordered SHA+ROI keys, duplicate ACK, removal, and expli
   assert.deepEqual(calls[7].map(block => block.text), pills.items.map(pill => pill.text));
   assert.ok(calls[7].every(block => block.type === "text"));
   assert.equal(calls[7][1].text, makePill(other).text);
-  assert.equal(calls[7][2]._meta.label, "▣ 图像.png · 区域1");
+  assert.deepEqual(calls[7][2]._meta, { "com.google.antigravity/ui": { label: "▣ 图像.png · 区域1" } });
+  assert.deepEqual(calls[7][0]._meta, { "com.google.antigravity/ui": { label: "🖼 图像.png" } });
   const removed = pills.items[3];
   await pills.remove(removed.key);
   assert.equal(pills.items.length, 7);
@@ -220,7 +221,7 @@ test("P1-07: a switch withdraws automatic pills still awaiting a host ACK, even 
   await confirmed.add(sourcePill, null, confirmed.ticket(), receipt);
   confirmed.setConversation("B");
   confirmed.setConversation("A");
-  assert.deepEqual(confirmed.items, [makePill(sourcePill)]);
+  assert.deepEqual(confirmed.items.map(p => p.text), [makePill(sourcePill).text]);
 });
 
 test("pills: drafts are conversation-local and switching back never implicitly attaches old context", async () => {
@@ -231,7 +232,7 @@ test("pills: drafts are conversation-local and switching back never implicitly a
   assert.deepEqual(pills.items, []);
   await pills.add(sourcePill, pixelBox);
   pills.setConversation("A");
-  assert.deepEqual(pills.items, [makePill(sourcePill)]);
+  assert.deepEqual(pills.items.map(p => p.text), [makePill(sourcePill).text]);
   assert.equal(pills.status, "pending");
   assert.equal(calls.length, 2);
   await pills.retry();
@@ -309,6 +310,582 @@ test("pills: clear invalidates queued stale snapshots; host switching during pre
   assert.deepEqual(changed.items, [], "a stale automatic token must not reappear in a later update");
 });
 
+function watermarks() {
+  let seq = 0;
+  const state = { epoch: "process-1", vaultKey: "vault-1", conversationId: "A", delivered: new Map() };
+  state.start = () => ++seq;
+  state.read = ({ items }) => {
+    if (!items.length) ++seq;
+    const { epoch, vaultKey, conversationId } = state;
+    return { epoch, seq, vaultKey, conversationId, consumed: items.map(({ sha256, region }) =>
+      state.delivered.get(makePill({ ...sourcePill, sha256 }, region).key) ?? null) };
+  };
+  return state;
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+const secondPill = { ...sourcePill, sha256: "2".repeat(64) };
+
+test("6.3 P1-01: removing Y still submits [] when the preflight silently consumes X", async () => {
+  const server = watermarks(), sent = [];
+  const pills = drafts(({ content }) => sent.push(content.map(c => c.text)), { readConsumption: server.read });
+  await pills.add(sourcePill);
+  await pills.add(secondPill);
+  const [x, y] = pills.items;
+  server.delivered.set(x.key, server.start());
+  assert.equal(await pills.remove(y.key), "idle");
+  assert.equal(pills.size, 0);
+  assert.deepEqual(sent, [[x.text], [x.text, y.text], []]);
+  await pills.add(sourcePill);
+  server.delivered.set(x.key, server.start());
+  await pills.checkConsumption();
+  assert.equal(pills.size, 0);
+  assert.equal(sent.length, 4, "a poll alone never clears the host");
+});
+
+test("6.3 P1-01: a failed removal remains retryable if a later poll consumes the survivor", async () => {
+  const server = watermarks(), sent = [];
+  const pills = drafts(({ content }) => {
+    sent.push(content.length);
+    return { isError: sent.length === 3 };
+  }, { readConsumption: server.read });
+  await pills.add(sourcePill);
+  await pills.add(secondPill);
+  const [x, y] = pills.items;
+  assert.equal(await pills.remove(y.key), "failed");
+  server.delivered.set(x.key, server.start());
+  await pills.checkConsumption();
+  assert.equal(pills.status, "failed");
+  assert.equal(pills.size, 0);
+  assert.deepEqual(sent, [1, 2, 1]);
+  assert.equal(await pills.retry(), "idle");
+  assert.deepEqual(sent, [1, 2, 1, 0]);
+});
+
+test("6.3 P1-02: manual removal wins over an earlier duplicate upload or ROI waiting for a check", async () => {
+  for (const region of [null, pixelBox]) {
+    const server = watermarks(), sent = [], gate = deferred();
+    let hold = false;
+    const pills = drafts(({ content }) => sent.push(content.map(c => c.text)), {
+      readConsumption: args => hold && args.items.length === 2 ? gate.promise : server.read(args),
+    });
+    await pills.add(sourcePill, region);
+    await pills.add(secondPill);
+    const [x, y] = pills.items;
+    hold = true;
+    const receipt = region ? undefined : { beginConversationId: "A", attachAllowed: true };
+    const old = pills.add(sourcePill, region, pills.ticket(), receipt);
+    await tick();
+    assert.equal(await pills.remove(x.key), "attached");
+    hold = false;
+    gate.resolve(server.read({ items: [x, y] }));
+    assert.equal(await old, "superseded");
+    assert.deepEqual(pills.items, [y]);
+    assert.deepEqual(sent, [[x.text], [x.text, y.text], [y.text]]);
+    assert.equal(await pills.add(sourcePill, region), "attached", "new clicks must still work");
+  }
+});
+
+test("6.3 P1-02: a full-queue preflight respects only later explicit removals of its own key", async () => {
+  for (const cancel of [false, true]) {
+    const server = watermarks(), gate = deferred();
+    let hold = false;
+    const pills = drafts(() => ({}), {
+      readConsumption: args => hold ? gate.promise : server.read(args),
+    });
+    for (let x = 0; x < 8; x++) await pills.add(sourcePill, { ...pixelBox, x });
+    const before = server.read({ items: pills.items });
+    hold = true;
+    const old = pills.add(secondPill);
+    hold = false;
+    await pills.remove(pills.items[0].key);
+    if (cancel) {
+      await pills.add(secondPill);
+      await pills.remove(makePill(secondPill).key);
+    }
+    gate.resolve(before);
+    assert.equal(await old, cancel ? "superseded" : "attached");
+    assert.equal(pills.selection(secondPill.sha256).fullIndex, cancel ? 0 : 8);
+  }
+});
+
+test("6.3 P1-03: a reselected image samples only after sync and ACK, later than old reads at either boundary", async () => {
+  const server = watermarks(), events = [], sync = deferred(), ack = deferred();
+  let reselecting = false;
+  const pills = drafts(() => {
+    events.push("send");
+    return reselecting ? ack.promise : {};
+  }, {
+    syncConversation() { events.push("sync"); return reselecting ? sync.promise : "A"; },
+    readConsumption(args) { events.push(args.items.length ? "poll" : "baseline"); return server.read(args); },
+  });
+  await pills.add(sourcePill);
+  const [original] = pills.items;
+  await pills.remove(original.key);
+  events.length = 0;
+  reselecting = true;
+  const adding = pills.add(sourcePill);
+  await tick();
+  server.start(); // seq 2
+  const oldRead = server.start();
+  assert.equal(oldRead, 3);
+  server.delivered.set(original.key, oldRead);
+  assert.deepEqual(events, ["sync"]);
+  sync.resolve("A");
+  await tick();
+  assert.deepEqual(events, ["sync", "send"]);
+  assert.equal(pills.items[0].attachedSeq, null);
+  const beforeAck = server.start();
+  server.delivered.set(original.key, beforeAck);
+  ack.resolve({});
+  assert.equal(await adding, "attached");
+  assert.deepEqual(events, ["sync", "send", "baseline"]);
+  const [fresh] = pills.items;
+  assert.notEqual(fresh.instanceId, original.instanceId);
+  assert.ok(fresh.attachedSeq >= beforeAck);
+  await pills.checkConsumption();
+  assert.deepEqual(pills.items, [fresh]);
+  server.delivered.set(original.key, server.start());
+  await pills.checkConsumption();
+  assert.equal(pills.size, 0);
+});
+
+test("6.3 P1-03: failed ACK never samples; lost post-ACK baseline leaves an unprunable retryable item", async () => {
+  const server = watermarks(), events = [];
+  const pills = drafts(() => {
+    events.push("send");
+    return { isError: events.length === 1 };
+  }, { readConsumption(args) {
+    events.push(args.items.length ? "poll" : "baseline");
+    if (events.length === 3) throw new Error("lost sample");
+    return server.read(args);
+  } });
+  assert.equal(await pills.add(sourcePill), "failed");
+  assert.deepEqual(events, ["send"]);
+  assert.equal(await pills.retry(), "failed");
+  assert.deepEqual(events, ["send", "send", "baseline"]);
+  const [item] = pills.items;
+  assert.equal(item.attachedSeq, null);
+  assert.equal(item.serverEpoch, null);
+  server.delivered.set(item.key, server.start());
+  await pills.checkConsumption();
+  assert.deepEqual(pills.items, [item]);
+  assert.equal(await pills.retry(), "attached");
+  assert.ok(pills.items[0].attachedSeq > server.delivered.get(item.key));
+});
+
+test("6.3 P1-03: a delayed post-ACK sample cannot bind a replacement or a switched draft", async () => {
+  for (const action of ["replace", "switch", "append"]) {
+    const server = watermarks(), gate = deferred(), sent = [];
+    let waiting = false;
+    const pills = drafts(({ content }) => sent.push(content.length), {
+      readConsumption: args => waiting && !args.items.length ? gate.promise : server.read(args),
+    });
+    await pills.add(secondPill);
+    const [stable] = pills.items;
+    waiting = true;
+    const pending = pills.add(sourcePill);
+    await tick();
+    assert.deepEqual(sent, [1, 2], "the sample is pending, not the ACK");
+    const original = pills.items[1], old = server.read({ items: [] });
+    let later;
+    if (action === "switch") {
+      pills.setConversation("B");
+      pills.setConversation("A");
+    } else if (action === "replace") {
+      const removing = pills.remove(original.key);
+      later = Promise.all([removing, pills.add(sourcePill)]);
+    } else later = pills.add(sourcePill, pixelBox);
+    waiting = false;
+    gate.resolve(old);
+    assert.equal(await pending, action === "switch" ? "changed" : "superseded");
+    await later;
+    const [first, next] = pills.items;
+    assert.deepEqual(first, stable);
+    if (action === "switch") assert.equal(next.attachedSeq, null);
+    if (action === "replace") {
+      assert.notEqual(next.instanceId, original.instanceId);
+      assert.ok(next.attachedSeq > old.seq);
+    }
+    if (action === "append") {
+      assert.equal(next.attachedSeq, old.seq, "unrelated edits preserve the first acknowledged baseline");
+      assert.ok(pills.items[2].attachedSeq > old.seq);
+    }
+  }
+});
+
+test("6.3 P2-02: eight-item poll, repeated duplicates and full-queue clicks share one in-flight read", async () => {
+  const server = watermarks(), gate = deferred();
+  let waiting = false, count = 0;
+  const pills = drafts(() => ({}), { readConsumption(args) {
+    if (waiting) { count++; return gate.promise; }
+    return server.read(args);
+  } });
+  for (let x = 0; x < 8; x++) await pills.add(sourcePill, { ...pixelBox, x });
+  waiting = true;
+  const poll = pills.checkConsumption();
+  const duplicate = pills.items.map(item => pills.add(sourcePill, item.region));
+  const overflow = [pills.add(secondPill), pills.add(sourcePill)];
+  assert.equal(count, 1);
+  assert.equal(pills.checkConsumption(), poll);
+  waiting = false;
+  gate.resolve(server.read({ items: pills.items }));
+  await poll;
+  assert.deepEqual(await Promise.all(duplicate), Array(8).fill("duplicate"));
+  assert.deepEqual(await Promise.all(overflow), ["full", "full"]);
+  assert.equal(pills.size, 8);
+  assert.notEqual(pills.checkConsumption(), poll);
+  await pills.checkConsumption();
+});
+
+test("6.3 P2-02: rejected reads are evicted; generations and replacement instances never reuse stale flights", async () => {
+  const server = watermarks(), gates = [];
+  let waiting = false;
+  const pills = drafts(() => ({}), { readConsumption(args) {
+    if (!waiting || !args.items.length) return server.read(args);
+    const gate = deferred();
+    gates.push(gate);
+    return gate.promise;
+  } });
+  await pills.add(sourcePill);
+  waiting = true;
+  const rejected = pills.checkConsumption();
+  const same = pills.checkConsumption();
+  for (const gate of gates) gate.reject(new Error("offline"));
+  await Promise.all([rejected, same].map(p => assert.rejects(p, /offline/)));
+  assert.equal(gates.length, 1);
+  const old = pills.checkConsumption();
+  pills.setConversation("B");
+  pills.setConversation("A");
+  const restored = pills.checkConsumption();
+  assert.equal(gates.length, 3);
+  const stale = server.read({ items: pills.items });
+  gates[1].resolve(stale);
+  await old;
+  assert.equal(pills.checkConsumption(), restored);
+  // Prune locally, then recreate the same key without changing generation.
+  const [item] = pills.items;
+  pills.pruneConsumed([{ ...pills.ticket(), ...item, epoch: item.serverEpoch, consumedSeq: server.start() }]);
+  assert.equal(await pills.add(sourcePill), "attached");
+  const fresh = pills.checkConsumption();
+  assert.equal(gates.length, 4);
+  gates[2].resolve(stale);
+  gates[3].resolve(server.read({ items: pills.items }));
+  await Promise.all([restored, fresh]);
+  assert.notEqual(pills.items[0].instanceId, item.instanceId);
+});
+
+test("consumption: ACK fixes one baseline per instance; re-add outruns late deliveries, silent last removal preserves tickets", async () => {
+  const sent = [], server = watermarks();
+  const pills = drafts(({ content }) => sent.push(content), { readConsumption: server.read });
+  await pills.add(sourcePill);
+  const [original] = pills.items;
+  assert.equal(original.attachedSeq, 1);
+  const slow = server.start();
+  await pills.add(sourcePill, pixelBox);
+  const [whole, roi] = pills.items;
+  assert.equal(whole.attachedSeq, original.attachedSeq);
+  assert.ok(roi.attachedSeq > slow);
+  await pills.remove(whole.key);
+  await pills.add(sourcePill);
+  const [same, next] = pills.items;
+  assert.deepEqual(same, roi);
+  assert.notEqual(next.instanceId, whole.instanceId);
+  assert.ok(next.attachedSeq > slow);
+  server.delivered.set(next.key, slow);
+  await pills.checkConsumption();
+  assert.deepEqual(pills.items, [same, next]);
+  const ticket = pills.ticket();
+  server.delivered.set(roi.key, server.start());
+  await pills.checkConsumption();
+  assert.deepEqual(pills.items, [next]);
+  assert.deepEqual(pills.selection(next.sha256), { fullIndex: 1, regionCount: 0, canAttach: true });
+  server.delivered.set(next.key, server.start());
+  await pills.checkConsumption();
+  assert.equal(pills.size, 0);
+  assert.equal(pills.status, "idle");
+  assert.equal(sent.length, 4);
+  assert.deepEqual(ticket, pills.ticket());
+  assert.equal(await pills.add(sourcePill, null, ticket, { beginConversationId: "A", attachAllowed: true }), "attached");
+});
+
+test("consumption: every identity boundary and strict sequence comparison is required; no automatic A → B → A replay", async () => {
+  const sent = [], server = watermarks();
+  let resume, hold = false;
+  const pills = drafts(args => sent.push(args), { readConsumption: args => hold
+    ? new Promise(resolve => { resume = () => resolve(server.read(args)); }) : server.read(args) });
+  await pills.add(sourcePill, pixelBox);
+  const [roi] = pills.items;
+  const matching = { ...pills.ticket(), key: roi.key, instanceId: roi.instanceId, epoch: roi.serverEpoch,
+    vaultKey: roi.vaultKey, regionKey: roi.regionKey, consumedSeq: server.start() };
+  for (const change of [{ epoch: "restarted" }, { vaultKey: "other" }, { conversationId: "B" },
+    { generation: pills.generation + 1 }, { instanceId: roi.instanceId + 1 }, { regionKey: "full" },
+    { key: makePill(sourcePill).key }, { consumedSeq: roi.attachedSeq }, { consumedSeq: null }, { consumedSeq: Infinity }]) {
+    assert.equal(pills.pruneConsumed([{ ...matching, ...change }]), 0);
+  }
+  hold = true;
+  server.delivered.set(roi.key, matching.consumedSeq);
+  const checking = pills.checkConsumption();
+  pills.setConversation("B");
+  pills.setConversation("A");
+  resume();
+  await checking;
+  assert.deepEqual(pills.items, [roi]);
+  assert.equal(pills.status, "pending");
+  hold = false;
+  await pills.retry();
+  assert.equal(sent.length, 1, "a reattach of a fully consumed queue must not send even an empty context");
+  assert.equal(pills.size, 0);
+});
+
+test("consumption: preflight prunes confirmed items before a fresh send, including an already-full queue", async () => {
+  const server = watermarks(), sent = [];
+  const pills = drafts(({ content }) => sent.push(content), { readConsumption: server.read });
+  for (let x = 0; x < 8; x++) await pills.add(sourcePill, { ...pixelBox, x });
+  const [first, second] = pills.items;
+  server.delivered.set(first.key, server.start());
+  assert.equal(await pills.add(sourcePill), "attached");
+  assert.equal(pills.size, 8);
+  assert.equal(sent.at(-1).some(block => block.text === first.text), false);
+  server.delivered.set(second.key, server.start());
+  assert.equal(await pills.add(sourcePill, second.region), "attached");
+  assert.equal(pills.items.at(-1).number, 9);
+  assert.ok(pills.items.at(-1).attachedSeq > server.delivered.get(second.key));
+  assert.equal(sent.length, 10);
+});
+
+test("consumption: a poll racing the final host check cannot reintroduce a stale snapshot", async () => {
+  const server = watermarks(), sent = [];
+  let resume, wait = false;
+  const pills = drafts(({ content }) => sent.push(content), { readConsumption: server.read,
+    syncConversation: () => wait ? new Promise(resolve => { resume = resolve; }) : "A" });
+  await pills.add(sourcePill);
+  wait = true;
+  const adding = pills.add(sourcePill, pixelBox);
+  await tick();
+  server.delivered.set(pills.items[0].key, server.start());
+  await pills.checkConsumption();
+  resume("A");
+  assert.equal(await adding, "attached");
+  assert.deepEqual(sent.at(-1).map(block => block.text), [makePill(sourcePill, pixelBox).text]);
+  assert.equal(sent.length, 2);
+});
+
+test("consumption: a different host at the post-ACK baseline invalidates automatic replay even if open sees A again", async () => {
+  const server = watermarks(), sent = [];
+  const pills = drafts(({ content }) => {
+    sent.push(content.map(c => c.text));
+    if (sent.length === 1) server.conversationId = "B"; // switch between ACK and baseline
+    return {};
+  }, { readConsumption: server.read, syncConversation: async () => "A" });
+  const ticket = pills.ticket();
+  const receipt = { beginConversationId: "A", attachAllowed: true };
+  assert.equal(await pills.add(sourcePill, null, ticket, receipt), "changed");
+  assert.deepEqual(sent, [[makePill(sourcePill).text]]);
+  assert.equal(pills.conversationId, "A");
+  assert.equal(pills.size, 0);
+  server.conversationId = "A";
+  assert.equal(await pills.add(sourcePill, null, ticket, receipt), "changed");
+  assert.equal(await pills.add(sourcePill, pixelBox), "attached");
+  assert.deepEqual(sent, [[makePill(sourcePill).text], [makePill(sourcePill, pixelBox).text]]);
+
+  // Even without an open callback, an explicit identity conflict is not a
+  // transport failure and must not promote this automatic item to a draft.
+  server.conversationId = "B";
+  const noSync = drafts(() => ({}), { readConsumption: server.read });
+  assert.equal(await noSync.add(sourcePill, null, noSync.ticket(), receipt), "failed");
+  assert.equal(noSync.status, "idle", "withdrawing an upload is not a failed manual clear");
+  noSync.setConversation("B");
+  noSync.setConversation("A");
+  assert.equal(noSync.size, 0);
+});
+
+for (const order of [
+  ["open(B)", "ACK"],
+  ["ACK", "baseline(B)", "open(B)"],
+  ["ACK", "open(B)", "baseline(B)"],
+]) {
+  test("6.3 P1-R03: no automatic replay after " + order.join(" → "), async () => {
+    const server = watermarks(), sent = [];
+    const ack = deferred(), open = deferred(), sample = deferred();
+    let switching = false, samples = 0, opens = 0;
+    function syncConversation() {
+      if (!switching) return server.conversationId;
+      opens++;
+      return open.promise;
+    }
+    const pills = drafts(({ content }) => {
+      sent.push(content.map(c => c.text));
+      if (sent.length === 2) return ack.promise;
+    }, { syncConversation, readConsumption(args) {
+      if (!switching) return server.read(args);
+      samples++;
+      return sample.promise;
+    } });
+    // B already has an independent, acknowledged instance of this same SHA.
+    server.conversationId = "B";
+    pills.setConversation("B");
+    await pills.add(sourcePill);
+    const [inB] = pills.items;
+    server.conversationId = "A";
+    pills.setConversation("A");
+    const upload = pills.add(sourcePill, null, pills.ticket(), { beginConversationId: "A", attachAllowed: true });
+    await tick();
+    assert.equal(sent.length, 2);
+    assert.notEqual(pills.items[0].instanceId, inB.instanceId);
+
+    switching = true;
+    server.conversationId = "B";
+    const opening = syncConversation().then(id => pills.setConversation(id));
+    for (const step of order) {
+      if (step === "open(B)") open.resolve("B");
+      if (step === "ACK") ack.resolve({});
+      if (step === "baseline(B)") sample.resolve(server.read({ items: [] }));
+      await tick();
+    }
+    await opening;
+    assert.equal(await upload, "changed");
+    assert.equal(samples, order[0] === "ACK" ? 1 : 0);
+    assert.equal(opens, order[1] === "baseline(B)" ? 2 : 1, "stale evidence must not reopen B");
+    assert.equal(pills.conversationId, "B");
+    assert.deepEqual(pills.items, [inB]);
+    assert.equal(pills.status, "pending");
+
+    switching = false;
+    server.conversationId = "A";
+    pills.setConversation("A");
+    assert.deepEqual(pills.items, []);
+    assert.equal(pills.status, "idle");
+    await pills.add(secondPill);
+    const x = makePill(sourcePill).text;
+    assert.deepEqual(sent, [[x], [x], [makePill(secondPill).text]]);
+  });
+}
+
+test("6.3 P1-R03: a late sample after returning to A affects only the exact conflicting auto instance", async () => {
+  for (const outcome of ["conflict", "no session", "queued edit", "replacement", "offline"]) {
+    const server = watermarks(), sample = deferred(), sent = [];
+    let changes = 0, waiting = true;
+    const pills = drafts(({ content }) => sent.push(content.map(c => c.text)), {
+      syncConversation: () => "A", onChange: () => changes++,
+      readConsumption: args => waiting ? sample.promise : server.read(args),
+    });
+    const upload = pills.add(sourcePill, null, pills.ticket(), { beginConversationId: "A", attachAllowed: true });
+    await tick();
+    pills.setConversation("B");
+    pills.setConversation("A");
+    const [original] = pills.items;
+    assert.equal(original.attachedSeq, null);
+    assert.equal(pills.status, "pending");
+    let edits;
+    if (outcome === "replacement") {
+      // The next writes queue behind the old sample, but local edits are immediate.
+      edits = Promise.all([pills.remove(original.key), pills.add(sourcePill)]);
+    } else if (outcome === "queued edit") edits = pills.add(secondPill);
+    const before = changes, ticket = pills.ticket();
+    waiting = false;
+    if (outcome === "offline") sample.reject(new Error("transport offline"));
+    else if (outcome === "no session") sample.resolve({ conversationId: null, epoch: null, seq: 0, consumed: [] });
+    else sample.resolve({ ...server.read({ items: [] }), conversationId: "B" });
+    assert.equal(await upload, "changed");
+    await edits;
+    assert.deepEqual(pills.ticket(), ticket);
+    if (outcome === "queued edit") {
+      assert.deepEqual(sent, [[original.text], [makePill(secondPill).text]]);
+      assert.equal(pills.status, "attached");
+    } else if (outcome === "replacement") {
+      assert.notEqual(pills.items[0].instanceId, original.instanceId);
+      assert.equal(pills.status, "attached");
+    } else if (outcome === "offline") {
+      assert.deepEqual(pills.items, [original]);
+      assert.equal(pills.status, "pending");
+      assert.equal(sent.length, 1);
+      assert.equal(await pills.retry(), "attached");
+    } else {
+      assert.equal(changes, before + 1, "refresh the active draft without a context update");
+      assert.equal(pills.status, "idle");
+      assert.equal(pills.size, 0);
+      assert.equal(sent.length, 1);
+    }
+  }
+});
+
+test("consumption: failed ACKs have no baseline; failed reads, foreign vaults or epochs cannot clear the queue", async () => {
+  const server = watermarks();
+  let attempts = 0, failing = false;
+  const pills = drafts(() => ({ isError: ++attempts === 1 }), { readConsumption: args => {
+    if (failing) throw new Error("offline");
+    return server.read(args);
+  } });
+  assert.equal(await pills.add(sourcePill), "failed");
+  assert.equal(pills.items[0].attachedSeq, null);
+  const seq = server.start();
+  assert.equal(await pills.retry(), "attached");
+  const [item] = pills.items;
+  assert.ok(item.attachedSeq > seq);
+  server.delivered.set(item.key, server.start());
+  failing = true;
+  await assert.rejects(pills.checkConsumption());
+  failing = false;
+  server.vaultKey = "other";
+  await assert.rejects(pills.checkConsumption());
+  server.vaultKey = item.vaultKey;
+  server.conversationId = "B";
+  await assert.rejects(pills.checkConsumption());
+  server.conversationId = "A";
+  server.epoch = "new";
+  await pills.checkConsumption();
+  assert.deepEqual(pills.items, [item]);
+  assert.equal(attempts, 2);
+});
+
+test("consumption: polling single-flights visible nonempty queues only, backs off and stops on teardown", async () => {
+  let timer, delay, visible = true, reads = 0, finish;
+  const clock = {
+    setTimeout(fn, ms) { assert.equal(timer, undefined); delay = ms; return timer = fn; },
+    clearTimeout() { timer = undefined; },
+  };
+  const pills = { size: 0, checkConsumption() {
+    reads++;
+    return new Promise((resolve, reject) => { finish = ok => ok ? resolve() : reject(new Error("offline")); });
+  } };
+  const poll = monitorConsumption(pills, () => visible, clock);
+  poll.schedule();
+  await poll.check();
+  assert.equal(timer, undefined);
+  pills.size++;
+  poll.schedule();
+  assert.equal(delay, 4000);
+  const first = timer();
+  await poll.check();
+  assert.equal(reads, 1);
+  finish(false);
+  await first;
+  assert.equal(delay, 8000);
+  visible = false;
+  await poll.check();
+  assert.equal(timer, undefined);
+  visible = true;
+  const second = poll.check();
+  finish(true);
+  await second;
+  assert.equal(delay, 4000);
+  pills.size = 0;
+  poll.schedule();
+  assert.equal(timer, undefined);
+  pills.size++;
+  poll.schedule();
+  poll.stop();
+  assert.equal(timer, undefined);
+  await poll.check();
+  assert.equal(reads, 2);
+});
+
 test("P1-10: fallback viewers only pan, even on Shift-drag and observation clicks, and can attach only whole images", async t => {
   const element = () => ({
     children: [], dataset: {}, style: {}, classList: { add() {}, toggle() {} },
@@ -339,6 +916,7 @@ test("P1-10: fallback viewers only pan, even on Shift-drag and observation click
     const pills = drafts(({ content }) => sent.push(...content));
     const viewer = createViewer({
       root, aux: true, call: async () => detail, attach: (item, region) => pills.add(item, region),
+      selection: sha256 => pills.selection(sha256),
       loadImage: async ({ tier }) => {
         tiers.push(tier);
         return { blob: new Blob(["test"]), renderedSize: detail.image, scale: { p: 1, q: 1 } };
@@ -349,7 +927,7 @@ test("P1-10: fallback viewers only pan, even on Shift-drag and observation click
     const nodes = descendants(root);
     const stage = nodes.find(n => n.className === "viewer-stage");
     assert.equal(stage.dataset.mode, "pan");
-    for (const title of ["框选", "挂载区域", "1:1 局部"]) assert.ok(!nodes.some(n => n.title === title));
+    for (const title of ["框选", "加入选区", "1:1 局部"]) assert.ok(!nodes.some(n => n.title === title));
     const pointer = { pointerId: 1, button: 0, target: stage, shiftKey: true, preventDefault() {} };
     stage.onpointerdown({ ...pointer, clientX: 40, clientY: 40 });
     assert.equal(stage.dataset.drag, "pan");
@@ -358,7 +936,7 @@ test("P1-10: fallback viewers only pan, even on Shift-drag and observation click
     await tick();
     assert.ok(nodes.find(n => n.className === "viewer-outline").hidden);
     assert.equal(await pills.add(detail, pixelBox), "unsupported");
-    const whole = nodes.find(n => n.title === "挂载整图");
+    const whole = nodes.find(n => n.title === "加入整图");
     await whole.onclick({ currentTarget: whole });
     assert.deepEqual(tiers, ["original"]);
     assert.deepEqual(sent.map(s => s.text), [makePill(detail).text]);
@@ -443,17 +1021,193 @@ test("P1-04: an uncertain CAS publication neither triggers upload cancellation n
 
 function captureFixture(t) {
   const element = () => ({
-    children: [], dataset: {}, setAttribute() {}, remove() { this.removed = true; },
+    children: [], dataset: {}, setAttribute() {}, remove() { this.removed = true; }, contains() { return false; },
     append(...children) { this.children.push(...children); }, replaceChildren(...children) { this.children = children; },
   });
-  const document = { createElement: element, createElementNS: element, addEventListener() {} };
-  for (const [key, value] of Object.entries({ document, crypto: webcrypto })) {
+  const document = { createElement: element, createElementNS: element, addEventListener() {}, body: element() };
+  class ResizeObserver { observe() {} disconnect() {} }
+  for (const [key, value] of Object.entries({ document, window: { addEventListener() {} }, ResizeObserver, crypto: webcrypto })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
   }
   return element;
 }
+
+test("capture: empty queue hides the count, not missing-session guidance or the retry for a failed clear", async t => {
+  const element = captureFixture(t), root = element(), server = watermarks();
+  const sent = [];
+  const capture = createCapture({
+    root, notify() {}, syncConversation: async () => "A", call(name, args) {
+      assert.equal(name, "consumption");
+      return server.read(args);
+    },
+    updateModelContext({ content }) {
+      sent.push(content.length);
+      return { isError: sent.length === 2 };
+    },
+  });
+  t.after(capture.destroy);
+  const tray = root.children[3];
+  const [, count, , state, retry, expand, clear] = tray.children[0].children;
+  assert.ok(!tray.hidden && count.hidden && expand.hidden);
+  assert.match(state.textContent, /当前无对话/);
+  assert.equal(await capture.attach(sourcePill), "missing");
+  capture.setConversation("A");
+  assert.equal(tray.hidden, true);
+  assert.equal(await capture.toggleFull(sourcePill), "attached");
+  assert.equal(count.textContent, "1/8");
+  assert.equal(state.textContent, "已添加到输入框");
+  assert.equal(await clear.onclick(), "failed");
+  assert.equal(root.dataset.queued, "false");
+  assert.ok(!tray.hidden && count.hidden && !retry.hidden);
+  assert.equal(state.textContent, "清空失败，请重试");
+  assert.equal(await retry.onclick(), "idle");
+  assert.equal(tray.hidden, true);
+  assert.deepEqual(sent, [1, 0, 0]);
+});
+
+test("6.3 P1-01: an empty post-prune removal shows progress, then offers a working clear retry on NACK", async t => {
+  const element = captureFixture(t), root = element(), server = watermarks();
+  const sent = [], ack = deferred();
+  const capture = createCapture({
+    root, notify() {}, syncConversation: async () => "A", call: (_, args) => server.read(args),
+    updateModelContext({ content }) {
+      sent.push(content.length);
+      if (sent.length === 3) return ack.promise;
+    },
+  });
+  t.after(capture.destroy);
+  capture.setConversation("A");
+  await capture.toggleFull(sourcePill);
+  await capture.toggleFull(secondPill);
+  server.delivered.set(makePill(sourcePill).key, server.start());
+  const tray = root.children[3], rail = tray.children[1].children[0];
+  const [, count, , state, retry] = tray.children[0].children;
+  const removing = rail.children[1].children[1].onclick(); // × on Y
+  await tick();
+  assert.deepEqual(sent, [1, 2, 0]);
+  assert.equal(root.children[1].children[0].children[2].textContent, "正在清空…");
+  ack.resolve({ isError: true });
+  assert.equal(await removing, "failed");
+  assert.ok(!tray.hidden && count.hidden && !retry.hidden);
+  assert.equal(state.textContent, "清空失败，请重试");
+  assert.equal(await retry.onclick(), "idle");
+  assert.deepEqual(sent, [1, 2, 0, 0]);
+  assert.equal(tray.hidden, true);
+});
+
+test("6.3 P1-R01: removing X during duplicate upload detail wins without cancelling the next FIFO upload", { timeout: 5000 }, async t => {
+  t.after(() => capture.destroy()); // release live queue nodes before restoring the fake DOM
+  const root = captureFixture(t)(), server = watermarks();
+  const started = deferred(), detail = deferred(), last = deferred();
+  const x = { ...sourcePill, sha256: digestBytes("xxx") }, y = secondPill;
+  const z = { ...sourcePill, sha256: digestBytes("zzz") };
+  const sent = [], uploads = [];
+  const capture = createCapture({
+    root, notify() {}, refresh() {}, syncConversation: async () => "A",
+    updateModelContext({ content }) {
+      sent.push(content.map(c => c.text));
+      if (sent.at(-1).includes(makePill(z).text)) last.resolve();
+      return {};
+    },
+    async call(name, args) {
+      if (name === "consumption") return server.read(args);
+      if (name === "ingest_begin") {
+        uploads.push(args.originalName);
+        return { uploadId: args.originalName };
+      }
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "ingest_commit") return {
+        sha256: args.expectedSha256, attachAllowed: true, beginConversationId: "A",
+      };
+      if (name === "detail" && args.sha256 === x.sha256) {
+        started.resolve();
+        return detail.promise;
+      }
+      if (name === "detail" && args.sha256 === z.sha256) return z;
+      throw new Error("unexpected " + name);
+    },
+  });
+  capture.setConversation("A");
+  await capture.attach(x);
+  await capture.attach(y);
+  const [input, , jobs, tray] = root.children;
+  input.files = [new File(["xxx"], "x.png"), new File(["zzz"], "z.png")];
+  input.onchange();
+  await started.promise;
+  assert.deepEqual(uploads, ["x.png"]);
+  const rail = tray.children[1].children[0];
+  await rail.children[0].children[1].onclick(); // × on X while its detail is pending
+  detail.resolve(x);
+  await last.promise;
+  await tick();
+  const [X, Y, Z] = [x, y, z].map(image => makePill(image).text);
+  assert.deepEqual(uploads, ["x.png", "z.png"]);
+  assert.deepEqual(sent, [[X], [X, Y], [Y], [Y, Z]]);
+  assert.deepEqual([x, y, z].map(image => capture.selection(image.sha256).fullIndex), [0, 1, 2]);
+  assert.ok(jobs.children[0].removed);
+});
+
+test("6.3 P1-R02: an ACKed upload survives a failed baseline and A → B → A, then retries without re-upload", { timeout: 5000 }, async t => {
+  t.after(() => capture.destroy());
+  const root = captureFixture(t)(), server = watermarks(), sampling = deferred();
+  const calls = [], sent = [];
+  let offline = true;
+  const capture = createCapture({
+    root, notify() {}, refresh() {}, syncConversation: async () => "A",
+    updateModelContext({ content }) {
+      sent.push(content.map(c => c.text));
+      calls.push("ACK");
+      return {};
+    },
+    async call(name, args) {
+      calls.push(name);
+      if (name === "ingest_begin") return { uploadId: "only-once" };
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "ingest_commit") return { sha256: sourcePill.sha256, attachAllowed: true, beginConversationId: "A" };
+      if (name === "detail") return sourcePill;
+      if (name === "consumption" && offline && !args.items.length) {
+        sampling.resolve();
+        throw new Error("transport offline");
+      }
+      if (name === "consumption") return server.read(args);
+      throw new Error("unexpected " + name);
+    },
+  });
+  capture.setConversation("A");
+  const [input, , , tray] = root.children;
+  const [, count, , state, retry] = tray.children[0].children;
+  input.files = [new File(["raw"], "x.png")];
+  input.onchange();
+  await sampling.promise;
+  await tick();
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit", "detail", "ACK", "consumption"]);
+  assert.equal(state.dataset.status, "failed");
+  assert.equal(retry.hidden, false);
+  offline = false;
+  capture.setConversation("B");
+  assert.equal(capture.selection(sourcePill.sha256).fullIndex, 0);
+  capture.setConversation("A");
+  const x = makePill(sourcePill);
+  server.delivered.set(x.key, server.start());
+  await capture.checkConsumption();
+  assert.equal(capture.selection(x.sha256).fullIndex, 1);
+  assert.equal(count.textContent, "1/8");
+  assert.equal(state.dataset.status, "pending");
+  assert.ok(!tray.hidden && !retry.hidden);
+  assert.deepEqual(sent, [[x.text]], "switching back cannot replay the ACKed upload");
+  assert.equal(calls.length, 6, "an unbound item cannot be polled or silently removed");
+  assert.equal(await retry.onclick(), "attached");
+  assert.deepEqual(calls.slice(6), ["ACK", "consumption"]);
+  assert.deepEqual(sent, [[x.text], [x.text]]);
+  await capture.checkConsumption();
+  assert.equal(capture.selection(x.sha256).fullIndex, 1);
+  server.delivered.set(x.key, server.start());
+  await capture.checkConsumption();
+  assert.equal(capture.selection(x.sha256).fullIndex, 0);
+  assert.equal(sent.length, 2);
+});
 
 test("P1-F02: offline lock recovery outranks receipt checks on initial, repeated and successful commit replies", async t => {
   const element = captureFixture(t);
@@ -516,6 +1270,7 @@ test("P2-R02: receipt recovery UI keeps the exact commit through repeated failur
         if (name === "ingest_begin") return { uploadId: "retained-id" };
         if (name === "ingest_chunk") return { nextOffset: 3 };
         if (name === "detail") return sourcePill;
+        if (name === "consumption") return { conversationId: "A", vaultKey: "V", epoch: "E", seq: 1, consumed: [] };
         if (name === "ingest_commit") {
           ready();
           commits.push({ ...args });
@@ -557,12 +1312,12 @@ test("P2-R02: receipt recovery UI keeps the exact commit through repeated failur
       uploadId: "retained-id", expectedSha256: digestBytes("raw"),
     })));
     assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", ...Array(4).fill("ingest_commit"),
-      ...(scenario === "normal" ? ["detail"] : [])]);
+      ...(scenario === "normal" ? ["detail", "consumption"] : [])]);
     if (scenario === "normal") {
       assert.equal(row.removed, true);
       assert.deepEqual(sent.map(items => items.length), [1]);
     } else {
-      assert.match(message.textContent, scenario === "clear" ? /已清空，未挂载/ : /对话已切换，未挂载/);
+      assert.match(message.textContent, scenario === "clear" ? /已清空，未添加到输入框/ : /对话已切换，未添加到输入框/);
       assert.equal(sent.flat().length, 0);
     }
     capture.destroy();

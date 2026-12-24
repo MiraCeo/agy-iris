@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { PNG } from "pngjs";
+import { createCaller } from "../app/bridge.mjs";
+import { PillSet } from "../app/pills.mjs";
+import { executeAppTool } from "../src/app-router.mjs";
+import { ConsumptionTracker } from "../src/consumption.mjs";
+import { createMcpHandler, startStdioServer } from "../src/mcp-server.mjs";
+import { IrisVault } from "../src/vault.mjs";
+
+const cid = "antigravity.google/conversation_id";
+const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: {
+  protocolVersion: "2025-11-25", clientInfo: { name: "delivery", version: "1" },
+  capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+} };
+const ready = { jsonrpc: "2.0", method: "notifications/initialized" };
+let rpcId = 1;
+const call = (name, args, id) => ({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call",
+  params: { name: "iris_" + name, arguments: args, _meta: { [cid]: id } } });
+
+function fixture(t) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-consumption-"));
+  const old = process.env.AGY_IRIS_VAULT;
+  process.env.AGY_IRIS_VAULT = path.join(tmp, "vault");
+  t.after(() => {
+    if (old === undefined) delete process.env.AGY_IRIS_VAULT;
+    else process.env.AGY_IRIS_VAULT = old;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const vault = new IrisVault(), source = path.join(tmp, "source.png");
+  fs.writeFileSync(source, PNG.sync.write(new PNG({ width: 2120, height: 64 })));
+  const { sha256: ref } = vault.ingestFile(source);
+  const item = (region = null) => ({ sha256: ref, region });
+  const query = async (items, conversation = "A", vaultDir = vault.root) => {
+    const result = await executeAppTool("iris_app_consumption", { items, vaultDir }, { meta: { [cid]: conversation } });
+    assert.equal(result.structuredContent.ok, true);
+    return result.structuredContent.data;
+  };
+  return { ref, tmp, vault, item, query };
+}
+
+const writeOk = (output, done) => { queueMicrotask(done); return true; };
+function deliver(requests, write = writeOk, first = init) {
+  const output = new EventEmitter(), replies = [];
+  output.write = (line, done) => {
+    const reply = JSON.parse(line);
+    if (reply.id === 1) return writeOk(output, done);
+    replies.push(reply);
+    return write(output, done);
+  };
+  const input = Readable.from([[first, ready, ...requests].map(msg => JSON.stringify(msg)).join("\n") + "\n"]);
+  return { output, replies, finished: startStdioServer({ input, output }) };
+}
+async function send(...requests) {
+  const { replies, finished } = deliver(requests);
+  await finished;
+  assert.equal(requests.length, replies.length);
+  return requests.map(request => replies.find(reply => reply.id === request.id));
+}
+
+test("inspect counts only successful rows; overview respects exact host id, argument fallback and physical vault", async t => {
+  const { ref, item, query, tmp } = fixture(t);
+  const baseline = await query([]);
+  const absent = "f".repeat(64);
+  const [inspect] = await send(call("inspect", { paths: [absent, ref], conversationId: " A " }));
+  assert.deepEqual(JSON.parse(inspect.result.content[0].text).items.map(row => row.ok), [false, true]);
+  const { epoch, consumed: [first, missing] } = await query([item(), { sha256: absent, region: null }]);
+  assert.equal(epoch, baseline.epoch);
+  assert.ok(first > baseline.seq);
+  assert.equal(missing, null);
+  assert.deepEqual((await query([item()], "a")).consumed, [null]);
+  assert.deepEqual((await query([item()], "A", path.join(tmp, "other"))).consumed, [null]);
+  const [overview] = await send(call("overview", { ref, conversationId: "A", layout: "single" }, " B "));
+  assert.equal(overview.result.isError, false);
+  assert.deepEqual((await query([item()])).consumed, [first]);
+  assert.ok((await query([item()], "B")).consumed[0] > first);
+  await send(call("inspect", { paths: [ref], conversationId: "C", overview: false }, 12));
+  assert.deepEqual((await query([item()], "C")).consumed, [null]);
+});
+
+test("crop consumes only original normalized boxes, never auto-tiles, grid boxes or the full image", async t => {
+  const { ref, item, query } = fixture(t);
+  const large = { x: 1, y: 2, w: 2100, h: 58 };
+  const edge = { x: -0.4, y: 3.1, w: 13.5, h: 6.5, label: "partial" };
+  const [response] = await send(call("crop", { ref, boxes: [large, edge] }, "A"));
+  const { crops } = JSON.parse(response.result.content[0].text);
+  assert.equal(crops.length, 3);
+  const items = [item(), item(large), item({ x: 0, y: 3, w: 14, h: 7 }),
+    item(crops[0].region), item(crops[1].region), item({ ...large, x: 2 })];
+  const { seq, consumed } = await query(items);
+  assert.ok(seq > 0);
+  assert.deepEqual(consumed, [null, seq, seq, null, null, null]);
+  assert.deepEqual((await query(items, "B")).consumed, items.map(() => null));
+  const [grid] = await send(call("crop", { ref, grid: { cols: 2, rows: 1 } }, "A"));
+  const tiles = JSON.parse(grid.result.content[0].text).crops.map(({ region }) => item(region));
+  assert.deepEqual((await query([...items, ...tiles])).consumed, [...consumed, null, null]);
+});
+
+test("no App, index, note, unscoped, failed or non-stdio model call marks an item consumed", async t => {
+  const { ref, item, query } = fixture(t);
+  const inspect = call("inspect", { paths: [ref], overview: false }, "A");
+  const run = createMcpHandler().handlePayload;
+  run(init);
+  run(ready);
+  assert.equal(run(inspect).result.isError, false);
+  const replies = await send(
+    call("app_detail", { sha256: ref }, "A"), call("app_image", { sha256: ref, tier: "thumb" }, "A"),
+    call("index", {}, "A"), call("note", { ref }, "A"), call("overview", { ref }),
+    call("crop", { ref, boxes: [{ x: 0, y: 0, w: 10, h: 10 }] }),
+    call("overview", { ref, layout: "pages", overlap: -1 }, "A"),
+    call("crop", { ref, boxes: [{ x: 0, y: 0, w: 10, h: 10 }, { x: 0, y: 999, w: 1, h: 1 }] }, "A"),
+  );
+  for (const r of replies.slice(0, -2)) assert.ok(r.result && !r.result.isError);
+  for (const r of replies.slice(-2)) assert.ok(r.error || r.result.isError);
+  assert.deepEqual((await query([item(), item({ x: 0, y: 0, w: 10, h: 10 })])).consumed, [null, null]);
+});
+
+test("stdout callback and drain must both succeed; a late delivery keeps its pre-reattachment start sequence", async t => {
+  const { ref, item, query } = fixture(t);
+  const request = call("inspect", { paths: [ref], overview: false }, "A");
+  const initial = await query([]);
+  let callback;
+  const { finished, output } = deliver([request], (_, done) => { callback = done; return false; });
+  await tick();
+  const pending = await query([item()]);
+  assert.deepEqual(pending.consumed, [null]);
+  assert.ok(pending.seq > initial.seq);
+  const rebound = await query([]);
+  assert.ok(rebound.seq > pending.seq);
+  callback();
+  await tick();
+  assert.deepEqual((await query([item()])).consumed, [null]);
+  output.emit("drain");
+  await finished;
+  assert.deepEqual((await query([item()])).consumed, [pending.seq]);
+  const legacy = { ...init, params: { ...init.params, protocolVersion: "2025-03-26" } };
+  await deliver([[request]], writeOk, legacy).finished;
+  assert.ok((await query([item()])).consumed[0] > rebound.seq);
+});
+
+test("App bridge and PillSet silently reconcile the exact stdio read, without replaying a re-added image", async t => {
+  const { ref, vault } = fixture(t);
+  const image = { ...vault.loadIndexRaw().items[ref], pixelOpsSupported: true };
+  const box = { x: 4, y: 4, w: 2048, h: 56 };
+  const bridge = createCaller({ callServerTool: ({ name, arguments: args }) =>
+    executeAppTool(name, args, { meta: { [cid]: "A" } }) });
+  const updates = [];
+  const queue = new PillSet({
+    updateModelContext(request) { updates.push(request); return {}; },
+    readConsumption: args => bridge("consumption", args),
+  });
+  queue.setConversation("A");
+  await queue.add(image);
+  const [initial] = queue.items;
+  await queue.add(image, box);
+  assert.equal(queue.items[0].attachedSeq, initial.attachedSeq);
+  assert.equal(updates.length, 2);
+  await send(call("inspect", { paths: [ref], overview: false }, "A"));
+  await queue.checkConsumption();
+  assert.deepEqual(queue.items.map(i => i.region), [box]);
+  assert.equal(updates.length, 2);
+  await queue.add(image);
+  const rebound = queue.items[1];
+  assert.notEqual(rebound.instanceId, initial.instanceId);
+  assert.ok(rebound.attachedSeq > initial.attachedSeq);
+  await send(call("crop", { ref, boxes: [box] }, "A"));
+  await queue.checkConsumption();
+  assert.deepEqual(queue.items.map(i => i.instanceId), [rebound.instanceId]);
+  assert.equal(updates.length, 3);
+});
+
+test("6.3 P1-03: stdio delivery during host sync predates the replacement's ACK baseline", async t => {
+  const { ref, vault, item, query } = fixture(t);
+  const image = vault.loadIndexRaw().items[ref];
+  const bridge = createCaller({ callServerTool: ({ name, arguments: args }) =>
+    executeAppTool(name, args, { meta: { [cid]: "A" } }) });
+  const updates = [];
+  const read = () => send(call("inspect", { paths: [ref], overview: false }, "A"));
+  let duringSync;
+  const queue = new PillSet({
+    updateModelContext({ content }) { updates.push(content.length); return {}; },
+    readConsumption: args => bridge("consumption", args),
+    async syncConversation() {
+      if (updates.length === 2) {
+        await read();
+        [duringSync] = (await query([item()])).consumed;
+      }
+      return "A";
+    },
+  });
+  queue.setConversation("A");
+  await queue.add(image);
+  const [first] = queue.items;
+  await queue.remove(first.key);
+  assert.equal(await queue.add(image), "attached");
+  assert.ok(duringSync > first.attachedSeq);
+  await queue.checkConsumption();
+  const [replacement] = queue.items;
+  assert.ok(replacement && replacement.attachedSeq >= duringSync);
+  assert.notEqual(replacement.instanceId, first.instanceId);
+  await read();
+  await queue.checkConsumption();
+  assert.equal(queue.size, 0);
+  assert.deepEqual(updates, [1, 0, 1]);
+});
+
+test("failed review of inspect, overview or crop and failed stdout never publish watermarks", async t => {
+  const { ref, item, query } = fixture(t);
+  const box = { x: 1, y: 1, w: 15, h: 15 };
+  const expired = t.mock.method(IrisVault.prototype, "refreshOutputs", paths => ({ expired: new Set(paths) }));
+  const [inspect, ...reads] = await send(call("inspect", { paths: [ref], overview: true }, "A"),
+    call("overview", { ref, layout: "single", ruler: true }, "A"), call("crop", { ref, boxes: [box] }, "A"));
+  assert.equal(JSON.parse(inspect.result.content[0].text).items[0].code, "OUTPUT_EXPIRED");
+  for (const r of reads) assert.equal(JSON.parse(r.result.content[0].text).code, "OUTPUT_EXPIRED");
+  expired.mock.restore();
+  for (const fail of [
+    (_, done) => done(new Error("write failed")),
+    (stream, done) => { stream.emit("error", new Error("write failed")); done(); },
+    stream => stream.emit("close"),
+  ]) {
+    const { finished } = deliver([call("crop", { ref, boxes: [box] }, "A")], (stream, done) => {
+      queueMicrotask(() => fail(stream, done));
+      return true;
+    });
+    await assert.rejects(finished, /write failed|output closed/);
+  }
+  assert.deepEqual((await query([item(), item(box)])).consumed, [null, null]);
+});
+
+test("4096-entry LRU, absolute 45-minute TTL, out-of-order deliveries and process epochs", () => {
+  let now = 0;
+  const tracker = new ConsumptionTracker(() => now);
+  const item = i => ({ sha256: i.toString(16).padStart(64, "0"), region: null });
+  const read = (...ids) => tracker.query("vault", "A", ids.map(item));
+  const first = tracker.start(), second = tracker.start();
+  tracker.record("vault", "A", second, Array.from({ length: 4096 }, (_, i) => item(i)));
+  tracker.record("vault", "A", first, [item(0)]);
+  assert.deepEqual(read(0).consumed, [second]);
+  tracker.record("vault", "A", tracker.start(), [item(4096)]);
+  assert.deepEqual(read(0, 1, 2).consumed, [second, null, second]);
+  now = 45 * 60 * 1000 - 1;
+  assert.deepEqual(read(0).consumed, [second]);
+  now++;
+  assert.deepEqual(read(0).consumed, [null]);
+  tracker.record("vault", "A", tracker.start(), [item(0)]);
+  now++;
+  const newer = tracker.start();
+  tracker.record("vault", "A", newer, Array.from({ length: 4095 }, (_, i) => item(i + 1)));
+  read(0); // most recently read but first to expire
+  now += 45 * 60 * 1000 - 1;
+  tracker.record("vault", "A", tracker.start(), [item(4096)]);
+  assert.deepEqual(read(0, 1).consumed, [null, newer]);
+  assert.notEqual(read().epoch, new ConsumptionTracker().query("vault", "A", []).epoch);
+});

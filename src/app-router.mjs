@@ -7,9 +7,10 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
+import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { droppedEvents, readOperations, recordResult } from "./operation-log.mjs";
-import { checkNode, InvalidParamsError } from "./shared.mjs";
+import { checkNode, InvalidParamsError, sha256Buffer } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
 export const UI_EXTENSION = "io.modelcontextprotocol/ui";
@@ -39,6 +40,9 @@ const integer = (minimum, maximum = Number.MAX_SAFE_INTEGER) => ({ type: "intege
 const offset = integer(0);
 const object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const region = object({ x: offset, y: offset, w: integer(1, 1800), h: integer(1, 1800) }, ["x", "y", "w", "h"]);
+// A queue selection may span many 1:1 tiles. Unlike image.region, this
+// describes the original requested rectangle, not an individual tile.
+const selection = object({ x: offset, y: offset, w: integer(1), h: integer(1) }, ["x", "y", "w", "h"]);
 
 function tool(name, description, inputSchema, readOnlyHint = true) {
   const ui = { visibility: ["app"] };
@@ -48,6 +52,13 @@ function tool(name, description, inputSchema, readOnlyHint = true) {
 
 export const APP_TOOLS = [
   tool("open", "Open IRIS Vault.", object({})),
+  tool("consumption", "Check delivered image and selection reads in this conversation.", object({
+    vaultDir: { ...string, pattern: "\\S" },
+    items: { type: "array", minItems: 0, maxItems: 8, items: object({
+      sha256: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
+      region: { ...selection, type: ["object", "null"] },
+    }, ["sha256", "region"]) },
+  }, ["items"])),
   tool("list", "Browse the current conversation or the whole vault.", object({
     scope: choice("conversation", "all"), project: string, client: string, tag: string,
     noteStatus: choice("none", "overview", "verified-1:1"), query: string,
@@ -88,7 +99,11 @@ export function negotiatedAppTools(antigravity) {
 
 function validate(value, schema, field) {
   const invalid = () => { throw new InvalidParamsError("Invalid App parameter: " + field); };
-  if (schema.type === "integer") {
+  if (value === null && Array.isArray(schema.type) && schema.type.includes("null")) return;
+  if (schema.type === "array") {
+    if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) invalid();
+    for (const item of value) validate(item, schema.items, field + "[]");
+  } else if (schema.type === "integer") {
     if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum) invalid();
   } else if (schema.type === "string") {
     if (typeof value !== "string" || value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity) ||
@@ -122,7 +137,7 @@ function appFailure(name, err) {
 const wireBytes = (id, result) => Buffer.byteLength(JSON.stringify({ jsonrpc: "2.0", id, result }));
 const success = data => ({ content: [], structuredContent: { ok: true, data } });
 const pageBudget = 256 * 1024;
-export function serializeAppResult(name, data, id = null) {
+export function serializeAppResult(name, data, id = null, meta) {
   if (name === "iris_app_ingest_commit") {
     // Also project retained receipts when replayed from session.json.
     const { bytes, blobPath, deduplicated, seenCount, beginConversationId, attachAllowed, reason } = data;
@@ -130,6 +145,7 @@ export function serializeAppResult(name, data, id = null) {
       beginConversationId, attachAllowed, ...(reason && { reason }) };
   }
   const result = success(data);
+  if (meta) result._meta = meta;
   if (name === "iris_app_open") {
     return Buffer.byteLength(JSON.stringify(result.structuredContent)) <= 512 ? result : errorResult("RESULT_TOO_LARGE");
   }
@@ -255,14 +271,45 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id) {
   return data;
 }
 
+// A resident Explorer must not retain a completed request through its listeners.
+function ignoreLateExplorerError() {}
+
 function reveal(vault, { sha256 }) {
   const { blobPath } = locate(vault, sha256);
   if (checkNode(blobPath)?.nlink !== 1) throw Object.assign(new Error(), { code: "REVEAL_FAILED" });
   return new Promise((resolve, reject) => {
-    childProcess.execFile("explorer.exe", ["/select," + blobPath], { shell: false }, err => {
-      if (err) reject(Object.assign(new Error(), { code: "REVEAL_FAILED" }));
-      else resolve({ sha256, revealed: true });
-    });
+    let child, timer, settled = false;
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child) {
+        child.off("spawn", onSpawn);
+        child.off("exit", onExit);
+        child.off("error", onError);
+        child.on("error", ignoreLateExplorerError);
+      }
+      if (ok) resolve({ sha256, revealed: true });
+      else reject(Object.assign(new Error(), { code: "REVEAL_FAILED" }));
+    }
+    function onError() { finish(false); }
+    function onExit(code, signal) { finish(!signal && (code === 0 || code === 1)); }
+    function onSpawn() {
+      // Explorer may hand off to an existing shell or keep the new window
+      // alive. Dispatch is the only observable success, not selection itself.
+      timer = setTimeout(() => {
+        finish(true);
+        child.unref();
+      }, 350);
+    }
+    try {
+      child = childProcess.spawn("explorer.exe", ["/select," + blobPath], { shell: false, stdio: "ignore" });
+    } catch {
+      return finish(false);
+    }
+    child.once("error", onError);
+    child.once("exit", onExit);
+    child.once("spawn", onSpawn);
   });
 }
 
@@ -345,7 +392,7 @@ function run(vault, name, args, conversationId, id, signal) {
   }
 }
 
-export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.1", signal } = {}) {
+export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.2", signal } = {}) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
   if (name === "iris_app_logs" && args.cursor && args.offset !== undefined) {
@@ -354,8 +401,8 @@ export async function executeAppTool(name, args = {}, { meta, id, antigravity, v
   if (name === "iris_app_image" && (args.tier === "region") !== !!args.region) {
     throw new InvalidParamsError("region is required only for the region tier");
   }
-  const raw = meta?.["antigravity.google/conversation_id"];
-  const conversationId = typeof raw === "string" ? raw.trim() || null : null;
+  const raw = meta?.[conversationField];
+  const conversationId = conversationKey(raw);
   if (name === "iris_app_open") {
     return serializeAppResult(name, { version, appProtocol: 1,
       surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId }, id);
@@ -364,6 +411,13 @@ export async function executeAppTool(name, args = {}, { meta, id, antigravity, v
   const started = performance.now();
   let vault, data, failure;
   try {
+    if (name === "iris_app_consumption") {
+      // Bind the reply to its actual host context, not the context the UI
+      // saw before an asynchronous call. Do not expose the vault path.
+      const key = conversationId ? new IrisVault(args.vaultDir).physicalKey : null;
+      return serializeAppResult(name, consumption.query(key, conversationId, args.items), id,
+        { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
+    }
     vault = new IrisVault();
     data = await run(vault, name, args, conversationId, id, signal);
     return serializeAppResult(name, data, id);

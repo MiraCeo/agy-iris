@@ -21,6 +21,11 @@ export function createCaller(app) {
           const code = body?.error?.code || "APP_OPERATION_FAILED";
           throw Object.assign(new Error(code), { code, details: body?.error });
         }
+        if (name === "consumption") return {
+          ...body.data,
+          conversationId: result._meta?.["antigravity.google/conversation_id"] ?? null,
+          vaultKey: result._meta?.["agy-iris/vault"] ?? null,
+        };
         return body.data;
       };
       // SDK cancellation is propagated to the transport. Also free our
@@ -76,7 +81,7 @@ export async function openFileView(app, { blobUri }) {
     }, acknowledgement, { timeout: 10000 });
     if (result.isError) throw new Error("fileView failed");
   } catch (err) {
-    throw new Error(err.code === -32601 ? "宿主不支持文件视图，请用 Explorer 定位" : "打开原图失败，请用 Explorer 定位");
+    throw new Error(err.code === -32601 ? "宿主不支持文件视图，请使用「打开原图位置」" : "打开原图失败，请使用「打开原图位置」");
   }
 }
 

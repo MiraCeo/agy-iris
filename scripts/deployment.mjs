@@ -7,10 +7,11 @@ import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 
 const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "assets", "src", "node_modules"];
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
-const modules = [...legacyModules, "app-router", "app-upload", "app-images", "image-worker", "operation-log", "index-query"];
+const modules = [...legacyModules, "app-router", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const appTools = [
+  "iris_app_consumption",
   "iris_app_detail", "iris_app_health", "iris_app_image", "iris_app_ingest_begin", "iris_app_ingest_cancel",
   "iris_app_ingest_chunk", "iris_app_ingest_commit", "iris_app_list", "iris_app_logs", "iris_app_open", "iris_app_reveal",
 ];

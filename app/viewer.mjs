@@ -124,8 +124,8 @@ function bounds(el, box) {
 
 // The bitmap uses CSS pixels. All overlays and drag edges go through
 // coords.mjs, including clipped tail pixels and EXIF mirrors.
-function workspace(ctx, detail, target) {
-  const { signal, call, aux, action, attach } = ctx;
+function workspace(ctx, detail, target, initialRegion) {
+  const { signal, call, aux, action, attach, selection } = ctx;
   const { image, sha256, pixelOpsSupported } = detail;
   const backend = pixelOpsSupported === true;
   const native = !backend && (detail.nativePreviewEligible || detail.browserPreviewEligible);
@@ -139,7 +139,7 @@ function workspace(ctx, detail, target) {
   const unit = () => ({ ...transform, zoom: 1, pan: { x: 0, y: 0 } });
   const full = { x: 0, y: 0, w: image.width, h: image.height };
   let bitmap, transform, drag, roi, selected, hovered, frame, fitting = true;
-  let mode = aux && backend ? "box" : "pan", showMarks = true;
+  let mode = "pan", showMarks = true;
   let next = detail.nextObsOffset;
 
   const zoomOut = button("缩小", "minus", () => zoom(transform.zoom / 1.25), true);
@@ -177,22 +177,29 @@ function workspace(ctx, detail, target) {
   clear.hidden = true;
   const hd = button("1:1 局部", "zoom-in", () => inspectPixels(ctx, detail, roi || selected?.region || visible()));
   hd.hidden = !backend;
-  const noRegion = () => !backend || (!roi && (!selected || selected.region === full));
-  const attachRegion = aux && backend && button("挂载区域", "paperclip", action(() => {
-    if (!noRegion()) return attach(detail, roi || selected.region);
+  const noSession = () => !selection(sha256).canAttach;
+  const noRegion = () => noSession() || !backend || !bitmap || (!roi && (!selected || selected.region === full));
+  const source = () => bitmap && { img: bitmap.img, transform: unit() };
+  const attachFull = aux && button("加入整图", "paperclip", action(() => {
+    if (!noSession()) return attach(detail, null, source());
+  }, noSession));
+  const attachRegion = aux && backend && button("加入选区", "paperclip", action(() => {
+    if (!noRegion()) return attach(detail, roi || selected.region, source());
   }, noRegion));
+  function refreshSelection() {
+    if (attachFull) attachFull.disabled = !!attachFull.dataset.busy || noSession();
+    if (attachRegion) attachRegion.disabled = !!attachRegion.dataset.busy || noRegion();
+  }
   const tools = [zoomOut, zoomIn, fitBtn, reset, pan, select, marks, orientation, hd];
   tools.forEach(b => { b.disabled = true; });
   footer.append(reading, status);
   if (backend) footer.append(clear, hd);
-  if (aux) {
-    footer.append(button("挂载整图", "paperclip", action(() => attach(detail, null))));
-  }
+  if (attachFull) footer.append(attachFull);
   if (attachRegion) {
     attachRegion.classList.add("primary");
-    attachRegion.disabled = true;
     footer.append(attachRegion);
   }
+  refreshSelection();
   pane.append(toolbar, stage, footer);
   const obsTitle = node("h3", null, "对话核验记录");
   const count = node("small", "sub");
@@ -234,9 +241,13 @@ function workspace(ctx, detail, target) {
         }
       }
       outline.hidden = !roi;
-      if (roi) bounds(outline, origRectToDisplayRect(roi, transform));
+      if (roi) {
+        const box = origRectToDisplayRect(roi, transform);
+        bounds(outline, box);
+        outline.dataset.small = String(box.w < 8 || box.h < 8);
+      }
       clear.hidden = !roi;
-      if (attachRegion) attachRegion.disabled = !!attachRegion.dataset.busy || noRegion();
+      refreshSelection();
       reading.textContent = Math.round(zoom * scale.p / scale.q * 1000) / 10 + "%";
       status.textContent = roi ? "选区 " + coords(roi) : selected ? "观察 " + coords(selected.row.region) :
         (native ? "原件预览" : scale.p === scale.q ? "原始分辨率" : "缩放预览") + (mode === "pan" ? " · 拖动平移" : " · 拖动框选");
@@ -285,6 +296,14 @@ function workspace(ctx, detail, target) {
     }
   }
 
+  function focusRegion(region, maxZoom) {
+    const { w, h } = size();
+    const rect = origRectToDisplayRect(region, unit());
+    const z = Math.min(Math.max(1, w - 64) / rect.w, Math.max(1, h - 64) / rect.h, maxZoom);
+    transform.zoom = z;
+    move((w - rect.w * z) / 2 - rect.x * z, (h - rect.h * z) / 2 - rect.y * z);
+  }
+
   function choose(entry, fromImage) {
     selected = entry;
     roi = null;
@@ -293,13 +312,7 @@ function workspace(ctx, detail, target) {
     else if (transform) {
       if (!showMarks) marks.click();
       if (entry.row.region === "full" || !entry.row.region) fit();
-      else {
-        const { w, h } = size();
-        const rect = origRectToDisplayRect(entry.region, unit());
-        const z = Math.min(Math.max(1, w - 64) / rect.w, Math.max(1, h - 64) / rect.h, Math.max(2, transform.zoom));
-        transform.zoom = z;
-        move((w - rect.w * z) / 2 - rect.x * z, (h - rect.h * z) / 2 - rect.y * z);
-      }
+      else focusRegion(entry.region, Math.max(2, transform.zoom));
       if (stage.getBoundingClientRect().bottom < 80) stage.scrollIntoView({ block: "center" });
     }
     draw();
@@ -411,8 +424,8 @@ function workspace(ctx, detail, target) {
   if (!backend && !native) {
     toolbar.hidden = true;
     footer.hidden = !aux;
-    state.textContent = "此原件超出预览范围，可定位原件或复制路径。";
-    return;
+    state.textContent = "此原件超出预览范围，可打开原图位置或复制路径。";
+    return refreshSelection;
   }
 
   picture(ctx, { sha256, tier: native ? "original" : "preview" }, signal).then(({ img, meta }) => {
@@ -427,23 +440,31 @@ function workspace(ctx, detail, target) {
     state.remove();
     orientation.hidden = exifOrientation === 1;
     tools.forEach(b => { b.disabled = false; });
-    fit();
+    if (backend && initialRegion) {
+      // The queue stores original, unrotated pixel edges, just like a drag.
+      // Focus the box on the decoded preview without issuing a region request.
+      roi = initialRegion;
+      focusRegion(roi, Math.max(32, scale.q / scale.p));
+    } else fit();
   }).catch(() => {
-    if (!signal.aborted) state.textContent = "图片预览失败，可返回后重试或定位原件。";
+    if (!signal.aborted) state.textContent = "图片预览失败，可返回后重试或打开原图位置。";
   });
+  return refreshSelection;
 }
 
-export function createViewer({ root, aux, call, loadImage, attach, fileView, notify, copyPath }) {
-  let current;
+export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath }) {
+  let current, updateSelection;
   function close() {
     current?.abort();
+    updateSelection = null;
     current = null;
     root.hidden = true;
     root.replaceChildren();
   }
 
-  async function open(sha256) {
+  async function open(sha256, region = null) {
     current?.abort();
+    updateSelection = null;
     current = new AbortController();
     const { signal } = current;
     const action = (fn, disabled = () => false) => async e => {
@@ -470,14 +491,18 @@ export function createViewer({ root, aux, call, loadImage, attach, fileView, not
       heading.textContent = detail.userTitle || detail.aiTitle || detail.originalNames?.[0] || detail.sha256.slice(0, 12);
       heading.title = heading.textContent;
       if (aux) header.append(button("打开原图", "external-link", action(() => fileView(detail)), true));
-      header.append(button("Explorer 定位", "folder", action(() => call("reveal", { sha256 })), true),
+      header.append(button("打开原图位置", "folder", action(async () => {
+        try { await call("reveal", { sha256 }, signal); }
+        catch { throw new Error("打开原图位置失败，请重试"); }
+        if (!signal.aborted) notify("已请求打开原图位置");
+      }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
-      workspace({ root, signal, call, loadImage, aux, attach, action, notify }, detail, content);
+      updateSelection = workspace({ root, signal, call, loadImage, aux, attach, selection, action }, detail, content, region);
     } catch {
       if (signal.aborted) return;
       heading.textContent = "无法读取图片详情";
-      content.append(div("hint", "请确认原件和笔记可用。"), button("重新加载", null, () => open(sha256)));
+      content.append(div("hint", "请确认原件和笔记可用。"), button("重新加载", null, () => open(sha256, region)));
     }
   }
-  return { open, close };
+  return { open, close, refreshSelection() { updateSelection?.(); } };
 }

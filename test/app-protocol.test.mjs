@@ -11,7 +11,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { PNG } from "pngjs";
-import { ListToolsResultSchema } from "@modelcontextprotocol/core";
+import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/core";
 import { createCaller, readImage } from "../app/bridge.mjs";
 import { createThumbnails, previewTier } from "../app/gallery.mjs";
 import { APP_TOOLS } from "../src/app-router.mjs";
@@ -35,6 +35,14 @@ const init = (extensions = both, protocolVersion = "2025-11-25") => rpc(1, "init
 const ready = rpc(undefined, "notifications/initialized");
 const app = (name, args, conversationId) => tool("app:" + name, "iris_app_" + name, args, conversationId);
 const size = obj => Buffer.byteLength(JSON.stringify(obj));
+
+function mockExplorer(t) {
+  return t.mock.method(childProcess, "spawn", () => {
+    const child = new EventEmitter();
+    queueMicrotask(() => { child.emit("spawn"); child.emit("exit", 0, null); });
+    return child;
+  });
+}
 
 function session(...args) {
   const run = createMcpHandler().handlePayload;
@@ -80,6 +88,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   setup(t);
   assert.equal(MODEL_TOOLS.length, 5);
   assert.throws(() => executeTool("iris_app_list"), /Unknown tool/);
+  assert.throws(() => executeTool("iris_app_consumption", { items: [] }), /Unknown tool/);
   for (const version of ["2024-11-05", "2025-03-26", "2025-11-25"]) {
     for (const extensions of [{}, { [agy]: {} }, { [ui]: { mimeTypes: mimeType } },
       { [ui]: { mimeTypes: ["text/html"] } }, standard, both]) {
@@ -89,7 +98,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
       assert.equal(handshake.protocolVersion, version);
       assert.equal(!!handshake.capabilities.resources, enabled);
       assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
-      assert.equal(tools.length, enabled ? 16 : 5);
+      assert.equal(tools.length, enabled ? 17 : 5);
       const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
       if (modern) assert.equal(batch.error.code, -32600);
       else {
@@ -104,11 +113,11 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   }
 });
 
-test("P0-01: locked MCP core schema accepts the complete 16-tool wire result and rejects a bare open schema", () => {
+test("P0-01: locked MCP core schema accepts the complete 17-tool wire result and rejects a bare open schema", () => {
   for (const extensions of [standard, both]) {
     const { run } = session(extensions);
     const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
-    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 16);
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 17);
     raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
     assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
   }
@@ -117,8 +126,8 @@ test("P0-01: locked MCP core schema accepts the complete 16-tool wire result and
 test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
   const { run, call, tmp, tools } = setup(t);
   const apps = tools.filter(tool => tool._meta);
-  assert.equal(apps.length, 11);
-  assert.equal(new Set(apps.map(tool => tool.name)).size, 11);
+  assert.equal(apps.length, 12);
+  assert.equal(new Set(apps.map(tool => tool.name)).size, 12);
   assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit/.test(t.name)));
   for (const t of apps) assert.deepEqual(t._meta.ui.visibility, ["app"]);
   const open = apps.find(t => t.name === "iris_app_open");
@@ -130,7 +139,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.2.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.2.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
   assert.equal(descriptor.uri, uri);
@@ -191,6 +200,50 @@ test("P2-05: strict App schemas reject forged arguments and never fall back to C
   // Positive control: the same session's model route must trip this spy.
   assert.equal(run(tool(4, "iris_index", { query: "sample" })).result.isError, false);
   assert.equal(modelSearch.mock.callCount(), 1);
+});
+
+test("consumption validates an exact 0..8 item projection and binds the host without touching the archive", async t => {
+  const { run, call, tools, vault, tmp } = setup(t);
+  const schema = tools.find(t => t.name === "iris_app_consumption");
+  assert.deepEqual(schema._meta, { ui: { visibility: ["app"] } });
+  assert.equal(schema.annotations.readOnlyHint, true);
+  assert.equal(schema.inputSchema.properties.items.maxItems, 8);
+  const sha256 = "a".repeat(64);
+  const region = { x: 0, y: 1, w: 9999, h: 4 };
+  const full = { sha256, region: null };
+  const roi = { sha256, region };
+  for (const args of [
+    {}, { items: null }, { items: {} }, { items: Array(9).fill(full) },
+    { items: [], conversationId: "here" }, { items: [], vaultDir: " " }, { items: [], vaultDir: false },
+    ...[null, { sha256 }, { region }, { ...full, sha256: "f".repeat(63) },
+      { ...full, sha256: "q".repeat(64) }, { ...full, path: "file" },
+      ...[true, "full", [], {}, { ...region, x: -1 }, { ...region, y: 1.1 }, { ...region, w: 0 },
+        { ...region, h: 2 ** 53 }, { ...region, label: "forged" }].map(region => ({ sha256, region })),
+    ].map(value => ({ items: [full, value] })),
+  ]) assert.equal((await run(app("consumption", args, "here"))).error.code, -32602, JSON.stringify(args));
+  const items = Array(4).fill([full, roi]).flat();
+  for (const id of [undefined, null, "", " ", 42, "a\0b", "x".repeat(4097)]) {
+    const { result } = await run(app("consumption", { items }, id));
+    assert.deepEqual(result._meta, { [cid]: null });
+    assert.deepEqual(result.structuredContent.data, { epoch: null, seq: 0, consumed: Array(8).fill(null) });
+  }
+  const baseline = await call("consumption", { items: [] }, "here");
+  assert.match(baseline.epoch, /^[a-f0-9-]{36}$/);
+  assert.ok(Number.isSafeInteger(baseline.seq));
+  assert.deepEqual(baseline.consumed, []);
+  const { result } = await run(app("consumption", { items, vaultDir: vault.root }, "  here  "));
+  assert.deepEqual(result._meta, { [cid]: "here", "agy-iris/vault": sha256Buffer(vault.physicalKey) });
+  assert.deepEqual(result.structuredContent.data, { ...baseline, consumed: Array(8).fill(null) });
+  const bridge = createCaller({ async callServerTool({ name, arguments: args }) {
+    const reply = await run(tool("wire", name, args, "here"));
+    return CallToolResultSchema.parse(JSON.parse(JSON.stringify(reply.result)));
+  } });
+  assert.deepEqual(await bridge("consumption", { items }), {
+    ...result.structuredContent.data, conversationId: "here", vaultKey: sha256Buffer(vault.physicalKey),
+  });
+  const other = await run(app("consumption", { items, vaultDir: path.join(tmp, "other") }, "here"));
+  assert.notEqual(result._meta["agy-iris/vault"], other.result._meta["agy-iris/vault"]);
+  assert.deepEqual(fs.readdirSync(tmp), []);
 });
 
 test("conversation filtering is exact, missing scope cannot become all; detail separates sources and verification records", async t => {
@@ -416,7 +469,7 @@ test("P1-F02: committed note plus failed vault unlock and receipt write forbids 
   assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "committing");
 });
 
-test("P2-R01: all ten non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
+test("P2-R01: all eleven non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
   const { run } = setup(t);
   const seen = new Set();
   const idPrefix = '长"\\'.repeat(1600);
@@ -439,11 +492,12 @@ test("P2-R01: all ten non-entry App tools round-trip long escaped ids without ma
   await invoke("list", { scope: "all" });
   await invoke("detail", { sha256 });
   await invoke("image", { sha256, tier: "original" });
-  t.mock.method(childProcess, "execFile", (name, args, options, cb) => cb(null));
+  await invoke("consumption", { items: [{ sha256, region: null }] });
+  mockExplorer(t);
   await invoke("reveal", { sha256 });
   await invoke("health", {});
   await invoke("logs", {});
-  assert.equal(seen.size, 10);
+  assert.equal(seen.size, 11);
 });
 
 test("P2-R05: 100 image requests do not block ping/open or cancellation; queued jobs never reach the worker", async t => {
@@ -562,7 +616,7 @@ test("P2-02 / P2-04 / P2-09: wire timestamps, replay digest mismatch and truncat
 test("reveal invokes Explorer without a shell only for existing canonical CAS files", async t => {
   const { run, call, ingest, tmp } = setup(t);
   const { sha256, blobPath } = ingest(4);
-  const launch = t.mock.method(childProcess, "execFile", (file, args, opts, done) => done(null));
+  const launch = mockExplorer(t);
   assert.ok((await call("reveal", { sha256 })).revealed);
   const [file, args, opts] = launch.mock.calls[0].arguments;
   assert.equal(file, "explorer.exe");
