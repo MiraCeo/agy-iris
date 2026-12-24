@@ -386,6 +386,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   render();
   return {
     attach, toggleFull, close: queue.close,
+    get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
     setHidden(hidden) {

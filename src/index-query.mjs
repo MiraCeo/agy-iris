@@ -14,7 +14,7 @@ const MAX_UTC_MS = Date.parse("9999-12-31T23:59:59.999Z");
 
 // Interpret both stored times and query boundaries independently of the host
 // zone. Check the civil date before applying any offset: V8 rolls Feb 30 over.
-function timestamp(value) {
+export function timestamp(value) {
   if (typeof value !== "string") return null;
   const parts = /^(\d{4}-\d\d-\d\d)(?:T((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?)(Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/i.exec(value);
   if (parts) {
@@ -36,7 +36,7 @@ function bound(value, key) {
 
 // End in uppercase so a word-final sigma and an isolated sigma compare
 // equally. Lowercase first so expansions such as İ and ß remain searchable.
-const fold = s => s.toLowerCase().toUpperCase();
+export const fold = s => s.toLowerCase().toUpperCase();
 
 export function indexFilters(args) {
   const since = bound(args.since, "since"), until = bound(args.until, "until");
@@ -61,7 +61,7 @@ export function indexFilters(args) {
   };
 }
 
-function matchesMetadata(it, q) {
+export function matchesMetadata(it, q) {
   const contains = s => fold(s).includes(q);
   return contains(it.sha256) || contains(it.userTitle) || contains(it.aiTitle) || contains(it.summary) ||
     it.originalNames.some(contains) || it.projects.some(contains) || it.tags.some(contains);
@@ -234,7 +234,7 @@ function readBounded(file, budget) {
   }
 }
 
-function snippet(text, query) {
+export function snippet(text, query) {
   const normalized = fold(text);
   let offset = normalized.indexOf(query);
   if (offset < 0) return null;

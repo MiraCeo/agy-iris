@@ -1,4 +1,4 @@
-# agy-iris v0.2.2 · Antigravity image routing
+# agy-iris v0.2.3 · Antigravity image routing
 1. Inspect 1–20 paths/refs once with `iris_inspect`; check each `ok` and `overviewError`. Read verified `notePath` first, then `read_file(blobPath)` if `fitsLosslessReadFile`. Size alone is not proof.
 2. Reuse `overviewPath`; stop if legible. Fold ticks, `strips.src` and `readingBands[].region` use unrotated original coordinates, never mosaic `dst` or page `u`. Skip pixel operations if unsupported.
 3. For full reading, inspect with `overview:false` then `iris_overview({ref,layout:"pages"})`. Read `cropsDir/(filePrefix + suffix)` in order, `readRegion` for context, `coreRegion` once. Resolve relative paths from the vault.
@@ -8,3 +8,4 @@
 7. Preserve receipts; never replay commits. Report offline lock recovery before `rebuild-index`. For `CACHE_BUSY` or `OUTPUT_EXPIRED` retry rendering by SHA only, respecting `retryAfterMs`.
 8. For past images, search `iris_index` by metadata/time first, then add `includeObservations:true` if needed. Only call `iris_note` (read) or `iris_inspect` on shortlisted refs.
 9. On first useful `iris_note` append, include searchable `aiTitle` (8–16 Chinese characters) and `summary` (32–48, key details first).
+10. Pass `project` to `iris_inspect` / `iris_note` only when the project name is clear. Never guess it.

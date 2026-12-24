@@ -568,3 +568,8 @@ export function parseImageHeader(buf, fileBytes = buf?.length, readAt) {
   }
   return parsed;
 }
+
+export function nativePreviewEligible({ bytes, width, height, format, interlace }) {
+  return bytes > 0 && bytes <= 4 * 1024 * 1024 && width > 0 && height > 0 && width * height <= 8_000_000 &&
+    (["webp", "bmp", "gif"].includes(format) || (format === "png" && interlace === 1));
+}

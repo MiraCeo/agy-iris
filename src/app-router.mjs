@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { appIndex, folderSorts, imageSorts, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
@@ -62,7 +63,10 @@ export const APP_TOOLS = [
   tool("list", "Browse the current conversation or the whole vault.", object({
     scope: choice("conversation", "all"), project: string, client: string, tag: string,
     noteStatus: choice("none", "overview", "verified-1:1"), query: string,
-    sortBy: choice("lastSeenAt", "fileMtime"), offset, limit: { ...integer(1, 100), default: 48 },
+    view: choice("folders", "images"), nodeId: { type: "string", pattern: "^(?:root|[A-Za-z0-9_-]{24})$" },
+    order: choice("asc", "desc"), searchIn: choice("metadata", "all"),
+    snapshotId: { type: "string", pattern: "^[A-Za-z0-9_-]{24}$" }, refresh: { type: "boolean" },
+    sortBy: choice(...new Set([...imageSorts, ...folderSorts])), offset, limit: integer(1, 100),
   })),
   tool("detail", "Read metadata, sources and an observation page.", object({
     sha256, obsOffset: offset, obsLimit: integer(1, 100),
@@ -103,6 +107,8 @@ function validate(value, schema, field) {
   if (schema.type === "array") {
     if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) invalid();
     for (const item of value) validate(item, schema.items, field + "[]");
+  } else if (schema.type === "boolean") {
+    if (typeof value !== "boolean") invalid();
   } else if (schema.type === "integer") {
     if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum) invalid();
   } else if (schema.type === "string") {
@@ -125,6 +131,7 @@ function errorResult(code, details = {}) {
 function appFailure(name, err) {
   const status = uploadRecoveryFields(err.details ?? {});
   if (err instanceof InvalidParamsError && !Object.keys(status).length) throw err;
+  if (name === "iris_app_list" && ["SNAPSHOT_EXPIRED", "CATALOG_CHANGED"].includes(err.code)) return errorResult(err.code);
   const code = status.code ?? uploadRecoveryFields(err).code ?? "APP_OPERATION_FAILED";
   if (name === "iris_app_image" && code === "IMAGE_UNSUPPORTED") {
     const { format, mimeType, width, height, bytes, exifOrientation, browserPreviewEligible } = err.details ?? {};
@@ -156,19 +163,6 @@ export function serializeAppResult(name, data, id = null, meta) {
   return wireBytes(id, result) <= cap ? result : errorResult("RESULT_TOO_LARGE");
 }
 
-function matches(item, args) {
-  const lower = str => str.toLowerCase();
-  const { project, client, tag, noteStatus, query } = args;
-  if (noteStatus && item.noteStatus !== noteStatus) return false;
-  if (project && !item.projects.some(p => lower(p).includes(lower(project)))) return false;
-  if (client && !item.clients.some(c => lower(c) === lower(client.trim()))) return false;
-  if (tag && !item.tags.some(t => lower(t) === lower(tag))) return false;
-  if (!query) return true;
-  const q = lower(query);
-  return [item.sha256, item.userTitle, item.aiTitle, item.summary, ...item.originalNames, ...item.projects, ...item.tags]
-    .some(text => lower(text).includes(q));
-}
-
 // Preserve whole rows whenever possible. An exceptionally large row must not
 // strand the next page; signal the compact fallback instead of skipping it.
 function pageRows(data, key, rows, start, limit, project, compact, id) {
@@ -190,40 +184,9 @@ function pageRows(data, key, rows, start, limit, project, compact, id) {
   return end < rows.length ? end : null;
 }
 
-function list(vault, args, conversationId, id) {
-  const { scope = "conversation", offset = 0, limit = 48, sortBy = "lastSeenAt" } = args;
-  const scoped = scope === "conversation";
-  const data = { conversationScoped: scoped && !!conversationId, offset, total: 0, nextOffset: null, items: [] };
-  if (scoped && !conversationId) return data;
-  const rows = Object.values(vault.loadIndexRaw().items).filter(item => {
-    if (!matches(item, args)) return false;
-    if (!scoped) return true;
-    const note = vault.loadNoteDoc(item.sha256);
-    const here = row => row.conversationId === conversationId;
-    return note.sources.some(here) || note.observations.some(here);
-  });
-  rows.sort((a, b) => (b[sortBy] || "").localeCompare(a[sortBy] || "") || a.sha256.localeCompare(b.sha256));
-  data.total = rows.length;
-  const brief = item => ({
-    sha256: item.sha256, width: item.width, height: item.height, bytes: item.bytes,
-    format: item.format, noteStatus: item.noteStatus,
-    // A legacy projection with missing decoder flags needs the existing
-    // worker probe, not a premature "unsupported" decision in the gallery.
-    pixelOpsSupported: needsImageProbe(item) ? null : pixelOpsSupported(item),
-    browserPreviewEligible: nativePreviewEligible(item), exifOrientation: item.exifOrientation ?? 1,
-  });
-  data.nextOffset = pageRows(data, "items", rows, offset, limit, item => ({
-    ...brief(item), title: item.userTitle || item.aiTitle || item.originalNames[0] || item.sha256.slice(0, 12),
-    userTitle: item.userTitle, aiTitle: item.aiTitle, summary: item.summary, tags: item.tags,
-    projects: item.projects, clients: item.clients, originalNames: item.originalNames, seenCount: item.seenCount,
-    lastSeenAt: item.lastSeenAt, fileMtime: item.fileMtime, nativePreviewEligible: nativePreviewEligible(item),
-  }), brief, id);
-  return data;
-}
-
 function locate(vault, sha) {
   // Do not call resolveRef: a missing digest must never become a local filename.
-  const item = vault.loadIndexRaw().items[sha];
+  const item = appIndex(vault).items[sha];
   const blobPath = item && vault.absPath(item.blobRelPath);
   if (!blobPath || !checkNode(blobPath)) throw Object.assign(new Error(), { code: "IMAGE_NOT_FOUND" });
   return { item, blobPath };
@@ -251,8 +214,8 @@ function boundMetadata(data, id) {
 
 async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id) {
   const { item, blobPath } = locate(vault, sha256);
-  const { observations, uploadCommits, ...note } = vault.loadNoteDoc(sha256);
-  if (note.blobRelPath !== item.blobRelPath) throw new Error("Inconsistent archive");
+  const { observations, uploadCommits, ...note } = vault.loadNoteDoc(sha256, { forApp: true });
+  if (!matchesAppHeader(note, item)) throw new Error("Inconsistent archive");
   if (needsImageProbe(note.image)) Object.assign(note.image, await probeAppImage(vault, item));
   const data = {
     ...note, noteStatus: item.noteStatus, blobPath, blobUri: pathToFileURL(blobPath).href,
@@ -378,7 +341,8 @@ const operations = new Map([
 
 function run(vault, name, args, conversationId, id, signal) {
   switch (name) {
-    case "iris_app_list": return list(vault, args, conversationId, id);
+    case "iris_app_list": return listCatalog(vault, args, conversationId, signal,
+      (data, ...params) => pageRows(data, "items", ...params, id));
     case "iris_app_detail": return detail(vault, args, id);
     case "iris_app_image": return getAppImage(vault, args, signal);
     case "iris_app_ingest_begin": return beginUpload(vault, args, conversationId);
@@ -392,7 +356,7 @@ function run(vault, name, args, conversationId, id, signal) {
   }
 }
 
-export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.2", signal } = {}) {
+export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.3", signal } = {}) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
   if (name === "iris_app_logs" && args.cursor && args.offset !== undefined) {

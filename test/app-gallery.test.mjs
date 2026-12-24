@@ -283,7 +283,7 @@ test("global gallery cards only open details and have one location shortcut", as
     aux: false, open: sha => opened.push(sha),
     call: async () => ({ items: [image], total: 1 }),
   });
-  await gallery.refresh();
+  await nodes.all.onclick();
   const [main, actions] = nodes.images.children[0].children;
   await main.onclick();
   assert.deepEqual(opened, [image.sha256]);
@@ -353,7 +353,7 @@ test("P2-11: refreshing and typing cancel stale lists immediately; late response
   const gallery = createGallery({ aux: false, call(name, args, signal) {
     return new Promise(resolve => calls.push({ name, args, signal, finish: total => resolve({ total, items: [] }) }));
   } });
-  const old = gallery.refresh();
+  const old = nodes.all.onclick();
   const replaced = gallery.refresh();
   assert.equal(calls[0].signal.aborted, true);
   nodes.query.value = "new";
@@ -387,7 +387,7 @@ test("P2-R04: text edits invalidate both pagination controls before the 240 ms d
     return { total: 120, items: [{ format: "png", sha256: "a".repeat(64), noteStatus: "none" }],
       nextOffset: args.offset + 48 };
   } });
-  await gallery.refresh();
+  await nodes.all.onclick();
   for (const key of ["query", "client", "tag", "project"]) {
     nodes.more.onclick();
     await tick();

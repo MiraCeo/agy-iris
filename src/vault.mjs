@@ -7,6 +7,7 @@
  */
 
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -15,7 +16,7 @@ import {
 } from "./headers.mjs";
 import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
 import { uploadStats } from "./app-upload.mjs";
-import { indexCandidates, indexFilters, inConversation, skippableNoteError } from "./index-query.mjs";
+import { indexCandidates, indexFilters, inConversation, skippableNoteError, timestamp } from "./index-query.mjs";
 import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
   ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, InvalidVaultEntryError, TRANSIENT_FS_CODES,
@@ -29,6 +30,15 @@ export const DEFAULT_VAULT_DIR = "D:\\agy-iris-vault";
 export const INDEX_SCHEMA_VERSION = 1;
 export const NOTE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_CROPS = 120;
+
+// A local single-SHA commit can advance an in-memory reader from exactly
+// one known generation to the next. External writes and rebuilds cannot.
+export const indexWrites = new EventEmitter();
+export function indexVersion(vault) {
+  const s = fs.lstatSync(vault.absPath("index.json"), { bigint: true, throwIfNoEntry: false });
+  if (s && !s.isFile()) throw new InvalidVaultEntryError("Unsafe index");
+  return s ? [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":") : "missing";
+}
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const UPLOAD_OPERATION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -321,7 +331,7 @@ function isStringArray(v) {
   return Array.isArray(v) && v.every((x) => typeof x === "string");
 }
 
-export function validateNoteDocument(doc, expectedSha256 = null) {
+export function validateNoteDocument(doc, expectedSha256 = null, { forApp = false } = {}) {
   const errors = [];
   if (!isPlainObject(doc)) {
     return ["Note document is not a JSON object"];
@@ -361,7 +371,7 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
       doc.blobRelPath !== `blobs/${doc.sha256.slice(0, 2)}/${doc.sha256}.${spec.ext}`) {
     errors.push("Invalid note format, mimeType or blobRelPath");
   }
-  if (!validStats(doc, { legacy: true }) || (doc.image?.fileMtime != null && !validDate(doc.image.fileMtime))) {
+  if (!validStats(doc, { legacy: true, forApp }) || (doc.image?.fileMtime != null && !validDate(doc.image.fileMtime))) {
     errors.push("Invalid note timestamps or statistics");
   }
 
@@ -431,19 +441,28 @@ function validDate(s) {
   return typeof s === "string" && Number.isFinite(Date.parse(s));
 }
 
+// Only on freshly parsed App projections, before sharing them with readers.
+// Provenance times, counters, headers and paths still require v1 validation.
+function normalizeAppDates(row, image) {
+  if (!isPlainObject(row)) return;
+  if (timestamp(row.firstSeenAt) === null) row.firstSeenAt = null;
+  if (timestamp(row.lastSeenAt) === null) row.lastSeenAt = null;
+  if (isPlainObject(image) && timestamp(image.fileMtime) === null) image.fileMtime = null;
+}
+
 // Only read-only directory queries tolerate missing or malformed sort
 // timestamps. They still validate the rest of the v1 record, including paths.
 function validSortTime(value, forQuery) {
   return forQuery ? value == null || typeof value === "string" : validDate(value);
 }
 
-function validStats(obj, { legacy = false, forQuery = false } = {}) {
+function validStats(obj, { legacy = false, forQuery = false, forApp = false } = {}) {
   return ((legacy && obj.seenCount === undefined) || (Number.isSafeInteger(obj.seenCount) && obj.seenCount > 0)) &&
-    ((legacy && obj.firstSeenAt === undefined) || validDate(obj.firstSeenAt)) &&
-    ((legacy && obj.lastSeenAt === undefined) || validSortTime(obj.lastSeenAt, forQuery));
+    ((legacy && obj.firstSeenAt === undefined) || validSortTime(obj.firstSeenAt, forApp)) &&
+    ((legacy && obj.lastSeenAt === undefined) || validSortTime(obj.lastSeenAt, forQuery || forApp));
 }
 
-export function validateIndexItem(sha256, item, { forQuery = false } = {}) {
+export function validateIndexItem(sha256, item, { forQuery = false, forApp = false } = {}) {
   const errors = [];
   if (!SHA256_RE.test(sha256) || !isPlainObject(item) || item.sha256 !== sha256) {
     return [`Invalid index entry key or mismatched sha256: ${sha256}`];
@@ -458,8 +477,8 @@ export function validateIndexItem(sha256, item, { forQuery = false } = {}) {
     errors.push(`Invalid noteStatus for ${sha256.slice(0, 12)}: ${item.noteStatus}`);
   }
   const format = typeof item.format === "string" && Object.hasOwn(MIME_BY_FORMAT, item.format) && MIME_BY_FORMAT[item.format];
-  if (!format || !validProbe(item) || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item, { forQuery }) ||
-      (item.fileMtime != null && !validSortTime(item.fileMtime, forQuery)) ||
+  if (!format || !validProbe(item) || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item, { forQuery, forApp }) ||
+      (item.fileMtime != null && !validSortTime(item.fileMtime, forQuery || forApp)) ||
       (item.bitDepth !== undefined && (!Number.isInteger(item.bitDepth) || item.bitDepth <= 0)) ||
       (item.exifOrientation !== undefined && (!Number.isInteger(item.exifOrientation) ||
         item.exifOrientation < 1 || item.exifOrientation > 8))) {
@@ -698,7 +717,11 @@ export class IrisVault {
       }
       return emptyIndex();
     }
-    return this.validateIndexMap(this.readIndexMap(), options);
+    const index = this.readIndexMap();
+    if (options?.forApp) {
+      for (const item of Object.values(index.items)) normalizeAppDates(item, item);
+    }
+    return this.validateIndexMap(index, options);
   }
 
   validateIndexMap(index, options) {
@@ -848,11 +871,19 @@ export class IrisVault {
     return parsed;
   }
 
-  saveIndex(index) {
+  saveIndex(index, changedSha) {
     this.ensureLayout();
     index.schemaVersion = INDEX_SCHEMA_VERSION;
     index.updatedAt = new Date().toISOString();
+    let before;
+    if (changedSha && indexWrites.listenerCount("commit")) {
+      try { before = indexVersion(this); } catch { /* optional cache hint */ }
+    }
     this.#writeDocument(this.absPath("index.json"), index, { indent: 2 });
+    if (before) {
+      try { indexWrites.emit("commit", this.physicalKey, before, indexVersion(this), changedSha); }
+      catch { /* Never let a cache affect the outcome of a durable write. */ }
+    }
   }
 
   blobRelPath(sha256, ext) {
@@ -883,7 +914,7 @@ export class IrisVault {
    * Load authoritative notes/<aa>/<sha256>.json.
    * Throws if missing unless allowCreate=true (for brand-new SHA ingestion only).
    */
-  loadNoteDoc(sha256, { allowCreate = false, template = null, readBytes = fs.readFileSync } = {}) {
+  loadNoteDoc(sha256, { allowCreate = false, template = null, readBytes = fs.readFileSync, forApp = false } = {}) {
     const relNote = this.noteRelPath(sha256);
     const absNote = this.absPath(relNote);
     let bytes;
@@ -896,7 +927,8 @@ export class IrisVault {
       throw new InvalidVaultEntryError(`Missing authoritative note document for ${sha256.slice(0, 12)}: ${absNote}. Run verify.`, { cause: err });
     }
     const parsed = JSON.parse(noteDecoder.decode(bytes));
-    const errs = validateNoteDocument(parsed, sha256);
+    if (forApp) normalizeAppDates(parsed, parsed?.image);
+    const errs = validateNoteDocument(parsed, sha256, { forApp });
     if (errs.length > 0) {
       throw new InvalidVaultEntryError(`Corrupt note document ${absNote}: ${errs.join("; ")}`);
     }
@@ -1237,7 +1269,7 @@ export class IrisVault {
       };
       index.items[sha] = item;
       try {
-        this.saveIndex(index);
+        this.saveIndex(index, sha);
       } catch (err) {
         let updated = false;
         try { updated = isDeepStrictEqual(this.readIndexMap(), index); } catch { /* incomplete projection */ }

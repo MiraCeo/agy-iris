@@ -1,0 +1,561 @@
+// Read-only virtual directories. No filesystem paths are accepted from the App.
+// The index projection is immutable here; links retain only ids and timestamps.
+import { randomBytes } from "node:crypto";
+import { open } from "node:fs/promises";
+import path from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
+import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
+import { fold, matchesMetadata, skippableNoteError, snippet, timestamp } from "./index-query.mjs";
+import { InvalidParamsError, truncateUtf8Safe } from "./shared.mjs";
+import { indexVersion, indexWrites } from "./vault.mjs";
+
+export const imageSorts = ["firstSeenAt", "lastSeenAt", "fileMtime", "bytes", "name", "pixels", "conversationActivity"];
+export const folderSorts = ["activity", "count", "name"];
+const collator = new Intl.Collator("zh-CN", { numeric: true });
+const invalid = message => { throw new InvalidParamsError(message); };
+const fail = code => { throw Object.assign(new Error(code), { code }); };
+const key = () => randomBytes(18).toString("base64url");
+const root = { kind: "root", nodeId: "root", name: "图片资料库" };
+const libraries = new Map();
+const snapshots = new Map();
+
+function library(vault) {
+  const id = vault.physicalKey;
+  const state = libraries.get(id) ?? { nodes: new Map(), ids: new Map(), dirty: new Set(), catalogRev: 0 };
+  libraries.delete(id);
+  libraries.set(id, state);
+  if (libraries.size > 8) {
+    // A snapshot is only usable while its issuer can still resolve its IDs.
+    const oldest = libraries.keys().next().value;
+    libraries.delete(oldest);
+    for (const [key, page] of snapshots) if (page.vault === oldest) snapshots.delete(key);
+  }
+  return state;
+}
+
+// Only reuse association maps across a continuous chain of known local
+// commits. An intervening external replacement forces a full rescan.
+indexWrites.on("commit", (id, before, after, sha) => {
+  const state = libraries.get(id);
+  if (state?.generation !== before) return;
+  state.dirty.add(sha);
+  state.generation = after;
+});
+
+function raw(vault, state, version, force) {
+  if (!force && version !== "missing" && state.rawVersion === version) return state.index;
+  const index = vault.loadIndexRaw({ forApp: true });
+  if (indexVersion(vault) !== version) fail("CATALOG_CHANGED");
+  state.index = index;
+  state.rawVersion = version;
+  return index;
+}
+
+export function appIndex(vault) {
+  return raw(vault, library(vault), indexVersion(vault), false);
+}
+
+function revision(vault, state) {
+  if (libraries.get(vault.physicalKey) !== state) fail("SNAPSHOT_EXPIRED");
+  const pending = vault.pendingFiles().map(file => path.basename(file, ".json")).sort();
+  const version = indexVersion(vault);
+  return { pending, version, stamp: [version, ...pending].join("/") };
+}
+
+const maxBytes = 4 * 1024 * 1024;
+const defer = Symbol("next slice");
+const slice = () => ({ bytes: 0, notes: 0, deadline: performance.now() + 100 });
+const full = b => b.notes >= 128 || b.bytes >= maxBytes || (b.notes > 0 && performance.now() >= b.deadline);
+
+// As in bindHeader, never accept a contradiction. Unlike the write path,
+// neither v1 projection needs to supply missing legacy fields to the other.
+const requiredHeader = ["format", "mimeType", "bytes", "width", "height"];
+const optionalHeader = ["bitDepth", "exifOrientation", "interlace", "supportedJPEG", "estimatedDecoderBytes"];
+export function matchesAppHeader(note, item) {
+  const { image } = note;
+  return note.blobRelPath === item.blobRelPath &&
+    requiredHeader.every(k => image[k] === item[k]) &&
+    optionalHeader.every(k => image[k] === undefined || item[k] === undefined || image[k] === item[k]);
+}
+
+// Pin a single version by handle. Refuse an oversized note before allocating,
+// and parse only the bytes charged to this slice, using the v1 validator.
+async function readNote(vault, item, budget, signal) {
+  signal?.throwIfAborted();
+  if (full(budget)) return defer;
+  budget.notes++;
+  let handle;
+  try {
+    handle = await open(vault.absPath(item.noteRelPath), "r");
+    const { size } = await handle.stat();
+    if (size > maxBytes) return null;
+    if (size + budget.bytes > maxBytes) return defer;
+    budget.bytes += size;
+    const buf = Buffer.allocUnsafe(size);
+    for (let pos = 0; pos < size;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buf, pos, Math.min(65536, size - pos), pos);
+      if (!bytesRead) return null;
+      pos += bytesRead;
+    }
+    signal?.throwIfAborted();
+    const note = vault.loadNoteDoc(item.sha256, { forApp: true, readBytes: () => buf });
+    return matchesAppHeader(note, item) ? note : null;
+  } catch (err) {
+    if (!skippableNoteError(err)) throw err;
+    return null;
+  } finally {
+    await handle?.close();
+  }
+}
+
+function associations(note) {
+  if (!note) return null;
+  const links = new Map();
+  for (const records of [note.sources, note.observations]) {
+    for (const { conversationId: id, recordedAt } of records) {
+      if (!id?.trim()) continue;
+      const ms = timestamp(recordedAt);
+      if (!links.has(id) || (ms ?? -Infinity) > (timestamp(links.get(id)) ?? -Infinity)) {
+        links.set(id, ms === null ? null : recordedAt);
+      }
+    }
+  }
+  return links;
+}
+
+function shortenIds(ids) {
+  const sorted = [...ids].sort();
+  return new Map(sorted.map((id, i) => {
+    let n = 8;
+    for (const other of [sorted[i - 1], sorted[i + 1]]) {
+      if (!other) continue;
+      let length = 0;
+      while (length < id.length && id[length] === other[length]) length++;
+      n = Math.max(n, length + 1);
+    }
+    if (/[\uD800-\uDBFF]/.test(id[n - 1] ?? "")) n++;
+    return [id, id.slice(0, n)];
+  }));
+}
+
+async function build(vault, state, rev, force, signal) {
+  const { catalogRev } = state;
+  function checkRevision() {
+    if (revision(vault, state).stamp !== rev.stamp || state.catalogRev !== catalogRev) fail("CATALOG_CHANGED");
+  }
+  await yieldTurn(undefined, { signal });
+  checkRevision();
+  const index = raw(vault, state, rev.version, force);
+  const previous = !force && !rev.pending.length && state.generation === rev.version ? state.catalog : null;
+  const links = new Map(), counts = new Map(), pending = new Set(rev.pending);
+  let unresolvedCount = 0, budget = slice();
+  for (const item of Object.values(index.items)) {
+    const sha = item.sha256;
+    let link = !state.dirty.has(sha) ? previous?.links.get(sha) : undefined;
+    if (pending.has(sha)) link = null; // never combine an intent's note with the old projection
+    if (link === undefined) {
+      let note = await readNote(vault, item, budget, signal);
+      if (note === defer) {
+        await yieldTurn(undefined, { signal });
+        checkRevision();
+        budget = slice();
+        note = await readNote(vault, item, budget, signal);
+      }
+      link = associations(note);
+    }
+    links.set(sha, link);
+    if (!link) unresolvedCount++;
+    else for (const id of link.keys()) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  signal.throwIfAborted();
+  checkRevision();
+  const catalog = { index, links, counts, shortIds: shortenIds(counts.keys()), unresolvedCount, stamp: rev.stamp, catalogRev };
+  // An older incremental build must not supersede a forced recheck.
+  if (state.flight?.controller.signal !== signal) return catalog;
+  state.catalog = catalog;
+  state.generation = pending.size ? null : rev.version;
+  state.dirty.clear();
+  return catalog;
+}
+
+// Each consumer has its own cancellation. A cancelled last subscriber must
+// detach the flight synchronously so a rapid A -> B -> A can start afresh.
+function subscribe(flight, signal) {
+  signal?.throwIfAborted();
+  flight.users++;
+  if (!signal) return flight.promise;
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      if (!--flight.users) flight.controller.abort();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    flight.promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+  });
+}
+
+async function catalogFor(vault, state, force, signal) {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    const rev = revision(vault, state);
+    let flight = state.flight;
+    if (!flight || flight.controller.signal.aborted || flight.stamp !== rev.stamp || (force && !flight.force)) {
+      if (!force && state.catalog?.stamp === rev.stamp && rev.version !== "missing") return state.catalog;
+      if (force) {
+        // A note-only repair need not change the disk stamp. Fence older
+        // scans *before* yielding, once per shared refresh (even if aborted).
+        state.catalogRev++;
+        state.catalog = state.generation = state.rawVersion = null;
+      }
+      const controller = new AbortController();
+      state.flight = flight = { controller, stamp: rev.stamp, users: 0, force };
+      flight.promise = build(vault, state, rev, force, controller.signal).finally(() => {
+        if (state.flight === flight) state.flight = null;
+      });
+    }
+    try { return await subscribe(flight, signal); }
+    catch (err) {
+      if (attempt >= 2 || err.code !== "CATALOG_CHANGED") throw err;
+    }
+  }
+}
+
+// Tokens carry membership only. A subset's title must never be written to
+// the whole-conversation node, even when issued as a navigation shortcut.
+function issue(state, { kind, project, conversationId, whole }) {
+  const identity = JSON.stringify([kind, project, conversationId, whole]);
+  if (state.ids.has(identity)) return state.ids.get(identity);
+  const nodeId = key();
+  state.ids.set(identity, nodeId);
+  state.nodes.set(nodeId, { kind, project, conversationId, whole, nodeId });
+  return nodeId;
+}
+
+function breadcrumbs(state, node, best) {
+  const path = [root];
+  if (node.project && node.kind !== "project") {
+    const parent = { kind: "project", project: node.project };
+    path.push({ kind: parent.kind, name: label(node.project), nodeId: issue(state, parent) });
+  }
+  if (node !== root) path.push({ kind: node.kind, name: nodeName(node, best), nodeId: node.nodeId });
+  return path;
+}
+
+const label = text => truncateUtf8Safe(text, 512, "…");
+const title = item => item.userTitle.trim() || item.aiTitle.trim() || item.originalNames[0] || item.sha256.slice(0, 12);
+const orderKey = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const groupRank = { projects: 0, conversations: 1, unlinked: 2 };
+function sortRows(rows, sortBy, order, grouped) {
+  const sign = order === "asc" ? 1 : -1;
+  for (const row of rows) {
+    const it = row.item ?? row;
+    switch (sortBy) {
+      case "name": row.value = row.name ?? title(it); break;
+      case "bytes": case "count": row.value = it[sortBy]; break;
+      case "pixels": row.value = it.width * it.height; break;
+      case "conversationActivity": row.value = timestamp(row.conversationActivity); break;
+      default: row.value = timestamp(it[sortBy]);
+    }
+  }
+  rows.sort((a, b) => {
+    if (grouped && a.entry.group !== b.entry.group) return groupRank[a.entry.group] - groupRank[b.entry.group];
+    if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+    const diff = sortBy === "name" ? collator.compare(a.value, b.value) : orderKey(a.value, b.value);
+    return sign * diff || orderKey(a.sha256, b.sha256) || orderKey(a.identity, b.identity);
+  });
+}
+
+function cover(item) {
+  const { sha256, format, width, height, bytes, exifOrientation = 1 } = item;
+  return { sha256, format, width, height, bytes, exifOrientation,
+    pixelOpsSupported: needsImageProbe(item) ? null : pixelOpsSupported(item),
+    nativePreviewEligible: nativePreviewEligible(item) };
+}
+
+function representative(item) {
+  for (const [rank, names] of [[0, [item.userTitle]], [1, [item.aiTitle]], [2, item.originalNames]]) {
+    for (const raw of names) {
+      const name = (rank === 2 ? raw.split(/[\\/]/).at(-1) : raw).trim();
+      const stem = name.replace(/\.(?:png|jpe?g|gif|bmp|webp)$/i, "").trim();
+      if (!stem || /^(?:img|media|screen[ _-]?shot)(?:$|[\d _.(（-])/i.test(stem) ||
+          /^(?:image|clipboard|截图|屏幕截图|截屏|图片|粘贴|未命名|untitled)?[\d\s_.:()（）年月日时分秒+-]*$/i.test(stem) ||
+          /^\d{4}[-_]?\d\d[-_]?\d\dT[\d:.+-]+Z?$/i.test(stem) || /^[a-f\d]{24,}$/i.test(stem)) continue;
+      return { rank, text: label(name) };
+    }
+  }
+  return { rank: 3 };
+}
+
+const recentFirst = (a, b) => b.ms - a.ms || orderKey(a.item.sha256, b.item.sha256);
+function candidate(item, activity) {
+  return { item, activity, ms: timestamp(activity) ?? -Infinity, ...representative(item) };
+}
+
+function prefer(best, member) {
+  if (!best || member.rank < best.rank || (member.rank === best.rank && recentFirst(member, best) < 0)) return member;
+  return best;
+}
+
+// Rank on the complete membership, independent of the current search and
+// filters. If no meaningful title exists, the latest member wins the tie.
+function nodeName({ kind, project, conversationId }, best, resolveTitle) {
+  if (kind === "project") return label(project);
+  if (kind === "unlinked") return "未关联对话的本地图片";
+  const resolved = resolveTitle?.(conversationId)?.trim();
+  if (resolved) return label(resolved);
+  if (best?.text) return best.text;
+  if (!Number.isFinite(best?.ms)) return "未命名对话";
+  const date = new Date(best.ms);
+  return (date.getMonth() + 1) + "月" + date.getDate() + "日的对话";
+}
+
+function facets(item, projects, args) {
+  return (!args.project || projects.has(args.project)) &&
+    (!args.client || item.clients.some(c => fold(c) === fold(args.client.trim()))) &&
+    (!args.tag || item.tags.some(t => fold(t) === fold(args.tag))) &&
+    (!args.noteStatus || item.noteStatus === args.noteStatus);
+}
+
+function inNode(node, projects, links) {
+  if (node.project && !projects.has(node.project)) return false;
+  if (node.kind === "project" || node.kind === "root") return true;
+  if (!node.whole && !node.project && projects.size) return false;
+  return node.kind === "conversation" ? links?.has(node.conversationId) : links?.size === 0;
+}
+
+function folders(state, catalog, node, args, host) {
+  const buckets = new Map(), query = fold(args.query?.trim() ?? "");
+  const add = (kind, project, conversationId, item, activity, visible, whole) => {
+    const identity = JSON.stringify([kind, project, conversationId, whole]);
+    let row = buckets.get(identity);
+    if (!row) {
+      row = { identity, kind, project, conversationId, whole, members: [] };
+      buckets.set(identity, row);
+    }
+    const member = candidate(item, activity);
+    row.best = prefer(row.best, member);
+    if (!visible) return;
+    if (!row.sha256 || row.sha256 > item.sha256) row.sha256 = item.sha256;
+    row.lead = prefer(row.lead, member);
+    row.members.push(member);
+  };
+  for (const item of Object.values(catalog.index.items)) {
+    const projects = new Set(item.projects.filter(p => p.trim()));
+    if (node.project && !projects.has(node.project)) continue;
+    const visible = facets(item, projects, args);
+    if (!node.project) {
+      for (const p of projects) {
+        if (visible && (!args.project || args.project === p)) add("project", p, null, item, item.lastSeenAt, true);
+      }
+      if (projects.size && !query) continue;
+    }
+    const links = catalog.links.get(item.sha256);
+    if (!links) continue;
+    if (visible && !links.size && (node.project || !projects.size)) add("unlinked", node.project, null, item, item.lastSeenAt, true);
+    for (const [id, when] of links) add("conversation", node.project, id, item, when, visible, !node.project && query ? true : undefined);
+  }
+  const rows = [];
+  for (const row of buckets.values()) {
+    const { kind, conversationId, project, members } = row;
+    if (!members.length) continue;
+    members.sort(recentFirst);
+    const activity = members[0].ms === -Infinity ? null : members[0].activity;
+    const name = nodeName(row, row.best);
+    if (query && !fold(kind === "project" ? project : name).includes(query) && !fold(conversationId ?? "").includes(query)) continue;
+    const chosen = [row.lead.item];
+    for (const { item } of members) {
+      if (chosen.length === 4) break;
+      if (item !== row.lead.item) chosen.push(item);
+    }
+    const entry = {
+      kind, name, group: kind === "unlinked" ? kind : kind + "s", activity, count: members.length,
+      nodeId: issue(state, row), covers: chosen.map(cover),
+      ...(conversationId && { conversationId, shortId: catalog.shortIds.get(conversationId), current: conversationId === host }),
+    };
+    rows.push({ name, count: entry.count, activity, identity: row.identity, sha256: row.sha256, entry });
+  }
+  return rows;
+}
+
+function images(catalog, node, args, conversation, query, deep) {
+  const rows = [];
+  let intersection = 0, best;
+  for (const item of Object.values(catalog.index.items)) {
+    const projects = new Set(item.projects.filter(p => p.trim()));
+    const links = catalog.links?.get(item.sha256);
+    if (!inNode(node, projects, links) || (conversation && !links?.has(conversation))) continue;
+    intersection++;
+    if (node.kind === "conversation") best = prefer(best, candidate(item, links.get(conversation)));
+    if (!facets(item, projects, args)) continue;
+    const metadata = !query || matchesMetadata(item, query);
+    if (!metadata && !deep) continue;
+    rows.push({ sha256: item.sha256, item, metadata, conversationActivity: conversation ? links.get(conversation) : undefined });
+  }
+  return { rows, intersection, best };
+}
+
+function brief({ item, conversationActivity, hit }) {
+  const header = cover(item);
+  return { ...header, browserPreviewEligible: header.nativePreviewEligible, noteStatus: item.noteStatus,
+    firstSeenAt: item.firstSeenAt, lastSeenAt: item.lastSeenAt, fileMtime: item.fileMtime,
+    ...(conversationActivity !== undefined && { conversationActivity }), ...(hit && { hit }) };
+}
+
+function imageRow(row) {
+  const { item } = row;
+  const { userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount } = item;
+  return { ...brief(row), title: title(item), userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount };
+}
+
+function options(args, host) {
+  const { view = "images", scope = "conversation", nodeId = "root", order = "desc" } = args;
+  const folder = view === "folders";
+  const sortBy = args.sortBy ?? (folder ? "activity" : "lastSeenAt");
+  const query = fold(args.query?.trim() ?? ""), deep = args.searchIn === "all";
+  if (!(folder ? folderSorts : imageSorts).includes(sortBy)) invalid("sortBy does not apply to view");
+  if (scope !== "all" && (folder || args.nodeId !== undefined)) invalid("Browsing nodes requires scope: all");
+  if (deep && (!query || folder)) invalid("Detailed search requires an image query");
+  if (args.refresh && args.snapshotId) invalid("Start refresh without a snapshot");
+  const identity = JSON.stringify([host, view, scope, nodeId, order, sortBy, query, deep,
+    args.project, args.client, args.tag, args.noteStatus]);
+  return { scope, nodeId, folder, sortBy, order, query, deep, identity, host };
+}
+
+async function freeze(vault, args, opts, signal) {
+  const { scope, nodeId, folder, sortBy, order, query, deep, host } = opts;
+  const state = library(vault);
+  const node = nodeId === "root" ? root : state.nodes.get(nodeId);
+  if (!node || (folder && !["root", "project"].includes(node.kind))) invalid("Unknown or incompatible node");
+  const scoped = scope === "conversation";
+  const conversation = scoped ? host : node.conversationId;
+  if (sortBy === "conversationActivity" && !scoped && !conversation) invalid("Requires a conversation");
+  const data = { conversationScoped: scoped && !!host, breadcrumbs: [root] };
+  const page = { ...opts, vault: vault.physicalKey, state, conversation, data, rows: [], scanned: 0, matched: 0, skipped: 0 };
+  if (scoped && !host) return page;
+
+  // Plain all/project image lists must not open thousands of unrelated notes
+  // before the first deep-search slice. Only membership queries need links.
+  let catalog;
+  if (folder || conversation || node.kind === "unlinked" || args.refresh) {
+    catalog = await catalogFor(vault, state, args.refresh, signal);
+  } else {
+    const rev = revision(vault, state);
+    catalog = rev.version !== "missing" && state.catalog?.stamp === rev.stamp ? state.catalog :
+      { index: raw(vault, state, rev.version, false), stamp: rev.stamp, catalogRev: state.catalogRev };
+  }
+  signal?.throwIfAborted();
+  page.stamp = catalog.stamp;
+  page.catalogRev = catalog.catalogRev;
+  if (catalog.links) data.unresolvedCount = catalog.unresolvedCount;
+  if (folder) {
+    data.breadcrumbs = breadcrumbs(state, node);
+    page.rows = folders(state, catalog, node, args, host);
+  } else {
+    const { rows, intersection, best } = images(catalog, node, args, conversation, query, deep);
+    page.rows = rows;
+    data.breadcrumbs = breadcrumbs(state, node, best);
+    const total = conversation && catalog.counts.get(conversation);
+    if (node.project && total > intersection) {
+      data.conversationTotal = total;
+      data.conversationNodeId = issue(state, { kind: "conversation", conversationId: conversation, whole: true });
+    }
+  }
+  sortRows(page.rows, sortBy, order, folder && node === root && !query);
+  if (!deep) page.scanned = page.matched = page.rows.length;
+  return page;
+}
+
+// Even a bounded string can be a V8 slice of the entire observation (notably
+// an exact 120-byte match). Copy only the final, bounded values we retain.
+const detached = s => Buffer.from(s, "utf8").toString("utf8");
+function findHit(note, page) {
+  for (let i = note.observations.length - 1; i >= 0; i--) {
+    const obs = note.observations[i];
+    if (page.conversation && obs.conversationId !== page.conversation) continue;
+    const text = snippet(obs.text, page.query);
+    if (text !== null) return { id: detached(label(obs.id)), text: detached(text) };
+  }
+}
+
+function scanRevision(vault, page) {
+  const rev = revision(vault, page.state);
+  if (page.stamp !== rev.stamp || page.catalogRev !== page.state.catalogRev) fail("SNAPSHOT_EXPIRED");
+  return rev;
+}
+
+// Deep offsets address candidates, not matches. Retain bounded decisions,
+// never document bodies. A previously completed slice is replayable without
+// touching disk. Commit only after cancellation and generation checks.
+async function scan(vault, page, offset, limit, signal) {
+  if (offset > page.scanned) invalid("Follow nextOffset when scanning notes");
+  const rows = page.rows;
+  if (offset === rows.length) return [];
+  if (offset === page.scanned) {
+    const pending = new Set(scanRevision(vault, page).pending);
+    const budget = slice(), decisions = [];
+    let matched = 0, skipped = 0;
+    for (let i = offset; i < rows.length && matched < limit && !full(budget); i++) {
+      const row = rows[i];
+      let note;
+      if (pending.has(row.sha256)) budget.notes++;
+      else note = await readNote(vault, row.item, budget, signal);
+      if (note === defer) break;
+      if (!note) skipped++;
+      const hit = note && findHit(note, page);
+      const match = !!hit || row.metadata;
+      if (match) matched++;
+      decisions.push({ match, hit, index: i });
+    }
+    signal?.throwIfAborted();
+    scanRevision(vault, page);
+    // Concurrent reads of the same snapshot can race. Reuse the winner.
+    if (page.scanned === offset) {
+      const end = offset + decisions.length;
+      for (const d of decisions) Object.assign(rows[d.index], d, { end });
+      page.scanned = end;
+      page.matched += matched;
+      page.skipped += skipped;
+    }
+  }
+  return rows.slice(offset, rows[offset].end).filter(row => row.match);
+}
+
+function retain(id, page) {
+  // A cold build or scan may have outlived eviction and even re-opening.
+  if (libraries.get(page.vault) !== page.state) fail("SNAPSHOT_EXPIRED");
+  snapshots.delete(id);
+  page.touched = Date.now();
+  snapshots.set(id, page);
+  if (snapshots.size > 32) snapshots.delete(snapshots.keys().next().value);
+}
+
+// paginate owns the wire budget, including the actual escaped JSON-RPC id.
+export async function listCatalog(vault, args, host, signal, paginate) {
+  signal?.throwIfAborted();
+  const opts = options(args, host);
+  const { offset = 0, limit = opts.folder ? 24 : 48 } = args;
+  for (const [id, page] of snapshots) if (Date.now() - page.touched >= 300_000) snapshots.delete(id);
+  const snapshotId = args.snapshotId ?? key();
+  let page = snapshots.get(snapshotId);
+  if (args.snapshotId) {
+    if (!page) fail("SNAPSHOT_EXPIRED");
+    if (page.vault !== vault.physicalKey || opts.identity !== page.identity) invalid("Snapshot context mismatch");
+    library(vault); // a page hit also touches its node table in the library LRU
+  } else page = await freeze(vault, args, opts, signal);
+
+  const rows = page.deep ? await scan(vault, page, offset, limit, signal) : page.rows;
+  signal?.throwIfAborted();
+  const data = { ...page.data, snapshotId, offset, total: page.matched, nextOffset: null,
+    scanned: page.scanned, totalCandidates: page.rows.length, scanComplete: page.scanned === page.rows.length,
+    skipped: page.skipped };
+  const next = paginate(data, rows, page.deep ? 0 : offset, limit,
+    page.folder ? row => row.entry : imageRow,
+    page.folder ? ({ entry }) => ({ ...entry, covers: [], conversationId: undefined, shortId: undefined }) : brief);
+  if (page.deep) {
+    const end = next === null ? page.rows[offset]?.end : rows[next].index;
+    data.nextOffset = end < page.rows.length ? end : null;
+  } else data.nextOffset = next;
+  retain(snapshotId, page);
+  return data;
+}

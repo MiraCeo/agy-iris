@@ -21,8 +21,9 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.2.2");
+    assert.equal(descriptor.version, "0.2.3");
   }
+  assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
   assert.deepEqual(pkg.dependencies, { "jpeg-js": "0.4.4", pngjs: "^7.0.0" });
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
   assert.deepEqual(lock.packages[""].devDependencies, pkg.devDependencies);
@@ -42,7 +43,7 @@ function fixture(t) {
 
 // Test the shipped bytes (including the real bundled SDK) with a tiny iframe
 // host. No browser storage, network APIs, npm runtime imports or eval.
-test("self-contained app connects and selects conversation/all from host capabilities", async () => {
+test("self-contained app opens current conversation in aux and folders in global", async () => {
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
   assert.equal(scripts.length, 1);
   assert.ok(Buffer.byteLength(html) <= 384 * 1024);
@@ -59,7 +60,9 @@ test("self-contained app connects and selects conversation/all from host capabil
     ["aux_pane", { updateModelContext: {} }, "conversation"],
     ["global", {}, "all"],
   ]) {
+    const aux = surface === "aux_pane";
     const calls = [];
+    const cover = { sha256: "a".repeat(64), width: 4, height: 2, bytes: 108, format: "png", pixelOpsSupported: true };
     let listener;
     const parent = {
       postMessage(message) {
@@ -74,7 +77,10 @@ test("self-contained app connects and selects conversation/all from host capabil
         } : {
           content: [], structuredContent: { ok: true, data: {
             total: 1, conversationScoped: scope === "conversation", nextOffset: null,
-            items: [{ title: "<unsafe>", width: 4, height: 2, format: "png", sha256: "a".repeat(64), noteStatus: "none" }],
+            breadcrumbs: [{ nodeId: "root", name: "图片资料库", kind: "root" }],
+            items: [aux
+              ? { ...cover, title: "<unsafe>", noteStatus: "none" }
+              : { nodeId: "p", kind: "project", group: "projects", name: "<unsafe>", count: 1, covers: [cover] }],
           } },
         };
         queueMicrotask(() => listener({ source: parent, data: { jsonrpc: "2.0", id, result } }));
@@ -86,7 +92,6 @@ test("self-contained app connects and selects conversation/all from host capabil
       replaceChildren(...nodes) { this.children = nodes; }, setAttribute() {}, removeAttribute() {}, addEventListener() {},
     });
     const nodes = Object.fromEntries([...html.split("<script>")[0].matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
-    nodes.sortBy.value = "lastSeenAt";
     const document = { getElementById: id => nodes[id], createElement: element, createElementNS: element,
       body: element(), documentElement: element(), addEventListener() {}, querySelectorAll: () => [] };
     class Observer { observe() {} disconnect() {} }
@@ -96,23 +101,29 @@ test("self-contained app connects and selects conversation/all from host capabil
       URL, AbortController, TextEncoder, TextDecoder, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
     }, { contextCodeGeneration: { strings: false, wasm: false } });
     await new Promise(resolve => setImmediate(resolve));
-    const aux = surface === "aux_pane";
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized", ...(aux ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.2.2");
+    assert.equal(calls[0].params.appInfo.version, "0.2.3");
     if (aux) assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(calls.at(-1).params.name, "iris_app_list");
-    assert.deepEqual(calls.at(-1).params.arguments, { scope, offset: 0, limit: 48, ...(!aux && { sortBy: "lastSeenAt" }) });
+    assert.deepEqual(calls.at(-1).params.arguments, {
+      scope, view: aux ? "images" : "folders", sortBy: aux ? "lastSeenAt" : "activity",
+      order: "desc", offset: 0, limit: aux ? 48 : 24,
+    });
     assert.equal(document.body.dataset.surface, surface);
-    assert.equal(nodes.scope.hidden, !aux);
-    assert.equal(nodes.facets.hidden, aux);
-    assert.equal(nodes.images.children[0].children[0].children[1].children[0].textContent, "<unsafe>");
+    assert.equal(nodes.conversation.hidden, !aux);
+    assert.equal(nodes.scope.hidden, false);
+    assert.equal(nodes.facets.hidden, false);
+    assert.equal(nodes.sortBy.value, aux ? "lastSeenAt" : "activity");
+    assert.equal(nodes.empty.hidden, true);
+    const hasSafeTitle = node => node.textContent === "<unsafe>" || node.children?.some(hasSafeTitle);
+    assert.ok(hasSafeTitle(nodes.images));
   }
 });
 
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.2.2");
+  assert.equal(lock.version, "0.2.3");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -133,7 +144,7 @@ test("production staging copies only explicitly listed packages, modules and the
   const { files } = json(target, manifest);
   assert.equal(files["assets/app.html"], htmlSha);
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
-  for (const mod of ["app-router", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -252,7 +263,7 @@ test("P2-12: real 965450d copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.2.2");
+  assert.equal(json(target, manifest).version, "0.2.3");
 });
 
 const appRuntime = ["assets/app.html", "src/app-router.mjs", "src/app-upload.mjs", "src/app-images.mjs",
@@ -261,6 +272,7 @@ for (const [version, rev, extras] of [
   ["0.1.3", "85f91f4bae54ea1a142b0f4305a574304e2f35c0", []],
   ["0.2.0", "cbe95da8d41f069d328f2049f63be9c2f69bcedd", appRuntime],
   ["0.2.1", "1fa3c7f706a022ad0e7888dd6df24e2731cf53eb", [...appRuntime, "src/index-query.mjs"]],
+  ["0.2.2", "b0fb8bbe29e2d139d2afaa25ec7c24ab7ad26f9e", [...appRuntime, "src/index-query.mjs", "src/consumption.mjs"]],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -274,8 +286,9 @@ for (const [version, rev, extras] of [
       assert.equal(previous.version, version);
       assert.equal(Boolean(previous.files[hiddenLock]), version === "0.1.3");
       assert.equal(fs.existsSync(path.join(target, "assets/app.html")), version !== "0.1.3");
-      assert.equal(Boolean(previous.files["src/index-query.mjs"]), version === "0.2.1");
-      assert.equal(previous.files["src/consumption.mjs"], undefined);
+      assert.equal(Boolean(previous.files["src/index-query.mjs"]), extras.includes("src/index-query.mjs"));
+      assert.equal(Boolean(previous.files["src/consumption.mjs"]), version === "0.2.2");
+      assert.equal(previous.files["src/app-catalog.mjs"], undefined);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
         if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
@@ -284,15 +297,18 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.2.2");
+      assert.equal(result.version, "0.2.3");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files } = json(target, manifest);
+      assert.ok(files["src/app-catalog.mjs"]);
+      assert.equal(read(target, "src/app-catalog.mjs"), read(root, "src/app-catalog.mjs"));
       assert.ok(files["src/consumption.mjs"]);
       assert.equal(read(target, "src/consumption.mjs"), read(root, "src/consumption.mjs"));
       assert.ok(files["src/index-query.mjs"]);
       assert.equal(read(target, "src/index-query.mjs"), read(root, "src/index-query.mjs"));
       assert.equal(files["assets/app.html"], htmlSha);
       assert.equal(read(target, "assets/app.html"), html);
+      assert.equal(fs.existsSync(vault), false);
     }
   });
 }

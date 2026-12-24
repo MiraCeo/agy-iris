@@ -46,75 +46,218 @@ export class UrlCache {
 }
 
 export function createThumbnails(loadImage) {
-  const visible = new Set(), pending = new Set(), jobs = new Map(), cache = new UrlCache();
-  let paused = false;
-  function pump() {
-    while (!paused && jobs.size < 4 && pending.size) {
-      const card = pending.values().next().value;
-      pending.delete(card);
-      if (!card.tier || cache.get(card) || jobs.has(card)) continue;
-      const controller = new AbortController();
-      jobs.set(card, controller);
-      const { signal } = controller;
-      loadImage({ sha256: card.item.sha256, tier: card.tier }, signal).then(meta => {
-        if (signal.aborted) return;
-        const url = cache.put(card, meta.blob, card.release);
-        card.show(meta, url, () => cache.drop(card));
-      }).catch(err => {
-        if (signal.aborted) return;
-        // Older v1 rows can be probed only by the image worker. A confirmed
-        // Adam7 PNG gets exactly one bounded native retry, never a GIF autoplay.
-        const hint = err.details;
-        if (card.tier === "thumb" && err.code === "IMAGE_UNSUPPORTED" &&
-            card.item.format === "png" && hint?.format === "png" && hint.browserPreviewEligible === true &&
-            (!hint.sha256 || hint.sha256 === card.item.sha256) &&
-            previewTier({ ...card.item, ...hint }) === "original") {
-          card.tier = "original";
-          pending.add(card);
+  // One read and one object URL per visible SHA/tier, even across a search
+  // result's folder mosaics and individual image tiles.
+  const visible = new Set(), entries = new Map(), binding = new Map(), cache = new UrlCache();
+  let paused = false, queued = false;
+  function detach(cell) {
+    const entry = binding.get(cell);
+    if (!entry) return;
+    binding.delete(cell);
+    entry.cells.delete(cell);
+    // A cancelled GIF read loses its explicit play consent as well.
+    if (entry.meta || cell.item.format === "gif") cell.release?.();
+    if (!entry.cells.size) {
+      entries.delete(entry.key);
+      entry.job?.abort();
+      cache.drop(entry);
+    }
+  }
+  function display(entry, cell) {
+    return cell.show(entry.meta, cache.get(entry), () => detach(cell));
+  }
+  function attach(cell) {
+    if (!cell.tier || binding.get(cell)?.meta) return;
+    const { tier, item: { sha256 } } = cell, key = tier + sha256;
+    let entry = entries.get(key);
+    if (!entry) {
+      entry = { key, tier, sha256, cells: new Set() };
+      entries.set(key, entry);
+    }
+    binding.set(cell, entry);
+    entry.cells.add(cell);
+    if (entry.meta) display(entry, cell);
+    else if (!entry.job) entry.done = false;
+  }
+  async function start(entry) {
+    const { sha256, tier } = entry;
+    const job = entry.job = new AbortController();
+    const { signal } = job;
+    try {
+      const meta = await loadImage({ sha256, tier }, signal);
+      if (signal.aborted) return;
+      cache.put(entry, meta.blob, evicted => {
+        entry.meta = null;
+        for (const cell of entry.cells) cell.release?.(evicted);
+      });
+      entry.meta = meta;
+      await Promise.all(Array.from(entry.cells, cell => display(entry, cell)));
+    } catch (err) {
+      if (signal.aborted) return;
+      // A worker-confirmed Adam7 PNG gets one bounded native retry on an
+      // image tile only. Mosaics never fetch originals, even on fallback.
+      const hint = err.details;
+      for (const cell of entry.cells) {
+        if (cell.slot == null && tier === "thumb" && err.code === "IMAGE_UNSUPPORTED" &&
+            cell.item.format === "png" && hint?.format === "png" && hint.browserPreviewEligible === true &&
+            (!hint.sha256 || hint.sha256 === sha256) && previewTier({ ...cell.item, ...hint }) === "original") {
+          detach(cell);
+          cell.tier = "original";
+          attach(cell);
+        } else cell.failed();
+      }
+    } finally {
+      // A preempted read may settle after this same entry has restarted.
+      if (entry.job === job) {
+        entry.done = true;
+        entry.job = null;
+        queueMicrotask(() => pump());
+      }
+    }
+  }
+  function pump(fill = false) {
+    if (paused) return;
+    const queues = [[], [], []]; // image, main cover, remaining covers
+    let mainPending = false, active = 0, filling = 0;
+    for (const entry of entries.values()) {
+      if (entry.done) continue;
+      let priority = 2;
+      for (const { slot } of entry.cells) {
+        if (slot === 0) mainPending = true;
+        priority = Math.min(priority, slot == null ? 0 : slot === 0 ? 1 : 2);
+      }
+      // A shared read's priority follows its live subscribers, including
+      // when all four slots are occupied. Keep preempted subscribers bound
+      // so the next available slot can retry without a new visibility event.
+      if (!entry.job) queues[priority].push(entry);
+      else if (!entry.meta) {
+        if (priority === 2 && filling === 2) {
+          entry.job.abort();
+          entry.job = null;
+        } else {
+          active++;
+          if (priority === 2) filling++;
+        }
+      }
+    }
+    for (const [i, queue] of queues.entries()) {
+      for (const entry of queue) {
+        if (active >= 4 || (i === 2 && (mainPending || filling >= 2))) return;
+        // Let the entire IntersectionObserver batch register its main covers
+        // before filling (the first folder might have a GIF as its lead).
+        if (i === 2 && !fill) {
+          if (!queued) {
+            queued = true;
+            queueMicrotask(() => { queued = false; pump(true); });
+          }
           return;
         }
-        card.failed();
-      }).finally(() => {
-        jobs.delete(card);
-        if (signal.aborted && visible.has(card)) pending.add(card);
-        pump();
-      });
+        active++;
+        if (i === 2) filling++;
+        start(entry);
+      }
     }
   }
   function observe(card, inView) {
-    if (inView) {
-      visible.add(card);
-      pending.add(card);
-    } else {
-      visible.delete(card);
-      pending.delete(card);
-      jobs.get(card)?.abort();
-      cache.drop(card);
-    }
+    if (inView) visible.add(card);
+    else visible.delete(card);
+    if (paused) return;
+    for (const cell of card.cells ?? [card]) (inView ? attach : detach)(cell);
     pump();
   }
+  function reset() {
+    for (const cell of binding.keys()) detach(cell);
+  }
   function pause(value) {
+    if (paused === value) return;
     paused = value;
-    if (value) {
-      for (const job of jobs.values()) job.abort();
-      cache.clear();
-    } else {
-      for (const card of visible) pending.add(card);
-      pump();
-    }
+    if (value) return reset();
+    for (const card of visible) for (const cell of card.cells ?? [card]) attach(cell);
+    pump();
   }
-  function clear() {
-    visible.clear();
-    pending.clear();
-    for (const job of jobs.values()) job.abort();
-    cache.clear();
-  }
-  return { observe, pause, clear };
+  return { observe, pause, clear() { visible.clear(); reset(); } };
 }
 
-const time = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short" });
+const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+const stamp = (value, fmt = date) => {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? fmt.format(ms) : "—";
+};
+const labels = { firstSeenAt: "入库", lastSeenAt: "更新", fileMtime: "修改" };
+function metric(item, field) {
+  if (field === "conversationActivity") return stamp(item[field], time);
+  if (field === "pixels") return (item.width * item.height / 1e6).toFixed(2) + " MP";
+  if (field === "bytes") {
+    const b = item.bytes;
+    return b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(2) + " KB" : b + " B";
+  }
+  if (labels[field]) return labels[field] + " · " + stamp(item[field]);
+  return item.originalNames?.[0] || formatBytes(item.bytes);
+}
+
+function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, revoke, failed, ready) {
+  const img = el("img");
+  img.alt = "";
+  img.draggable = false;
+  img.decoding = "async";
+  const transform = { originalSize: item, renderedSize, scale, exifOrientation };
+  const matrix = imageMatrix(transform);
+  img.style.transform = "matrix(" + [...matrix.slice(0, 4), 0, 0].join(",") + ")";
+  if (!matrix[0]) img.classList.add("swap");
+  img.onload = () => {
+    if (img.parentNode === cover) ready?.({ img, transform });
+  };
+  img.onerror = () => {
+    if (img.parentNode !== cover) return;
+    revoke();
+    failed();
+  };
+  cover.replaceChildren(img);
+  img.src = url;
+  return img;
+}
+
+export function folderCard(item, { enter }) {
+  const tile = el("article", "tile folder"), main = el("button", "tile-open");
+  main.onclick = () => enter(item);
+  const frame = el("span", "tile-frame"), mosaic = el("span", "tile-mosaic");
+  const cells = (item.covers ?? []).slice(0, 4).map((image, slot) => {
+    const cover = el("span", "tile-cover");
+    mosaic.append(cover);
+    const failed = () => cover.replaceChildren(image.format.toUpperCase());
+    const tier = previewTier(image) === "thumb" ? "thumb" : null;
+    if (!tier) failed();
+    else cover.append(icon("image"));
+    return {
+      item: image, slot, tier, failed,
+      show(meta, url, revoke) {
+        const img = mountImage(cover, image, meta, url, revoke, failed);
+        if (!slot) return img.decode?.().catch(() => {}); // onerror owns the placeholder
+      },
+      release() { cover.replaceChildren(icon("image")); },
+    };
+  });
+  mosaic.dataset.size = String(cells.length);
+  if (!cells.length) mosaic.append(icon("folder", 28));
+  frame.append(mosaic);
+  const info = el("span", "tile-meta");
+  const title = el("bdi", "tile-title", item.name);
+  title.title = item.name;
+  title.prepend(icon("folder", 15), " ");
+  const stats = el("span", "tile-info", item.count + " 张 · " + stamp(item.activity));
+  stats.title = "最近活跃 · " + stamp(item.activity, time);
+  const id = el("bdi", "folder-id", item.shortId);
+  if (item.conversationId) id.title = main.title = item.conversationId;
+  info.append(title, stats, id);
+  if (item.current) info.append(el("span", "folder-current", "当前对话"));
+  main.append(frame, info);
+  tile.append(main);
+  return { tile, cells };
+}
+
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
-function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs }) {
+export function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt" }) {
   const { sha256, format, width, height, noteStatus } = item;
   const name = item.title || item.userTitle || item.aiTitle || item.originalNames?.[0] || sha256.slice(0, 12);
   const tile = el("article", "tile"), main = el("button", "tile-open");
@@ -147,15 +290,15 @@ function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumb
   const info = el("span", "tile-meta");
   const title = el("bdi", "tile-title", name);
   title.title = name;
-  const stamp = item.lastSeenAt || item.fileMtime;
-  const extra = item.projects?.[0] || (stamp ? time.format(new Date(stamp)) : "");
-  info.append(title, el("span", "tile-info", format.toUpperCase() + " · " + width + " × " + height),
-    el("span", "tile-extra", extra));
-  info.title = formatBytes(item.bytes) + (stamp ? " · " + time.format(new Date(stamp)) : "");
+  const extra = format.toUpperCase() + " · " + width + " × " + height;
+  const value = metric(item, sortBy);
+  info.append(title, el("span", "tile-info", value), el("span", "tile-extra", extra));
+  info.title = [value, extra, formatBytes(item.bytes)].join(" · ");
   const badge = el("span", "tile-badge", titles[noteStatus]);
   badge.dataset.level = noteStatus;
   if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
   info.append(badge);
+  if (item.hit) info.append(el("span", "tile-hit", item.hit.text));
   main.append(frame, info);
   const actions = el("div", "tile-actions");
   function shortcut(glyph, label, run) {
@@ -181,25 +324,7 @@ function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumb
   const card = {
     item, tile, refreshSelection, tier: previewTier(item),
     show(meta, url, revoke) {
-      const img = el("img");
-      img.alt = "";
-      img.draggable = false;
-      img.decoding = "async";
-      const { renderedSize, scale, exifOrientation } = meta;
-      const transform = { originalSize: item, renderedSize, scale, exifOrientation };
-      const matrix = imageMatrix(transform);
-      img.style.transform = "matrix(" + [...matrix.slice(0, 4), 0, 0].join(",") + ")";
-      if (!matrix[0]) img.classList.add("swap");
-      img.onload = () => {
-        if (img.parentNode === cover) preview = { img, transform };
-      };
-      img.onerror = () => {
-        if (img.parentNode !== cover) return;
-        revoke();
-        card.failed();
-      };
-      cover.replaceChildren(img);
-      img.src = url;
+      mountImage(cover, item, meta, url, revoke, card.failed, value => { preview = value; });
     },
     release(evicted) {
       preview = undefined;
@@ -227,166 +352,4 @@ function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumb
   return card;
 }
 
-export function createGallery({ aux, call, loadImage, open, notify, selection, toggleFull }) {
-  const get = id => document.getElementById(id);
-  const images = get("images"), empty = get("empty"), search = get("query");
-  const previous = get("previous"), more = get("more"), pages = get("pages");
-  const thumbs = createThumbnails(loadImage);
-  const cards = new Map();
-  const observer = new IntersectionObserver(entries => {
-    for (const { target, isIntersecting } of entries) {
-      const card = cards.get(target);
-      if (card) thumbs.observe(card, isIntersecting);
-    }
-  });
-  let hidden = false;
-  function visibility() { thumbs.pause(document.hidden || hidden); }
-  document.addEventListener("visibilitychange", visibility);
-  visibility();
-
-  const filters = ["project", "client", "tag", "noteStatus"];
-  const filterToggle = get("filter-toggle");
-  let scope = aux ? "conversation" : "all";
-  let next, busy, timer, listing;
-  const history = [0];
-  function args() {
-    const request = { scope, offset: history.at(-1), limit: 48 };
-    if (search.value.trim()) request.query = search.value.trim();
-    if (!aux) {
-      for (const key of [...filters, "sortBy"]) {
-        const value = get(key).value.trim();
-        if (value) request[key] = value;
-      }
-    }
-    return request;
-  }
-  function reset() {
-    search.value = "";
-    for (const key of filters) get(key).value = "";
-    get("sortBy").value = "lastSeenAt";
-    refresh();
-  }
-  function message(title, hint, action, label) {
-    empty.hidden = false;
-    const art = el("span", "illustration");
-    art.append(icon(action ? "search" : "image", 32));
-    empty.replaceChildren(art, el("strong", "", title), el("p", "", hint));
-    if (action) {
-      const btn = el("button", "btn", label);
-      btn.onclick = action;
-      empty.append(btn);
-    }
-  }
-  function clearCards() {
-    observer.disconnect();
-    thumbs.clear();
-    cards.clear();
-    images.replaceChildren();
-  }
-  async function load() {
-    clearTimeout(timer);
-    listing?.abort();
-    listing = new AbortController();
-    const { signal } = listing;
-    const request = args();
-    const count = filters.filter(key => request[key]).length;
-    filterToggle.classList.toggle("active", count > 0);
-    filterToggle.lastChild.textContent = count ? "筛选 · " + count : "筛选";
-    const filtered = count || request.query;
-    get("heading").textContent = filtered ? "筛选结果" : scope === "all" ? "全部图片" : "当前对话";
-    get("range").textContent = "";
-    get("count").textContent = "…";
-    pages.hidden = empty.hidden = busy = true;
-    clearCards();
-    images.setAttribute("aria-busy", "true");
-    try {
-      const data = await call("list", request, signal);
-      if (signal.aborted) return;
-      get("count").textContent = data.total.toLocaleString("zh-CN");
-      next = data.nextOffset;
-      if (!data.items.length) {
-        if (scope === "conversation" && !data.conversationScoped) {
-          message("尚未关联对话", "切换到有对话的窗口，或选择「全部图片」浏览资料库。");
-        } else if (filtered) message("没有匹配的图片", "尝试其他关键词，或清除当前筛选条件。", reset, "清除筛选");
-        else if (scope === "conversation") message("当前对话还没有图片", "拖入图片或粘贴截图，即可无损保存并添加到输入框。");
-        else message("资料库还没有图片", "在对话辅栏投递图片，或使用 iris_inspect 归档本地原件。");
-        return;
-      }
-      for (const item of data.items) {
-        const card = imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs });
-        cards.set(card.tile, card);
-        images.append(card.tile);
-        observer.observe(card.tile);
-      }
-      get("range").textContent = (request.offset + 1) + "–" + (request.offset + data.items.length) + " / " + data.total;
-      previous.disabled = history.length === 1;
-      more.disabled = next == null;
-      get("page").textContent = "第 " + history.length + " 页";
-      pages.hidden = previous.disabled && more.disabled;
-    } catch {
-      if (signal.aborted) return;
-      clearCards();
-      message("无法读取图库", "请检查资料库连接后重试。", load, "重新加载");
-    } finally {
-      if (!signal.aborted) {
-        listing = undefined;
-        busy = false;
-        images.removeAttribute("aria-busy");
-      }
-    }
-  }
-  function refresh() { history.length = 1; return load(); }
-  function searchChanged() {
-    listing?.abort();
-    // Invalidate the old cursor synchronously, not when the debounce fires.
-    history.length = 1;
-    next = null;
-    previous.disabled = more.disabled = busy = true;
-    clearTimeout(timer);
-    timer = setTimeout(refresh, 240);
-  }
-  function turn(forward) {
-    if (busy || (forward ? next == null : history.length === 1)) return;
-    if (forward) history.push(next);
-    else history.pop();
-    load();
-    get("gallery").scrollIntoView({ block: "start" });
-  }
-  previous.onclick = () => turn(false);
-  more.onclick = () => turn(true);
-  more.append(icon("chevron-right"));
-  function switcher(keys, apply) {
-    for (const key of keys) get(key).onclick = () => {
-      for (const k of keys) get(k).setAttribute("aria-pressed", String(k === key));
-      apply(key);
-    };
-  }
-  get("scope").hidden = !aux;
-  get("facets").hidden = aux;
-  if (aux) switcher(["conversation", "all"], key => { scope = key; refresh(); });
-  else {
-    switcher(["grid", "list"], key => { images.dataset.layout = key; });
-    filterToggle.onclick = () => {
-      const filters = get("filters");
-      filters.hidden = !filters.hidden;
-      filterToggle.setAttribute("aria-expanded", String(!filters.hidden));
-    };
-    get("reset").onclick = reset;
-    get("sortBy").onchange = get("noteStatus").onchange = refresh;
-    for (const key of ["project", "client", "tag"]) get(key).oninput = searchChanged;
-  }
-  search.oninput = searchChanged;
-  search.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) refresh(); };
-  get("gallery").hidden = false;
-  return {
-    refresh,
-    refreshSelection() { for (const card of cards.values()) card.refreshSelection(); },
-    setHidden(value) { hidden = value; visibility(); },
-    destroy() {
-      listing?.abort();
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", visibility);
-      clearCards();
-    },
-  };
-}
+export { createGallery } from "./explorer.mjs";

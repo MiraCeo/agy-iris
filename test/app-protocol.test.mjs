@@ -139,7 +139,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.2.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.2.3", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
   assert.equal(descriptor.uri, uri);
@@ -264,7 +264,8 @@ test("conversation filtering is exact, missing scope cannot become all; detail s
     assert.deepEqual(page.items.map(i => i.sha256), [sha256]);
     assert.equal(page.conversationScoped, true);
   }
-  const filtered = await call("list", { scope: "all", project: "one", client: "AGY", tag: "SCAN",
+  assert.equal((await call("list", { scope: "all", project: "one" })).total, 0);
+  const filtered = await call("list", { scope: "all", project: "Project One", client: "AGY", tag: "SCAN",
     noteStatus: "verified-1:1", query: "sample-1", sortBy: "fileMtime" });
   assert.equal(filtered.total, 1);
   const first = await call("list", { scope: "all", limit: 1 });
@@ -281,6 +282,106 @@ test("conversation filtering is exact, missing scope cannot become all; detail s
   assert.deepEqual(detail.verificationConversationIds, ["B"]);
   assert.equal(detail.obsTotal, 2);
   assert.deepEqual(detail.observations, vault.loadNoteDoc(sha256).observations.slice(1));
+});
+
+test("stdio cancels running and queued App lists without aborting another subscriber or dropping ping", async t => {
+  const { ingest } = setup(t);
+  ingest(2, { conversationId: "here" });
+  const reads = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const list = id => tool(id, "iris_app_list", { scope: "all", view: "folders" }, "here");
+  const cancel = requestId => rpc(undefined, "notifications/cancelled", { requestId });
+  const batch = [init(), ready, ...[7, "7", 8, 9, 10].map(list), ...[10, 9, 8, 7].map(cancel), rpc("live", "ping")];
+  const replies = [];
+  await startStdioServer({
+    input: Readable.from([batch.map(m => JSON.stringify(m)).join("\n") + "\n"]),
+    output: new Writable({ write(chunk, _, done) { replies.push(JSON.parse(chunk)); done(); } }),
+  });
+  assert.deepEqual(replies.map(row => row.id), [1, "live", "7"]);
+  assert.equal(replies.at(-1).result.structuredContent.data.items[0].current, true);
+  assert.equal(reads.mock.callCount(), 1);
+});
+
+test("P2-02: bad sort dates never block App reads, always sort last, and stay invalid for ordinary vault validation", async t => {
+  const { call, ingest, vault } = setup(t);
+  const launch = mockExplorer(t);
+  const healthy = ingest(7, { conversationId: "A", project: "good" });
+  const damaged = ingest(8, { conversationId: "A", project: "bad" });
+  const index = vault.loadIndexRaw();
+  const bad = index.items[damaged.sha256];
+  const target = { sha256: healthy.sha256 };
+  for (const value of ["bad", 42, { date: "2026-01-01" }]) {
+    Object.assign(bad, { firstSeenAt: value, lastSeenAt: value, fileMtime: value });
+    const raw = JSON.stringify(index);
+    fs.writeFileSync(vault.indexPath, raw);
+    assert.throws(() => vault.loadIndexRaw(), /Corrupt index/);
+    assert.throws(() => vault.loadIndexRaw({ forQuery: true }), /Corrupt index/);
+    for (const order of ["asc", "desc"]) {
+      for (const sortBy of ["firstSeenAt", "lastSeenAt", "fileMtime"]) {
+        const { items } = await call("list", { scope: "all", sortBy, order });
+        assert.deepEqual(items.map(i => i.sha256), [healthy.sha256, damaged.sha256]);
+        assert.equal(items[1][sortBy], null);
+      }
+      const folders = await call("list", { scope: "all", view: "folders", sortBy: "activity", order });
+      assert.deepEqual(folders.items.map(i => i.name), ["good", "bad"]);
+      assert.equal(folders.items[1].activity, null);
+    }
+    assert.equal((await call("detail", target)).blobPath, healthy.blobPath);
+    const original = await call("image", { ...target, tier: "original" });
+    assert.deepEqual(Buffer.from(original.base64, "base64"), fs.readFileSync(healthy.blobPath));
+    assert.equal((await call("reveal", target)).revealed, true);
+    assert.deepEqual(launch.mock.calls.at(-1).arguments[1], ["/select," + healthy.blobPath]);
+    assert.equal(fs.readFileSync(vault.indexPath, "utf8"), raw);
+  }
+
+  const note = vault.loadNoteDoc(damaged.sha256);
+  note.firstSeenAt = 42;
+  note.lastSeenAt = "bad";
+  note.image.fileMtime = false;
+  const noteFile = vault.absPath(bad.noteRelPath);
+  fs.writeFileSync(noteFile, JSON.stringify(note));
+  assert.throws(() => vault.loadNoteDoc(damaged.sha256), /timestamps/);
+  const detail = await call("detail", { sha256: damaged.sha256 });
+  assert.deepEqual([detail.firstSeenAt, detail.lastSeenAt, detail.image.fileMtime], [null, null, null]);
+  const page = await call("list", { refresh: true }, "A");
+  assert.equal(page.total, 2);
+  assert.equal(page.unresolvedCount, 0);
+  assert.equal(fs.readFileSync(noteFile, "utf8"), JSON.stringify(note));
+});
+
+test("P2-02: App date tolerance cannot hide invalid digests, paths, headers or counters", async t => {
+  const { run, ingest, vault } = setup(t);
+  const launch = mockExplorer(t);
+  const { sha256 } = ingest(2);
+  const index = vault.loadIndexRaw(), original = index.items[sha256];
+  for (const corruption of [{ sha256: "f".repeat(64) }, { blobRelPath: "../outside" }, { noteRelPath: "other.json" },
+    { exifOrientation: 9 }, { interlace: 3 }, { width: 0 }, { seenCount: null }]) {
+    index.items[sha256] = { ...original, firstSeenAt: 42, ...corruption };
+    fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+    for (const [name, args] of [["list", { scope: "all" }], ["detail", { sha256 }], ["reveal", { sha256 }],
+      ["image", { sha256, tier: "original" }]]) {
+      assert.equal((await run(app(name, args))).result.isError, true, name + JSON.stringify(corruption));
+    }
+  }
+  assert.equal(launch.mock.callCount(), 0);
+});
+
+test("P1-02 / P2-02: detail rejects contradictory note headers and invalid provenance even with malformed sort dates", async t => {
+  const { run, call, ingest, vault } = setup(t);
+  const { sha256 } = ingest(3);
+  const file = vault.absPath(vault.noteRelPath(sha256));
+  const note = vault.loadNoteDoc(sha256);
+  note.firstSeenAt = 42;
+  const corrupt = async () => {
+    fs.writeFileSync(file, JSON.stringify(note));
+    assert.equal((await run(app("detail", { sha256 }))).result.isError, true);
+  };
+  note.image.interlace = 1;
+  await corrupt();
+  delete note.image.interlace;
+  fs.writeFileSync(file, JSON.stringify(note));
+  assert.equal((await call("detail", { sha256 })).image.interlace, 0);
+  note.sources[0].recordedAt = 42;
+  await corrupt();
 });
 
 test("App list and detail agree on thumbnail decoding and browser preview eligibility", async t => {

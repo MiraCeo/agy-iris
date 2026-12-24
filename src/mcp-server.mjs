@@ -26,7 +26,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.2.2",
+  version: "0.2.3",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -855,37 +855,37 @@ class OutputBatch {
   }
 }
 
-export function createMcpHandler({ queueImage, indexQueries = new IndexQueries() } = {}) {
+export function createMcpHandler({ queueRead, indexQueries = new IndexQueries() } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
   let ui = false, antigravity = false;
-  const images = new Map();
+  const reads = new Map();
 
-  function cancelImage(id) {
-    const controller = images.get(id);
-    images.delete(id);
+  function cancelRead(id) {
+    const controller = reads.get(id);
+    reads.delete(id);
     controller?.abort();
   }
 
   // Register before waiting for a stdio slot. A cancellation must reach
   // both the outer queue and any outstanding worker subscription.
-  function imageRequest(id, execute) {
-    if (images.has(id)) return rpcError(id, -32600, "Duplicate image request id");
-    if (images.size >= 100) return rpcError(id, -32000, "IMAGE_BUSY");
+  function readRequest(id, execute) {
+    if (reads.has(id)) return rpcError(id, -32600, "Duplicate App read request id");
+    if (reads.size >= 100) return rpcError(id, -32000, "IMAGE_BUSY");
     const controller = new AbortController();
     const { signal } = controller;
-    images.set(id, controller);
+    reads.set(id, controller);
     async function run(deliver) {
       try {
         if (signal.aborted) return null;
         const response = await execute(signal);
         return signal.aborted ? null : await deliver(response, signal);
       } finally {
-        if (images.get(id) === controller) images.delete(id);
+        if (reads.get(id) === controller) reads.delete(id);
       }
     }
-    if (!queueImage) return run(response => response);
-    queueImage(run, signal);
+    if (!queueRead) return run(response => response);
+    queueRead(run, signal);
     return null;
   }
 
@@ -901,7 +901,7 @@ export function createMcpHandler({ queueImage, indexQueries = new IndexQueries()
     const validParams = params === undefined || isPlainObject(params);
     if (!hasId) {
       if (method === "notifications/initialized" && phase === "initializing" && validParams) phase = "ready";
-      if (method === "notifications/cancelled" && validParams) cancelImage(params?.requestId);
+      if (method === "notifications/cancelled" && validParams) cancelRead(params?.requestId);
       return null;
     }
     if (!validParams) return rpcError(id, -32602, "params must be an object");
@@ -959,7 +959,8 @@ export function createMcpHandler({ queueImage, indexQueries = new IndexQueries()
         id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal,
       }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
         ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
-      return params.name === "iris_app_image" ? imageRequest(id, execute) : execute();
+      return params.name === "iris_app_image" || params.name === "iris_app_list"
+        ? readRequest(id, execute) : execute();
     }
     const started = performance.now();
     let out, failure;
@@ -1018,7 +1019,7 @@ export function createMcpHandler({ queueImage, indexQueries = new IndexQueries()
 
   return {
     handlePayload,
-    cancelImages() { for (const id of images.keys()) cancelImage(id); },
+    cancelReads() { for (const id of reads.keys()) cancelRead(id); },
     getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
   };
 }
@@ -1045,15 +1046,15 @@ async function* lines(input) {
 }
 
 export async function startStdioServer({ input = process.stdin, output = process.stdout } = {}) {
-  const handler = createMcpHandler({ queueImage });
+  const handler = createMcpHandler({ queueRead });
   try { cleanupUploads(new IrisVault()); } catch { /* an optional directory cannot disable MCP */ }
-  const pending = new Set(), images = new Set(), waiting = new Set();
+  const pending = new Set(), reads = new Set(), waiting = new Set();
   let tail = Promise.resolve(), writeFailure, releaseWrite;
   const abort = new AbortController();
   function stop(err) {
     writeFailure ??= err || new Error("MCP output closed");
     abort.abort();
-    handler.cancelImages();
+    handler.cancelReads();
     input.destroy();
   }
   function closed() {
@@ -1093,20 +1094,20 @@ export async function startStdioServer({ input = process.stdin, output = process
     return tail;
   }
   // Unlike a promise chain, this queue can unlink obsolete work immediately.
-  // Leave stdin available for cancellations and ping even at the image cap.
-  function queueImage(run, signal) {
+  // Leave stdin available for cancellations and ping even at the App read cap.
+  function queueRead(run, signal) {
     const job = { run };
     waiting.add(job);
     signal.addEventListener("abort", () => waiting.delete(job), { once: true });
-    pumpImages();
+    pumpReads();
   }
-  function pumpImages() {
-    while (!writeFailure && images.size < 4 && waiting.size) {
+  function pumpReads() {
+    while (!writeFailure && reads.size < 4 && waiting.size) {
       const job = waiting.values().next().value;
       waiting.delete(job);
       const task = job.run(send).catch(stop);
-      images.add(task);
-      task.then(() => { images.delete(task); pumpImages(); });
+      reads.add(task);
+      task.then(() => { reads.delete(task); pumpReads(); });
     }
   }
   async function dispatch(msg) {
@@ -1141,7 +1142,7 @@ export async function startStdioServer({ input = process.stdin, output = process
     stop(err);
   } finally {
     await Promise.all(pending);
-    while (images.size) await Promise.all(images);
+    while (reads.size) await Promise.all(reads);
     // Node invokes the write callback before emitting its matching error.
     if (writeFailure) await new Promise(resolve => setImmediate(resolve));
     output.off("error", stop);

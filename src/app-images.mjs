@@ -3,9 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
-import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
+import { appIndex } from "./app-catalog.mjs";
+import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { planAppScale, saveCacheBytes, validCache } from "./imaging.mjs";
 import { checkNode } from "./shared.mjs";
+
+export { nativePreviewEligible };
 
 const MAX_CHUNK = 512 * 1024;
 const THUMB = /^[a-f0-9]{64}_th_t1_m320\.png$/;
@@ -13,11 +16,6 @@ const flights = new Map();
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
-}
-
-export function nativePreviewEligible({ bytes, width, height, format, interlace }) {
-  return bytes > 0 && bytes <= 4 * 1024 * 1024 && width > 0 && height > 0 && width * height <= 8_000_000 &&
-    (["webp", "bmp", "gif"].includes(format) || (format === "png" && interlace === 1));
 }
 
 // A single process-wide cold lane. Queue metadata only, not blobs, and keep
@@ -209,7 +207,12 @@ async function thumbnail(vault, job, signal) {
     pruneThumbs(dir, file);
     return png;
   });
-  if (hit) return hit;
+  if (hit) {
+    // The thumbnail's sidecar proves nothing about the CAS original. Verify
+    // its stream outside the cache lock, without materializing a second image.
+    await original(job.file, job.expected, 0, 0, signal);
+    return hit;
+  }
   const { chunk, totalBytes } = await enqueue({ ...job, offset: 0, maxBytes: MAX_CHUNK }, signal);
   if (chunk.length !== totalBytes) throw failure("RENDER_FAILED");
   await withThumbLock(vault, signal, dir => {
@@ -255,12 +258,12 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
       !["thumb", "preview", "original", "region"].includes(tier) ||
       !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes) ||
       maxBytes < 1 || maxBytes > MAX_CHUNK) throw failure("INVALID_PARAMS");
-  const item = vault.loadIndexRaw().items[sha256];
+  let item = appIndex(vault).items[sha256];
   if (!item) throw failure("IMAGE_NOT_FOUND");
   const file = vault.absPath(item.blobRelPath);
   const stat = checkNode(file);
   if (!stat || stat.size !== item.bytes) throw failure("IMAGE_CORRUPT");
-  if (needsImageProbe(item)) Object.assign(item, await probeAppImage(vault, item, signal));
+  if (needsImageProbe(item)) item = { ...item, ...await probeAppImage(vault, item, signal) };
   signal?.throwIfAborted();
   const plan = planImage(item, tier, region);
   let chunk, totalBytes;

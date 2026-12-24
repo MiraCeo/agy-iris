@@ -1,6 +1,6 @@
 {
   "name": "agy-iris",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Immutable Raw Image Store for Antigravity: local SHA-256 archive, adaptive overviews, 1:1 crops and structured notes.",
   "type": "module",
   "license": "MIT",

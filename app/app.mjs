@@ -12,7 +12,9 @@ const call = createCaller(app);
 const loadImage = (args, signal) => readImage(call, args, signal);
 const view = get("viewer"), refresh = get("refresh");
 let toastTimer, capture, gallery, viewer, health, active, disposed = false;
-let conversation, syncTail = Promise.resolve();
+// This value is owned exclusively by iris_app_open. Explorer nodes never
+// participate in queue selection, delivery preflight or consumption checks.
+let hostConversationId, syncTail = Promise.resolve();
 
 function notify(text) {
   const toast = get("toast");
@@ -54,13 +56,13 @@ async function syncConversation() {
     if (disposed) return null;
     // Also rebind after an interrupted consumption check invalidated its
     // tickets while the host still reports the last known identity.
-    capture?.setConversation(current);
-    if (conversation !== current) {
-      const changed = conversation !== undefined;
-      conversation = current;
+    if (hostConversationId !== current || capture?.conversationId !== current) {
+      const changed = hostConversationId !== undefined;
+      hostConversationId = current;
+      capture?.setConversation(current);
       if (changed) {
         viewer?.close();
-        gallery?.refresh();
+        gallery?.hostChanged();
       }
     }
     return current;
@@ -128,7 +130,7 @@ async function start() {
     await viewer.open(sha256, region);
     if (active?.sha256 === sha256 && !view.hidden) view.scrollIntoView({ block: "start" });
   }
-  gallery = createGallery({ aux, call, loadImage, open, notify,
+  gallery = createGallery({ aux, call, loadImage, open, notify, hasHost: () => !!hostConversationId,
     selection: capture?.selection, toggleFull: capture?.toggleFull });
   const observer = new MutationObserver(() => {
     if (!view.hidden || !active) return;
@@ -144,11 +146,6 @@ async function start() {
   document.addEventListener("keydown", event => {
     if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && !view.hidden) viewer.close();
-    if (event.key === "/" && view.hidden && !event.ctrlKey && !event.metaKey && !event.altKey &&
-        !event.target.matches("input, textarea, select, [contenteditable]")) {
-      event.preventDefault();
-      get("query").focus();
-    }
   });
   refresh.onclick = async () => {
     refresh.disabled = true;
@@ -158,13 +155,14 @@ async function start() {
         await capture.checkConsumption();
       }
       if (active && !view.hidden) await viewer.open(active.sha256, active.region);
-      await gallery.refresh();
+      await gallery.refresh(true);
     } catch { notify("刷新失败，请稍后重试"); }
     finally { refresh.disabled = false; }
   };
   window.addEventListener("pagehide", event => {
     if (event.persisted) return;
     disposed = true;
+    clearTimeout(toastTimer);
     observer.disconnect();
     capture?.destroy();
     health?.destroy();
