@@ -1,4 +1,4 @@
-# agy-iris v0.1.1 规格说明（SPEC）
+# agy-iris v0.1.2 规格说明（SPEC）
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）。
 
@@ -9,7 +9,7 @@
 ## 1. 背景与要解决的问题
 
 经本地实测，当前客户端在图像处理上普遍存在两个极端：
-* **Antigravity 现有行为（破坏性压图）**：聊天输入框贴图在落盘层即被压成 `1024px` 有损 JPG 并丢弃原图；对话记录气泡内仅存 `320px / ~10 KB` 缩略图，回看与右键复制/保存均丢失原画质，且高密度大图（如 `3312×2985` 表格）容易引发模型静默幻觉。
+* **Antigravity 聊天贴图**：实测长边超过 `1024px` 时，落盘图会被缩至长边 `1024px` 并编码为有损 JPEG；长边 `≤1024px` 时可能保留原尺寸，但不保证逐字节保留原件。对话气泡中的 `320px / ~10 KB` 缩略图不能用于还原原图或核实密集文字。
 * *（背景对照：Codex 将多 MB 无损 PNG Base64 反复内联写进会话 JSONL，导致单会话体积上 GB、总历史膨胀数十 GB。）*
 
 `agy-iris` v0.1 专攻 **Antigravity**，将「本地不可变归档」与「模型按需视觉读取」彻底解耦：
@@ -136,7 +136,7 @@
 ### 2.4 伴生记录精度分级（防幻觉固化）
 * `none`：尚未记录任何 `observations`。
 * `overview`：基于全景/缩放视图的粗看概览（版式、模块划分、主题），**不得**作为密字或精确数字的唯一依据。
-* `verified-1:1`：基于无损原件（长边 `≤2000px` 原图，或明确记录原图像素坐标 `{ x, y, w, h }` 的 1:1 切片）逐字核实后的客观事实。
+* `verified-1:1`：仅限实际核对过的原件、原生分页和未被宿主再次缩放的 1:1 精切。折叠图、带标尺的单图、缩放单图与缩放分页均不得作为 1:1 证据。
 * **护栏**：对长边 `>2000px` 的图片写入 `verified-1:1` 时，必须提供图内整数 `region`，或在完整读完 1:1 分块后显式传 MCP `full:true` / CLI `--full`，二者互斥。落盘整图记为 `"full"`。已有 `verified-1:1` 不因后续概览降级。路径入库、笔记区域校验与切图预检绑定到同一份字节快照。
 * **来源**：按路径导入或按 SHA/前缀 inspect 并指定新会话时记录来源，纯引用的 `path` 为 `null`。同一来源重复访问更新时间并累加 `seenCount`，不以去重后的 sources 长度代替计数。标题和摘要分别保留至多 160、240 个 Unicode 码点。
 * **明确不记**：不存 Base64 缩略图、不提取 EXIF GPS/设备隐私字段、不在 `observations` 里混入当前任务主观推断。
@@ -160,12 +160,41 @@ Antigravity 内置 `read_file` 经实测遵循统一阈值：
    * 优先级：显式 `maxSide` → `AGY_IRIS_OVERVIEW_MAX_SIDE` → 2000，钳制至 256–2000。默认外置标尺占左 52、上 28 px，先扣除得到 `availW/availH`。两轴都能容纳则为 `native-1:1`；无标尺且能容纳时直接返回原件。
    * 令 `fit = min(availW/W, availH/H)`。`integer` 在需要缩小时取 `k = ceil(1/fit)` 做 1/k BOX。`auto` 在两轴向上取整后仍不超框的最简分数中选最大的 `p/q`（0 < p < q ≤ 8）。若该值低于 `0.95 × fit` 或无候选，连续 `area-fit` 填充目标框。
    * 命中比例时返回 `ratio:{p,q}`，内容尺寸按各轴 `ceil(n × p/q)`。p=1 用 `integer-box-1/q`，否则用 `rational-area-p_q`。目标像素 u 覆盖 `[u×q/p, min(n,(u+1)×q/p))`，按实际交集面积和预乘 Alpha 归一，不补透明像素。
-   * 标尺只标注 `0 ≤ x < n`；整数和有理数按 `floor(x×p/q)` 映射，连续缩放按实际内容尺寸等比例映射。总尺寸含标尺不超预算；不折叠、不分页。
+   * 标尺只标注 `0 ≤ x < n`；整数和有理数按 `floor(x×p/q)` 映射，连续缩放按实际内容尺寸等比例映射。总尺寸含标尺不超预算；单矩形内核本身不折叠、不分页。
 3. **局部精读（`crop`）**：
    * 所有坐标均为**原图像素坐标**，采用严格半开区间交集计算，**空交集直接报错**（绝不伪造 1×1 边缘像素）。
    * 永远输出 **1:1 原生像素无损 PNG**；单框超 `1800px` 且 `autoTile: true` 时自动按 `60px` 重叠区拆块；`grid` 使用 `Math.floor(i * W / cols)` 严格分界并拒绝负重叠或超像素数网格。
 4. **临时切片配额（LRU）**：
-   * `crops/` 仅管理完整 SHA-256 + 算法版本的派生 PNG（当前 v3），默认上限 **120**（`AGY_IRIS_MAX_CROPS` 可覆盖）。按 mtime 近似 LRU，保护最近 5 秒的输出。`crop` 整批预留，超配额则写入前拒绝；多图 `inspect` 逐项预留，后续项不得淘汰本批已生成或复用的概览。容量不足仅该项返回 `overviewError`，返回前用短锁刷新成功路径的保护时间。
+   * `crops/` 仅管理完整 SHA-256 + 算法版本的派生 PNG（当前 v3），默认上限 **120**（`AGY_IRIS_MAX_CROPS` 可覆盖）。按 mtime 近似 LRU，保护最近 5 秒的输出。`crop` 和 `pages` 整批预留，超配额则写入前拒绝；多图 `inspect` 逐项预留，后续项不得淘汰本批已生成或复用的概览。容量不足仅该项返回 `overviewError`，返回前用短锁刷新成功路径的保护时间。
+
+### 3.1 四通道与证据上限（v0.1.2）
+
+`single` 看全图，`fold` 找位置，`pages` 连续阅读，`crop` 回原图精读。`layout:"auto"` 只在 single 和 fold 中选择。原图尺寸记作 W×H，短边 S、长边 L，H ≥ W 时长轴为 y，否则为 x。所有区域均为原图未旋转矩阵的 0-based 半开区间。`dst` 和 `u` 只描述派生图位置，不是笔记坐标。
+
+| 输出 | pixelExact | maxNoteLevel |
+| --- | --- | --- |
+| single 无标尺且直接返回原件 | true | verified-1:1 |
+| single 派生图、所有 fold、缩放 pages | false | overview |
+| 原生 pages（P=Q=1） | true | verified-1:1 |
+
+* T 为钳制后的 `maxSide`，默认 2000。单图与折叠默认有标尺，分页默认无标尺。禁止 fold 关闭标尺、pages 开启标尺；auto 关闭标尺固定走 single。仅显式 fold/pages 接受 `overlap`，默认 120，须为 0 到 `floor(T/2)` 的安全整数。
+* 共用分段：一段覆盖全部；多段时给定长度 B、段数 N、重叠 O，取 `t(i)=floor(i×(B−O)/N)`，第 i 段为 `[t(i), t(i+1)+O)`（i 从 0 开始）。
+* 新派生 PNG 统一使用 RGBA、Paeth（filter 4）及 deflateStrategy 3。单图与切片沿用 v3 缓存；折叠和分页分别使用 `_ov_v3_f1_m{T}_o{O}_{a|i}_k{k}.png`、`_ov_v3_pg1_m{T}_o{O}_{a|i}_{01..32}.png`，均以完整 SHA 为前缀。
+
+### 3.2 折叠导航
+
+O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…，方向不变。对 k=2、3、4 试算，栏间隔 4 px。令 `slot=floor((T−(k−1)×4)/k)`，竖图短/长预算为 `slot−52, T−28`，横图为 `slot−28, T−52`。排除非正预算和空段。按最大栏 `S × (ceil((L−O)/k)+O)` 复用矩形缩放内核，各栏共用比例。选实际倍率最大者（平局取更小 k），连续拟合的倍率按渲染长边与最大栏长之比计算。
+
+自动折叠要求有标尺、L > T、L ≥ 2S 且折叠倍率至少为单图的 1.25 倍；显式 fold 只要求几何可行。标尺从本栏原图起点往上取整至刻度倍数，严格小于终点。透明像素不与底色合成。`strips[].src` 是原图 [x,y,w,h]，`dst` 是不含标尺的拼图内容框。
+
+`readingBands` 是**同 T、同 mode、默认输出重叠 120** 的分页读取区投影，不是折叠栏。每项含页号、原图 region、两边是否均 ≤2000 的 `fitsSingleCrop`。当它为 true 且长边为 1801–2000 px，须显式传 `autoTile:false` 才能单片读取。超页数限制时仍返回导航图、`pageCount/pagesPixelExact` 和 `bandsOmitted/bandsOmittedReason`，不展开数组。
+
+### 3.3 短边优先分页
+
+1. O 为**输出像素**。短边 S ≤ T 时 P/Q=1/1；否则 integer 取 1/ceil(S/T)，auto 先试 95% 有理数窗口，未命中将 T/S 精确约分。虚拟短边 `U=ceil(SP/Q)`、长边 `V=ceil(LP/Q)`；V ≤ T 只出一页，否则 `N=ceil((V−O)/(T−O))`。
+2. 在 V 上分段。虚拟区间 [a,b) 对应原图 `readRegion` 长轴 [A,D)，其中 `A=floor(aQ/P)`、`D=min(L,ceil(bQ/P))`。最外边界为 0 与 L，内部边界为 `floor((前页D+本页A)/2)`。相邻边界之间为 `coreRegion`，各归属区包含于对应读取区且无缝、不重叠地覆盖原图。短轴总是原图全宽或全高。
+3. 不构造虚拟大图，也不先裁 readRegion 再拟合。每页用全局偏移 `u=a` 直接采样同一原件。对全局输出坐标 g，取分子区间 `[gQ,min((g+1)Q,srcLen×P))` 与源像素区间 `[nP,(n+1)P)` 的交长；两轴权重相乘，预乘 Alpha 后按真实覆盖归一。P=1 时走整数 BOX 或原生切片。相邻页重叠区解码 RGBA 必须逐字节相等。
+4. 先检查解码资格，再检查 N ≤ min(32, maxCrops)，入库前完成。超限时 `InvalidParamsError.details` 包含 `error:"PAGE_LIMIT_EXCEEDED"`、`requiredPages`、`limit` 与建议，MCP 通过 `-32602 / error.data`、CLI 通过 stderr JSON 返回。全部命中不解码；缺页时仅解码一次，逐张编码、原子写入。
 
 ---
 
@@ -174,8 +203,9 @@ Antigravity 内置 `read_file` 经实测遵循统一阈值：
 * **Stdio**：`src/mcp-entry.mjs` 无条件启动。支持 `2025-03-26`（含批处理）和 `2024-11-05`，不支持的版本协商至前者。状态为 `uninitialized → initializing → ready`：单独发送一次 `initialize`，再发无 id 的 `notifications/initialized`。就绪前拒绝工具调用和列表，允许 ping。通知不回包，混合批次仅返回需要响应的项。
 * **错误**：解析错误 `-32700`，非法请求、非法 ID 或握手顺序 `-32600`，未知方法 `-32601`，未知工具或参数错误 `-32602`；执行失败用 `isError:true` 和结构化错误文本。
 * **结果**：每个工具的 `content[0].text` 是 ≤8000 UTF-8 字节的合法 JSON，限制不含 JSON-RPC 外壳、工具声明或批次数组。列表及长笔记按完整项裁减并标记 `truncated`、省略数量和可容纳的完整路径；过长路径不截半。实际读图与长笔记由 Antigravity 内置 `read_file` 完成。
-* **检查**：`iris_inspect` 接受 1–20 个路径或 SHA 引用。省略 `overview` 时仅单张、长边 >2000、支持像素处理、未核实且非长条的图片自动生成概览；多图不解码。`false` 禁用，`true` 强制（最多 3 个输入，超额整批拒绝，跳过不支持的图）。串行处理，按 SHA 复用本批渲染结果，不跨整个批次持锁。每项附 `overviewPath/overviewSize/overviewStrategy/overviewCached` 或 `overviewError`；渲染失败不撤销已完成的归档。
-* **长条**：`isLongStrip` 当且仅当原图长边 >2000、长短边比 ≥3，且默认单矩形概览的内容短边（不含标尺）<500 px。逐字读取沿长轴 1D 切图，重叠 120 px；显式概览仅用于导航。
+* **检查**：`iris_inspect` 接受 1–20 个路径或 SHA 引用。默认仅对单张长边 >2000、支持像素处理且未核实的图片生成一张 auto 导航图。`overview:false` 关闭，`true` 强制（最多 3 项，跳过不支持的图）。串行按 SHA 复用，按项持锁、批末刷新。成功附 `overviewPath/overviewSize/overviewStrategy/overviewCached/overviewLayout` 和精度；fold 另附 `foldAxis/foldCount/pageCount/pagesPixelExact`，单图还附栏和阅读带。渲染失败用 `overviewError`，不撤销入库。
+* **长条**：保留 `isLongStrip` 兼容判定（原图长边 >2000、长短比 ≥3，默认单矩形内容短边 <500），它不决定是否折叠。通读可 `overview:false` 跳过导航，再显式请求 pages。
+* **分页清单**：每页含 `page/suffix/size/u/readRegion/coreRegion/cached`，页号从 1 开始。按 `cropsDir` 加 `filePrefix + suffix` 定位。整份清单若因绝对路径超出 8000 字节则改用 `cropsDir:"crops", relativeToVault:true` 并重新计量，不截页、不丢坐标和精度。
 * **批量记录**：`iris_note` 的 `observations` 为 1–32 条 `{level,content,region?,full?}`，与同名顶层单条字段互斥。共用标题、摘要、标签、项目、客户端、模型和会话。单次持锁先校验整批；只要有一条 verified 就复验一次原件。按已有最大编号连续分配 ID，整批一次写 note、一次更新 index。
 * **收据**：返回 `shortId/sha256/appended/firstId/lastId/noteStatus/noteCommitted/indexUpdated` 及可容纳的 `notePath/userTitle/aiTitle/summary/tags/clients`，不回显观察正文。权威 note 已提交但索引失败时明确返回 `noteCommitted:true, indexUpdated:false, recovery:"rebuild-index"`。先恢复，不重放。
 * **切片**：`boxes`、`grid` 必须二选一。单片优先保留 `crops[0].outputPath`；多片统一返回 `cropsDir` 和完整 `crops:[{file,region,label?}]`，按目录拼接文件名。超长标签可省略（`labelsOmitted:true`），超长公共目录改为库相对路径（`relativeToVault:true`）。最多 32 块，绝不裁掉切片条目。CLI 保留逐项绝对路径。
@@ -183,7 +213,7 @@ Antigravity 内置 `read_file` 经实测遵循统一阈值：
 | MCP 工具名 | CLI 子命令 | 职责 |
 | :--- | :--- | :--- |
 | `iris_inspect` | `inspect <paths...>` | 批量算 SHA-256、无损入库、记录来源（`client`/`via`/`conversationId`），返回元信息与已有笔记状态 |
-| `iris_overview` | `overview <ref>` | 显式调整缩放或标尺参数，生成或复用概览 |
+| `iris_overview` | `overview <ref>` | 选择 auto、single、fold 或 pages，显式调整缩放、标尺与重叠 |
 | `iris_crop` | `crop <ref>` | 按原图坐标框数组或 `grid` 一次切出多块 1:1 无损 PNG 切片 |
 | `iris_note` | `note <ref>` | 读取、更新 AI 元信息（`aiTitle`/`summary`/`tags`）或追加分级结构化 `observations` |
 | `iris_index` | `index` | 按 `client`/`project`/`tag`/`noteStatus`/`conversationId`/`query` 检索全局 `index.json` |

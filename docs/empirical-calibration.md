@@ -2,7 +2,7 @@
 
 环境：Antigravity Desktop + `gemini-4-neon-high`。以下来自本地实测会话 `transcript.jsonl` 的记录，**不是协议保证**。`imgTok` 为单图视觉 token，`thinkOut` 为思考 token，耗时以秒计。
 
-聊天贴图会转为长边 1024 px 的有损 JPEG；内置 `read_file` 对所测 PNG/JPEG/WebP 长边 ≤2000 px 时直传，超出时缩至 2000 px 并转 JPEG。256–3312 px 输入经宿主路由后，每张图约 **1101–1135 个视觉 token**。缩小单图通常不如减少图片数量省 token。
+聊天贴图长边超过 1024 px 时缩至 1024 px 并转为有损 JPEG，≤1024 px 时可能保留原尺寸；内置 `read_file` 对所测 PNG/JPEG/WebP 长边 ≤2000 px 时直传，超出时缩至 2000 px 并转 JPEG。256–3312 px 输入经宿主路由后，每张图约 **1101–1135 个视觉 token**。缩小单图通常不如减少图片数量省 token。
 
 ## Red VS Code · 2560×1664，14 项，imgTok=1101
 

@@ -143,6 +143,16 @@ test("rational-area steps by q/p in both axes and averages partial tails without
   }
 });
 
+test("single keeps the v3 cache's rounding at fractional and area-fit boundaries", () => {
+  for (const [width, x, expectedRed] of [[2560, 16, 21], [3456, 1217, 111]]) {
+    const data = Buffer.alloc(width * 4, 255);
+    for (let i = 0; i < width; i++) data[i * 4] = i % 256;
+    const plan = planOverviewScale(width, 1, { maxSide: 2000 });
+    const out = downscaleArea({ width, height: 1, data }, plan.renderedWidth, 1, plan.ratio);
+    assert.equal(out.data[4 * x], expectedRed);
+  }
+});
+
 test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd dimensions", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-ratio-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -153,7 +163,7 @@ test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd 
   png.data.fill(80, 2879 * 3 * 4);
   fs.writeFileSync(src, PNG.sync.write(png));
   const item = vault.resolveRef(src);
-  const opts = { maxSide: 2000 };
+  const opts = { layout: "single", maxSide: 2000 };
   const first = generateOverview(vault, item, opts);
   assert.equal(ALGO_VERSION, "v3");
   assert.match(path.basename(first.outputPath), /_ov_v3_rational_area_2_3_/);
@@ -165,6 +175,20 @@ test("v3 overview renders and reuses exact-ratio samples and ruler ticks on odd 
   assert.equal(at(RULER_LEFT, RULER_TOP + 2), 80); // last scanline only
   assert.equal(at(RULER_LEFT + 1066, RULER_TOP - 4), 55); // floor(1600 * 2 / 3)
   assert.equal(at(RULER_LEFT + 1067, RULER_TOP - 4), 243); // proportional mapping would drift
+});
+
+test("v3 single rulers retain 5000px ticks even when a larger step would fit better", () => {
+  for (const horizontal of [true, false]) {
+    const width = horizontal ? 1000 : 1;
+    const height = horizontal ? 1 : 1000;
+    const image = { width, height, data: new Uint8Array(width * height * 4) };
+    const ruler = addOuterPixelRuler(image, width * 100, height * 100, { p: 1, q: 100 });
+    for (let i = 0; i < 1000; i++) {
+      const x = RULER_LEFT + (horizontal ? i : -4);
+      const y = RULER_TOP + (horizontal ? -4 : i);
+      assert.equal(ruler.data[(y * ruler.width + x) * 4], i % 50 === 0 ? 55 : 243);
+    }
+  }
 });
 
 test("ruler uses strict rational/BOX coordinates, proportional area-fit and excludes the endpoint", () => {

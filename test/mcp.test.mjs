@@ -7,7 +7,7 @@ import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
-import { InvalidParamsError, MAX_INLINE_BYTES, TOOLS, createMcpHandler, executeTool, resolveNoteAction, serializeBoundedJson } from "../src/mcp-server.mjs";
+import { InvalidParamsError, MAX_INLINE_BYTES, TOOLS, createMcpHandler, executeTool, resolveNoteAction, serializeBoundedJson, serializePages } from "../src/mcp-server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "src", "mcp-entry.mjs");
@@ -20,15 +20,17 @@ function boundedJson(text) {
 
 const initParams = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 
-function fixture(t) {
+function fixture(t, maxCrops = 120) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const budget = process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
-  process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = "2000";
-  t.after(() => {
-    if (budget === undefined) delete process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
-    else process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = budget;
-  });
+  for (const [key, value] of [["AGY_IRIS_OVERVIEW_MAX_SIDE", 2000], ["AGY_IRIS_MAX_CROPS", maxCrops]]) {
+    const saved = process.env[key];
+    process.env[key] = String(value);
+    t.after(() => {
+      if (saved === undefined) delete process.env[key];
+      else process.env[key] = saved;
+    });
+  }
   const vaultDir = path.join(tmp, "vault");
   const png = (name, width, height) => {
     const file = path.join(tmp, name + ".png");
@@ -42,7 +44,7 @@ function fixture(t) {
 
 test("inspect: 3-state preview policy, verified reuse, SHA deduplication and no second ingest", (t) => {
   const { png, vaultDir, inspect, call } = fixture(t);
-  const large = png("large", 2560, 800);
+  const large = png("large", 2560, 1280); // 2:1, folding does not improve scale enough
   const copy = path.join(path.dirname(large), "copy.png");
   fs.copyFileSync(large, copy);
   const small = png("small", 120, 60);
@@ -61,8 +63,11 @@ test("inspect: 3-state preview policy, verified reuse, SHA deduplication and no 
   assert.equal(first.seenCount, 3);
   assert.equal(first.isLongStrip, false);
   assert.equal(first.overviewCached, false);
+  assert.equal(first.overviewLayout, "single");
+  assert.equal(first.pixelExact, false);
+  assert.equal(first.maxNoteLevel, "overview");
   assert.equal(first.overviewStrategy, "rational-area-3_4");
-  assert.equal(first.overviewSize, "1972x628");
+  assert.equal(first.overviewSize, "1972x988");
   assert.ok(fs.existsSync(first.overviewPath));
   assert.match(first.recommendation, /overviewPath/);
   assert.equal(inspect([first.shortId])[0].overviewCached, true);
@@ -88,14 +93,8 @@ test("inspect: 3-state preview policy, verified reuse, SHA deduplication and no 
 });
 
 test("forced inspect protects cached and new previews beyond the grace window, then refreshes both", (t) => {
-  const { png, inspect } = fixture(t);
-  const limit = process.env.AGY_IRIS_MAX_CROPS;
-  process.env.AGY_IRIS_MAX_CROPS = "2";
-  t.after(() => {
-    if (limit === undefined) delete process.env.AGY_IRIS_MAX_CROPS;
-    else process.env.AGY_IRIS_MAX_CROPS = limit;
-  });
-  const files = [31, 32, 33].map(w => png(String(w), w, 16));
+  const { png, inspect } = fixture(t, 2);
+  const files = [3100, 3200, 3300].map(w => png(String(w), w, 16));
   const [warm] = inspect([files[0]], true);
   const original = IrisVault.prototype.inspectRecord;
   const old = new Date(Date.now() - 60_000);
@@ -116,20 +115,54 @@ test("forced inspect protects cached and new previews beyond the grace window, t
   assert.match(third.overviewError, /maxCrops|quota|capacity/i);
   assert.ok(fs.existsSync(third.blobPath) && fs.existsSync(third.notePath));
   for (const item of [first, second]) {
+    assert.equal(item.overviewLayout, "fold");
+    assert.equal(item.foldAxis, "x");
+    assert.equal(item.maxNoteLevel, "overview");
     assert.ok(Date.now() - fs.statSync(item.overviewPath).mtimeMs < 5000);
   }
   assert.equal(fs.readdirSync(path.dirname(first.overviewPath)).length, 2);
+});
+
+test("inspect: a long strip kept as single reuses overviewPath and reserves pages for reading", t => {
+  const { png, inspect, call } = fixture(t);
+  const [metadata] = inspect([png("narrow", 30, 2100)], false);
+  assert.equal(metadata.isLongStrip, true);
+  assert.equal(metadata.overviewPath, undefined);
+  assert.match(metadata.recommendation, /iris_overview for navigation/);
+  const [item] = inspect([metadata.shortId]);
+  assert.equal(item.isLongStrip, true);
+  assert.equal(item.overviewLayout, "single");
+  assert.ok(fs.existsSync(item.overviewPath));
+  assert.match(item.recommendation, /^Read overviewPath/);
+  assert.doesNotMatch(item.recommendation, /iris_overview for navigation/);
+  assert.match(item.recommendation, /iris_overview\(layout:"pages"\)/);
+  const pages = call("iris_overview", { ref: item.shortId, layout: "pages" });
+  assert.equal(pages.pixelExact, true);
+  assert.equal(pages.count, 2);
 });
 
 test("inspect: strip threshold excludes ruler margins; forced decode failures keep the archive", (t) => {
   const { tmp, png, inspect, call } = fixture(t);
   const strip = png("strip", 160, 3200);
   const horizontal = png("wide", 4000, 90);
-  for (const file of [strip, horizontal]) {
+  for (const [file, axis] of [[strip, "y"], [horizontal, "x"]]) {
+    assert.equal(inspect([file], false)[0].overviewPath, undefined);
     const [item] = inspect([file]);
     assert.equal(item.isLongStrip, true);
-    assert.equal(item.overviewPath, undefined);
-    assert.match(item.recommendation, /overlap: 120/);
+    assert.equal(item.overviewLayout, "fold");
+    assert.equal(item.foldAxis, axis);
+    assert.equal(item.strips.length, item.foldCount);
+    assert.equal(item.readingBands.length, item.pageCount);
+    assert.equal(item.pagesPixelExact, true);
+    assert.equal(item.pixelExact, false);
+    assert.equal(item.maxNoteLevel, "overview");
+    assert.match(item.recommendation, /pages/);
+    assert.ok(fs.existsSync(item.overviewPath));
+    assert.ok(!fs.readdirSync(path.dirname(item.overviewPath)).some(name => name.includes("_pg1_")));
+    const fold = call("iris_overview", { ref: item.shortId, layout: "fold" });
+    assert.equal(fold.outputPath, item.overviewPath);
+    assert.deepEqual(fold.strips, item.strips);
+    assert.deepEqual(fold.readingBands, item.readingBands);
   }
   // 1/2 BOX yields a short content side of exactly 499 and 500.
   const border = inspect([png("under", 3840, 998), png("at", 3840, 1000), png("direct", 2000, 1)]);
@@ -143,6 +176,7 @@ test("inspect: strip threshold excludes ruler margins; forced decode failures ke
   assert.ok(fs.existsSync(broken.blobPath));
   assert.equal(call("iris_note", { ref: broken.sha256 }).note.sha256, broken.sha256);
   assert.equal(unsupported.pixelOpsSupported, false);
+  assert.doesNotMatch(unsupported.recommendation, /iris_overview|iris_crop/);
   assert.equal(unsupported.overviewPath, undefined);
   assert.equal(unsupported.overviewError, undefined);
   assert.ok(fs.existsSync(forced.overviewPath));
@@ -150,6 +184,74 @@ test("inspect: strip threshold excludes ruler margins; forced decode failures ke
   const [threshold, below] = inspect([png("three", 2100, 700), png("below", 2100, 701)]);
   assert.equal(threshold.isLongStrip, true);
   assert.equal(below.isLongStrip, false);
+});
+
+test("forced inspect preserves all three fold summaries despite metadata pressure", t => {
+  const { png, call } = fixture(t);
+  const paths = [13, 14, 15].map(width => png(String(width), width, 60280));
+  const batch = call("iris_inspect", { paths, overview: true, tags: ["长".repeat(9000)] });
+  assert.equal(batch.truncated, true);
+  assert.equal(batch.items.length, 3);
+  for (const item of batch.items) {
+    assert.equal(item.overviewLayout, "fold");
+    assert.ok(fs.existsSync(item.overviewPath));
+    assert.equal(item.foldAxis, "y");
+    assert.ok(item.foldCount >= 2);
+    assert.equal(item.pageCount, 32);
+    assert.equal(item.pagesPixelExact, true);
+    assert.equal(item.pixelExact, false);
+    assert.equal(item.maxNoteLevel, "overview");
+  }
+  const single = call("iris_inspect", { paths: [batch.items[0].shortId] }).items[0];
+  assert.equal(single.readingBands.length, 32);
+  assert.equal(single.strips.length, single.foldCount);
+});
+
+test("pages manifests never lose coordinates or precision when the vault path must be relative", t => {
+  const { png, call } = fixture(t);
+  const args = { ref: png("pages", 257, 4489), layout: "pages", maxSide: 256 };
+  const pages = call("iris_overview", args);
+  assert.equal(pages.layout, "pages");
+  assert.deepEqual(pages.scale, { p: 256, q: 257 });
+  assert.equal(pages.pixelExact, false);
+  assert.equal(pages.maxNoteLevel, "overview");
+  assert.equal(pages.count, 32);
+  assert.equal(pages.pages.length, 32);
+  assert.ok(path.isAbsolute(pages.cropsDir));
+  for (const page of pages.pages) {
+    assert.ok(fs.existsSync(path.join(pages.cropsDir, pages.filePrefix + page.suffix)));
+    assert.ok(page.readRegion && page.coreRegion);
+  }
+  const longRoot = path.join(path.parse(pages.cropsDir).root, "数".repeat(4000));
+  const alternate = boundedJson(serializePages({ ...pages, cropsDir: path.join(longRoot, "crops") }, longRoot));
+  assert.deepEqual(alternate, { ...pages, cropsDir: "crops", relativeToVault: true });
+});
+
+test("overview schema, incompatible options and PAGE_LIMIT_EXCEEDED fail before ingest", t => {
+  const { vaultDir, png, call } = fixture(t);
+  const ref = png("over-limit", 13, 4473);
+  const properties = TOOLS.find(tool => tool.name === "iris_overview").inputSchema.properties;
+  assert.deepEqual(properties.layout.enum, ["auto", "single", "fold", "pages"]);
+  assert.equal(properties.overlap.type, "integer");
+  for (const opts of [
+    { layout: "spread" }, { layout: "pages", ruler: true }, { layout: "fold", ruler: false },
+    { layout: "auto", overlap: 0 }, { layout: "single", overlap: 120 }, { layout: "pages", overlap: 129 },
+  ]) {
+    assert.throws(() => call("iris_overview", { ref, maxSide: 256, ...opts }), InvalidParamsError);
+  }
+  const { handlePayload: run } = createMcpHandler();
+  run({ jsonrpc: "2.0", id: 1, method: "initialize", params: initParams });
+  run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const result = run({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "iris_overview", arguments: { vaultDir, ref, layout: "pages", maxSide: 256 } },
+  });
+  assert.equal(result.error.code, -32602);
+  assert.equal(result.error.data.error, "PAGE_LIMIT_EXCEEDED");
+  assert.equal(result.error.data.requiredPages, 33);
+  assert.equal(result.error.data.limit, 32);
+  assert.ok(result.error.data.recommendation);
+  for (const name of ["index.json", "blobs", "notes", "crops"]) assert.equal(fs.existsSync(path.join(vaultDir, name)), false);
 });
 
 test("iris_note: one compact batch receipt, strict alternatives and no replay after index failure", (t) => {

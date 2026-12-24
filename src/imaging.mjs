@@ -3,6 +3,7 @@
  * - Decodes 8-bit PNG / JPEG into raw RGBA buffers with pre-decode pixel/size budgets
  * - Rejects 16-bit PNGs explicitly rather than silently downsampling bit depth
  * - Premultiplied integer BOX, small-denominator rational area and continuous area-fit
+ * - Folded navigation in original coordinates and sequential pages on one global pixel grid
  * - Outer-margin crisp 5x7 bitmap pixel coordinate ruler (never covers original image pixels)
  * - 1:1 native pixel lossless PNG cropping with strict non-empty intersection & overlap tiling
  */
@@ -16,6 +17,10 @@ import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile } fr
 
 export { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS };
 export const ALGO_VERSION = "v3";
+export const FOLD_VERSION = "f1";
+export const PAGES_VERSION = "pg1";
+export const GUTTER = 4;
+export const DEFAULT_STRIP_OVERLAP = 120;
 export const DEFAULT_OVERVIEW_MAX_SIDE = 2000;
 export const RULER_TOP = 28;
 export const RULER_LEFT = 52;
@@ -36,6 +41,8 @@ const FONT_5X7 = {
   "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
   P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
   X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  C: ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
   "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
 };
 
@@ -81,7 +88,7 @@ export function decodeImageFile(filePath, format, expected = null) {
 export function encodePng(rgba) {
   const png = new PNG({ width: rgba.width, height: rgba.height });
   png.data = Buffer.from(rgba.data.buffer, rgba.data.byteOffset, rgba.data.byteLength);
-  return PNG.sync.write(png, { colorType: 6, filterType: -1 });
+  return PNG.sync.write(png, { colorType: 6, filterType: 4, deflateStrategy: 3 });
 }
 
 /**
@@ -91,21 +98,38 @@ export function encodePng(rgba) {
  */
 export function downscaleIntegerBox(src, k) {
   if (!Number.isInteger(k) || k < 1) throw new Error(`Invalid integer divisor k=${k}`);
-  if (k === 1) {
-    return { width: src.width, height: src.height, data: new Uint8Array(src.data) };
+  return renderAreaWindow(src, {
+    p: 1, q: k, dstX: 0, dstY: 0, dstW: Math.ceil(src.width / k), dstH: Math.ceil(src.height / k),
+  });
+}
+
+// A page is a window on a shared virtual output grid, never a locally fitted crop.
+export function renderAreaWindow(src, { p, q, dstX = 0, dstY = 0, dstW, dstH }) {
+  if (![p, q, dstX, dstY, dstW, dstH].every(Number.isSafeInteger) || p < 1 || q < p ||
+      dstX < 0 || dstY < 0 || dstW < 1 || dstH < 1 ||
+      dstX + dstW > Math.ceil(src.width * p / q) || dstY + dstH > Math.ceil(src.height * p / q)) {
+    throw new InvalidParamsError("Invalid area window or scale");
   }
-  const dstW = Math.max(1, Math.ceil(src.width / k));
-  const dstH = Math.max(1, Math.ceil(src.height / k));
+  if (p === q) {
+    const { width, height, data } = cropRgba(src, dstX, dstY, dstW, dstH);
+    return { width, height, data };
+  }
+  if (p === 1) return integerWindow(src, q, dstX, dstY, dstW, dstH);
+  return areaWindow(src, { dstX, dstY, dstW, dstH, unit: p, stepX: q, stepY: q });
+}
+
+function integerWindow(src, k, dstX, dstY, dstW, dstH) {
   const out = new Uint8Array(dstW * dstH * 4);
   const srcData = src.data;
   const srcW = src.width;
   const srcH = src.height;
+  const stride = src.stride ?? srcW;
 
   for (let dy = 0; dy < dstH; dy++) {
-    const sy0 = dy * k;
+    const sy0 = (dstY + dy) * k;
     const syEnd = Math.min(srcH, sy0 + k);
     for (let dx = 0; dx < dstW; dx++) {
-      const sx0 = dx * k;
+      const sx0 = (dstX + dx) * k;
       const sxEnd = Math.min(srcW, sx0 + k);
       let rSum = 0;
       let gSum = 0;
@@ -114,7 +138,7 @@ export function downscaleIntegerBox(src, k) {
       let count = 0;
 
       for (let sy = sy0; sy < syEnd; sy++) {
-        let rowOff = (sy * srcW + sx0) * 4;
+        let rowOff = (sy * stride + sx0) * 4;
         for (let sx = sx0; sx < sxEnd; sx++) {
           const a = srcData[rowOff + 3];
           rSum += srcData[rowOff] * a;
@@ -143,26 +167,35 @@ export function downscaleIntegerBox(src, k) {
  * Without one, fit the full source extent to each destination dimension.
  */
 export function downscaleArea(src, dstW, dstH, ratio = null) {
+  // Keep v3 single-image rounding identical to pre-existing cache entries.
+  return areaWindow(src, {
+    dstW, dstH, stepX: ratio?.q ?? src.width, stepY: ratio?.q ?? src.height,
+    divX: ratio?.p ?? dstW, divY: ratio?.p ?? dstH,
+  });
+}
+
+// For global windows a source pixel spans p units and an output pixel spans q.
+// All weights are integer numerators; the denominator cancels on normalization.
+function areaWindow(src, {
+  dstX = 0, dstY = 0, dstW, dstH, unit = 1, stepX, stepY, divX = 1, divY = 1,
+}) {
   const out = new Uint8Array(dstW * dstH * 4);
   const srcData = src.data;
   const srcW = src.width;
   const srcH = src.height;
-  const qx = ratio?.q ?? srcW;
-  const qy = ratio?.q ?? srcH;
-  const px = ratio?.p ?? dstW;
-  const py = ratio?.p ?? dstH;
+  const stride = src.stride ?? srcW;
 
   for (let dy = 0; dy < dstH; dy++) {
-    const syStart = (dy * qy) / py;
-    const syEnd = Math.min(srcH, ((dy + 1) * qy) / py);
-    const iyStart = Math.floor(syStart);
-    const iyEnd = Math.min(srcH - 1, Math.ceil(syEnd) - 1);
+    const syStart = ((dstY + dy) * stepY) / divY;
+    const syEnd = Math.min(srcH * unit, ((dstY + dy + 1) * stepY) / divY);
+    const iyStart = Math.floor(syStart / unit);
+    const iyEnd = Math.ceil(syEnd / unit);
 
     for (let dx = 0; dx < dstW; dx++) {
-      const sxStart = (dx * qx) / px;
-      const sxEnd = Math.min(srcW, ((dx + 1) * qx) / px);
-      const ixStart = Math.floor(sxStart);
-      const ixEnd = Math.min(srcW - 1, Math.ceil(sxEnd) - 1);
+      const sxStart = ((dstX + dx) * stepX) / divX;
+      const sxEnd = Math.min(srcW * unit, ((dstX + dx + 1) * stepX) / divX);
+      const ixStart = Math.floor(sxStart / unit);
+      const ixEnd = Math.ceil(sxEnd / unit);
 
       let rSum = 0;
       let gSum = 0;
@@ -170,13 +203,11 @@ export function downscaleArea(src, dstW, dstH, ratio = null) {
       let aWeightSum = 0;
       let wSum = 0;
 
-      for (let iy = iyStart; iy <= iyEnd; iy++) {
-        const wy = Math.min(syEnd, iy + 1) - Math.max(syStart, iy);
-        if (wy <= 0) continue;
-        const rowBase = iy * srcW;
-        for (let ix = ixStart; ix <= ixEnd; ix++) {
-          const wx = Math.min(sxEnd, ix + 1) - Math.max(sxStart, ix);
-          if (wx <= 0) continue;
+      for (let iy = iyStart; iy < iyEnd; iy++) {
+        const wy = Math.min(syEnd, (iy + 1) * unit) - Math.max(syStart, iy * unit);
+        const rowBase = iy * stride;
+        for (let ix = ixStart; ix < ixEnd; ix++) {
+          const wx = Math.min(sxEnd, (ix + 1) * unit) - Math.max(sxStart, ix * unit);
           const w = wx * wy;
           const off = (rowBase + ix) * 4;
           const a = srcData[off + 3];
@@ -244,6 +275,7 @@ function drawText5x7(data, width, height, x, y, text, r, g, b) {
   }
 }
 
+// Preserve the v3 single-image tick positions, including the 5000px ceiling.
 function chooseTickStep(origSpan, renderedSpan) {
   const candidates = [50, 100, 200, 250, 500, 1000, 2000, 5000];
   const minPxSpacing = 76;
@@ -258,14 +290,14 @@ function chooseTickStep(origSpan, renderedSpan) {
  * Wrap a rendered overview image with an outer-margin pixel coordinate ruler
  * labeled in ORIGINAL 0-based pixel coordinates (ticks strictly < origW / origH).
  */
-export function addOuterPixelRuler(img, origW, origH, ratio = null) {
+export function addOuterPixelRuler(img, origW, origH, ratio = null, { x = 0, y = 0, label = "PX" } = {}) {
   const outW = img.width + RULER_LEFT;
   const outH = img.height + RULER_TOP;
   const out = new Uint8Array(outW * outH * 4);
 
   fillRect(out, outW, outH, 0, 0, outW, outH, 243, 244, 246, 255);
   fillRect(out, outW, outH, 0, 0, RULER_LEFT, RULER_TOP, 229, 231, 235, 255);
-  drawText5x7(out, outW, outH, 16, 10, "PX", 55, 65, 81);
+  drawText5x7(out, outW, outH, 16, 10, label, 55, 65, 81);
 
   const srcData = img.data;
   for (let y = 0; y < img.height; y++) {
@@ -282,11 +314,20 @@ export function addOuterPixelRuler(img, origW, origH, ratio = null) {
   const mapTick = (pixel, original, rendered) => ratio
     ? Math.floor((pixel * ratio.p) / ratio.q)
     : Math.floor((pixel * rendered) / original);
+  const folded = label !== "PX";
+  const tickStep = (start, span, rendered) => {
+    if (!folded) return chooseTickStep(span, rendered);
+    // Reserve two label widths: the last tick's label may be shifted left at the edge.
+    const spacing = Math.max(76, String(start + span - 1).length * 12 + 4);
+    const minimum = ratio ? spacing * ratio.q / ratio.p : spacing * span / rendered;
+    const decade = 10 ** Math.floor(Math.log10(minimum));
+    return [1, 2, 2.5, 5, 10].map(n => n * decade).find(step => step >= minimum);
+  };
 
   // Strictly < origW so endpoint pixel origW-1 is never mislabeled as origW
-  const stepX = chooseTickStep(origW, img.width);
-  for (let ox = 0; ox < origW; ox += stepX) {
-    const rx = RULER_LEFT + mapTick(ox, origW, img.width);
+  const stepX = tickStep(x, origW, img.width);
+  for (let ox = Math.ceil(x / stepX) * stepX; ox < x + origW; ox += stepX) {
+    const rx = RULER_LEFT + mapTick(ox - x, origW, img.width);
     fillRect(out, outW, outH, rx, RULER_TOP - 7, 1, 7, 55, 65, 81, 255);
     const label = String(ox);
     const labelW = label.length * 6 - 1;
@@ -294,14 +335,15 @@ export function addOuterPixelRuler(img, origW, origH, ratio = null) {
     drawText5x7(out, outW, outH, tx, 8, label, 17, 24, 39);
   }
 
-  const stepY = chooseTickStep(origH, img.height);
-  for (let oy = 0; oy < origH; oy += stepY) {
-    const ry = RULER_TOP + mapTick(oy, origH, img.height);
-    fillRect(out, outW, outH, RULER_LEFT - 7, ry, 7, 1, 55, 65, 81, 255);
+  const stepY = tickStep(y, origH, img.height);
+  for (let oy = Math.ceil(y / stepY) * stepY; oy < y + origH; oy += stepY) {
+    const ry = RULER_TOP + mapTick(oy - y, origH, img.height);
     const label = String(oy);
     const labelW = label.length * 6 - 1;
     const tx = Math.max(2, RULER_LEFT - 10 - labelW);
     const ty = Math.min(outH - 8, Math.max(RULER_TOP + 2, ry - 3));
+    const tickW = folded ? Math.min(7, RULER_LEFT - tx - labelW - 1) : 7;
+    fillRect(out, outW, outH, RULER_LEFT - tickW, ry, tickW, 1, 55, 65, 81, 255);
     drawText5x7(out, outW, outH, tx, ty, label, 17, 24, 39);
   }
 
@@ -333,50 +375,216 @@ function autoRatio(available, original) {
   return best && 20 * best.p * original >= 19 * available * best.q ? best : null;
 }
 
-/** Plan a single rectangle, including the optional ruler in the output budget. */
-export function planOverviewScale(origW, origH, opts = {}) {
-  const targetMaxSide = clampMaxSide(opts.maxSide);
-  const ruler = opts.ruler !== false;
-  const mode = opts.mode || "auto";
-  const availW = ruler ? targetMaxSide - RULER_LEFT : targetMaxSide;
-  const availH = ruler ? targetMaxSide - RULER_TOP : targetMaxSide;
-
-  if (origW <= availW && origH <= availH) {
-    return {
-      strategy: "native-1:1",
-      divisor: 1,
-      renderedWidth: origW,
-      renderedHeight: origH,
-      finalWidth: ruler ? origW + RULER_LEFT : origW,
-      finalHeight: ruler ? origH + RULER_TOP : origH,
-      ruler,
-    };
+// The ruler and gutter have already been charged. Internal bounds may be much smaller than 256.
+function planScaleToBounds(w, h, availW, availH, mode = "auto") {
+  if (![w, h, availW, availH].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new InvalidParamsError("Expected positive integer image dimensions and bounds");
   }
-
-  // Keep fit = min(availW/origW, availH/origH) as an exact fraction.
-  const [available, original] = availW * origH <= availH * origW ? [availW, origW] : [availH, origH];
+  if (w <= availW && h <= availH) {
+    return { strategy: "native-1:1", divisor: 1, ratio: { p: 1, q: 1 }, renderedWidth: w, renderedHeight: h };
+  }
+  const [available, original] = availW * h <= availH * w ? [availW, w] : [availH, h];
   const ratio = mode === "integer"
     ? { p: 1, q: Math.ceil(original / available) }
     : autoRatio(available, original);
   const scaled = n => ratio
-    ? Math.ceil((n * ratio.p) / ratio.q)
-    : Math.max(1, Math.floor((n * available) / original));
-  const rw = scaled(origW);
-  const rh = scaled(origH);
-  let strategy = "area-fit";
-  if (ratio) {
-    strategy = ratio.p === 1 ? `integer-box-1/${ratio.q}` : `rational-area-${ratio.p}_${ratio.q}`;
-  }
+    ? Math.ceil(n * ratio.p / ratio.q)
+    : Math.max(1, Math.floor(n * available / original));
   return {
-    strategy,
+    strategy: scaleStrategy(ratio),
     divisor: ratio ? ratio.q / ratio.p : Number((original / available).toFixed(4)),
     ...(ratio && { ratio }),
-    renderedWidth: rw,
-    renderedHeight: rh,
-    finalWidth: ruler ? rw + RULER_LEFT : rw,
-    finalHeight: ruler ? rh + RULER_TOP : rh,
-    ruler,
+    renderedWidth: scaled(w),
+    renderedHeight: scaled(h),
   };
+}
+
+function scaleStrategy(ratio) {
+  if (!ratio) return "area-fit";
+  const { p, q } = ratio;
+  if (p === q) return "native-1:1";
+  return p === 1 ? `integer-box-1/${q}` : `rational-area-${p}_${q}`;
+}
+
+function reduced(p, q) {
+  const d = gcd(p, q);
+  return { p: p / d, q: q / d };
+}
+
+/** Keep the single v3 planner independent of layout selection and cache limits. */
+export function planOverviewScale(origW, origH, opts = {}) {
+  const target = clampMaxSide(opts.maxSide);
+  const ruler = opts.ruler !== false;
+  const left = ruler ? RULER_LEFT : 0;
+  const top = ruler ? RULER_TOP : 0;
+  const plan = planScaleToBounds(origW, origH, target - left, target - top, opts.mode);
+  if (plan.strategy === "native-1:1") delete plan.ratio; // v3 public shape
+  return { ...plan, finalWidth: left + plan.renderedWidth, finalHeight: top + plan.renderedHeight, ruler };
+}
+
+export function planIntervals(total, count, overlap = 0) {
+  if (![total, count, overlap].every(Number.isSafeInteger) || total < 1 || count < 1 || overlap < 0 ||
+      (count > 1 && (overlap >= total || (!overlap && count > total)))) {
+    throw new InvalidParamsError("Invalid interval length, count or overlap");
+  }
+  if (count === 1) return [[0, total]];
+  const t = i => Math.floor(i * (total - overlap) / count);
+  return Array.from({ length: count }, (_, i) => [t(i), t(i + 1) + overlap]);
+}
+
+function layoutOptions(opts) {
+  const { layout = "auto", mode = "auto", ruler = layout !== "pages", overlap = DEFAULT_STRIP_OVERLAP } = opts;
+  if (!["auto", "single", "fold", "pages"].includes(layout)) throw new InvalidParamsError("Invalid overview layout");
+  if (!["auto", "integer"].includes(mode)) throw new InvalidParamsError("Invalid overview mode");
+  if (typeof ruler !== "boolean") throw new InvalidParamsError("ruler must be boolean");
+  if (layout === "fold" && !ruler) throw new InvalidParamsError("fold requires ruler:true");
+  if (layout === "pages" && ruler) throw new InvalidParamsError("pages requires ruler:false");
+  if ((layout === "auto" || layout === "single") && opts.overlap !== undefined) {
+    throw new InvalidParamsError("overlap is only valid for fold or pages");
+  }
+  if (opts.maxSide !== undefined && !Number.isSafeInteger(opts.maxSide)) {
+    throw new InvalidParamsError("maxSide must be an integer");
+  }
+  const maxSide = clampMaxSide(opts.maxSide);
+  if (!Number.isSafeInteger(overlap) || overlap < 0 || overlap > Math.floor(maxSide / 2)) {
+    throw new InvalidParamsError(`overlap must be an integer in 0..${Math.floor(maxSide / 2)}`);
+  }
+  return { layout, mode, ruler, maxSide, overlap };
+}
+
+function evidence(pixelExact) {
+  return { pixelExact, maxNoteLevel: pixelExact ? "verified-1:1" : "overview" };
+}
+
+// First calculate the virtual extent and page count only. Fold navigation
+// remains available even when allocating the corresponding page list is forbidden.
+function pageGrid({ short, long, axis, mode, maxSide, overlap }) {
+  const ratio = short <= maxSide ? { p: 1, q: 1 }
+    : mode === "integer" ? { p: 1, q: Math.ceil(short / maxSide) }
+    : autoRatio(maxSide, short);
+  const scale = ratio ?? reduced(maxSide, short);
+  const { p, q } = scale;
+  const u = Math.ceil(short * p / q);
+  const v = Math.ceil(long * p / q);
+  return {
+    layout: "pages", axis, strategy: scaleStrategy(ratio), scale, ...evidence(p === q),
+    overlap, count: v <= maxSide ? 1 : Math.ceil((v - overlap) / (maxSide - overlap)),
+    virtualSize: axis === "y" ? [u, v] : [v, u],
+  };
+}
+
+function pageRegions(grid, short, long) {
+  const { axis, count, overlap, virtualSize, scale: { p, q } } = grid;
+  const vertical = axis === "y";
+  const [u, v] = vertical ? virtualSize : [virtualSize[1], virtualSize[0]];
+  const intervals = planIntervals(v, count, overlap);
+  const reads = intervals.map(([a, b]) => [Math.floor(a * q / p), Math.min(long, Math.ceil(b * q / p))]);
+  const boundary = i => i === 0 ? 0 : i === count ? long : Math.floor((reads[i - 1][1] + reads[i][0]) / 2);
+  const region = (a, b) => vertical
+    ? { x: 0, y: a, w: short, h: b - a }
+    : { x: a, y: 0, w: b - a, h: short };
+  return intervals.map(([a, b], i) => ({
+    page: i + 1, suffix: String(i + 1).padStart(2, "0") + ".png",
+    size: vertical ? [u, b - a] : [b - a, u], u: a,
+    readRegion: region(...reads[i]),
+    coreRegion: region(boundary(i), boundary(i + 1)),
+  }));
+}
+
+function bestFold({ short, long, axis, mode, maxSide, overlap }) {
+  if (overlap >= long) return null;
+  const vertical = axis === "y";
+  const availLong = maxSide - (vertical ? RULER_TOP : RULER_LEFT);
+  let best = null;
+  for (let k = 2; k <= 4; k++) {
+    const slot = Math.floor((maxSide - (k - 1) * GUTTER) / k);
+    const availShort = slot - (vertical ? RULER_LEFT : RULER_TOP);
+    if (availShort < 1 || availLong < 1 || (!overlap && k > long)) continue;
+    const longest = Math.ceil((long - overlap) / k) + overlap;
+    const plan = planScaleToBounds(short, longest, availShort, availLong, mode);
+    const scale = plan.ratio ?? reduced(plan.renderedHeight, longest);
+    if (!best || scale.p * best.scale.q > best.scale.p * scale.q) {
+      best = { foldCount: k, strategy: plan.strategy, scale };
+    }
+  }
+  return best;
+}
+
+function foldLayout(options, best, limit) {
+  const { short, long, axis, overlap } = options;
+  const { foldCount, scale: { p, q } } = best;
+  const vertical = axis === "y";
+  const scaled = n => Math.ceil(n * p / q);
+  const pitch = scaled(short) + (vertical ? RULER_LEFT : RULER_TOP) + GUTTER;
+  const strips = planIntervals(long, foldCount, overlap).map(([a, b], i) => {
+    const src = vertical ? [0, a, short, b - a] : [a, 0, b - a, short];
+    const x = RULER_LEFT + (vertical ? i * pitch : 0);
+    const y = RULER_TOP + (vertical ? 0 : i * pitch);
+    return { id: i + 1, src, dst: [x, y, scaled(src[2]), scaled(src[3])] };
+  });
+  const grid = pageGrid({ ...options, overlap: DEFAULT_STRIP_OVERLAP });
+  const plan = {
+    layout: "fold", axis, ...best, ...evidence(false), overlap, strips, ruler: true,
+    finalWidth: Math.max(...strips.map(({ dst }) => dst[0] + dst[2])),
+    finalHeight: Math.max(...strips.map(({ dst }) => dst[1] + dst[3])),
+    pageCount: grid.count, pagesPixelExact: grid.pixelExact,
+  };
+  if (grid.count > limit) {
+    return { ...plan, bandsOmitted: true, bandsOmittedReason: "PAGE_LIMIT_EXCEEDED" };
+  }
+  plan.readingBands = pageRegions(grid, short, long).map(({ page, readRegion }) => ({
+    id: page, region: readRegion,
+    fitsSingleCrop: Math.max(readRegion.w, readRegion.h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
+  }));
+  return plan;
+}
+
+function selectLayout(item, options, maxCrops) {
+  const { layout, maxSide, ruler } = options;
+  const { width, height } = item;
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new InvalidParamsError("Expected positive integer image dimensions");
+  }
+  const axis = height >= width ? "y" : "x";
+  const short = Math.min(width, height);
+  const long = Math.max(width, height);
+  const bounds = { ...options, axis, short, long };
+  const limit = Math.min(maxCrops, MAX_TILES_PER_CALL);
+  const direct = layout !== "pages" && !ruler && long <= maxSide;
+  if (!direct) {
+    if (item.format !== undefined) requirePixelOps(item);
+    else if (width * height > MAX_DECODE_PIXELS || item.bytes > MAX_DECODE_FILE_BYTES) {
+      // Even size-only planning must not suggest an impossible crop or fold.
+      throw new Error("Image exceeds the 64 MP / 100 MiB decode budget");
+    }
+  }
+  if (layout === "pages") {
+    const grid = pageGrid(bounds);
+    if (grid.count > limit) {
+      const error = new InvalidParamsError(`PAGE_LIMIT_EXCEEDED: required ${grid.count} pages; limit ${limit}`);
+      error.details = {
+        error: "PAGE_LIMIT_EXCEEDED", requiredPages: grid.count, limit,
+        recommendation: "Use fold for navigation and crop selected original regions.",
+      };
+      throw error;
+    }
+    return { ...grid, originalSize: [width, height], pages: pageRegions(grid, short, long) };
+  }
+  const single = planOverviewScale(width, height, options);
+  if (layout === "fold" || (layout === "auto" && ruler && long > maxSide && long >= 2 * short)) {
+    const fold = bestFold(bounds);
+    if (!fold && layout === "fold") throw new InvalidParamsError("No feasible fold for this size and overlap");
+    const one = single.ratio ?? reduced(axis === "y" ? single.renderedHeight : single.renderedWidth, long);
+    if (fold && (layout === "fold" || 4 * fold.scale.p * one.q >= 5 * one.p * fold.scale.q)) {
+      return foldLayout(bounds, fold, limit);
+    }
+  }
+  return { ...single, layout: "single", ...evidence(direct) };
+}
+
+export function planOverviewLayout(itemOrSize, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
+  const item = Array.isArray(itemOrSize) ? { width: itemOrSize[0], height: itemOrSize[1] } : itemOrSize;
+  return selectLayout(item, layoutOptions(opts), maxCrops);
 }
 
 // Reserve the entire batch under the vault lock. The closing pass renews its
@@ -390,75 +598,130 @@ function withCacheBatch(vault, paths, render) {
   });
 }
 
-/** Generate (or reuse cached) overview PNG in vault.cropsDir. */
-export function generateOverview(vault, item, opts = {}) {
-  const ruler = opts.ruler !== false;
-  const targetMaxSide = clampMaxSide(opts.maxSide);
-  const mode = opts.mode || "auto";
-  const blobPath = vault.absPath(item.blobRelPath);
-  const orientation = { exifOrientation: item.exifOrientation ?? 1 };
-  if (orientation.exifOrientation !== 1) {
-    orientation.orientationNote = `JPEG has EXIF Orientation=${item.exifOrientation}; coordinates refer to raw decoded pixel matrix.`;
+// Use a strided view of the original matrix. Only the rendered strip and its
+// ruler need scratch space; copying rows (not alpha compositing) preserves RGBA.
+function renderFold(src, plan) {
+  const { finalWidth: width, finalHeight: height, axis, scale } = plan;
+  const data = new Uint8Array(width * height * 4);
+  fillRect(data, width, height, 0, 0, width, height, 209, 213, 219);
+  for (const strip of plan.strips) {
+    const [x, y, w, h] = strip.src;
+    const [dx, dy, dstW, dstH] = strip.dst;
+    const view = { width: w, height: h, stride: src.width, data: src.data.subarray((y * src.width + x) * 4) };
+    const content = renderAreaWindow(view, { ...scale, dstW, dstH });
+    const label = (axis === "y" ? "C" : "R") + strip.id;
+    const framed = addOuterPixelRuler(content, w, h, scale, { x, y, label });
+    const rowBytes = framed.width * 4;
+    for (let row = 0; row < framed.height; row++) {
+      const offset = ((dy - RULER_TOP + row) * width + dx - RULER_LEFT) * 4;
+      data.set(framed.data.subarray(row * rowBytes, (row + 1) * rowBytes), offset);
+    }
+  }
+  return { width, height, data };
+}
+
+function renderSingle(src, plan) {
+  let rendered = src;
+  if (plan.ratio?.p === 1) {
+    rendered = downscaleIntegerBox(src, plan.ratio.q);
+  } else if (plan.strategy !== "native-1:1") {
+    rendered = downscaleArea(src, plan.renderedWidth, plan.renderedHeight, plan.ratio);
+  }
+  return plan.ruler ? addOuterPixelRuler(rendered, src.width, src.height, plan.ratio) : rendered;
+}
+
+function renderPages(vault, item, plan, filePrefix) {
+  const paths = plan.pages.map(page => path.join(vault.cropsDir, filePrefix + page.suffix));
+  withCacheBatch(vault, new Set(paths), () => {
+    let src;
+    for (const page of plan.pages) {
+      const file = paths[page.page - 1];
+      page.cached = fs.existsSync(file);
+      if (page.cached) continue;
+      src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
+      const image = renderAreaWindow(src, {
+        ...plan.scale,
+        dstX: plan.axis === "x" ? page.u : 0,
+        dstY: plan.axis === "y" ? page.u : 0,
+        dstW: page.size[0], dstH: page.size[1],
+      });
+      atomicWriteFile(file, encodePng(image));
+    }
+  });
+  return { ...plan, cropsDir: vault.cropsDir, filePrefix };
+}
+
+function renderOverview(vault, item, options, plan, protectedPaths) {
+  const { sha256, width, height, exifOrientation = 1 } = item;
+  const identity = { sha256, shortId: sha256.slice(0, 12), exifOrientation };
+  if (exifOrientation !== 1) {
+    identity.orientationNote = `JPEG has EXIF Orientation=${exifOrientation}; coordinates refer to raw decoded pixel matrix.`;
   }
 
-  // Clamp BEFORE checking direct-blob return (P1-17)
-  if (Math.max(item.width, item.height) <= targetMaxSide && !ruler) {
+  const { maxSide, overlap, mode } = options;
+  const tag = `m${maxSide}_o${overlap}_${mode === "integer" ? "i" : "a"}`;
+  const prefix = `${sha256}_ov_${ALGO_VERSION}_`;
+  if (plan.layout === "pages") {
+    return { ...identity, ...renderPages(vault, item, plan, `${prefix}${PAGES_VERSION}_${tag}_`) };
+  }
+
+  const originalSize = `${width}x${height}`;
+  const blobPath = vault.absPath(item.blobRelPath);
+  if (plan.pixelExact) {
     return {
-      sha256: item.sha256,
-      shortId: item.sha256.slice(0, 12),
-      originalSize: `${item.width}x${item.height}`,
-      outputSize: `${item.width}x${item.height}`,
-      strategy: "direct-blob",
-      divisor: 1,
-      ruler: false,
-      cached: true,
-      outputPath: blobPath,
-      ...orientation,
+      ...identity, layout: "single", originalSize, outputSize: originalSize, strategy: "direct-blob",
+      divisor: 1, ruler: false, cached: true, outputPath: blobPath, ...evidence(true),
     };
   }
 
-  requirePixelOps(item);
-  const plan = planOverviewScale(item.width, item.height, { maxSide: targetMaxSide, ruler, mode });
-  const cacheName = `${item.sha256}_ov_${ALGO_VERSION}_${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${targetMaxSide}_r${ruler ? 1 : 0}.png`;
-  const outPath = path.join(vault.cropsDir, cacheName);
-
-  // A failed reservation/render must not consume a slot in the caller's batch.
-  const reserved = new Set(opts.protectedPaths);
-  reserved.add(outPath);
+  const folded = plan.layout === "fold";
+  const key = folded ? `${FOLD_VERSION}_${tag}_k${plan.foldCount}`
+    : `${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${maxSide}_r${plan.ruler ? 1 : 0}`;
+  const outputPath = path.join(vault.cropsDir, prefix + key + ".png");
+  const reserved = new Set(protectedPaths);
+  reserved.add(outputPath);
   const cached = withCacheBatch(vault, reserved, () => {
-    if (fs.existsSync(outPath)) return true;
+    if (fs.existsSync(outputPath)) return true;
     const src = decodeImageFile(blobPath, item.format, item);
-    let rendered;
-    if (plan.strategy === "native-1:1") {
-      rendered = src;
-    } else if (plan.ratio?.p === 1) {
-      rendered = downscaleIntegerBox(src, plan.ratio.q);
-    } else {
-      rendered = downscaleArea(src, plan.renderedWidth, plan.renderedHeight, plan.ratio);
-    }
-    const finalImg = ruler ? addOuterPixelRuler(rendered, item.width, item.height, plan.ratio) : rendered;
-    vault.ensureLayout();
-    atomicWriteFile(outPath, encodePng(finalImg));
+    const image = folded ? renderFold(src, plan) : renderSingle(src, plan);
+    atomicWriteFile(outputPath, encodePng(image));
     return false;
   });
-
-  return {
-    sha256: item.sha256,
-    shortId: item.sha256.slice(0, 12),
-    originalSize: `${item.width}x${item.height}`,
-    outputSize: `${plan.finalWidth}x${plan.finalHeight}`,
-    renderedImageSize: `${plan.renderedWidth}x${plan.renderedHeight}`,
-    strategy: plan.strategy,
-    divisor: plan.divisor,
-    ...(plan.ratio && { ratio: plan.ratio }),
-    ruler,
-    rulerNote: ruler
-      ? "Ticks are original 0-based pixels. Crop only for illegible text or details."
-      : null,
-    cached,
-    outputPath: outPath,
-    ...orientation,
+  const result = {
+    ...identity, originalSize, outputSize: `${plan.finalWidth}x${plan.finalHeight}`,
+    outputPath, cached, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
   };
+  if (folded) {
+    return {
+      ...result, ...plan,
+      rulerNote: "Ticks are absolute original 0-based pixels. Crop strips.src or readingBands, never mosaic coordinates. For one crop of a reading band with fitsSingleCrop:true and long edge 1801–2000 px, set autoTile: false.",
+    };
+  }
+  return {
+    ...result, renderedImageSize: `${plan.renderedWidth}x${plan.renderedHeight}`,
+    divisor: plan.divisor, ...(plan.ratio && { ratio: plan.ratio }),
+    rulerNote: plan.ruler ? "Ticks are original 0-based pixels. Crop only for illegible text or details." : null,
+  };
+}
+
+export function generateOverview(vault, item, opts = {}) {
+  const options = layoutOptions(opts);
+  const plan = selectLayout(item, options, vault.maxCrops);
+  return renderOverview(vault, item, options, plan, opts.protectedPaths);
+}
+
+/** Preflight the same snapshot that resolveRef will archive, including the page quota. */
+export function overviewRef(vault, ref, opts = {}, meta = {}) {
+  const options = layoutOptions(opts);
+  let plan;
+  const item = vault.resolveRef(ref, {
+    ...meta, autoIngest: true,
+    beforeIngest(snapshot) {
+      plan = selectLayout(snapshot, options, vault.maxCrops);
+    },
+  });
+  plan ??= selectLayout(item, options, vault.maxCrops);
+  return renderOverview(vault, item, options, plan, opts.protectedPaths);
 }
 
 /**
@@ -493,7 +756,7 @@ export function cropRgba(src, x, y, w, h) {
   const srcData = src.data;
 
   for (let row = 0; row < rect.h; row++) {
-    const srcOff = ((rect.y + row) * src.width + rect.x) * 4;
+    const srcOff = ((rect.y + row) * (src.stride ?? src.width) + rect.x) * 4;
     const dstOff = row * rect.w * 4;
     out.set(srcData.subarray(srcOff, srcOff + rect.w * 4), dstOff);
   }

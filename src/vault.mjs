@@ -490,11 +490,16 @@ function recommend(item) {
   if (item.noteStatus === "verified-1:1" && item.notePath) return "Read notePath first. Load pixels only for uncovered details.";
   if (item.fitsLosslessReadFile) return "Read blobPath directly.";
   if (!item.pixelOpsSupported) return "No local pixel operations. Use blobPath for orientation only, not verbatim text.";
-  if (item.isLongStrip) {
-    const nav = item.overviewPath ? "overviewPath" : "explicit iris_overview";
-    return `For verbatim reading use 1D iris_crop along the long axis (overlap: 120); use ${nav} for navigation.`;
+  if (item.overviewLayout === "fold") {
+    const reading = item.bandsOmitted
+      ? "Page limit exceeded."
+      : `Use iris_overview(layout:"pages") for sequential ${item.pagesPixelExact ? "1:1" : "scaled"} reading.`;
+    return `Read overviewPath for navigation (absolute original ticks). ${reading} Use iris_crop for exact details.`;
   }
   const first = item.overviewPath ? "Read overviewPath" : "Use iris_overview";
+  if (item.isLongStrip) {
+    return `${first} for navigation. Use iris_overview(layout:"pages") for sequential reading or iris_crop for exact details.`;
+  }
   return `${first}. Stop if legible; crop 1:1 only for unclear text or fine detail.`;
 }
 
@@ -734,18 +739,33 @@ export class IrisVault {
         const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
         const { item, deduplicated, sourcesCount } = this.inspectRecord(ref, meta, bySha);
         const result = this.buildInspectResult(item, { deduplicated, sourcesCount });
-        const eligible = auto && !result.fitsLosslessReadFile && !result.isLongStrip &&
-          result.noteStatus !== "verified-1:1";
+        const eligible = auto && !result.fitsLosslessReadFile && result.noteStatus !== "verified-1:1";
         if (!result.pixelOpsSupported || !(meta.overview || eligible)) return result;
 
         if (!previews.has(item.sha256)) {
           try {
-            const ov = generateOverview(this, item, { protectedPaths });
+            const ov = generateOverview(this, item, { layout: "auto", protectedPaths });
             protectedPaths.add(ov.outputPath);
-            previews.set(item.sha256, {
+            const preview = {
               overviewPath: ov.outputPath, overviewSize: ov.outputSize,
               overviewStrategy: ov.strategy, overviewCached: ov.cached,
-            });
+              overviewLayout: ov.layout, pixelExact: ov.pixelExact, maxNoteLevel: ov.maxNoteLevel,
+            };
+            if (ov.layout === "fold") {
+              Object.assign(preview, {
+                foldAxis: ov.axis, foldCount: ov.foldCount,
+                pageCount: ov.pageCount, pagesPixelExact: ov.pagesPixelExact,
+              });
+              if (ov.bandsOmitted) {
+                preview.bandsOmitted = true;
+                preview.bandsOmittedReason = ov.bandsOmittedReason;
+              }
+              if (paths.length === 1) {
+                preview.strips = ov.strips;
+                if (ov.readingBands) preview.readingBands = ov.readingBands;
+              }
+            }
+            previews.set(item.sha256, preview);
           } catch (err) {
             previews.set(item.sha256, { overviewError: shorten(err.message, 240) });
           }
@@ -790,6 +810,12 @@ export class IrisVault {
   // A path is read once. Validate against the exact bytes that will be published;
   // a metadata change or observation is part of that same write, not a second ingest.
   edit(ref, meta, { snapshot = null, bySha = false, noteAction = null } = {}) {
+    // Layout and quota depend only on this immutable snapshot. Reject them
+    // before even creating a lock directory in a fresh vault.
+    if (snapshot) meta.beforeIngest?.({
+      ...snapshot.header, sha256: snapshot.sha256, bytes: snapshot.buf.length,
+      fileMtime: snapshot.stat.mtime.toISOString(),
+    });
     return this.withLock(() => {
       const index = this.loadIndex();
       const match = snapshot ? null : this.findRef(index, ref);
@@ -811,7 +837,6 @@ export class IrisVault {
       if (snapshot) {
         const { ext, ...header } = snapshot.header;
         image = { ...header, bytes: snapshot.buf.length, fileMtime: snapshot.stat.mtime.toISOString() };
-        meta.beforeIngest?.({ ...image, sha256: sha });
         template = {
           schemaVersion: NOTE_SCHEMA_VERSION, sha256: sha, blobRelPath: this.blobRelPath(sha, ext),
           image, userTitle: "", aiTitle: "", summary: "", tags: [], projects: [], clients: [],

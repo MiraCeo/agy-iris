@@ -4,18 +4,18 @@
  * Shares core vault/imaging/action-resolution logic with the Stdio MCP server.
  */
 
-import { cropRef, generateOverview } from "./imaging.mjs";
+import { cropRef, overviewRef } from "./imaging.mjs";
 import { SERVER_INFO, resolveNoteAction, startStdioServer } from "./mcp-server.mjs";
-import { IrisVault } from "./vault.mjs";
+import { InvalidParamsError, IrisVault } from "./vault.mjs";
 
 function printHelp() {
   console.log(`agy-iris v${SERVER_INFO.version} — Immutable Raw Image Store for Antigravity (CLI & Stdio MCP)
 
 Usage:
   agy-iris inspect <path-or-ref...> [--overview|--no-overview] [--client agy] [--via local-path] [--conversation-id <cid>] [--project <name>] [--tag <t>] [--user-title "..."] [--vault <dir>]
-  agy-iris overview <ref> [--no-ruler] [--mode auto|integer] [--max-side 2000] [--vault <dir>]
+  agy-iris overview <ref> [--layout auto|single|fold|pages] [--overlap 120] [--ruler|--no-ruler] [--mode auto|integer] [--max-side 2000] [--vault <dir>]
   agy-iris crop <ref> --box x,y,w,h [--box ...] [--overlap 60] [--no-auto-tile] [--vault <dir>]
-  agy-iris crop <ref> --grid COLSxROWS [--overlap 60] [--vault <dir>]
+  agy-iris crop <ref> --grid COLSxROWS [--overlap 60] [--no-auto-tile] [--vault <dir>]
   agy-iris note <ref> [--read] [--vault <dir>]
   agy-iris note <ref> --level overview|verified-1:1 --text "..." [--region x,y,w,h|--full] [--ai-title "..."] [--user-title "..."] [--summary "..."] [--tag <t>] [--project <p>] [--client agy] [--model <m>] [--conversation-id <cid>]
   agy-iris note <ref> --meta [--ai-title "..."] [--user-title "..."] [--summary "..."] [--tag <t>] [--project <p>]
@@ -58,8 +58,11 @@ export function parseArgs(argv) {
     } else if (a === "--overview" || a === "--no-overview") {
       if (flags.overview !== undefined) throw new Error("Specify only one overview flag");
       flags.overview = a === "--overview";
-    } else if (a === "--no-ruler") {
-      flags.ruler = false;
+    } else if (a === "--ruler" || a === "--no-ruler") {
+      if (flags.ruler !== undefined) throw new Error("Specify only one ruler flag");
+      flags.ruler = a === "--ruler";
+    } else if (a === "--layout" && i + 1 < argv.length) {
+      flags.layout = argv[++i];
     } else if (a === "--no-auto-tile") {
       flags.autoTile = false;
     } else if (a === "--read") {
@@ -92,7 +95,9 @@ export function parseArgs(argv) {
     } else if (a === "--grid" && i + 1 < argv.length) {
       flags.grid = parseGridString(argv[++i]);
     } else if (a === "--overlap" && i + 1 < argv.length) {
-      flags.overlap = Number(argv[++i]);
+      const overlap = argv[++i];
+      if (!overlap.trim() || !Number.isSafeInteger(Number(overlap))) throw new Error("Invalid --overlap");
+      flags.overlap = Number(overlap);
     } else if (a === "--level" && i + 1 < argv.length) {
       flags.level = argv[++i];
     } else if (a === "--text" && i + 1 < argv.length) {
@@ -121,7 +126,18 @@ export function parseArgs(argv) {
       positionals.push(a);
     }
   }
-  return { command: positionals[0] || "", rest: positionals.slice(1), flags };
+  const command = positionals[0] || "";
+  if (command !== "overview") {
+    if (flags.ruler !== undefined) throw new Error(`${flags.ruler ? "--ruler" : "--no-ruler"} only applies to overview`);
+    if (flags.layout !== undefined) throw new Error("--layout only applies to overview");
+  }
+  if (flags.overlap !== undefined && command !== "overview" && command !== "crop") {
+    throw new Error("--overlap only applies to overview and crop");
+  }
+  if (flags.overview !== undefined && command !== "inspect") {
+    throw new Error("--overview and --no-overview only apply to inspect");
+  }
+  return { command, rest: positionals.slice(1), flags };
 }
 
 function main() {
@@ -138,9 +154,6 @@ function main() {
   }
 
   const vault = new IrisVault(flags.vault);
-  if (flags.overview !== undefined && command !== "inspect") {
-    throw new Error("--overview and --no-overview only apply to inspect");
-  }
 
   if (command === "inspect") {
     if (rest.length === 0) throw new Error("inspect requires at least one file path or sha256 ref");
@@ -159,16 +172,16 @@ function main() {
     if (!rest[0]) throw new Error("overview requires a sha256 ref or file path");
     if (flags.mode !== undefined && !["integer", "auto"].includes(flags.mode)) throw new Error("Invalid --mode");
     if (flags.maxSide !== undefined && !Number.isSafeInteger(flags.maxSide)) throw new Error("Invalid --max-side");
-    const item = vault.resolveRef(rest[0], {
-      autoIngest: true,
+    const res = overviewRef(vault, rest[0], {
+      layout: flags.layout,
+      overlap: flags.overlap,
+      ruler: flags.ruler,
+      mode: flags.mode,
+      maxSide: flags.maxSide,
+    }, {
       client: flags.client || "cli",
       conversationId: flags.conversationId,
       project: flags.project,
-    });
-    const res = generateOverview(vault, item, {
-      ruler: flags.ruler !== false,
-      mode: flags.mode || "auto",
-      maxSide: flags.maxSide,
     });
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -179,7 +192,7 @@ function main() {
     const res = cropRef(vault, rest[0], {
       boxes: flags.boxes.length > 0 ? flags.boxes : undefined,
       grid: flags.grid,
-      overlap: flags.overlap,
+      ...(flags.overlap !== undefined && { overlap: flags.overlap }),
       autoTile: flags.autoTile !== false,
     }, {
       client: flags.client || "cli",
@@ -278,6 +291,8 @@ function main() {
 try {
   main();
 } catch (err) {
-  console.error(`agy-iris error: ${err.message}`);
+  console.error(err instanceof InvalidParamsError && err.details
+    ? JSON.stringify(err.details)
+    : `agy-iris error: ${err.message}`);
   process.exit(1);
 }

@@ -11,14 +11,14 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { cropRef, generateOverview } from "./imaging.mjs";
+import { cropRef, overviewRef } from "./imaging.mjs";
 import { InvalidParamsError, IrisVault } from "./vault.mjs";
 
 export { InvalidParamsError };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.1.1",
+  version: "0.1.2",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
@@ -53,7 +53,7 @@ const observation = {
 export const TOOLS = [
   {
     name: "iris_inspect",
-    description: "Archive paths or look up SHA refs. A single large supported image gets overviewPath unless verified or a long strip. Read that path before cropping.",
+    description: "Archive paths or look up SHA refs. Single large supported images get one single/fold preview unless verified. Skip with overview:false for pages.",
     inputSchema: {
       type: "object",
       properties: {
@@ -66,13 +66,16 @@ export const TOOLS = [
   },
   {
     name: "iris_overview",
-    description: "Explicit overview for navigation or changed settings. Read outputPath; ruler shows original 0-based pixels.",
+    description: "Navigate with single/fold or read pages in order. Coordinates are original 0-based pixels. Honor pixelExact and maxNoteLevel.",
     inputSchema: {
       type: "object",
       properties: {
-        ref, ruler: { type: "boolean", description: "Outer ruler (default true)." },
+        ref,
+        layout: { type: "string", enum: ["auto", "single", "fold", "pages"], description: "Auto selects single or fold. For pages join cropsDir and filePrefix + suffix." },
+        ruler: { type: "boolean", description: "Required on fold, off on pages." },
+        overlap: { ...integer, description: "Fold: source px. Pages: output px. Default 120." },
         mode: { type: "string", enum: ["auto", "integer"], description: "Auto: rational/area fit. Integer: strict 1/k BOX." },
-        maxSide: { ...integer, description: "256..2000 px including ruler." },
+        maxSide: { ...integer, description: "256..2000 px including any ruler." },
         ...source, ...common,
       },
       required: ["ref"],
@@ -185,7 +188,7 @@ export function truncateUtf8Safe(str, maxBytes, suffix = "...") {
 function fit(value, maxBytes) {
   try {
     const text = JSON.stringify(value);
-    return text && Buffer.byteLength(text) <= maxBytes ? text : null;
+    return text && Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
   } catch {
     return null; // e.g. excessive nesting
   }
@@ -278,7 +281,26 @@ function serializeCrops(result, cropsDir) {
   return serializeBoundedJson(compact);
 }
 
-// Keep actionable paths ahead of unbounded titles, tags and provenance.
+// A page manifest is indivisible: generic list truncation would lose reading order
+// and the ownership boundary between neighboring pages.
+export function serializePages(result, vaultDir) {
+  const cropsDir = result.cropsDir ?? path.join(vaultDir, "crops");
+  const absolute = fit({ ...result, cropsDir }, MAX_INLINE_BYTES);
+  if (absolute) return absolute;
+  const relative = fit({ ...result, cropsDir: "crops", relativeToVault: true }, MAX_INLINE_BYTES);
+  if (!relative) throw new Error("Complete page manifest exceeds 8000 bytes");
+  return relative;
+}
+
+function serializeOverview(result, vaultDir) {
+  if (result.layout === "pages") return serializePages(result, vaultDir);
+  const direct = fit(result, MAX_INLINE_BYTES);
+  if (direct) return direct;
+  const outputPath = path.relative(vaultDir, result.outputPath);
+  return serializeBoundedJson({ ...result, outputPath, relativeToVault: true });
+}
+
+// Preserve all preview paths and their precision contracts before unbounded metadata.
 function serializeInspect(vault, items) {
   const payload = { vaultDir: vault.root, count: items.length, items };
   if (items.length <= 3) {
@@ -286,6 +308,24 @@ function serializeInspect(vault, items) {
     if (complete) return complete;
     payload.truncated = true;
     payload.items = items.map(({ userTitle, aiTitle, summary, tags, clients, projects, originalNames, ...item }) => item);
+    const compact = fit(payload, MAX_INLINE_BYTES);
+    if (compact) return compact;
+    delete payload.vaultDir;
+    payload.relativeToVault = true;
+    for (const item of payload.items) {
+      for (const key of ["blobPath", "notePath", "overviewPath"]) {
+        if (item[key]) item[key] = path.relative(vault.root, item[key]);
+      }
+    }
+    const relative = fit(payload, MAX_INLINE_BYTES);
+    if (relative) return relative;
+    for (const item of payload.items) {
+      if (item.readingBands) {
+        delete item.readingBands;
+        item.bandsOmitted = true;
+        item.bandsOmittedReason = "inline byte limit";
+      }
+    }
   }
   return serializeBoundedJson(payload, MAX_INLINE_BYTES, vault.indexPath);
 }
@@ -349,9 +389,10 @@ export function executeTool(name, args = {}) {
   }
 
   if (name === "iris_overview") {
-    const item = vault.resolveRef(a.ref, { ...a, autoIngest: true, client: a.client || "agy" });
-    const res = generateOverview(vault, item, a);
-    return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.outputPath) };
+    const result = overviewRef(vault, a.ref, a, {
+      client: a.client || "agy", project: a.project, conversationId: a.conversationId,
+    });
+    return { text: serializeOverview(result, vault.root) };
   }
 
   if (name === "iris_crop") {
@@ -389,9 +430,11 @@ export function executeTool(name, args = {}) {
   return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.indexPath) };
 }
 
-function rpcError(id, code, message) {
+function rpcError(id, code, message, data) {
   // Leave room for JSON escaping even for arbitrary method names and diagnostics.
-  return { jsonrpc: "2.0", id, error: { code, message: truncateUtf8Safe(message, 1000) } };
+  const error = { code, message: truncateUtf8Safe(message, 1000) };
+  if (data) error.data = data;
+  return { jsonrpc: "2.0", id, error };
 }
 
 export function createMcpHandler() {
@@ -448,7 +491,7 @@ export function createMcpHandler() {
     try {
       out = executeTool(params.name, params.arguments);
     } catch (err) {
-      if (err instanceof UnknownToolError || err instanceof InvalidParamsError) return rpcError(id, -32602, err.message);
+      if (err instanceof UnknownToolError || err instanceof InvalidParamsError) return rpcError(id, -32602, err.message, err.details);
       const error = truncateUtf8Safe(err.message || "Tool execution failed", 1000);
       out = { isError: true, text: serializeBoundedJson({ tool: params.name, error }) };
     }
