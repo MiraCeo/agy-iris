@@ -322,7 +322,8 @@ test("MCP lifecycle rejects premature, malformed, batched or repeated initializa
   assert.equal(old.handlePayload({ ...init, params: { ...initParams, protocolVersion: version } }).result.protocolVersion, version);
 });
 
-test("8000B cap holds for long paths, deep data, omitted final observation and tool errors", () => {
+test("8000B cap holds for long paths, deep data, omitted final observation and tool errors", t => {
+  const { tmp, vaultDir } = fixture(t);
   const huge = "图🙂\n".repeat(4000);
   const note = { observations: [{ text: huge }] };
   const dropped = boundedJson(serializeBoundedJson({ note, tags: ["x".repeat(7900)] }));
@@ -346,9 +347,9 @@ test("8000B cap holds for long paths, deep data, omitted final observation and t
   assert.equal(boundedJson(JSON.stringify(unknown)).error.code, -32601);
   const invalid = request("tools/call", { name: "iris_inspect", arguments: { paths: [deep] } });
   assert.equal(invalid.error.code, -32602);
-  const longPath = request("tools/call", { name: "iris_index", arguments: { vaultDir: "大".repeat(3000) } });
+  const longPath = request("tools/call", { name: "iris_index", arguments: { vaultDir: path.join(tmp, "大".repeat(3000)) } });
   boundedJson(longPath.result.content[0].text);
-  const failed = request("tools/call", { name: "iris_note", arguments: { ref: huge, vaultDir: REPO_ROOT } });
+  const failed = request("tools/call", { name: "iris_note", arguments: { ref: huge, vaultDir } });
   assert.equal(failed.result.isError, true);
   assert.ok(boundedJson(failed.result.content[0].text).error);
 });
@@ -468,7 +469,12 @@ test("Stdio MCP: real entrypoint, negotiated session, batches, errors, provenanc
   };
   assert.equal(result(8).items[0].sha256, sha);
   assert.equal(result(9).items[0].sha256, sha);
-  assert.equal(result(10).matched, 1);
+  const directory = result(10);
+  const date = directory.items[0].date;
+  assert.match(date, /^\d{4}-\d{2}-\d{2}$/);
+  assert.deepEqual(directory, {
+    matched: 1, scanned: 1, items: [{ ref: sha.slice(0, 12), date, title: "board.png" }], nextCursor: null,
+  });
   assert.equal(replies.find(r => r.id === 11).error.code, -32602);
   assert.equal(result(12).aiTitle, "字".repeat(159) + "🙂");
   assert.equal(result(13).truncated, true);
@@ -917,7 +923,62 @@ test("an invalid region plus failed release marks the vault offline before -3260
   assert.equal(body(replies[3]).noteCommitted, true);
 });
 
-test("iris_index minimal summary keeps recovery fields when even zero entries exceed 8000B", t => {
+for (const phase of ["decode", "resolve path"]) {
+  test(`P1-06: failed recovery unlock survives a second note's ${phase} error and blocks only that vault`, t => {
+    const { tmp, vaultDir, png } = fixture(t);
+    const { run, request, body } = session(vaultDir);
+    const vault = new IrisVault(vaultDir);
+    const a = vault.ingestFile(png("pending", 12, 14));
+    const b = vault.ingestFile(png("unreadable", 13, 14));
+    const interrupted = t.mock.method(vault, "saveIndex", () => { throw new Error("projection interrupted"); });
+    const receipt = vault.appendNote(a.sha256, { level: "overview", content: "recover A once" });
+    interrupted.mock.restore();
+    assert.equal(receipt.pendingRecovery, true);
+    assert.equal(vault.readIntent(vault.pendingFiles()[0]).kind, "reindex");
+
+    if (phase === "decode") {
+      fs.writeFileSync(b.notePath, Buffer.from([0xff]));
+    } else {
+      const absPath = IrisVault.prototype.absPath;
+      t.mock.method(IrisVault.prototype, "absPath", function (rel) {
+        if (rel === vault.noteRelPath(b.sha256)) {
+          throw Object.assign(new Error("note path unavailable"), { code: "EIO", details: { sha256: b.sha256 } });
+        }
+        return absPath.call(this, rel);
+      });
+    }
+    const remove = fs.rmdirSync;
+    const unlock = t.mock.method(fs, "rmdirSync", dir => {
+      if (dir === vault.lockPath) throw new Error("recovery unlock failed");
+      return remove(dir);
+    });
+    const loads = t.mock.method(IrisVault.prototype, "loadIndex");
+    const [failed, blocked, other] = run([
+      request("iris_note", { action: "read", ref: b.sha256 }),
+      request("iris_index", { fields: [] }),
+      request("iris_index", { fields: [], vaultDir: path.join(tmp, "other") }),
+    ]);
+    unlock.mock.restore();
+    assert.equal(vault.pendingFiles().length, 0);
+    assert.equal(vault.loadIndexRaw().items[a.sha256].noteStatus, "overview");
+    assert.ok(fs.existsSync(vault.lockPath));
+    assert.equal(failed.result.isError, true);
+    const error = body(failed);
+    assert.equal(error.code, phase === "decode" ? "ERR_ENCODING_INVALID_ENCODED_DATA" : "EIO");
+    if (phase !== "decode") assert.equal(error.sha256, b.sha256);
+    assert.equal(error.lockReleased, false);
+    assert.equal(error.lockRecovery, "offline-lock-recovery");
+    assert.equal(error.retryable, false);
+    assert.equal(error.lockError, "recovery unlock failed");
+    assert.equal(blocked.result.isError, true);
+    assert.equal(body(blocked).code, "LOCK_RECOVERY_REQUIRED");
+    assert.equal(other.result.isError, false);
+    assert.equal(body(other).matched, 0);
+    assert.equal(loads.mock.callCount(), 2); // first read + unrelated vault only
+  });
+}
+
+test("iris_index stats keeps recovery fields even when client names exceed 8000B", t => {
   const { vaultDir, png } = fixture(t);
   const vault = new IrisVault(vaultDir);
   const { sha256 } = vault.ingestFile(png("index", 12, 17), { client: "😃".repeat(3000) });
@@ -929,10 +990,13 @@ test("iris_index minimal summary keeps recovery fields when even zero entries ex
     if (dir === vault.lockPath) throw new Error("release after reindex");
     rmdir(dir);
   });
-  const result = boundedJson(executeTool("iris_index", { vaultDir }).text);
+  const result = boundedJson(executeTool("iris_index", { vaultDir, stats: true }).text);
   fault.mock.restore();
   assert.equal(result.truncated, true);
-  assert.equal(result.omittedCount, 1);
+  assert.equal(result.omittedClients, 1);
+  assert.equal(result.totalItems, 1);
+  assert.equal(result.items, undefined);
+  assert.equal(result.lockError, "release after reindex");
   assert.equal(result.lockReleased, false);
   assert.equal(result.lockRecovery, "offline-lock-recovery");
   assert.equal(result.retryable, false);

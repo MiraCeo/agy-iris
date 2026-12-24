@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { fixture as indexFixture } from "./index-fixture.mjs";
 import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { parseArgs } from "../src/cli.mjs";
 import { createMcpHandler, executeTool } from "../src/mcp-server.mjs";
+import { IrisVault } from "../src/vault.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = path.join(REPO_ROOT, "src", "cli.mjs");
@@ -163,6 +165,19 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
 
     const idx = await runCli(["index", "--client", "agy", "--conversation-id", "cid-cli-1", "--vault", vaultDir]);
     assert.equal(idx.matched, 1);
+    assert.equal(idx.showing, 1);
+    assert.equal(idx.totalItems, 1);
+    assert.equal(idx.byNoteStatus["verified-1:1"], 1);
+    assert.equal(idx.byClient.agy, 1);
+    assert.equal(idx.totalBlobBytes, idx.items[0].bytes);
+    assert.equal(idx.indexPath, path.join(idx.vaultDir, "index.json"));
+    assert.deepEqual(Object.keys(idx.items[0]).sort(), [
+      "shortId", "sha256", "format", "size", "bytes", "fileMtime", "noteStatus", "userTitle", "aiTitle",
+      "summary", "tags", "projects", "clients", "originalNames", "blobPath", "notePath",
+    ].sort());
+    assert.equal(idx.items[0].sha256, sha);
+    assert.equal(idx.items[0].shortId, sha.slice(0, 12));
+    assert.equal(idx.items[0].aiTitle, "AI CLI Title");
 
     const ver = await runCli(["verify", "--vault", vaultDir]);
     assert.equal(ver.ok, true);
@@ -180,7 +195,7 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
   }
 });
 
-function commandFixture(t, maxCrops = 120) {
+function commandFixture(t, maxCrops = 120, nodeArgs = []) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-cli-boundary-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const vaultDir = path.join(tmp, "vault");
@@ -189,7 +204,7 @@ function commandFixture(t, maxCrops = 120) {
     const files = ["stdout", "stderr"].map(name => path.join(tmp, name));
     const fds = files.map(file => fs.openSync(file, "w"));
     try {
-      const run = spawnSync(process.execPath, [CLI_PATH, ...args], {
+      const run = spawnSync(process.execPath, [...nodeArgs, CLI_PATH, ...args], {
         cwd: tmp, stdio: ["ignore", ...fds], windowsHide: true, env, timeout: 10000,
       });
       assert.ifError(run.error);
@@ -206,6 +221,45 @@ function commandFixture(t, maxCrops = 120) {
   };
   return { tmp, vaultDir, spawn, png };
 }
+
+test("P1-07: CLI index reports both a failed recovery unlock and a later EMFILE on stderr", t => {
+  const { tmp, vaultDir, png, spawn } = commandFixture(t, 120, ["--import", "./fault.mjs"]);
+  const vault = new IrisVault(vaultDir);
+  const { sha256, notePath } = vault.ingestFile(png("pending", 12), { conversationId: "C" });
+  const pending = path.join(vault.pendingDir, sha256 + ".json");
+  fs.writeFileSync(pending, JSON.stringify({ schemaVersion: 1, kind: "reindex", operationId: "recovery", sha256 }));
+  // Let recovery read the real note. Only fail the second read, after unlock.
+  fs.writeFileSync(path.join(tmp, "fault.mjs"), `
+    import fs from "node:fs";
+    const { rmdirSync, readFileSync } = fs;
+    fs.rmdirSync = (dir, ...args) => {
+      if (dir !== ${JSON.stringify(vault.lockPath)}) return rmdirSync(dir, ...args);
+      fs.readFileSync = (file, ...args) => {
+        if (file === ${JSON.stringify(notePath)}) throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+        return readFileSync(file, ...args);
+      };
+      throw new Error("unlock after reindex failed");
+    };
+  `);
+  const { status, out, err } = spawn("index", "--conversation-id", "C");
+  assert.equal(status, 1);
+  assert.equal(out, "");
+  assert.equal(fs.existsSync(pending), false);
+  assert.ok(fs.existsSync(vault.lockPath));
+  assert.deepEqual(err, {
+    error: "EMFILE", code: "EMFILE", lockReleased: false, lockRecovery: "offline-lock-recovery",
+    retryable: false, lockError: "unlock after reindex failed",
+  });
+});
+
+test("P2-06: CLI byClient retains raw client names; MCP merges cleaned names once per image", async t => {
+  const clients = ["ab", "a\ufffdb", "a\ud800b"];
+  const { dir, vault, query } = indexFixture(t, [{ clients }, { clients: [clients[1]] }]);
+  const cli = JSON.parse(await runNode(dir, [CLI_PATH, "index", "--vault", vault.root]));
+  assert.deepEqual(cli.items.map(item => item.clients), [clients, [clients[1]]]);
+  assert.deepEqual(cli.byClient, { ab: 1, [clients[1]]: 2, [clients[2]]: 1 });
+  assert.deepEqual(query({ stats: true }).byClient, { ab: 2 });
+});
 
 test("CLI rejects missing values, write/read ambiguity and extra positionals before opening a vault", t => {
   const { vaultDir, spawn, png } = commandFixture(t);

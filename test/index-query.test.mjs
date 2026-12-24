@@ -1,0 +1,485 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { PNG } from "pngjs";
+import { IrisVault, InvalidParamsError } from "../src/vault.mjs";
+import { MAX_INLINE_BYTES, createMcpHandler, executeTool, serializeIndexPage, truncateUtf8Safe } from "../src/mcp-server.mjs";
+import { fixture, ref, seen } from "./index-fixture.mjs";
+
+const deep = { includeObservations: true, query: "Needle" };
+const rows = n => Array.from({ length: n }, () => ({}));
+const noTimeout = { scan: { now: () => 0 } };
+const expired = { code: "CURSOR_EXPIRED" };
+
+function rpc(indexQueries) {
+  const { handlePayload: handle } = createMcpHandler({ indexQueries });
+  handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+    protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
+  } });
+  handle({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return handle;
+}
+
+const request = (id, args) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "iris_index", arguments: args } });
+
+function ingest({ dir, vault }, n, meta) {
+  const file = path.join(dir, "image-" + n + ".png");
+  fs.writeFileSync(file, PNG.sync.write(new PNG({ width: n, height: 4 })));
+  return vault.ingestFile(file, meta);
+}
+
+// Write v1 documents directly so count/byte budgets can be exercised with
+// exact file sizes without 129 rounds of CAS publishing and fsync.
+function note({ vault, items }, n, texts = ["miss"], conversationId = "C") {
+  const sha256 = ref(n).padEnd(64, "a");
+  const { blobRelPath, width, height, format, mimeType, bytes, summary } = items[sha256];
+  const src = { client: "agy", recordedAt: seen, conversationId };
+  const doc = {
+    schemaVersion: 1, sha256, blobRelPath, image: { width, height, format, mimeType, bytes },
+    firstSeenAt: seen, lastSeenAt: seen, seenCount: 1, userTitle: "", aiTitle: "", summary,
+    tags: [], projects: [], originalNames: [], clients: ["agy"], sources: [{ ...src, via: "test" }],
+    observations: texts.map((text, i) => ({ ...src, conversationId: "obs", level: "overview", id: "obs_" + i, text })),
+  };
+  const file = vault.absPath(vault.noteRelPath(sha256));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(doc));
+  return file;
+}
+
+test("cursor-only pages retain order and metadata across real ingestion and a lastSeenAt edit", t => {
+  const ctx = fixture(t, []);
+  for (let i = 1; i <= 6; i++) ingest(ctx, i, { aiTitle: "original " + i });
+  const filters = { fields: ["title", "sha256", "lastSeenAt"], query: "original" };
+  const expected = ctx.query(filters).items;
+  const first = ctx.query({ ...filters, limit: 1 });
+  const other = new IrisVault(ctx.vault.root);
+  ingest({ ...ctx, vault: other }, 7, { aiTitle: "original 7" });
+  other.updateMeta(expected[5].sha256, { aiTitle: "moved to the front" });
+  assert.notEqual(ctx.query().items[0].ref, first.items[0].ref);
+  const reads = t.mock.method(IrisVault.prototype, "loadIndex");
+  const second = ctx.query({ cursor: first.nextCursor, toolSummary: "next", limit: 2 });
+  const third = ctx.query({ cursor: second.nextCursor });
+  const last = ctx.query({ cursor: third.nextCursor, vaultDir: ctx.vault.root });
+  assert.equal(reads.mock.callCount(), 0);
+  assert.deepEqual([first, second, third, last].map(p => p.items.length), [1, 2, 2, 1]);
+  assert.deepEqual([...first.items, ...second.items, ...third.items, ...last.items], expected);
+  assert.equal(last.matched, 6);
+  assert.equal(last.nextCursor, null);
+  assert.throws(() => ctx.query({ cursor: first.nextCursor }), expired);
+});
+
+test("cursor enforces its vault and exclusive options; RPC reports lost state without a restart from zero", t => {
+  const { dir, query } = fixture(t, rows(3));
+  const { nextCursor: cursor } = query({ fields: [], limit: 1 });
+  for (const extra of [{ query: "x" }, { sortBy: "fileMtime" }, { fields: [] }, { limit: 0 },
+    { stats: false }, { includeObservations: false }, { vaultDir: path.join(dir, "other") }]) {
+    assert.throws(() => query({ cursor, ...extra }), InvalidParamsError);
+  }
+  const { result } = rpc()(request(2, { cursor }));
+  assert.equal(result.isError, true);
+  assert.equal(JSON.parse(result.content[0].text).code, "CURSOR_EXPIRED");
+  assert.deepEqual(query({ cursor }).items, [{ ref: ref(2) }]);
+});
+
+test("idle expiry resets on use; the sixth snapshot evicts the least recently used, not most recently resumed", t => {
+  let now = 0;
+  const { query } = fixture(t, rows(5), { now: () => now });
+  const cursors = Array.from({ length: 5 }, () => query({ limit: 1 }).nextCursor);
+  now = 599_999;
+  const next = query({ cursor: cursors[0] }).nextCursor;
+  query({ limit: 1 });
+  assert.throws(() => query({ cursor: cursors[1] }), expired);
+  assert.equal(query({ cursor: cursors[2] }).items[0].ref, ref(2));
+  now += 599_999;
+  const refreshed = query({ cursor: next });
+  assert.equal(refreshed.items[0].ref, ref(3));
+  now += 600_000;
+  assert.throws(() => query({ cursor: refreshed.nextCursor }), expired);
+});
+
+test("snapshot byte budget evicts older pages and fails explicitly for an oversized snapshot", t => {
+  const { query } = fixture(t, Array.from({ length: 3 }, () => ({ summary: "s".repeat(1600) })), { maxBytes: 10_000 });
+  const start = () => query({ limit: 1, fields: ["summary"] }).nextCursor;
+  const older = start(), newer = start();
+  assert.throws(() => query({ cursor: older }), expired);
+  assert.equal(query({ cursor: newer }).items[0].ref, ref(2));
+  const tiny = fixture(t, rows(3), { maxBytes: 32 });
+  assert.throws(() => tiny.query({ limit: 1 }), { code: "SNAPSHOT_TOO_LARGE" });
+});
+
+test("observation hits include newest UTF-8 context, never backfill summary, and reuse conversation reads", t => {
+  const ctx = fixture(t, [], noTimeout);
+  const { sha256, shortId } = ingest(ctx, 1, { conversationId: "Source" });
+  const content = "İ".repeat(100) + "前🙂NeEDLe后🧭" + "文".repeat(150);
+  executeTool("iris_note", { vaultDir: ctx.vault.root, ref: sha256, conversationId: "Obs", observations: [
+    { level: "overview", content: "old needle" }, { level: "overview", content },
+  ] });
+  assert.equal(ctx.vault.loadNoteDoc(sha256).summary, "");
+  assert.equal(ctx.query({ query: "needle" }).matched, 0);
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const page = ctx.query({ ...deep, conversationId: "source" });
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(page.matched, 1);
+  assert.equal(page.items[0].preview, undefined);
+  const { hit } = page.items[0];
+  assert.equal(hit.id, "obs_2");
+  assert.match(hit.text, /前🙂NeEDLe后🧭/);
+  assert.ok(hit.text.isWellFormed() && Buffer.byteLength(hit.text) <= 120);
+  assert.deepEqual(ctx.query({ ...deep, conversationId: "OBS", fields: ["hit"] }).items, [{ ref: shortId, hit }]);
+  assert.deepEqual(ctx.query({ ...deep, fields: [] }).items, [{ ref: shortId }]);
+  assert.equal(ctx.query({ ...deep, conversationId: "unrelated" }).matched, 0);
+  assert.equal(read.mock.callCount(), 4);
+});
+
+test("cheap filters and metadata OR precede note I/O; both sources and observations qualify", t => {
+  const good = { projects: ["Project1"], tags: ["ok"], noteStatus: "overview", summary: "NEEDLE" };
+  const ctx = fixture(t, [
+    good, { ...good, summary: "other" }, { ...good, tags: [] }, { ...good, clients: [] }, { ...good, projects: [] },
+    { ...good, noteStatus: "none" }, { ...good, lastSeenAt: "2026-12-22" }, { ...good, lastSeenAt: "2026-12-24" },
+  ], noTimeout);
+  note(ctx, 1);
+  note(ctx, 2, ["needle"]);
+  const filters = { since: "2026-12-23", until: "2026-12-24", client: "AGY", tag: "OK", project: "ject1", noteStatus: "overview" };
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const locks = t.mock.method(IrisVault.prototype, "withLock");
+  assert.deepEqual(ctx.query({ ...filters, query: "needle", conversationId: "C", fields: [] }).items, [{ ref: ref(1) }]);
+  assert.equal(read.mock.callCount(), 1);
+  const both = ctx.query({ ...filters, ...deep, fields: [] });
+  assert.deepEqual(both.items, [{ ref: ref(1) }, { ref: ref(2) }]);
+  assert.equal(read.mock.callCount(), 2); // no hit requested, metadata match skipped I/O
+  const full = ctx.query({ ...filters, ...deep, conversationId: "obs" });
+  assert.equal(full.items[0].hit, undefined);
+  assert.equal(full.items[1].hit.text, "needle");
+  assert.equal(read.mock.callCount(), 4);
+  assert.equal(locks.mock.callCount(), 0);
+});
+
+test("128-note cutoff returns a resumable empty page; time and limit also stop before the next read", t => {
+  const ctx = fixture(t, rows(129), noTimeout);
+  for (let n = 1; n <= 129; n++) note(ctx, n, [n === 129 ? "needle" : "miss"]);
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const first = ctx.query(deep);
+  assert.ok(first.nextCursor);
+  assert.deepEqual(first, { items: [], scanned: 128, nextCursor: first.nextCursor });
+  assert.equal(read.mock.callCount(), 128);
+  const last = ctx.query({ cursor: first.nextCursor });
+  assert.equal(last.matched, 1);
+  assert.equal(last.scanned, 129);
+  assert.equal(last.items[0].ref, ref(129));
+  assert.equal(last.nextCursor, null);
+  let clock = 0;
+  ctx.queries.scan.now = () => clock++ * 50;
+  const timed = ctx.query({ conversationId: "absent" });
+  assert.deepEqual(timed, { items: [], scanned: 2, nextCursor: timed.nextCursor });
+  assert.ok(timed.nextCursor);
+  assert.equal(read.mock.callCount(), 131);
+  const one = ctx.query({ conversationId: "c", limit: 1 });
+  assert.equal(one.scanned, 1);
+  assert.equal(one.matched, undefined);
+  assert.equal(one.items.length, 1);
+  assert.equal(read.mock.callCount(), 132);
+});
+
+test("4 MiB budget charges actual reads, defers a valid non-fitting note, and reports oversize/missing/broken notes", t => {
+  const ctx = fixture(t, rows(6), noTimeout);
+  const cap = 4 * 1024 * 1024;
+  const first = note(ctx, 1);
+  const pad = (file, length) => fs.appendFileSync(file, " ".repeat(length - fs.statSync(file).size));
+  pad(first, cap - 10);
+  note(ctx, 2, ["needle"]);
+  const oversized = note(ctx, 3);
+  fs.truncateSync(oversized, cap + 1);
+  fs.writeFileSync(note(ctx, 4), "{");
+  // 5 is missing altogether.
+  note(ctx, 6, ["needle"]);
+  const initial = ctx.query(deep);
+  assert.ok(initial.nextCursor);
+  assert.deepEqual(initial, { scanned: 1, items: [], nextCursor: initial.nextCursor });
+  const last = ctx.query({ cursor: initial.nextCursor });
+  assert.deepEqual(last.items.map(item => item.ref), [ref(2), ref(6)]);
+  assert.equal(last.skipped, 3);
+  assert.equal(last.scanned, 6);
+  assert.equal(last.matched, 2);
+  assert.equal(last.nextCursor, null);
+  pad(first, cap);
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const exact = ctx.query({ conversationId: "C" });
+  assert.equal(exact.scanned, 1);
+  assert.equal(read.mock.callCount(), 1);
+  assert.ok(exact.nextCursor);
+});
+
+test("a deep hit rejected by the byte frame is retained exactly once and not re-read", t => {
+  const ctx = fixture(t, [{ summary: "a".repeat(5000) }, { summary: "b".repeat(5000) }, {}], noTimeout);
+  note(ctx, 1, ["needle 1"]);
+  note(ctx, 2, ["needle 2"]);
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const first = ctx.query({ ...deep, fields: ["hit", "summary"] });
+  assert.equal(first.scanned, 1);
+  assert.equal(first.items[0].hit.text, "needle 1");
+  assert.equal(read.mock.callCount(), 2);
+  note(ctx, 2, ["data changed after the first scan"]);
+  const last = ctx.query({ cursor: first.nextCursor });
+  assert.equal(last.items[0].hit.text, "needle 2");
+  assert.equal(read.mock.callCount(), 3);
+  assert.equal(last.matched, 2);
+  assert.equal(last.skipped, 1);
+  assert.equal(last.nextCursor, null);
+});
+
+test("a bad note path does not discard a metadata hit or leak an unusable path", t => {
+  const ctx = fixture(t, [{ summary: "needle" }, {}], noTimeout);
+  fs.mkdirSync(path.join(ctx.vault.root, Object.values(ctx.items)[0].noteRelPath), { recursive: true });
+  note(ctx, 2, ["needle"]);
+  const page = ctx.query({ ...deep, fields: ["hit", "notePath"] });
+  assert.equal(page.skipped, 1);
+  assert.equal(page.matched, 2);
+  assert.deepEqual(page.items[0], { ref: ref(1) });
+  assert.equal(page.items[1].hit.text, "needle");
+  assert.equal(ctx.query({ ...deep, conversationId: "C" }).matched, 1);
+});
+
+test("real pending recovery with failed unlock reserves all diagnostics before packing full Chinese rows", t => {
+  const ctx = fixture(t, Array.from({ length: 31 }, () => ({ aiTitle: "题".repeat(16), summary: "摘".repeat(48) })));
+  const { vault, query } = ctx;
+  const { sha256 } = ingest(ctx, 1, { aiTitle: "题".repeat(16), summary: "摘".repeat(48) });
+  const pending = path.join(vault.pendingDir, sha256 + ".json");
+  fs.writeFileSync(pending, JSON.stringify({ schemaVersion: 1, operationId: "recovery", kind: "reindex", sha256 }));
+  const rmdir = fs.rmdirSync;
+  const fault = t.mock.method(fs, "rmdirSync", dir => {
+    if (dir === vault.lockPath) throw new Error("解锁失败\n".repeat(40));
+    rmdir(dir);
+  });
+  const first = query();
+  fault.mock.restore();
+  assert.ok(first.items.length > 0 && first.items.length < 30);
+  assert.equal(first.lockReleased, false);
+  assert.equal(first.lockRecovery, "offline-lock-recovery");
+  assert.equal(first.retryable, false);
+  assert.match(first.lockError, /解锁失败/);
+  assert.ok(!fs.existsSync(pending));
+  assert.equal(first.truncated, undefined);
+  // An invalid cross-vault continuation must not mark the other vault offline.
+  const other = path.join(ctx.dir, "other");
+  const [invalid, ok] = rpc(ctx.queries)([
+    request(2, { vaultDir: other, cursor: first.nextCursor }), request(3, { vaultDir: other }),
+  ]);
+  assert.equal(invalid.error.code, -32602);
+  assert.equal(invalid.error.data, undefined);
+  assert.equal(ok.result.isError, false);
+  assert.equal(JSON.parse(ok.result.content[0].text).matched, 0);
+  const last = query({ cursor: first.nextCursor });
+  assert.equal(last.lockReleased, false);
+  assert.equal(last.nextCursor, null);
+  assert.equal(new Set([...first.items, ...last.items].map(i => i.ref)).size, 32);
+});
+
+test("P1-05: an explicit blank filter is never a request for the whole vault", t => {
+  const { vault, query, queries } = fixture(t, rows(1));
+  const handle = rpc(queries);
+  for (const field of ["client", "conversationId", "project", "tag", "query"]) {
+    for (const value of ["", " ", "\t\n\u3000"]) {
+      const filter = { [field]: value };
+      assert.throws(() => query(filter), InvalidParamsError);
+      assert.throws(() => vault.queryIndex(filter), InvalidParamsError);
+      const { error } = handle(request(2, { vaultDir: vault.root, ...filter }));
+      assert.equal(error.code, -32602, field);
+      assert.match(error.message, new RegExp(field));
+    }
+  }
+  assert.equal(query().matched, 1);
+});
+
+test("P1-01: explicit fields, array elements, hit IDs, stats keys and oversized rows are Unicode-clean", t => {
+  const dirty = "a\ud800b😃\udfff\ufffdc", good = "ab😃c";
+  const ctx = fixture(t, [
+    { summary: dirty, userTitle: "\ud800\ufffd", aiTitle: "fallback", tags: [dirty],
+      clients: [dirty], projects: [dirty], originalNames: [dirty] },
+    { summary: dirty.repeat(2500), clients: [good] },
+  ], noTimeout);
+  const file = note(ctx, 1, ["needle " + dirty]);
+  const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+  doc.observations[0].id = dirty;
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const fields = ["summary", "tags", "clients", "projects", "originalNames", "hit"];
+  assert.deepEqual(ctx.query({ ...deep, fields }).items, [{
+    ref: ref(1), summary: good, tags: [good], clients: [good], projects: [good], originalNames: [good],
+    hit: { id: good, text: "needle " + good },
+  }]);
+  assert.deepEqual(ctx.query({ stats: true }).byClient, { [good]: 2 });
+  assert.equal(ctx.query().items[0].title, "fallback");
+  const first = ctx.query({ fields: ["summary"], limit: 1 });
+  assert.equal(first.items[0].summary, good);
+  const [large] = ctx.query({ cursor: first.nextCursor }).items;
+  assert.equal(large.truncated, true);
+  assert.ok(large.summary.startsWith(good.repeat(2)) && large.summary.endsWith("…") && large.summary.isWellFormed());
+});
+
+test("P1-01: safe truncation strips stray halves, preserves pairs and never changes literal escapes", t => {
+  assert.equal(truncateUtf8Safe("a\ud800b", 2), "ab");
+  assert.equal(truncateUtf8Safe("🙂🙂🌍", 7, "\udc00…"), "🙂…");
+  assert.equal(truncateUtf8Safe("🙂🙂", 7), "🙂...");
+  assert.equal(truncateUtf8Safe("🌍", 2), "");
+  assert.equal(truncateUtf8Safe("\\ud800", 6), "\\ud800");
+  const ctx = fixture(t, []);
+  const { sha256 } = ingest(ctx, 1);
+  const args = { ref: sha256, vaultDir: ctx.vault.root };
+  const { text } = executeTool("iris_note", {
+    ...args, aiTitle: "新\ud800图", summary: "这\udc00是\ufffd摘要", tags: ["标\ud800签"],
+    level: "overview", content: "观\udc00察",
+  });
+  assert.deepEqual(JSON.parse(text).tags, ["标签"]);
+  const stored = ctx.vault.loadNoteDoc(sha256);
+  assert.equal(stored.aiTitle, "新图");
+  assert.equal(stored.summary, "这是摘要");
+  stored["summary\ufffd"] = "dirty extra key";
+  ctx.vault.saveNoteDoc(stored);
+  const { note: read } = JSON.parse(executeTool("iris_note", args).text);
+  assert.equal(read.observations[0].text, "观察");
+  assert.equal(read.summary, stored.summary);
+  assert.ok(!Object.hasOwn(read, "summary\ufffd"));
+});
+
+test("P1-01: do not invent a different absolute path by deleting a replacement character", t => {
+  const { dir, items, query } = fixture(t, [{}]);
+  const target = new IrisVault(path.join(dir, "bad\ufffdname"));
+  target.saveIndex({ items });
+  const vaultDir = target.root;
+  const [row] = query({ vaultDir, fields: ["notePath", "blobPath"] }).items;
+  assert.deepEqual(row, { ref: ref(1), notePath: null, blobPath: null });
+  const stats = query({ vaultDir, stats: true });
+  assert.equal(stats.totalItems, 1);
+  assert.equal(stats.vaultDir, null);
+  assert.equal(stats.indexPath, null);
+  assert.ok(!fs.existsSync(path.join(dir, "badname")));
+});
+
+test("P1-04: transient note read failures abort a partially scanned page without consuming its cursor", t => {
+  const ctx = fixture(t, rows(4), noTimeout);
+  const files = [1, 2, 3, 4].map(n => note(ctx, n, ["needle " + n]));
+  const first = ctx.query({ ...deep, limit: 1 });
+  const handle = rpc(ctx.queries);
+  const next = () => handle(request(2, { cursor: first.nextCursor, limit: 3 })).result;
+  const open = fs.openSync;
+  let code, readSecond = 0;
+  const fail = t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === files[1]) readSecond++;
+    if (file === files[2]) throw Object.assign(new Error("injected fault"), { code });
+    return open(file, ...args);
+  });
+  const faults = ["EMFILE", "ENFILE", "EIO", "EBUSY", "EAGAIN", "EACCES", "EPERM"];
+  for (code of faults) {
+    const result = next();
+    assert.equal(result.isError, true, code);
+    assert.equal(JSON.parse(result.content[0].text).code, code);
+  }
+  fail.mock.restore();
+  assert.equal(readSecond, faults.length);
+  const last = JSON.parse(next().content[0].text);
+  assert.deepEqual([...first.items, ...last.items].map(i => i.ref), [1, 2, 3, 4].map(ref));
+  assert.equal(last.matched, 4);
+  assert.equal(last.scanned, 4);
+  assert.equal(last.skipped, undefined);
+  assert.equal(last.nextCursor, null);
+  assert.equal(JSON.parse(next().content[0].text).code, "CURSOR_EXPIRED");
+});
+
+test("P1-04: notePath resolution cannot swallow I/O errors; invalid v1 documents are still skipped", t => {
+  const ctx = fixture(t, rows(3), noTimeout);
+  note(ctx, 1, ["needle"]);
+  fs.writeFileSync(note(ctx, 2), "{}");
+  note(ctx, 3, ["needle"]);
+  const first = ctx.query({ ...deep, fields: ["notePath"], limit: 1 });
+  const abs = IrisVault.prototype.absPath;
+  let resolves = 0;
+  const fail = t.mock.method(IrisVault.prototype, "absPath", function (rel) {
+    if (rel.includes(ref(3)) && ++resolves === 2) throw Object.assign(new Error("stat failed"), { code: "EIO" });
+    return abs.call(this, rel);
+  });
+  assert.throws(() => ctx.query({ cursor: first.nextCursor }), { code: "EIO" });
+  fail.mock.restore();
+  const last = ctx.query({ cursor: first.nextCursor });
+  assert.equal(last.skipped, 1);
+  assert.equal(last.items[0].ref, ref(3));
+  assert.equal(last.matched, 2);
+});
+
+test("P2-02: a UTF-8 BOM is invalid JSON for both the authoritative reader and bounded search", t => {
+  const ctx = fixture(t, [], noTimeout);
+  const [bad, valid] = [1, 2].map(n => {
+    const { sha256 } = ingest(ctx, n, { conversationId: "C" });
+    return ctx.vault.appendNote(sha256, { level: "overview", content: "needle" });
+  });
+  const file = bad.notePath;
+  fs.writeFileSync(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), fs.readFileSync(file)]));
+  assert.throws(() => executeTool("iris_note", { vaultDir: ctx.vault.root, action: "read", ref: bad.sha256 }), SyntaxError);
+  for (const filter of [deep, { conversationId: "C" }]) {
+    const page = ctx.query(filter);
+    assert.deepEqual(page.items.map(i => i.ref), [valid.shortId]);
+    assert.equal(page.skipped, 1);
+    assert.equal(page.matched, 1);
+  }
+});
+
+test("P1-04: malformed UTF-8 and non-scalar document fields are local to the damaged note", t => {
+  const ctx = fixture(t, rows(4), noTimeout);
+  fs.writeFileSync(note(ctx, 1), Buffer.from([0x7b, 0xff, 0x7d]));
+  for (const [n, field] of [[2, "schemaVersion"], [3, "sha256"]]) {
+    const file = note(ctx, n, ["needle"]);
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    doc[field] = { toString: null };
+    fs.writeFileSync(file, JSON.stringify(doc));
+  }
+  note(ctx, 4, ["needle"]);
+  const page = ctx.query(deep);
+  assert.equal(page.skipped, 3);
+  assert.equal(page.matched, 1);
+  assert.equal(page.items[0].ref, ref(4));
+});
+
+test("P2-04: direct page serialization bounds escaped lock errors on empty and nonempty frames", t => {
+  const ctx = fixture(t, [{ summary: "中".repeat(2700) }, {}]);
+  const initial = ctx.query({ fields: ["summary"], limit: 1 });
+  const state = ctx.queries.prepare({ cursor: initial.nextCursor });
+  const recovery = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+    lockError: "error:\udc00\ufffd" + "\0\n🙂".repeat(9000) };
+  for (const rows of [[], state.rows]) {
+    const page = { ...state, rows, recovery, scanned: 0, matched: 0 };
+    const text = serializeIndexPage(page, ctx.vault, ctx.queries.scan);
+    assert.ok(Buffer.byteLength(text) <= MAX_INLINE_BYTES);
+    const result = JSON.parse(text);
+    assert.equal(result.lockReleased, false);
+    assert.equal(result.lockRecovery, recovery.lockRecovery);
+    assert.equal(result.retryable, false);
+    assert.ok(result.lockError.startsWith("error:") && result.lockError.isWellFormed());
+    assert.ok(!text.includes("\ufffd"));
+    assert.equal(result.nextCursor, rows.length ? page.nextCursor : null);
+    if (rows.length) assert.equal(result.items[0].ref, ref(1));
+  }
+  const invalid = { ...state, recovery, scanned: 0, matched: 0, nextCursor: "z".repeat(MAX_INLINE_BYTES) };
+  assert.throws(() => serializeIndexPage(invalid, ctx.vault), { code: "INDEX_PAGE_TOO_LARGE" });
+});
+
+test("P2-01: literal spaces in the query both constrain matching and survive in the hit", t => {
+  const ctx = fixture(t, rows(2), noTimeout);
+  note(ctx, 1, ["first needle last"]);
+  note(ctx, 2, ["firstneedlelast"]);
+  const result = ctx.query({ ...deep, query: " needle ", fields: ["hit"] });
+  assert.deepEqual(result.items, [{ ref: ref(1), hit: { id: "obs_0", text: "first needle last" } }]);
+});
+
+test("P2-03: sigma folds identically inside words and in isolation, with or without a hit", t => {
+  const ctx = fixture(t, [{ aiTitle: "ΟΣ" }, {}], noTimeout);
+  note(ctx, 1);
+  note(ctx, 2, ["İß".repeat(90) + " 🙂ΟΣ " + "尾".repeat(100)]);
+  for (const query of ["Σ", "σ", "ς"]) {
+    assert.deepEqual(ctx.query({ query, fields: [] }).items, [{ ref: ref(1) }]);
+    const opts = { ...deep, query };
+    assert.deepEqual(ctx.query({ ...opts, fields: [] }).items, [{ ref: ref(1) }, { ref: ref(2) }]);
+    const { items } = ctx.query(opts);
+    assert.equal(items[0].hit, undefined);
+    assert.match(items[1].hit.text, /🙂ΟΣ /);
+    assert.ok(Buffer.byteLength(items[1].hit.text) <= 120);
+  }
+});

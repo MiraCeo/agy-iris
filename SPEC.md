@@ -1,4 +1,4 @@
-# agy-iris v0.2.0 规格说明（SPEC）
+# agy-iris v0.2.1 规格说明（SPEC）
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）。
 
@@ -229,21 +229,22 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 
 ---
 
-## 4. 工具与接口面（Antigravity MCP + CLI 同构）
+## 4. 工具与接口（Antigravity MCP + CLI）
 
 * **Stdio**：`src/mcp-entry.mjs` 无条件启动。`2025-11-25` 拒绝 JSON-RPC 数组，`2025-03-26` 和 `2024-11-05` 保留批处理，未知版本回退至 `2025-03-26`。状态为 `uninitialized → initializing → ready`：单独发送一次 `initialize`，再发无 id 的 `notifications/initialized`。就绪前拒绝工具调用和列表，允许 ping。通知不回包，混合批次仅返回需要响应的项。异步结果按原 id 配对。单对象和旧协议批次均在轮到实际写 stdout 时复核派生路径并刷新保护时间。每次写入等待完成回调，返回 false 还须等 drain；交付日志在写入结算后记录，传输失败记为 TRANSPORT_FAILED。输入 EOF 不提前解除输出错误监听。
 * **错误**：解析错误 `-32700`，非法请求、非法 ID 或握手顺序 `-32600`，未知方法 `-32601`，未知工具或参数错误 `-32602`；执行失败用 `isError:true` 和结构化错误文本。
-* **提交异常**：解锁失败保留业务结果或原始错误，附 `lockReleased:false, lockRecovery:"offline-lock-recovery", retryable:false`，不覆盖索引恢复要求。已发布原件但笔记未提交时披露 `blobPublished:true, noteCommitted:false, pendingRecovery:true, retryable:false`。清理意图失败不改变已提交事实。
+* **提交异常**：解锁失败保留业务结果或原始错误，附 `lockReleased:false, lockRecovery:"offline-lock-recovery", retryable:false`，不覆盖索引恢复要求。若恢复后解锁失败，后续读笔记或查目录再出错时也保留这些字段及 `lockError`。已发布原件但笔记未提交时披露 `blobPublished:true, noteCommitted:false, pendingRecovery:true, retryable:false`。清理意图失败不改变已提交事实。
 * **离线标记**：批内先检查 `lockReleased:false`，再区分普通结果、工具错误和 `-32602`。后续同库操作直接报告 `LOCK_RECOVERY_REQUIRED`，其他库继续处理。即使 `iris_index` 退到最小摘要也须保留 `lockReleased/lockRecovery/retryable`。
 * **动态失败**：确定性布局、解码准入和配额先预检。路径入库后渲染失败保留 `sha256, archiveCommitted:true, deduplicated, renderCompleted:false, retryBy:"sha256"`，CLI/MCP 共用错误对象；`CACHE_BUSY` 仅在近期保护时带 `retryAfterMs:5000`。若索引未完成或锁未释放，先恢复，禁止重放原请求。
 * **命令行**：支持 `--opt=value` 和负坐标，拒绝缺值、错用选项、额外位置参数。`--read` 或 MCP `action:"read"` 与写字段互斥。仅判空和 SHA 识别使用 trim，不修改真实路径。`npm test` 按文件名排序枚举 `test/*.test.mjs` 并交给当前 Node 的 `--test`，不依赖 shell 通配符。
-* **模型结果**：每个模型工具的 `content[0].text` 是 ≤8000 UTF-8 字节的合法 JSON，限制不含 JSON-RPC 外壳、工具声明或批次数组。列表及长笔记按完整项裁减并标记 `truncated`、省略数量和可容纳的完整路径；过长路径不截半。模型实际读图与长笔记由 Antigravity 内置 `read_file` 完成。
+* **模型结果**：每个模型工具的 `content[0].text` 是 ≤8000 UTF-8 字节的合法 JSON，限制不含 JSON-RPC 外壳、工具声明或批次数组。目录按游标分页，检查结果和长笔记按各自规则裁减；过长路径不截半。模型实际读图与长笔记由 Antigravity 内置 `read_file` 完成。
 * **检查**：`iris_inspect` 接受 1–20 个路径或 SHA 引用。默认仅对单张长边 >2000、支持像素处理且未核实的图片生成一张 auto 导航图。`overview:false` 关闭，`true` 强制（最多 3 项，跳过不支持的图）。串行按 SHA 复用，按项持锁、批末刷新。成功附 `overviewPath/overviewSize/overviewStrategy/overviewCached/overviewLayout` 和精度；fold 另附 `foldAxis/foldCount/pageCount/pagesPixelExact`，单图还附栏和阅读带。渲染失败用 `overviewError`，不撤销入库。
 * **长条**：保留 `isLongStrip` 兼容判定（原图长边 >2000、长短比 ≥3，默认单矩形内容短边 <500），它不决定是否折叠。通读可 `overview:false` 跳过导航，再显式请求 pages。
 * **检查预算**：`count/succeeded/failed/overviewFailed/partial/truncated` 与全部 `items[].i/ok/shortId` 优先，i 从 0 开始。余量依次给提交/恢复、错误码与诊断、SHA/路径/精度、尺寸布局和标题标签来源。仅全失败置 `isError:true`；部分成功标 `partial:true`，CLI 非零退出并保留完整 JSON。预览失败不抹掉归档成功。
 * **读笔记**：优先保留最近的完整观察；单条正文仍超限时保留 `id/level/region/notePath`，截正文并标出 `textTruncated:true, originalTextBytes`。
 * **分页清单**：每页含 `page/suffix/size/u/readRegion/coreRegion/cached`，页号从 1 开始。按 `cropsDir` 加 `filePrefix + suffix` 定位。绝对路径超出 8000 字节则改用 `cropsDir:"crops", relativeToVault:true` 并重新计量；仍超限时按完整页表与坐标、提交与恢复状态、SHA/精度/路径、可选诊断正文的顺序分配预算。允许截短或省略 `pendingError/lockError/indexError`，不因诊断过长丢页或抛错。
 * **批量记录**：`iris_note` 的 `observations` 为 1–32 条 `{level,content,region?,full?}`，与同名顶层单条字段互斥。共用标题、摘要、标签、项目、客户端、模型和会话。单次持锁先校验整批；只要有一条 verified 就复验一次原件。按已有最大编号连续分配 ID，整批一次写 note、一次更新 index。
+* **便于检索**：首次有效追加时，建议同时填写 `aiTitle`（8–16 个中文字）和 `summary`（32–48 个中文字，辨识信息前置）。这是写作建议，不是字段长度校验；不自动用观察正文回填摘要。
 * **收据**：返回 `shortId/sha256/appended/firstId/lastId/noteStatus/noteCommitted/indexUpdated` 及可容纳的 `notePath/userTitle/aiTitle/summary/tags/clients`，不回显观察正文。权威 note 已提交但索引失败时明确返回 `noteCommitted:true, indexUpdated:false, recovery:"rebuild-index"`。先恢复，不重放。
 * **切片**：`boxes`、`grid` 必须二选一。单片优先保留 `crops[0].outputPath`；多片统一返回 `cropsDir` 和完整 `crops:[{file,region,label?}]`，按目录拼接文件名。超长标签可省略（`labelsOmitted:true`），超长公共目录改为库相对路径（`relativeToVault:true`）。最多 32 块，绝不裁掉切片条目。CLI 保留逐项绝对路径。
 
@@ -253,11 +254,38 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 | `iris_overview` | `overview <ref>` | 选择 auto、single、fold 或 pages，显式调整缩放、标尺与重叠 |
 | `iris_crop` | `crop <ref>` | 按原图坐标框数组或 `grid` 一次切出多块 1:1 无损 PNG 切片 |
 | `iris_note` | `note <ref>` | 读取、更新 AI 元信息（`aiTitle`/`summary`/`tags`）或追加分级结构化 `observations` |
-| `iris_index` | `index` | 按 `client`/`project`/`tag`/`noteStatus`/`conversationId`/`query` 检索全局 `index.json` |
+| `iris_index` | `index` | 共享索引筛选；MCP 提供极简目录、时间范围、观察正文搜索、游标和独立统计；CLI 保留原完整输出 |
 | *(CLI / App health)* | `verify` | 离线校验所有 `blobs/` 的 SHA-256、所有 `notes/*.json` 契约合法性与 `index.json` 镜像一致性 |
 | *(CLI 专用)* | `rebuild-index` | 从权威 `notes/*.json` 与 `blobs/` 重建 `index.json`（修复索引丢失/中断） |
 
 ---
+
+### 4.0 `iris_index`
+
+找历史图片先查元数据和时间，再按需搜索观察正文。选中 `ref` 后才调用 `iris_note`（`action:"read"`）或 `iris_inspect`。以下为 **MCP** 契约；CLI `index` 沿用原有选项和输出，包括全库统计、`matched/showing`、`shortId`、完整 SHA、路径和元数据。两者均不改变 v1 存储格式。
+
+**目录与统计**
+
+* 默认返回 `{matched,items:[{ref,date,title,preview}],nextCursor}`。`limit` 默认 30，须为 1–100 的整数；`matched` 是整个查询的命中数，不是本页长度。默认不带路径、完整 SHA 或管理统计。
+* `ref` 始终存在，取首次查询时**全库**唯一的最短 SHA-256 前缀，至少 12 位。`date` 为所选排序时间的 UTC `YYYY-MM-DD`，缺失则为 `null`。`title` 依次取 `userTitle → aiTitle → originalNames[0] → ref`，上限 48 B。`preview` 将 `summary` 的空白折叠为单个空格并去除首尾空白，上限 144 B，空则省略。按完整 Unicode 码点截取，UTF-8 限额包含末尾 `…` 的 3 B。
+* 模型回包在计量前剥离孤立代理和 U+FFFD，保留完整代理对；显式字段、数组、命中和降级项同样处理。仅 MCP 统计按图片合并清理后同名的客户端；CLI 的 `byClient` 与 `items[].clients` 均保留原名。路径若因清理而改变则返回 `null`，不提供可能指向其他文件的地址。
+* `fields` 是**替换**默认字段的字符串数组，按首次出现顺序去重，`[]` 只保留 `ref`。仅接受 `title`、`date`、`preview`、`summary`、`noteStatus`、`tags`、`size`、`format`、`sha256`、`originalNames`、`projects`、`clients`、`blobPath`、`notePath`、`lastSeenAt`、`fileMtime`、`hit`。
+* `stats` 默认 `false`。`stats:true` 只取全库 `vaultDir/indexPath/totalItems/totalBlobBytes/byNoteStatus/byClient` 和必要的恢复信息，不带 `items`。除 `vaultDir/toolSummary` 外不能再传其他参数，包括筛选、排序、`fields`、`includeObservations`、`cursor`、`limit`。非法参数或互斥组合返回 `InvalidParamsError`（`-32602`）。
+* 统计也受 8000 B 限制。极长路径或客户端表超限时保留总数、状态分布和恢复信息，只返回放得下的完整路径与客户端项，并用 `truncated:true` 和 `omittedClients` 说明省略情况。
+
+**筛选与排序**
+
+* 筛选条件取交集：`client`、`tag` 匹配整项，`project` 匹配子串，`noteStatus` 为 `none/overview/verified-1:1`。`query` 在完整 SHA、用户与 AI 标题、摘要、原文件名、项目及标签中匹配子串，不受投影或显示长度影响。`conversationId` 检查来源或观察中的会话 ID。显式字符串筛选条件不得为空或全空白（`-32602`）；非空 `query` 两侧的空白参与匹配，片段保留原文词边界。
+* `sortBy` 默认 `lastSeenAt`，可选 `fileMtime`。`since`、`until` 可单独提供，按该字段的实际毫秒时间戳筛选 **`[since, until)`**。边界和库存时间共用严格日历解析：接受 ISO-8601 时间或 `YYYY-MM-DD`；无时区按 UTC，纯日期为 UTC 零点。换算为 UTC 后年份须在 `0000` 至 `9999` 之间。非法边界和 `since >= until` 均拒绝。例如 `since:"2026-12-23",until:"2026-12-24"` 只含 UTC 23 日。按时间降序、`sha256` 升序排列；历史非法日期与缺失时间同样返回 `null`，不满足任何时间范围，无范围时排在末尾。只读检索不改写库存，也不放宽写入和校验的要求。
+
+**有界扫描与续页**
+
+1. 首次查询正常无锁读取索引，有待恢复意图时沿用 §2 的加锁复核流程。先做索引级筛选（非深搜时包括 `query`），按上述顺序冻结候选集；新增图片或更新 `lastSeenAt` 不改变续页顺序。快照绑定物理库根及规范化查询条件，不复制整库笔记。
+2. `includeObservations` 默认 `false`；为 `true` 时要求非空 `query`，忽略大小写匹配元数据 **或** `observations[].text`。正文命中每图最多附一条 `hit:{id,text}`，优先较新的观察，围绕关键词提取 ≤120 B 的 UTF-8 安全片段。未传 `fields` 时默认带片段，显式投影时只在选了 `hit` 后返回。仅元数据命中可无 `hit`。
+3. 正文和会话过滤均在写锁外按需读取，同一候选一次读取复用。每请求最多读 128 份笔记、累计 4 MiB，软时间预算 100 ms；任一预算、页容量或 `limit` 先到即停。单份超过 4 MiB、缺失或损坏计入累计 `skipped`；仅本次剩余预算不足则留到下页。深搜与普通读取使用相同的严格 UTF-8 JSON 解码，不接受 BOM。系统读取故障（如 `EMFILE`、`EIO`）中止整页，保留原游标供恢复后重试，不计为坏笔记。扫描未完只报累计处理候选数 `scanned`，末页才报已确认命中数 `matched`。即使 `items:[]` 也可能有下一页。
+4. 按 `Buffer.byteLength(JSON.stringify(payload),"utf8") <= 8000` 逐条装页，预留游标、扫描状态与 `lockReleased:false/lockRecovery/retryable:false/lockError`。当前页放不下的命中留给下页，正常翻页不标 `truncated`。只有单条独占一页仍超限才裁减长字段并对该条标 `truncated:true`，最少交付 `{ref,truncated:true}`，保证游标前进。
+5. 续页传 `cursor`（上一页的 `nextCursor`），只可另传 `vaultDir`、`toolSummary` 和新的 `limit`（省略则沿用上页），不得改查其他库或重传筛选。游标单向、一次有效，每页换发新游标，`nextCursor:null` 表示结束。
+6. 进程内快照最多 5 份、总预算 32 MiB，按最近最少使用淘汰。行数据独立分配，不引用共享 Buffer 池；按整块底层 `ArrayBuffer` 容量记账，另预留行对象、查询和待返回片段开销。单份超出预算报 `SNAPSHOT_TOO_LARGE`，须缩小查询范围。游标已消费、快照空闲 10 分钟、被淘汰或进程重启后报 `CURSOR_EXPIRED`，须显式重新查询，不自动从头输出。
 
 ### 4.1 MCP Apps
 
@@ -329,14 +357,14 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 ## 5. 部署与迁移
 
 1. 规范化物理目标，Windows 统一小写。目标父目录独占创建 `.agy-iris-deploy-<SHA256(目标键)>.lock/`，用 UUID 核验所有权；覆盖检查、备份、替换、回滚与清理，不按时间或 PID 抢锁。
-2. 同卷 staging 按清单只复制运行模块、配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证五工具、旧批次与拒绝 App 访问，App 握手验证 5+11、入口、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.2.0",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3 按其旧文件集核验，允许原位或替换升级。
+2. 同卷 staging 按清单只复制运行模块、配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证五工具、旧批次与拒绝 App 访问，App 握手验证 5+11、入口、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.2.1",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3、v0.2.0 按各自旧文件集核验，允许原位或替换升级。
 3. 目标缺失或为空可安装；受管文件缺失可补齐。拒绝绝对/逃逸/重复路径、大小写冲突、损坏清单、本地修改和清单外文件。递归拒绝链接、源码 checkout、资料库（含 `.pending/`）和锁。无清单仅迁移合法 v0.1.2；在插件扫描目录同级 `.agy-iris-backups/` 完整备份并核对文件和目录，永久保留并返回 `backupPath`，不从旧目标推导所有权。
 4. 通常先移走旧目标再重命名发布；遇 Windows `EBUSY/EPERM` 先核验完整备份再原位同步。删除仅限旧清单中确认未修改的文件。无清单 v0.1.2 唯一例外：完整永久备份复核通过后，可清理身份、依赖版本和原摘要均核验通过的 npm 生成文件 `node_modules/.package-lock.json`。其他旧独有文件仍阻止原位迁移。清单最后提交；失败时撤销本次新增项并恢复旧文件，回滚失败保留备份并报告路径。
 5. 原位写入前在目标父目录持久化 `.agy-iris-deploy-<SHA256(目标键)>.tx.json`，记录 `transactionId/canonicalTarget/backupPath/backupDigest/oldManifestDigest/newManifestDigest/phase`。`backupDigest` 覆盖原树文件及空目录；暂存区另留新清单。阶段从 `applying` 到 `committed`，确认发布后清除事务。残留锁须先确认所有安装器已退出并离线处理，绝不自动抢锁。
 6. 再次部署遇遗留事务时，独立推导允许的备份位置，核验备份、计划清单和实际目标，不直接按事务提供的路径恢复。仅诊断并非零退出：`unchanged` 未修改，`partial` 部分替换，`committed` 已提交待清理，`conflict` 目标有第三方变更，`invalid` 证据不可信。前两种分别离线清理或先还原已核验的备份；后两种保留现场人工核对。永久迁移备份不随暂存清理。
 7. 已发布后若事务、暂存清理或解锁失败，CLI 在标准输出保留 JSON 回执，非零退出。查看 `published:true, mode, targetDir, version, cleanupCompleted:false, lockReleased, recovery:"offline-deployment-recovery"` 以及存在的 `backupPath/stagingPath/transactionPath/lockPath` 和错误信息。残缺的暂存备份不作为有效 `backupPath` 返回。
 
-## 6. v0.2.0 明确不做什么
+## 6. v0.2.1 明确不做什么
 
 * **不做**删图、UI 手工编辑、客户端界面注入、聊天气泡缩略图替换或下载链接。
 * **不做**后台守护进程、后台剪贴板监听、每步阻塞 Hook、自定义 Agent、云端同步或外部 OCR/模型计费调用。

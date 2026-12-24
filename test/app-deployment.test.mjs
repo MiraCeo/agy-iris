@@ -21,7 +21,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.2.0");
+    assert.equal(descriptor.version, "0.2.1");
   }
   assert.deepEqual(pkg.dependencies, { "jpeg-js": "0.4.4", pngjs: "^7.0.0" });
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
@@ -92,7 +92,7 @@ test("self-contained app connects and selects conversation/all from host capabil
     await new Promise(resolve => setImmediate(resolve));
     const aux = surface === "aux_pane";
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized", ...(aux ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.2.0");
+    assert.equal(calls[0].params.appInfo.version, "0.2.1");
     if (aux) assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(calls.at(-1).params.name, "iris_app_list");
     assert.deepEqual(calls.at(-1).params.arguments, { scope, offset: 0, limit: 48, ...(!aux && { sortBy: "lastSeenAt" }) });
@@ -106,7 +106,7 @@ test("self-contained app connects and selects conversation/all from host capabil
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.2.0");
+  assert.equal(lock.version, "0.2.1");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -127,7 +127,7 @@ test("production staging copies only explicitly listed packages, modules and the
   const { files } = json(target, manifest);
   assert.equal(files["assets/app.html"], htmlSha);
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
-  for (const mod of ["app-router", "app-upload", "app-images", "image-worker", "operation-log"]) {
+  for (const mod of ["app-router", "app-upload", "app-images", "image-worker", "operation-log", "index-query"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -173,7 +173,7 @@ test("deployment protects auxiliary vault directories even when nested or empty"
   }
 });
 
-async function historicalInstaller(t, tmp, vault, rev) {
+async function historicalInstaller(t, tmp, vault, rev, extraFiles = []) {
   const git = (args, stdio) => spawnSync("git", args, {
     cwd: root, windowsHide: true, stdio, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", AGY_IRIS_VAULT: vault },
   });
@@ -184,7 +184,7 @@ async function historicalInstaller(t, tmp, vault, rev) {
   const source = path.join(tmp, rev);
   for (const rel of ["scripts/deployment.mjs", "package.json", "package-lock.json", "plugin.json", "mcp_config.json", "assets/logo.svg",
     "rules/AGENTS.md", "src/cli.mjs", "src/headers.mjs", "src/imaging.mjs", "src/mcp-entry.mjs",
-    "src/mcp-server.mjs", "src/shared.mjs", "src/vault.mjs"]) {
+    "src/mcp-server.mjs", "src/shared.mjs", "src/vault.mjs", ...extraFiles]) {
     const dest = path.join(source, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const fd = fs.openSync(dest, "wx");
@@ -246,31 +246,44 @@ test("P2-12: real 965450d copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.2.0");
+  assert.equal(json(target, manifest).version, "0.2.1");
 });
 
-test("85f91f4: upgrade real v0.1.3 installer manifests by replacement and in-place", async t => {
-  const { tmp, vault } = fixture(t);
-  const history = await historicalInstaller(t, tmp, vault, "85f91f4bae54ea1a142b0f4305a574304e2f35c0");
-  if (!history) return;
-  const { source, old, hiddenLock } = history;
-  for (const mode of ["atomic", "in-place"]) {
-    const target = path.join(tmp, mode);
-    old.deployRuntime(source, target, vault);
-    assert.equal(json(target, manifest).version, "0.1.3");
-    assert.ok(json(target, manifest).files[hiddenLock]);
-    assert.equal(fs.existsSync(path.join(target, "assets", "app.html")), false);
-    const rename = fs.renameSync;
-    const busy = t.mock.method(fs, "renameSync", (from, to) => {
-      if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
-      return rename(from, to);
-    });
-    const result = deployRuntime(root, target, vault);
-    busy.mock.restore();
-    assert.equal(result.mode, mode);
-    assert.equal(result.version, "0.2.0");
-    assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-    assert.equal(json(target, manifest).files["assets/app.html"], htmlSha);
-    assert.equal(read(target, "assets/app.html"), html);
-  }
-});
+for (const [version, rev, extras] of [
+  ["0.1.3", "85f91f4bae54ea1a142b0f4305a574304e2f35c0", []],
+  ["0.2.0", "cbe95da8d41f069d328f2049f63be9c2f69bcedd", [
+    "assets/app.html", "src/app-router.mjs", "src/app-upload.mjs", "src/app-images.mjs",
+    "src/image-worker.mjs", "src/operation-log.mjs",
+  ]],
+]) {
+  test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
+    const { tmp, vault } = fixture(t);
+    const history = await historicalInstaller(t, tmp, vault, rev, extras);
+    if (!history) return;
+    const { source, old, hiddenLock } = history;
+    for (const mode of ["atomic", "in-place"]) {
+      const target = path.join(tmp, mode);
+      old.deployRuntime(source, target, vault);
+      const previous = json(target, manifest);
+      assert.equal(previous.version, version);
+      assert.equal(Boolean(previous.files[hiddenLock]), version === "0.1.3");
+      assert.equal(fs.existsSync(path.join(target, "assets/app.html")), version === "0.2.0");
+      assert.equal(previous.files["src/index-query.mjs"], undefined);
+      const rename = fs.renameSync;
+      const busy = t.mock.method(fs, "renameSync", (from, to) => {
+        if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        return rename(from, to);
+      });
+      const result = deployRuntime(root, target, vault);
+      busy.mock.restore();
+      assert.equal(result.mode, mode);
+      assert.equal(result.version, "0.2.1");
+      assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
+      const { files } = json(target, manifest);
+      assert.ok(files["src/index-query.mjs"]);
+      assert.equal(read(target, "src/index-query.mjs"), read(root, "src/index-query.mjs"));
+      assert.equal(files["assets/app.html"], htmlSha);
+      assert.equal(read(target, "assets/app.html"), html);
+    }
+  });
+}

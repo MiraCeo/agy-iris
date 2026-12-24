@@ -15,10 +15,11 @@ import {
 } from "./headers.mjs";
 import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
 import { uploadStats } from "./app-upload.mjs";
+import { indexCandidates, indexFilters, inConversation, skippableNoteError } from "./index-query.mjs";
 import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
-  ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, TRANSIENT_FS_CODES,
-  atomicWriteFile, checkNode, managedPath, physicalKey, physicalRoot, retryTransient,
+  ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, InvalidVaultEntryError, TRANSIENT_FS_CODES,
+  atomicWriteFile, checkNode, cleanUnicode, managedPath, physicalKey, physicalRoot, retryTransient,
   sha256Buffer, sleepSync, syncDirectory, writeTemp,
 } from "./shared.mjs";
 
@@ -34,6 +35,9 @@ const UPLOAD_OPERATION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f
 const HEX_PREFIX_RE = /^[0-9a-f]{8,64}$/;
 const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
+// Keep a leading BOM visible to JSON.parse (which rejects it), just as in
+// readFileSync(..., "utf8"). Reject malformed UTF-8 instead of replacing it.
+const noteDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
 const CROP_GRACE_MS = 5000;
 const DELIVERY_LOCK_TIMEOUT_MS = 1000;
@@ -75,7 +79,7 @@ function lockFailure(err) {
   };
 }
 
-function releaseStatus(result) {
+export function releaseStatus(result) {
   return result.lockReleased === false ? lockFailure(new Error(result.lockError)) : {};
 }
 
@@ -174,7 +178,7 @@ function toPosixRel(relPath) {
 
 function shorten(text, maxPoints) {
   // Bound the prefix first: a Unicode code point takes at most two UTF-16 units.
-  const prefix = text.trim().slice(0, 2 * maxPoints).toWellFormed();
+  const prefix = cleanUnicode(text.trim().slice(0, 2 * maxPoints));
   return Array.from(prefix).slice(0, maxPoints).join("");
 }
 
@@ -323,10 +327,10 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
     return ["Note document is not a JSON object"];
   }
   if (doc.schemaVersion !== NOTE_SCHEMA_VERSION) {
-    errors.push(`Invalid note schemaVersion: ${doc.schemaVersion}`);
+    errors.push("Invalid note schemaVersion");
   }
   if (typeof doc.sha256 !== "string" || !SHA256_RE.test(doc.sha256)) {
-    errors.push(`Invalid note sha256: ${doc.sha256}`);
+    errors.push("Invalid note sha256");
   } else if (expectedSha256 && doc.sha256 !== expectedSha256) {
     errors.push(`Note sha256 mismatch: expected=${expectedSha256}, actual=${doc.sha256}`);
   }
@@ -353,11 +357,11 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
 
   const spec = typeof doc.image?.format === "string" && Object.hasOwn(MIME_BY_FORMAT, doc.image.format)
     && MIME_BY_FORMAT[doc.image.format];
-  if (!spec || !validProbe(doc.image) || spec.mimeType !== doc.image?.mimeType ||
-      doc.blobRelPath !== `blobs/${String(doc.sha256).slice(0, 2)}/${doc.sha256}.${spec.ext}`) {
+  if (!spec || !validProbe(doc.image) || spec.mimeType !== doc.image?.mimeType || typeof doc.sha256 !== "string" ||
+      doc.blobRelPath !== `blobs/${doc.sha256.slice(0, 2)}/${doc.sha256}.${spec.ext}`) {
     errors.push("Invalid note format, mimeType or blobRelPath");
   }
-  if (!validStats(doc, true) || (doc.image?.fileMtime != null && !validDate(doc.image.fileMtime))) {
+  if (!validStats(doc, { legacy: true }) || (doc.image?.fileMtime != null && !validDate(doc.image.fileMtime))) {
     errors.push("Invalid note timestamps or statistics");
   }
 
@@ -392,7 +396,7 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
   if (doc.uploadCommits !== undefined && (!isPlainObject(doc.uploadCommits) ||
       Object.entries(doc.uploadCommits).some(([id, count]) =>
         !UPLOAD_OPERATION_RE.test(id) ||
-        !Number.isSafeInteger(count) || count < 1 || count > doc.seenCount))) {
+        !Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(doc.seenCount) || count > doc.seenCount))) {
     errors.push("Invalid upload commit witnesses");
   }
 
@@ -427,12 +431,19 @@ function validDate(s) {
   return typeof s === "string" && Number.isFinite(Date.parse(s));
 }
 
-function validStats(obj, legacy = false) {
-  return ((legacy && obj.seenCount === undefined) || (Number.isSafeInteger(obj.seenCount) && obj.seenCount > 0)) &&
-    ["firstSeenAt", "lastSeenAt"].every(k => (legacy && obj[k] === undefined) || validDate(obj[k]));
+// Only read-only directory queries tolerate missing or malformed sort
+// timestamps. They still validate the rest of the v1 record, including paths.
+function validSortTime(value, forQuery) {
+  return forQuery ? value == null || typeof value === "string" : validDate(value);
 }
 
-export function validateIndexItem(sha256, item) {
+function validStats(obj, { legacy = false, forQuery = false } = {}) {
+  return ((legacy && obj.seenCount === undefined) || (Number.isSafeInteger(obj.seenCount) && obj.seenCount > 0)) &&
+    ((legacy && obj.firstSeenAt === undefined) || validDate(obj.firstSeenAt)) &&
+    ((legacy && obj.lastSeenAt === undefined) || validSortTime(obj.lastSeenAt, forQuery));
+}
+
+export function validateIndexItem(sha256, item, { forQuery = false } = {}) {
   const errors = [];
   if (!SHA256_RE.test(sha256) || !isPlainObject(item) || item.sha256 !== sha256) {
     return [`Invalid index entry key or mismatched sha256: ${sha256}`];
@@ -447,8 +458,8 @@ export function validateIndexItem(sha256, item) {
     errors.push(`Invalid noteStatus for ${sha256.slice(0, 12)}: ${item.noteStatus}`);
   }
   const format = typeof item.format === "string" && Object.hasOwn(MIME_BY_FORMAT, item.format) && MIME_BY_FORMAT[item.format];
-  if (!format || !validProbe(item) || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item) ||
-      (item.fileMtime != null && !validDate(item.fileMtime)) ||
+  if (!format || !validProbe(item) || format.ext !== item.ext || format.mimeType !== item.mimeType || !validStats(item, { forQuery }) ||
+      (item.fileMtime != null && !validSortTime(item.fileMtime, forQuery)) ||
       (item.bitDepth !== undefined && (!Number.isInteger(item.bitDepth) || item.bitDepth <= 0)) ||
       (item.exifOrientation !== undefined && (!Number.isInteger(item.exifOrientation) ||
         item.exifOrientation < 1 || item.exifOrientation > 8))) {
@@ -676,7 +687,7 @@ export class IrisVault {
     return result;
   }
 
-  loadIndexRaw() {
+  loadIndexRaw(options) {
     this.checkLayout();
     if (!fs.existsSync(this.indexPath)) {
       if (hasAnyFilesRecursive(this.blobsDir) || hasAnyFilesRecursive(this.notesDir)) {
@@ -687,12 +698,12 @@ export class IrisVault {
       }
       return emptyIndex();
     }
-    return this.validateIndexMap(this.readIndexMap());
+    return this.validateIndexMap(this.readIndexMap(), options);
   }
 
-  validateIndexMap(index) {
+  validateIndexMap(index, options) {
     for (const [sha, item] of Object.entries(index.items)) {
-      const errors = validateIndexItem(sha, item);
+      const errors = validateIndexItem(sha, item, options);
       if (errors.length) throw new Error(`Corrupt index.json: ${errors.join("; ")}. Run rebuild-index.`);
     }
     return index;
@@ -714,13 +725,13 @@ export class IrisVault {
     return pending;
   }
 
-  loadIndex() {
+  loadIndex(options) {
     // Fast readers never create a lock or write a projection. Recheck under
     // the writer lock; a live writer may already have finished its intent.
-    if (!this.pendingFiles().length) return this.loadIndexRaw();
+    if (!this.pendingFiles().length) return this.loadIndexRaw(options);
     const recover = () => {
       this.recoverPendingLocked();
-      return this.loadIndexRaw();
+      return this.loadIndexRaw(options);
     };
     return this._lockDepth ? recover() : this.withLock(recover);
   }
@@ -872,21 +883,24 @@ export class IrisVault {
    * Load authoritative notes/<aa>/<sha256>.json.
    * Throws if missing unless allowCreate=true (for brand-new SHA ingestion only).
    */
-  loadNoteDoc(sha256, { allowCreate = false, template = null } = {}) {
+  loadNoteDoc(sha256, { allowCreate = false, template = null, readBytes = fs.readFileSync } = {}) {
     const relNote = this.noteRelPath(sha256);
     const absNote = this.absPath(relNote);
-    if (fs.existsSync(absNote)) {
-      const parsed = JSON.parse(fs.readFileSync(absNote, "utf8"));
-      const errs = validateNoteDocument(parsed, sha256);
-      if (errs.length > 0) {
-        throw new Error(`Corrupt note document ${absNote}: ${errs.join("; ")}`);
-      }
-      return parsed;
+    let bytes;
+    try {
+      bytes = readBytes(absNote);
+    } catch (err) {
+      // existsSync would collapse access and resource failures into "missing".
+      if (err.code !== "ENOENT") throw err;
+      if (allowCreate && template) return template;
+      throw new InvalidVaultEntryError(`Missing authoritative note document for ${sha256.slice(0, 12)}: ${absNote}. Run verify.`, { cause: err });
     }
-    if (!allowCreate || !template) {
-      throw new Error(`Missing authoritative note document for ${sha256.slice(0, 12)}: ${absNote}. Run verify.`);
+    const parsed = JSON.parse(noteDecoder.decode(bytes));
+    const errs = validateNoteDocument(parsed, sha256);
+    if (errs.length > 0) {
+      throw new InvalidVaultEntryError(`Corrupt note document ${absNote}: ${errs.join("; ")}`);
     }
-    return template;
+    return parsed;
   }
 
   saveNoteDoc(noteDoc, { exclusive = false } = {}) {
@@ -1141,8 +1155,8 @@ export class IrisVault {
       }
       note.userTitle = title;
     }
-    if (typeof meta.aiTitle === "string" && meta.aiTitle.trim()) note.aiTitle = shorten(meta.aiTitle, 160);
-    if (typeof meta.summary === "string" && meta.summary.trim()) note.summary = shorten(meta.summary, 240);
+    if (typeof meta.aiTitle === "string") note.aiTitle = shorten(meta.aiTitle, 160) || note.aiTitle;
+    if (typeof meta.summary === "string") note.summary = shorten(meta.summary, 240) || note.summary;
     dedupePush(note.projects, meta.project);
     if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
     if (snapshot || meta.client || pending.length || bySha) dedupePush(note.clients, client);
@@ -1295,17 +1309,28 @@ export class IrisVault {
   }
 
   readNote(ref) {
-    const item = this.resolveRef(ref, { autoIngest: false });
-    const { uploadCommits, ...noteDoc } = this.loadNoteDoc(item.sha256, { allowCreate: false });
-    const absNote = this.absPath(this.noteRelPath(item.sha256));
-    return {
-      sha256: item.sha256,
-      shortId: item.sha256.slice(0, 12),
-      noteStatus: computeNoteStatus(noteDoc.observations),
-      notePath: absNote,
-      ...releaseStatus(item),
-      note: noteDoc,
-    };
+    let recovery;
+    try {
+      const item = this.resolveRef(ref, {
+        autoIngest: false,
+        // Path checks can fail inside resolveRef before it returns the item.
+        onRecoveryLockFailure: status => { recovery = status; },
+      });
+      recovery ??= releaseStatus(item);
+      const { uploadCommits, ...noteDoc } = this.loadNoteDoc(item.sha256, { allowCreate: false });
+      const absNote = this.absPath(this.noteRelPath(item.sha256));
+      return {
+        sha256: item.sha256,
+        shortId: item.sha256.slice(0, 12),
+        noteStatus: computeNoteStatus(noteDoc.observations),
+        notePath: absNote,
+        ...recovery,
+        note: noteDoc,
+      };
+    } catch (err) {
+      if (recovery?.lockReleased === false) err.details = { ...err.details, ...recovery };
+      throw err;
+    }
   }
 
   updateMeta(ref, meta = {}) {
@@ -1438,82 +1463,50 @@ export class IrisVault {
     });
   }
 
-  /**
-   * Query global index.json without reading any image blobs.
-   */
-  queryIndex(filters = {}) {
-    const index = this.loadIndex();
-    let items = Object.values(index.items);
+  indexStats(index, projectClients = names => names) {
+    const allItems = Object.values(index.items);
+    const byNoteStatus = { none: 0, overview: 0, "verified-1:1": 0 };
+    const clients = new Map();
+    let totalBlobBytes = 0;
+    for (const it of allItems) {
+      totalBlobBytes += it.bytes;
+      byNoteStatus[it.noteStatus]++;
+      for (const c of projectClients(it.clients)) clients.set(c, (clients.get(c) ?? 0) + 1);
+    }
+    return {
+      vaultDir: this.root, indexPath: this.indexPath, totalItems: allItems.length,
+      ...releaseStatus(index), totalBlobBytes, byNoteStatus, byClient: Object.fromEntries(clients),
+    };
+  }
 
-    if (filters.client) {
-      const c = String(filters.client).trim().toLowerCase();
-      items = items.filter((it) => (it.clients || []).some((x) => x.toLowerCase() === c));
+  // CLI retains its full rows and exact totals, not the MCP cursor projection.
+  queryIndex(filters = {}) {
+    const query = indexFilters(filters);
+    const index = this.loadIndex({ forQuery: true });
+    try {
+      return this.#cliIndex(index, query, filters.limit);
+    } catch (err) {
+      if (index.lockReleased === false) err.details = { ...err.details, ...releaseStatus(index) };
+      throw err;
     }
-    if (filters.project) {
-      const p = String(filters.project).toLowerCase();
-      items = items.filter((it) => (it.projects || []).some((x) => x.toLowerCase().includes(p)));
-    }
-    if (filters.tag) {
-      const t = String(filters.tag).toLowerCase();
-      items = items.filter((it) => (it.tags || []).some((x) => x.toLowerCase() === t));
-    }
-    if (filters.noteStatus) {
-      items = items.filter((it) => it.noteStatus === filters.noteStatus);
-    }
-    if (filters.conversationId) {
-      const cid = String(filters.conversationId).trim().toLowerCase();
-      items = items.filter((it) => {
-        try {
-          const doc = this.loadNoteDoc(it.sha256, { allowCreate: false });
-          return (
-            doc.sources.some((s) => (s.conversationId || "").toLowerCase() === cid) ||
-            doc.observations.some((o) => (o.conversationId || "").toLowerCase() === cid)
-          );
-        } catch {
+  }
+
+  #cliIndex(index, query, requestedLimit) {
+    let items = indexCandidates(index, query);
+    if (query.conversationId) {
+      items = items.filter(it => {
+        try { return inConversation(this.loadNoteDoc(it.sha256), query.conversationId); }
+        catch (err) {
+          if (!skippableNoteError(err)) throw err;
           return false;
         }
       });
     }
-    if (filters.query) {
-      const q = String(filters.query).toLowerCase();
-      items = items.filter(
-        (it) =>
-          it.sha256.includes(q) ||
-          (it.userTitle || "").toLowerCase().includes(q) ||
-          (it.aiTitle || "").toLowerCase().includes(q) ||
-          (it.summary || "").toLowerCase().includes(q) ||
-          (it.originalNames || []).some((n) => n.toLowerCase().includes(q)) ||
-          (it.projects || []).some((p) => p.toLowerCase().includes(q)) ||
-          (it.tags || []).some((t) => t.toLowerCase().includes(q)),
-      );
-    }
-
-    const sortField = filters.sortBy === "fileMtime" ? "fileMtime" : "lastSeenAt";
-    items.sort((a, b) => String(b[sortField] || "").localeCompare(String(a[sortField] || "")));
-
     const totalMatched = items.length;
-    const limit = Math.min(Math.max(Number(filters.limit) || 30, 1), 100);
+    const limit = Math.min(Math.max(Number(requestedLimit) || 30, 1), 100);
     const sliced = items.slice(0, limit);
-
-    const allItems = Object.values(index.items);
-    const totalBytes = allItems.reduce((acc, it) => acc + (it.bytes || 0), 0);
-    const byStatus = { none: 0, overview: 0, "verified-1:1": 0 };
-    const byClient = {};
-    for (const it of allItems) {
-      byStatus[it.noteStatus] = (byStatus[it.noteStatus] || 0) + 1;
-      for (const c of it.clients || []) {
-        byClient[c] = (byClient[c] || 0) + 1;
-      }
-    }
-
     return {
-      vaultDir: this.root,
-      indexPath: this.indexPath,
-      totalItems: allItems.length,
-      ...releaseStatus(index),
-      totalBlobBytes: totalBytes,
-      byNoteStatus: byStatus,
-      byClient,
+      ...this.indexStats(index),
       matched: totalMatched,
       showing: sliced.length,
       items: sliced.map((it) => ({

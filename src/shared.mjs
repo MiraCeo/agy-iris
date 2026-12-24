@@ -8,6 +8,32 @@ export class InvalidParamsError extends Error {
   name = "InvalidParamsError";
 }
 
+// A malformed entry is local to one record, unlike an OS read failure.
+export class InvalidVaultEntryError extends Error {}
+
+// With /u a well-formed surrogate pair is one code point and survives.
+// Never use toWellFormed() here: it inserts the very character we exclude.
+export function cleanUnicode(text) {
+  return text.replace(/[\uD800-\uDFFF\uFFFD]/gu, "");
+}
+
+// Charge the suffix to the same byte budget and only cut between code points.
+export function truncateUtf8Safe(str, maxBytes, suffix = "...") {
+  const s = cleanUnicode(String(str ?? ""));
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+  suffix = cleanUnicode(suffix);
+  const budget = maxBytes - Buffer.byteLength(suffix, "utf8");
+  if (budget < 0) return "";
+  let bytes = 0;
+  let out = "";
+  for (const ch of s) {
+    bytes += Buffer.byteLength(ch, "utf8");
+    if (bytes > budget) break;
+    out += ch;
+  }
+  return out + suffix;
+}
+
 export const TRANSIENT_FS_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
@@ -55,7 +81,7 @@ export function physicalRoot(dir) {
 export function checkNode(file, type = "file") {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (stat.isSymbolicLink() || !(type === "dir" ? stat.isDirectory() : stat.isFile()))) {
-    throw new Error(`Unsafe vault node (link or unexpected type): ${file}`);
+    throw new InvalidVaultEntryError(`Unsafe vault node (link or unexpected type): ${file}`);
   }
   return stat;
 }

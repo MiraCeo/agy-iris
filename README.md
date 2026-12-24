@@ -1,4 +1,4 @@
-# agy-iris v0.2.0
+# agy-iris v0.2.1
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）
 
@@ -52,6 +52,24 @@ npm test
 
 默认 `layout:"auto"` 只选单图或一张折叠导航图，绝不自动分页。所有裁切框和笔记坐标都以**未按 EXIF 旋转的原图左上角为 (0,0)**。折叠图的标尺与 `strips[].src` 是原图坐标，`dst` 只是拼图上的内容位置。可按 `readingBands` 选择原图区域。
 
+### 找回之前聊过的图（MCP）
+
+先用 `iris_index` 查完整元数据和时间；记得图中某句话但目录没命中时，再搜观察正文。只对选中的 `ref` 调用 `iris_note({ref,action:"read"})` 或 `iris_inspect({paths:[ref]})`。
+
+```js
+// 只查 12 月 23 日（UTC）。默认按最近查看时间，可改为 sortBy:"fileMtime"。
+iris_index({query:"对比表", since:"2026-12-23", until:"2026-12-24"})
+iris_index({query:"首行标题", includeObservations:true})  // 目录或观察命中
+iris_index({cursor:nextCursor})                           // 用上一页的非空游标续查
+iris_index({fields:["title"], limit:100})                 // 仅 ref + title；fields:[] 仅 ref
+iris_index({stats:true})                                  // 单独获取全库统计
+```
+
+* 默认返回 `{matched,items:[{ref,date,title,preview}],nextCursor}`。标题 ≤48 B，摘要预览 ≤144 B，摘要为空则省略预览。每页默认 30 张（`limit` 为 1–100 的整数），同时受 8000 UTF-8 字节限制。`fields` **替换**默认字段，始终保留库内唯一的 SHA 前缀 `ref`。
+* 筛选项不用就省略，不能传空白字符串。时间区间为 `[since, until)`，无时区的时间按 UTC 解析，纯日期按 UTC 零点算。观察正文命中默认附一段 `hit`。深搜或按 `conversationId` 过滤时，未扫完只报累计 `scanned`，不报 `matched`；有跳过的笔记则报 `skipped`。**空页不代表结束**，直到 `nextCursor:null` 才停止。
+* 缺失、损坏或超限的笔记计入 `skipped`。若续页因 `EMFILE`、`EIO` 等系统读取错误失败，本页不消耗游标；故障解除后可用同一游标重试。
+* 在同一进程、同一库中**按顺序使用最新游标**。续页只传 `cursor` 和可选的 `limit`、`vaultDir`、`toolSummary`；未改 `limit` 则沿用上页值。游标已用、快照空闲 10 分钟或被淘汰时返回 `CURSOR_EXPIRED`，请重新发起查询。CLI `index` 仍返回完整字段和统计。详见 [SPEC §4.0](SPEC.md#40-iris_index)。
+
 ### CLI 示例
 
 ```powershell
@@ -69,7 +87,7 @@ node src/cli.mjs overview $ref --layout pages --overlap 120
 node src/cli.mjs crop $ref --box 1920,2000,1392,985
 
 # 4. 写入经过 1:1 核实的结构化伴生记录
-node src/cli.mjs note $ref --level verified-1:1 --region 1920,2000,1392,985 --ai-title "全景对比表" --summary "9列16行对比表" --text "逐字核实内容..."
+node src/cli.mjs note $ref --level verified-1:1 --region 1920,2000,1392,985 --ai-title "季度核心指标对比表" --summary "九列十六行业务对比表，按模块列出基线值、目标值、达成率、异常备注和统计周期。" --text "逐字核实内容..."
 
 # 5. 按来源端/项目/标签/状态检索全局 index.json
 node src/cli.mjs index --client agy --project my-proj
@@ -92,12 +110,13 @@ CLI 的 `--layout`、`--ruler` / `--no-ruler` 只适用于 `overview`，`--overl
 
 CLI 支持 `--选项=值`，例如 `--box=-10,0,80,40`。`note --read` 或 MCP `action:"read"` 不能混用写入字段。MCP 优先返回完整观察，单条正文超限时会标注 `textTruncated:true` 和 `originalTextBytes`，请按 `notePath` 读完整正文。
 
-概览已经看清就停止；模糊数字、文字或标识符再按需读取 1:1 切片。每图用一次 `iris_note` 提交 1–32 条记录，共享元信息；旧单条格式仍可用，但不能混用：
+概览已经看清就停止；模糊数字、文字或标识符再按需读取 1:1 切片。每图用一次 `iris_note` 提交 1–32 条记录，共享元信息；旧单条格式仍可用，但不能混用。首次有效追加时，写好可检索的 `aiTitle`（8–16 个中文字）和 `summary`（32–48 个中文字，辨识信息前置）。观察正文不会自动回填为摘要。
 
 ```json
 {
   "ref": "bfb9471e",
-  "aiTitle": "统计表",
+  "aiTitle": "季度核心指标对比表",
+  "summary": "九列十六行业务对比表，按模块列出基线值、目标值、达成率、异常备注和统计周期。",
   "observations": [
     { "level": "overview", "content": "左侧为行标题。" },
     { "level": "verified-1:1", "region": { "x": 0, "y": 0, "w": 640, "h": 360 }, "content": "首行标题：项目" }
@@ -132,7 +151,7 @@ node src/cli.mjs verify --vault "D:\agy-iris-vault"
 
 安装依赖后先执行 `agy plugin validate --strict`。准备部署时运行 `node scripts/install.mjs`，默认目标为 `~/.gemini/config/plugins/agy-iris`；可用 `--target "D:\staging\agy-iris"` 指向独立目录。
 
-* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3 可直接升级，无需先添加 HTML。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
+* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3、v0.2.0 均可直接升级。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
 * **旧版迁移**：仅结构完整且无清单的 v0.1.2 可迁移。先在插件扫描目录的同级 `.agy-iris-backups/v0.1.2-…/` 完整备份并逐项校验；成功后保留并输出 `backupPath`。无清单原位升级仅允许清理已核验的历史 npm 隐藏锁 `node_modules/.package-lock.json`，其他旧独有文件仍阻止迁移。
 * **常规替换**：在目标同一父目录暂存并检查新版本。先重命名移开旧目录，再以同卷原子重命名发布新目录；发布失败则移回旧目录。这是两次重命名，并非一次目录交换。
 * **Windows 占用回退**：移开旧目录遇到 `EBUSY` / `EPERM` 时，先完整备份，再原位同步，只删除旧清单确认且未改动的受管文件，最后提交清单。失败则还原旧文件、移除本次新增项并报错；回滚失败保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
@@ -156,7 +175,7 @@ MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工�
 
 遇到 `CACHE_BUSY`、`RENDER_FAILED` 或 `OUTPUT_EXPIRED`，先检查恢复要求。`archiveCommitted:true` 表示路径已入库，按 `retryBy:"sha256"` 用返回的 SHA 重新请求图像，避免重复计次。仅近期输出保护窗口会给出 `retryAfterMs:5000`；若整批超过容量，请拆批或提高 `AGY_IRIS_MAX_CROPS`。
 
-## 明确不做（v0.2.0）
+## 明确不做（v0.2.1）
 
 * 不删图、不提供手动编辑图片元数据的表单，药丸和托盘仅控制聊天上下文。
 * 不修改客户端二进制或 DOM，不注册每步阻塞 Hook，不启后台守护进程，不调用云端 OCR 或外部计费 API。

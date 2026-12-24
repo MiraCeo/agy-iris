@@ -16,14 +16,16 @@ import {
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
 import { cropRef, overviewRef } from "./imaging.mjs";
+import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { recordResult } from "./operation-log.mjs";
-import { InvalidParamsError, IrisVault } from "./vault.mjs";
+import { cleanUnicode, physicalKey, truncateUtf8Safe } from "./shared.mjs";
+import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
 
-export { InvalidParamsError };
+export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.2.0",
+  version: "0.2.1",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -120,7 +122,7 @@ export const TOOLS = [
   },
   {
     name: "iris_note",
-    description: "Batch observations per image, or read/update metadata. Large verified-1:1 entries need an in-bounds region or full:true. Never replay a committed write.",
+    description: "Read by ref or append observations with searchable aiTitle and summary on first use. Large verified-1:1 needs region or full:true. Never replay committed writes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -132,21 +134,29 @@ export const TOOLS = [
           items: { type: "object", properties: observation, required: ["level", "content"] },
         },
         ...observation,
-        aiTitle: string, summary: string, tags, model: string, ...source, ...common,
+        aiTitle: { ...string, description: "8–16 Chinese characters." },
+        summary: { ...string, description: "32–48 Chinese characters; identifiers first." },
+        tags, model: string, ...source, ...common,
       },
       required: ["ref"],
     },
   },
   {
     name: "iris_index",
-    description: "Search archived images by metadata; not required after a write.",
+    description: "Find past images by metadata or [since,until) on sortBy, newest first. Use ISO timestamps or YYYY-MM-DD (UTC midnight). Follow nextCursor even on empty pages.",
     inputSchema: {
       type: "object",
       properties: {
         ...source, tag: string, query: string,
         noteStatus: { type: "string", enum: ["none", "overview", "verified-1:1"] },
-        sortBy: { type: "string", enum: ["lastSeenAt", "fileMtime"] },
-        limit: integer, ...common,
+        sortBy: { type: "string", enum: ["lastSeenAt", "fileMtime"], default: "lastSeenAt" },
+        since: string, until: string,
+        includeObservations: { type: "boolean", default: false, description: "Also search note text; requires nonempty query." },
+        fields: { type: "array", items: { ...string, enum: INDEX_FIELDS },
+          description: "Replace date/title/preview (+ deep hit); [] for ref only." },
+        stats: { type: "boolean", default: false, description: "Vault totals only; no search or paging options." },
+        cursor: { ...string, description: "Resume with nextCursor only; optional limit and vaultDir." },
+        limit: { ...integer, minimum: 1, maximum: 100, default: 30 }, ...common,
       },
     },
   },
@@ -179,31 +189,26 @@ export function resolveNoteAction(opts = {}) {
   return hasMeta ? "meta" : "read";
 }
 
-/**
- * Truncate a UTF-16 string safely by Unicode code points so its UTF-8 byte length <= maxBytes.
- * Never produces U+FFFD or splits surrogate pairs.
- */
-export function truncateUtf8Safe(str, maxBytes, suffix = "...") {
-  const s = String(str ?? "").toWellFormed();
-  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
-  const suffixBytes = Buffer.byteLength(suffix, "utf8");
-  if (suffixBytes > maxBytes) return "";
-  const budget = maxBytes - suffixBytes;
-  let bytes = 0;
-  let out = "";
-  for (const ch of s) {
-    const chBytes = Buffer.byteLength(ch, "utf8");
-    if (bytes + chBytes > budget) break;
-    out += ch;
-    bytes += chBytes;
-  }
-  return out + suffix;
+// Never turn a valid filesystem address into a different one by stripping
+// characters. Preserve clean addresses verbatim; withhold unusable ones.
+const PATH_FIELDS = new Set(["vaultDir", "indexPath", "blobPath", "notePath", "fullPath",
+  "overviewPath", "outputPath", "cropsDir", "path"]);
+
+function modelJson(payload) {
+  return JSON.stringify(payload, (key, value) => {
+    // Unknown extension keys must not overwrite valid ones after cleanup.
+    // Known dynamic keys (byClient) are normalized at aggregation time.
+    if (cleanUnicode(key) !== key) return undefined;
+    if (typeof value !== "string") return value;
+    const cleaned = cleanUnicode(value);
+    return cleaned !== value && PATH_FIELDS.has(key) ? null : cleaned;
+  });
 }
 
 // Always measure the serialized form: escaping can expand even an ASCII string.
 function fit(value, maxBytes) {
   try {
-    const text = JSON.stringify(value);
+    const text = modelJson(value);
     return text && Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
   } catch {
     return null; // e.g. excessive nesting
@@ -291,7 +296,7 @@ function serializeNoteRead(payload, cap, fullPath) {
   for (const [key, value] of Object.entries(note)) {
     if (key !== "sources" && key !== "observations") includeField(result, result.note, key, value, cap);
   }
-  return JSON.stringify(result);
+  return modelJson(result);
 }
 
 export function serializeBoundedJson(payload, maxBytes = MAX_INLINE_BYTES, fallbackPath = null) {
@@ -382,7 +387,7 @@ function finishManifest(compact, result) {
   for (const key of ["pendingError", "lockError", "indexError"]) {
     if (result[key]) includeField(compact, compact, key, truncateUtf8Safe(result[key], 160));
   }
-  return JSON.stringify(compact);
+  return modelJson(compact);
 }
 
 function serializeOverview(result, vaultDir) {
@@ -457,7 +462,95 @@ function serializeInspect(report) {
     "bitDepth", "bytes", "mimeType", "seenCount", "sourcesCount", "fileMtime", "userTitle",
     "aiTitle", "summary", "tags", "projects", "clients", "originalNames",
   ]) add(key);
-  return JSON.stringify(out);
+  return modelJson(out);
+}
+
+function serializeIndexStats(stats) {
+  const text = fit(stats, MAX_INLINE_BYTES);
+  if (text) return text;
+  // Client names and paths are arbitrary strings. Never show a partial path
+  // or silently present a subset of the client counts as the whole vault.
+  const { vaultDir, indexPath, byClient, ...totals } = stats;
+  const entries = Object.entries(byClient);
+  const compact = { ...totals, byClient: {}, omittedClients: entries.length, truncated: true };
+  includeField(compact, compact, "vaultDir", vaultDir);
+  includeField(compact, compact, "indexPath", indexPath);
+  return largestPage(entries.length, n => ({
+    ...compact, byClient: Object.fromEntries(entries.slice(0, n)), omittedClients: entries.length - n,
+  }), MAX_INLINE_BYTES);
+}
+
+// Called only for a row that cannot fit on an otherwise empty page. Keep
+// short fields first, then the longest complete list prefixes / summary.
+function compactIndexItem(frame, item) {
+  const row = { ref: item.ref, truncated: true };
+  const payload = { ...frame, items: [row] };
+  const long = [];
+  for (const [key, value] of Object.entries(item)) {
+    if (key === "summary" || Array.isArray(value)) long.push([key, value]);
+    else includeField(payload, row, key, value);
+  }
+  for (const [key, value] of long) {
+    if (includeField(payload, row, key, value)) continue;
+    const list = Array.isArray(value);
+    const partial = largestPage(list ? value.length : Buffer.byteLength(value), n => ({
+      ...payload, items: [{ ...row, [key]: list ? value.slice(0, n) : truncateUtf8Safe(value, n, "…") }],
+    }), MAX_INLINE_BYTES);
+    if (partial) row[key] = JSON.parse(partial).items[0][key];
+  }
+  return { ...fields(row, Object.keys(item)), truncated: true };
+}
+
+function encodeIndexItem(item) {
+  // Don't retain a multi-megabyte summary or list in a snapshot when even
+  // the bare row already exceeds the entire allowance for a page.
+  const text = fit(item, MAX_INLINE_BYTES) ?? modelJson(compactIndexItem({}, item));
+  // Each cached row owns exactly its UTF-8 storage, never a shared pool slab.
+  const data = Buffer.allocUnsafeSlow(Buffer.byteLength(text, "utf8"));
+  data.write(text, "utf8");
+  return data;
+}
+
+// Only the serializer commits progress. A hit rejected by the byte frame
+// keeps its decision on the cursor, not the note or a slice of its body.
+export function serializeIndexPage(page, vault, limits = defaultIndexQueries.scan) {
+  const items = [];
+  const total = page.rows.length;
+  // Even direct callers get a bounded, canonical warning. The diagnostic
+  // is capped at 240 code points (at most 1440 bytes after JSON escaping).
+  const recovery = releaseStatus(page.recovery ?? {});
+  const frame = (scanned, count, skipped) => ({
+    ...(!page.deep || scanned === total ? { matched: page.deep ? count : total } : {}),
+    ...(page.deep && { scanned }), ...(skipped && { skipped }),
+    items, nextCursor: scanned === total ? null : page.nextCursor, ...recovery,
+  });
+  // Non-matches after an accepted hit can still increase the counters.
+  const reserve = { ...frame(total, total, page.deep ? total : 0), nextCursor: page.nextCursor };
+  for (const { item, decision } of scanIndex(page, vault, limits)) {
+    const skipped = page.skipped + (decision.skipped ? 1 : 0);
+    if (item) {
+      const trial = frame(page.scanned + 1, page.matched + 1, skipped);
+      items.push(item);
+      if (!fit(trial, MAX_INLINE_BYTES)) {
+        items.pop();
+        if (items.length) {
+          const saved = fit(decision, MAX_INLINE_BYTES);
+          page.pending = saved ? JSON.parse(saved) : { match: true, truncated: true };
+          break;
+        }
+        items.push(compactIndexItem(trial, item));
+      }
+      page.matched++;
+    }
+    page.pending = null;
+    page.skipped = skipped;
+    page.scanned++;
+    if (items.length === page.limit || (item && !fit(reserve, MAX_INLINE_BYTES - 1))) break;
+  }
+  const text = fit(frame(page.scanned, page.matched, page.skipped), MAX_INLINE_BYTES);
+  // Never commit a page if even its mandatory envelope cannot be represented.
+  if (!text) throw Object.assign(new Error("Invalid index page envelope"), { code: "INDEX_PAGE_TOO_LARGE", details: recovery });
+  return text;
 }
 
 // A truncation must never hide that a note is already committed.
@@ -468,7 +561,7 @@ function serializeReceipt(receipt) {
   const fields = ["sha256", "shortId", ...COMMIT_FIELDS, "code", "appended", "firstId",
     "lastId", "noteStatus", "observationId", "levelRecorded", "region", "error", "notePath"];
   for (const key of new Set([...fields, ...Object.keys(receipt)])) includeField(compact, compact, key, receipt[key]);
-  return JSON.stringify(compact);
+  return modelJson(compact);
 }
 
 function isPlainObject(v) {
@@ -492,7 +585,7 @@ function validateArg(value, schema, field) {
     if (!Array.isArray(value) || value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) fail();
     for (const item of value) validateArg(item, schema.items, field + "[]");
   } else if (schema.type === "integer") {
-    if (!Number.isSafeInteger(value)) fail();
+    if (!Number.isSafeInteger(value) || value < (schema.minimum ?? -Infinity) || value > (schema.maximum ?? Infinity)) fail();
   } else if (schema.type === "number") {
     if (!Number.isFinite(value)) fail();
   } else if (typeof value !== schema.type || (schema.enum && !schema.enum.includes(value))) {
@@ -529,7 +622,9 @@ function renderResult(name, vault, data) {
   return { text: name === "iris_crop" ? serializeCrops(data, vault.cropsDir) : serializeOverview(data, vault.root) };
 }
 
-export function executeTool(name, args = {}, context = null) {
+const defaultIndexQueries = new IndexQueries();
+
+export function executeTool(name, args = {}, context = null, queries = defaultIndexQueries) {
   const schema = TOOL_SCHEMAS.get(name);
   if (!schema) throw new UnknownToolError(name);
   validateArg(args, schema, name);
@@ -540,7 +635,11 @@ export function executeTool(name, args = {}, context = null) {
   if (name === "iris_crop" && (a.boxes !== undefined) === (a.grid !== undefined)) {
     throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
   }
-  const vault = new IrisVault(a.vaultDir);
+  const page = name === "iris_index" ? queries.prepare(a) : null;
+  const vault = new IrisVault(a.vaultDir ?? page?.root);
+  if (page?.root && physicalKey(page.root) !== vault.physicalKey) {
+    throw new InvalidParamsError("cursor belongs to another vault");
+  }
   if (context) context.vault = vault;
   const protectedPaths = context?.batch.protect(vault);
 
@@ -570,9 +669,23 @@ export function executeTool(name, args = {}, context = null) {
     return { text: serializeReceipt(receipt) };
   }
 
-  const res = vault.queryIndex(a);
-  if (context && res.lockReleased === false) context.data = res;
-  return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.indexPath) };
+  const index = page.root ? null : vault.loadIndex({ forQuery: true });
+  if (index) page.recovery = releaseStatus(index);
+  if (context && page.recovery.lockReleased === false) context.data = page.recovery;
+  try {
+    if (page.stats) {
+      // Only the model projection merges cleaned keys, once per image.
+      const stats = vault.indexStats(index, names => new Set(names.map(cleanUnicode)));
+      return { text: serializeIndexStats(stats) };
+    }
+    if (index) queries.freeze(page, vault, index, encodeIndexItem, MAX_INLINE_BYTES);
+    const text = serializeIndexPage(page, vault, queries.scan);
+    queries.commit(page);
+    return { text };
+  } catch (err) {
+    if (page.recovery.lockReleased === false) err.details = { ...err.details, ...page.recovery };
+    throw err;
+  }
 }
 
 function rpcError(id, code, message, data) {
@@ -714,7 +827,7 @@ class OutputBatch {
   }
 }
 
-export function createMcpHandler({ queueImage } = {}) {
+export function createMcpHandler({ queueImage, indexQueries = new IndexQueries() } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
   let ui = false, antigravity = false;
@@ -824,7 +937,7 @@ export function createMcpHandler({ queueImage } = {}) {
     let out, failure;
     const context = batch ? { batch } : null;
     try {
-      out = executeTool(params.name, params.arguments, context);
+      out = executeTool(params.name, params.arguments, context, indexQueries);
     } catch (err) { failure = err; }
     // Even a protocol-level InvalidParamsError can come from inside a
     // vault lock. Register the failed release before any early RPC return.

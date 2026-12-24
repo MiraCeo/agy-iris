@@ -15,6 +15,7 @@ import { ListToolsResultSchema } from "@modelcontextprotocol/core";
 import { createCaller, readImage } from "../app/bridge.mjs";
 import { createThumbnails, previewTier } from "../app/gallery.mjs";
 import { APP_TOOLS } from "../src/app-router.mjs";
+import { IndexQueries } from "../src/index-query.mjs";
 import { MODEL_TOOLS, createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 import { runNode } from "./run-node.mjs";
@@ -129,7 +130,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.2.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.2.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
   assert.equal(descriptor.uri, uri);
@@ -162,9 +163,10 @@ test("P2-01: open budgets only structuredContent, independent of the escaped RPC
   assert.equal(tooBig.result.structuredContent.error.code, "RESULT_TOO_LARGE");
 });
 
-test("strict App schemas: no local refs, shell, forged conversation, unknown actions, nested keys or model fallback", async t => {
-  const { run, vault, call } = setup(t);
-  const fallback = t.mock.method(IrisVault.prototype, "queryIndex");
+test("P2-05: strict App schemas reject forged arguments and never fall back to CLI or model search", async t => {
+  const { run, vault, call, ingest } = setup(t);
+  const cliSearch = t.mock.method(IrisVault.prototype, "queryIndex");
+  const modelSearch = t.mock.method(IndexQueries.prototype, "prepare");
   const sha256 = "a".repeat(64);
   const region = { x: 0, y: 0, w: 10, h: 10 };
   for (const { name } of APP_TOOLS) {
@@ -181,8 +183,14 @@ test("strict App schemas: no local refs, shell, forged conversation, unknown act
     ["ingest_begin", { originalName: "D:\\x.png", via: "app-picker", bytes: 1 }],
   ]) assert.equal((await run(app(name, args))).error.code, -32602);
   assert.deepEqual((await call("list", { scope: "all" })).items, []);
-  assert.equal(fallback.mock.callCount(), 0);
   assert.ok(!fs.existsSync(vault.root));
+  ingest(1, { conversationId: "here" });
+  assert.equal((await call("list", { scope: "conversation", query: "sample" }, "here")).total, 1);
+  assert.equal(cliSearch.mock.callCount(), 0);
+  assert.equal(modelSearch.mock.callCount(), 0);
+  // Positive control: the same session's model route must trip this spy.
+  assert.equal(run(tool(4, "iris_index", { query: "sample" })).result.isError, false);
+  assert.equal(modelSearch.mock.callCount(), 1);
 });
 
 test("conversation filtering is exact, missing scope cannot become all; detail separates sources and verification records", async t => {
