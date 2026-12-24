@@ -1,5 +1,6 @@
 import { button, el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
+import { bindPreview, dismissPreview } from "./hover-preview.mjs";
 
 export function previewTier(item, animated = false) {
   if (item.browserPreviewEligible ?? item.nativePreviewEligible) {
@@ -160,12 +161,18 @@ export function createThumbnails(loadImage) {
   }
   function observe(card, inView) {
     if (inView) visible.add(card);
-    else visible.delete(card);
+    else {
+      visible.delete(card);
+      // No bitmap to release when decoding is pending or the LRU already
+      // evicted it. Retire only this card's dwell timer or canvas.
+      card.dismiss?.();
+    }
     if (paused) return;
     for (const cell of card.cells ?? [card]) (inView ? attach : detach)(cell);
     pump();
   }
   function reset() {
+    for (const card of visible) card.dismiss?.();
     for (const cell of binding.keys()) detach(cell);
   }
   function pause(value) {
@@ -175,7 +182,7 @@ export function createThumbnails(loadImage) {
     for (const card of visible) for (const cell of card.cells ?? [card]) attach(cell);
     pump();
   }
-  return { observe, pause, clear() { visible.clear(); reset(); } };
+  return { observe, pause, clear() { reset(); visible.clear(); } };
 }
 
 const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short" });
@@ -220,6 +227,7 @@ function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, 
 
 export function folderCard(item, { enter }) {
   const tile = el("article", "tile folder"), main = el("button", "tile-open");
+  tile.dataset.id = item.nodeId;
   main.onclick = () => enter(item);
   const frame = el("span", "tile-frame"), mosaic = el("span", "tile-mosaic");
   const cells = (item.covers ?? []).slice(0, 4).map((image, slot) => {
@@ -242,14 +250,18 @@ export function folderCard(item, { enter }) {
   if (!cells.length) mosaic.append(icon("folder", 28));
   frame.append(mosaic);
   const info = el("span", "tile-meta");
-  const title = el("bdi", "tile-title", item.name);
-  title.title = item.name;
-  title.prepend(icon("folder", 15), " ");
+  const label = el("bdi", "tile-title", item.name);
+  label.title = item.name;
   const stats = el("span", "tile-info", item.count + " 张 · " + stamp(item.activity));
   stats.title = "最近活跃 · " + stamp(item.activity, time);
-  const id = el("bdi", "folder-id", item.shortId);
-  if (item.conversationId) id.title = main.title = item.conversationId;
-  info.append(title, stats, id);
+  info.append(label, stats);
+  if (item.conversationId) {
+    const id = el("bdi", "folder-id", item.shortId);
+    const thread = el("span", "folder-thread", "会话 ID：");
+    thread.append(el("bdi", "", item.conversationId));
+    id.title = thread.title = item.conversationId;
+    info.append(id, thread);
+  }
   if (item.current) info.append(el("span", "folder-current", "当前对话"));
   main.append(frame, info);
   tile.append(main);
@@ -261,6 +273,7 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
   const { sha256, format, width, height, noteStatus } = item;
   const name = item.title || item.userTitle || item.aiTitle || item.originalNames?.[0] || sha256.slice(0, 12);
   const tile = el("article", "tile"), main = el("button", "tile-open");
+  tile.dataset.id = sha256;
   // The thumbnail may be released while the selection stays active. Keep
   // both indicators outside the replaceable bitmap, not in the URL cache.
   const frame = el("span", "tile-frame");
@@ -269,6 +282,7 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
   frame.append(cover);
   if (aux) frame.append(number, regions);
   let preview;
+  const ready = bindPreview(main, item, name, () => preview);
   function refreshSelection() {
     const { canAttach, fullIndex, regionCount } = aux ? selection(sha256) : {};
     const action = !canAttach ? "查看详情" : fullIndex ? "取消整图" : "加入整图";
@@ -276,7 +290,7 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
     number.textContent = fullIndex ? String(fullIndex) : "";
     regions.hidden = !regionCount;
     regions.textContent = regionCount ? regionCount + " 个区域" : "";
-    main.title = action;
+    regions.dataset.count = regionCount;
     main.setAttribute("aria-label", [action, name, titles[noteStatus], regions.textContent].filter(Boolean).join(" · "));
     if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
     else main.removeAttribute("aria-pressed");
@@ -288,12 +302,9 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
     catch { notify("添加失败，请重试"); }
   };
   const info = el("span", "tile-meta");
-  const title = el("bdi", "tile-title", name);
-  title.title = name;
-  const extra = format.toUpperCase() + " · " + width + " × " + height;
-  const value = metric(item, sortBy);
-  info.append(title, el("span", "tile-info", value), el("span", "tile-extra", extra));
-  info.title = [value, extra, formatBytes(item.bytes)].join(" · ");
+  const extra = el("span", "tile-extra", width + "×" + height);
+  extra.dataset.format = format.toUpperCase();
+  info.append(el("bdi", "tile-title", name), el("span", "tile-info", metric(item, sortBy)), extra);
   const badge = el("span", "tile-badge", titles[noteStatus]);
   badge.dataset.level = noteStatus;
   if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
@@ -323,8 +334,9 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
   }
   const card = {
     item, tile, refreshSelection, tier: previewTier(item),
+    dismiss: () => dismissPreview(main),
     show(meta, url, revoke) {
-      mountImage(cover, item, meta, url, revoke, card.failed, value => { preview = value; });
+      mountImage(cover, item, meta, url, revoke, card.failed, value => { preview = value; ready(); });
     },
     release(evicted) {
       preview = undefined;

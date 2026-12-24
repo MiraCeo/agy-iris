@@ -19,26 +19,37 @@ const rows = (items, rest) => ({ total: items.length, items, nextOffset: null, .
 function dom(t) {
   function element() {
     return {
-      children: [], classList: { toggle() {}, add() {} }, value: "", attributes: {}, dataset: {}, style: {},
+      children: [], classList: { toggle(key, on) { this[key] = on; }, add() {} },
+      value: "", attributes: {}, dataset: {}, style: { setProperty(key, value) { this[key] = value; } },
+      scrollTop: 0, offsetHeight: 50, clientHeight: 400,
+      getBoundingClientRect() { return this.rect ?? { top: 0, bottom: 0 }; },
       setAttribute(key, value) { this.attributes[key] = value; },
       removeAttribute(key) { delete this.attributes[key]; },
       append(...children) { this.children.push(...children); },
       prepend(...children) { this.children.unshift(...children); },
       replaceChildren(...children) { this.children = children; },
-      focus() { this.focused = true; }, scrollIntoView() {}, remove() {},
+      focus(options) { this.focused = true; this.focusOptions = options; }, scrollIntoView() {}, remove() {},
     };
   }
   const html = readFileSync(new URL("../app/index.html", import.meta.url), "utf8");
   const nodes = Object.fromEntries(Array.from(html.matchAll(/\bid="([^"]+)"/g), m => [m[1], element()]));
+  nodes["health-toggle"].addEventListener = nodes["health-toggle"].removeEventListener = () => {};
+  nodes.viewer.hidden = nodes.filters.hidden = true;
+  nodes["gallery-scroll"].rect = { top: 320, bottom: 720 };
   const doc = Object.assign(new EventTarget(), {
     createElement: element, createElementNS: element, querySelectorAll: () => [], querySelector: () => null,
-    matches: () => false,
+    matches: () => false, closest: () => null,
     getElementById: id => nodes[id], body: element(), documentElement: element(),
   });
-  const win = Object.assign(new EventTarget(), { scrollY: 0, scrollTo(x, y) { this.scrollY = y; } });
+  const win = Object.assign(new EventTarget(), { scrollY: 0, innerHeight: 720, scrollTo(x, y) { this.scrollY = y; } });
   class Observer { observe() {} disconnect() {} }
-  const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver: Observer,
-    IntersectionObserver: Observer, IRIS_APP_VERSION: "0.2.3" };
+  class MutationObserver {
+    constructor(fn) { this.notify = fn; }
+    observe(node) { node.mutated = this.notify; }
+    disconnect() {}
+  }
+  const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver,
+    IntersectionObserver: Observer, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.2.4" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -65,6 +76,138 @@ function type(nodes, value) {
   return nodes.query.onkeydown({ key: "Enter" });
 }
 
+test("compact toolbar: deep and filters float at either width, sort alone stays inactive, no redundant results row", async t => {
+  const { nodes: n, gallery } = setup(t, () => rows([]));
+  await gallery.refresh();
+  assert.ok(!n.count && !n.heading && !n["send-hint"]);
+  assert.equal(n.deep.disabled, true);
+  const toggle = n["filter-toggle"];
+  await n.order.onclick();
+  assert.equal(toggle.classList.active, false);
+  for (const width of [360, 1280]) {
+    window.innerWidth = width;
+    toggle.rect = { top: 380, bottom: 418 };
+    toggle.onclick();
+    assert.equal(n.filters.hidden, false);
+    assert.equal(n.facets.dataset.above, "true");
+    assert.equal(n.facets.style["--room"], "316px");
+    await n.noteStatus.onchange();
+    assert.equal(toggle.attributes["aria-expanded"], "true");
+    document.dispatchEvent(new Event("pointerdown"));
+    assert.equal(n.filters.hidden, true);
+    assert.deepEqual(toggle.focusOptions, { preventScroll: true });
+  }
+  n.tag.value = "水彩";
+  n.tag.oninput();
+  assert.equal(toggle.classList.active, true);
+  assert.match(toggle.attributes["aria-label"], /1 项筛选/);
+});
+
+test("pagination depends on the server cursor, not on a full page; both directions reset the inner scroll", async t => {
+  let single = true;
+  const { nodes: n, gallery } = setup(t, ({ limit, offset }) => single ?
+    rows(Array(limit).fill(project)) : rows([project], { total: 2, nextOffset: offset ? null : 1 }));
+  await gallery.refresh();
+  assert.equal(n.pages.hidden, true);
+  assert.equal(n.range.textContent, "");
+  single = false;
+  await gallery.refresh();
+  assert.equal(n.pages.hidden, false);
+  assert.equal(n.range.textContent, "1–1 / 2");
+  for (const key of ["more", "previous"]) {
+    n["gallery-scroll"].scrollTop = 610;
+    await n[key].onclick();
+    assert.equal(n["gallery-scroll"].scrollTop, 0);
+    assert.equal(n.pages.hidden, false);
+    assert.equal(n.more.disabled, key === "more");
+  }
+});
+
+test("first visible anchor survives hidden loading and reflow; stale detail and history frames lose to a host change", async t => {
+  let block, release;
+  const { nodes: n, gallery } = setup(t, () => {
+    if (block) return new Promise(resolve => { release = resolve; });
+    return rows([project, thread]);
+  });
+  const pane = n["gallery-scroll"];
+  await gallery.refresh();
+  assert.equal(document.body.classList.fixed, true);
+  pane.scrollTop = 460;
+  n.images.children[0].rect = { top: 220, bottom: 310 };
+  n.images.children[1].rect = { top: 315, bottom: 375, height: 60 };
+  const position = gallery.saveScroll();
+  assert.deepEqual(position, { scrollTop: 460, anchorId: thread.nodeId, anchorOffset: -5, anchorHeight: 60 });
+  await n.all.onclick();
+  block = true;
+  const old = n.back.onclick();
+  gallery.setHidden(true);
+  release(rows([]));
+  await old;
+  block = false;
+  const frames = [];
+  t.mock.method(globalThis, "requestAnimationFrame", fn => frames.push(fn));
+  await gallery.setHidden(false);
+  assert.equal(n.images.attributes["aria-busy"], undefined);
+  assert.equal(pane.scrollTop, 0, "wait for layout");
+  n.images.children[1].rect = { top: 510, bottom: 570, height: 60 };
+  frames.shift()();
+  assert.equal(pane.scrollTop, 195, "preserve relative position, not absolute pixels");
+  gallery.setHidden(true);
+  const focus = n.order;
+  gallery.setHidden(false, { position, focus });
+  await gallery.hostChanged();
+  frames.reverse().forEach(fn => fn());
+  assert.equal(focus.focused, undefined);
+  assert.equal(pane.scrollTop, 0);
+  assert.equal(n.back.disabled, true);
+});
+
+test("P2-02: a grid anchor clipped by 100px remains visible in a 46px list row without nudging same-height returns", async t => {
+  const { nodes: n, gallery } = setup(t, () => rows([image]));
+  await n.all.onclick();
+  const pane = n["gallery-scroll"], tile = n.images.children[0];
+  pane.scrollTop = 700;
+  tile.getBoundingClientRect = () => {
+    const list = n.images.dataset.layout === "list";
+    const height = list ? 46 : 200;
+    const top = pane.rect.top + (list ? 138 : 600) - pane.scrollTop;
+    return { top, height, bottom: top + height };
+  };
+  assert.equal(gallery.saveScroll().anchorOffset, -100);
+  n.list.onclick();
+  assert.equal(tile.getBoundingClientRect().bottom - pane.rect.top, 16);
+  assert.equal(gallery.saveScroll().anchorId, image.sha256);
+  pane.scrollTop = 180; // just 4px visible, but the row didn't shrink
+  const position = gallery.saveScroll();
+  gallery.setHidden(true);
+  pane.scrollTop = 0;
+  gallery.setHidden(false, { position });
+  assert.equal(pane.scrollTop, 180);
+});
+
+test("short windows and cramped content use document scroll; recovery requires 24px of headroom", async t => {
+  const { nodes: n, gallery } = setup(t, () => rows([project]));
+  const pane = n["gallery-scroll"];
+  const fit = (height, room) => {
+    window.innerHeight = height;
+    pane.clientHeight = room;
+    pane.rect.top = height - room - window.scrollY;
+    window.dispatchEvent(new Event("resize"));
+    return document.body.classList.fixed;
+  };
+  await gallery.refresh();
+  assert.equal(fit(540, 150), true);
+  assert.equal(fit(650, 149), false);
+  assert.equal(fit(650, 173), false);
+  assert.equal(fit(650, 174), true);
+  assert.equal(fit(539, 200), false);
+  window.scrollY = 413;
+  await n.all.onclick();
+  assert.equal(window.scrollY, 0);
+  await n.back.onclick();
+  assert.equal(window.scrollY, 413);
+});
+
 test("folders: root groups, per-view sorting, path parent vs history, independent mixed-search cursors", async t => {
   const { nodes: n, calls, gallery } = setup(t, args => {
     if (args.view === "images") return rows([image], {
@@ -73,7 +216,8 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
       snapshotId: "i", nextOffset: args.offset ? null : 1, total: 2,
     });
     if (args.nodeId === "p") return rows([thread], { snapshotId: "f", breadcrumbs: [root, project] });
-    return rows([project, thread, unlinked], { breadcrumbs: [root], unresolvedCount: 1 });
+    return rows([project, thread, unlinked], { breadcrumbs: [root], unresolvedCount: 1,
+      groupCounts: { projects: 1, conversations: 1, unlinked: 1 } });
   });
   await gallery.refresh();
   assert.equal(calls[0].view, "folders");
@@ -81,7 +225,7 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   assert.equal(n.conversation.hidden, true);
   assert.equal(n.unresolved.hidden, false);
   assert.deepEqual(n.images.children.filter(el => el.className === "group").map(el => el.textContent),
-    ["项目", "对话", "未关联对话"]);
+    ["项目 1", "对话 1", "未关联对话 1"]);
   n.sortBy.value = "count";
   await n.sortBy.onchange();
   await n.order.onclick();
@@ -99,8 +243,8 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   n.sortBy.value = "bytes";
   await n.sortBy.onchange();
   await n.more.onclick();
-  assert.equal(n.page.textContent, "第 2 页");
-  window.scrollY = 435;
+  assert.equal(n.range.textContent, "2–2 / 2");
+  n["gallery-scroll"].scrollTop = 435;
   await find(n.images, "tile-open").onclick();
   assert.equal(calls.at(-1).nodeId, "pc");
   assert.equal(n.query.value, "");
@@ -108,11 +252,11 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   assert.ok(n.sortBy.children.some(o => o.value === "conversationActivity"));
   await n.back.onclick();
   assert.deepEqual(calls.slice(-2).map(a => [a.view, a.snapshotId, a.offset]), [["images", "i", 1], ["folders", "f", 0]]);
-  assert.equal(n.page.textContent, "第 2 页");
+  assert.equal(n.range.textContent, "2–2 / 2");
   assert.equal(n.tag.value, "插画");
   assert.equal(n.sortBy.value, "bytes");
   assert.equal(n.query.value, "样稿");
-  assert.equal(window.scrollY, 435);
+  assert.equal(n["gallery-scroll"].scrollTop, 435);
   await find(n.images, "tile-open").onclick();
   document.dispatchEvent(Object.assign(new Event("keydown"), { altKey: true, key: "ArrowUp" }));
   await tick();
@@ -150,14 +294,16 @@ test("P2-04: split groups repeat their heading on each page; mixed folder matche
   const { nodes: n, gallery } = setup(t, args => {
     if (args.view === "images") return rows([]);
     if (args.query) return rows([thread, project]);
-    return args.offset ? rows([second, thread, unlinked]) : rows([project], { nextOffset: 1 });
+    const groupCounts = { projects: 2, conversations: 1, unlinked: 1 };
+    return args.offset ? rows([second, thread, unlinked], { groupCounts, total: 4 }) :
+      rows([project], { groupCounts, total: 4, nextOffset: 1 });
   });
   const rendered = () => n.images.children.map(child => child.className === "group" ?
     child.textContent : find(child, "tile-title").textContent);
   await gallery.refresh();
-  assert.deepEqual(rendered(), ["项目", "品牌"]);
+  assert.deepEqual(rendered(), ["项目 2", "品牌"]);
   await n.more.onclick();
-  assert.deepEqual(rendered(), ["项目", "二", "对话", "样稿", "未关联对话", "未关联"]);
+  assert.deepEqual(rendered(), ["项目 2", "二", "对话 1", "样稿", "未关联对话 1", "未关联"]);
   await type(n, "稿");
   assert.deepEqual(rendered(), ["文件夹 · 2", "样稿", "品牌", "图片 · 0"]);
 });
@@ -196,8 +342,8 @@ test("P2-05: hiding the document and opening details cancel in-flight scans; onl
   assert.equal(calls.at(-1).snapshotId, "s");
   finish(rows([], { total: 999 }));
   await old;
-  assert.equal(n.page.textContent, "第 2 页");
-  assert.equal(n.count.textContent, "2");
+  assert.equal(n.range.textContent, "2–2 / 2");
+  assert.equal(n.scan.hidden, true);
   visibility(true);
   visibility(false);
   gallery.setHidden(true);
@@ -205,7 +351,7 @@ test("P2-05: hiding the document and opening details cancel in-flight scans; onl
   assert.equal(calls.length, before + 1, "no refetch after a completed page");
   await n.previous.onclick();
   assert.equal(calls.at(-1).offset, 0);
-  assert.equal(n.page.textContent, "第 1 页");
+  assert.equal(n.range.textContent, "已找到 1 张 ·");
 });
 
 test("P2-05: tab hiding cancels both mixed requests and the debounce; hidden refresh supersedes the deferred input", async t => {
@@ -247,7 +393,7 @@ test("P2-05: tab hiding cancels both mixed requests and the debounce; hidden ref
   ]);
   late.forEach(resolve => resolve(rows([], { total: 999 })));
   await old;
-  assert.equal(n.count.textContent, "1");
+  assert.equal(n.images.children.filter(row => row.className === "tile").length, 1);
 });
 
 test("P2-05: a partial mixed refresh resumes the committed snapshot without starting a second forced generation", async t => {
@@ -308,6 +454,10 @@ test("P2-06: deep draft stays private through ordering, filters, widening, histo
   const start = calls.length;
   n.query.value = "仅草稿";
   n.query.oninput();
+  assert.equal(n["run-search"].hidden, false);
+  assert.equal(n["run-search"].textContent, "按 Enter 搜索");
+  assert.equal(n["filter-toggle"].classList.active, true);
+  assert.match(n["filter-toggle"].attributes["aria-label"], /0 项筛选.*详细笔记/);
   gallery.setHidden(true);
   gallery.setHidden(false);
   assert.equal(calls.length, start);
@@ -319,20 +469,24 @@ test("P2-06: deep draft stays private through ordering, filters, widening, histo
   n.tag.value = "封面";
   n.tag.oninput();
   await n.tag.onkeydown({ key: "Enter" });
+  assert.match(n["filter-toggle"].attributes["aria-label"], /2 项筛选.*详细笔记/);
   await gallery.refresh(true);
   await n.world.onclick();
   await n.local.onclick();
   await n.all.onclick();
   await n.back.onclick();
   assert.equal(n.query.value, "仅草稿");
+  assert.equal(n["run-search"].textContent, "按 Enter 搜索");
   assert.ok(calls.slice(start).filter(a => a.query).every(a => a.query === "已提交"));
   await n.query.onkeydown({ key: "Enter" });
+  assert.equal(n["run-search"].textContent, "搜索");
   assert.equal(calls.at(-1).query, "仅草稿");
   assert.equal(calls.at(-1).searchIn, "all");
   n.query.value = "另一个词";
   n.query.oninput();
   await n["run-search"].onclick();
   assert.equal(calls.at(-1).query, "另一个词");
+  assert.equal(n["run-search"].textContent, "搜索");
   n.query.value = "";
   n.query.oninput();
   assert.equal(n.deep.checked, false);
@@ -398,12 +552,12 @@ test("IME suppresses intermediate requests, local/world retains the query and di
   assert.equal(find(n.images, "tile-hit").textContent, "详情命中");
   await n.more.onclick();
   assert.equal(calls.at(-1).offset, 4);
-  window.scrollY = 150;
+  n["gallery-scroll"].scrollTop = 150;
   await n.world.onclick();
   assert.equal(n.query.value, "详情");
-  window.scrollY = 0;
+  assert.equal(n["gallery-scroll"].scrollTop, 0);
   await n.local.onclick();
-  assert.equal(window.scrollY, 150);
+  assert.equal(n["gallery-scroll"].scrollTop, 150);
   assert.equal(calls.at(-1).nodeId, "pc");
   assert.equal(calls.at(-1).offset, 4);
   assert.equal(calls.at(-1).snapshotId, "s");
@@ -420,7 +574,7 @@ test("IME suppresses intermediate requests, local/world retains the query and di
 
 test("deep search: stop aborts current read, resume uses its unconsumed offset and snapshot; a late response is inert", async t => {
   let finish;
-  const { nodes: n, calls } = setup(t, args => {
+  const { nodes: n, calls, gallery } = setup(t, args => {
     if (!args.searchIn) return rows([]);
     if (!args.offset) return rows([], { scanned: 2, totalCandidates: 4, nextOffset: 2, snapshotId: "s" });
     if (!finish) return new Promise(resolve => { finish = resolve; });
@@ -432,15 +586,24 @@ test("deep search: stop aborts current read, resume uses its unconsumed offset a
   const old = n.deep.onchange();
   await tick();
   assert.equal(n.stop.hidden, false);
+  assert.equal(n.scan.hidden, false);
+  assert.equal(n.meter.value, 2);
+  assert.match(n.checked.textContent, /已检查 2 \/ 4/);
   n.stop.onclick();
   assert.ok(calls.at(-1).signal.aborted);
-  assert.match(n.checked.textContent, /已检查 2 \/ 4/);
-  await n.empty.children.at(-1).onclick();
+  assert.equal(n.checked.textContent, "已停止 · 2/4");
+  assert.equal(n.stop.textContent, "继续检查");
+  const length = calls.length;
+  gallery.setHidden(true);
+  gallery.setHidden(false);
+  assert.equal(calls.length, length);
+  await n.stop.onclick();
   assert.equal(calls.at(-1).snapshotId, "s");
   assert.equal(calls.at(-1).offset, 2);
   finish(rows([]));
   await old;
-  assert.equal(n.count.textContent, "1");
+  assert.equal(n.scan.hidden, true);
+  assert.equal(n.pages.hidden, true);
   assert.ok(find(n.images, "tile"));
 });
 
@@ -475,16 +638,19 @@ test("scope-specific order survives widening, expired snapshots restart once, an
   assert.equal(calls.at(-1).snapshotId, undefined);
   assert.equal(calls.at(-1).refresh, true);
   assert.equal(calls.at(-1).sortBy, "conversationActivity");
-  assert.equal(n.page.textContent, "第 1 页");
+  assert.equal(n.range.textContent, "1–1 / 2");
   await n.more.onclick();
   assert.equal(calls.at(-1).snapshotId, "new");
 });
 
-// Exercise the real entry point, SDK cancellation transport, capture, PillSet
-// and queue together. Only the iframe, host and its responses are synthetic.
-test("aux history never redirects selection or watermark; a genuine A → B → A resets the explorer and cancels the older list", async t => {
-  let app, host = "A", stale;
+// Exercise the actual entry point and SDK. Delay responses independently of
+// dispatch so each open samples the host at request time, not at release.
+let session = 0;
+async function mountApp(t, { aux = false, initial = "A" } = {}) {
+  let app, host = initial;
   const updates = [], reads = [], lists = [], cancelled = [];
+  const samples = [], details = [], mismatches = [], snapshots = new Map();
+  const barriers = {};
   t.after(async () => {
     window.dispatchEvent(new Event("pagehide"));
     await app?.close();
@@ -499,21 +665,39 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
       let result;
       if (method === "ui/initialize") {
         result = { protocolVersion: params.protocolVersion, hostContext: {},
-          hostInfo: { name: "mock", version: "1" }, hostCapabilities: { serverTools: {}, updateModelContext: {} } };
+          hostInfo: { name: "mock", version: "1" }, hostCapabilities: { serverTools: {}, ...(aux && { updateModelContext: {} }) } };
       } else if (method === "ui/update-model-context") {
         updates.push({ host, params });
         result = {};
       } else if (params.name === "iris_app_open") {
+        samples.push(host);
         result = ok({ conversationId: host });
+        if (barriers.holdOpen) {
+          barriers.holdOpen = false;
+          barriers.release = () => this.onmessage({ jsonrpc: "2.0", id, result });
+          return;
+        }
+      } else if (params.name === "iris_app_detail") {
+        details.push({ id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok(image) }) });
+        return;
       } else if (params.name === "iris_app_list") {
         const args = params.arguments;
         lists.push({ host, ...args });
         if (args.query) {
-          stale = { id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok(rows([image])) }) };
+          barriers.stale = { id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok(rows([image])) }) };
           return;
         }
-        result = ok(rows(args.scope === "conversation" ? [] : args.nodeId === "pc" ? [image]
-          : args.nodeId === "p" ? [thread] : [project], { conversationScoped: args.scope === "conversation" }));
+        const snapshotId = args.snapshotId ?? "snapshot-" + lists.length;
+        if (args.snapshotId && snapshots.get(snapshotId) !== host) {
+          mismatches.push(snapshotId);
+          result = { content: [], isError: true, structuredContent: { ok: false, error: { code: "Snapshot context mismatch" } } };
+        } else {
+          snapshots.set(snapshotId, host);
+          const items = args.scope === "conversation" ? [] : args.view === "images" ? [image]
+            : args.nodeId === "p" ? [thread] : [project];
+          result = ok(rows(items, { conversationScoped: args.scope === "conversation", snapshotId,
+            ...(!aux && { total: 2, nextOffset: args.offset ? null : 1 }) }));
+        }
       } else if (params.name === "iris_app_consumption") {
         const items = params.arguments.items;
         reads.push({ host, items });
@@ -528,15 +712,31 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
     app = this;
     return connect.call(this, transport);
   });
-  await import("../app/app.mjs");
+  await import("../app/app.mjs?session=" + ++session);
   await tick();
+  return {
+    n, lists, reads, updates, cancelled, samples, details, mismatches, barriers,
+    change(id, event = "context") {
+      host = id;
+      if (event === "focus") window.dispatchEvent(new Event("focus"));
+      else if (event === "visible") {
+        document.hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+      } else if (event === "tool") app.ontoolresult({ content: [] });
+      else app.onhostcontextchanged({});
+    },
+  };
+}
+
+test("aux history never redirects selection or watermark; a genuine A → B → A resets the explorer and cancels the older list", async t => {
+  const { n, lists, updates, reads, cancelled, change, barriers } = await mountApp(t, { aux: true });
   assert.equal(lists.at(-1).scope, "conversation");
   await n.folders.onclick();
   const folder = find(n.images, "tile-open");
   assert.equal(folder.attributes["aria-pressed"], undefined);
   await folder.onclick();
   await find(n.images, "tile-open").onclick();
-  assert.equal(n["send-hint"].hidden, false);
+  assert.equal(n["send-hint"], undefined);
   assert.deepEqual(lists.slice(-3).map(req => req.nodeId), [undefined, "p", "pc"]);
   assert.ok(lists.every(req => !Object.hasOwn(req, "conversationId")));
   assert.deepEqual([updates.length, reads.length], [0, 0]);
@@ -549,12 +749,11 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   assert.deepEqual(reads, [{ host: "A", items: [] }]);
   const old = type(n, "delayed");
   await tick();
-  host = "B";
-  window.dispatchEvent(new Event("focus"));
+  const { stale } = barriers;
+  change("B", "focus");
   await tick();
   assert.deepEqual(cancelled, [stale.id]);
-  host = "A";
-  window.dispatchEvent(new Event("focus"));
+  change("A", "focus");
   await tick();
   stale.finish();
   await old;
@@ -568,3 +767,130 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   assert.ok(reads.every(read => read.host === "A"));
   assert.equal(updates.length, 1, "host switches must not replay the draft");
 });
+
+test("P1-01: global gates a concurrent page turn on host identity and only sends B's snapshot", async t => {
+  const { n, change, lists, barriers, mismatches, samples } = await mountApp(t);
+  assert.deepEqual(samples, ["A"]);
+  await n.all.onclick();
+  assert.equal(n.back.disabled, false);
+  barriers.holdOpen = true;
+  change("B");
+  const pending = n.more.onclick();
+  await tick();
+  assert.equal(lists.length, 2, "no A cursor sent while awaiting B");
+  barriers.release();
+  await pending;
+  await tick();
+  assert.equal(n.back.disabled, true);
+  assert.equal(n.folders.attributes["aria-pressed"], "true");
+  assert.equal(lists.at(-1).view, "folders");
+  assert.equal(lists.at(-1).snapshotId, undefined);
+  await n.more.onclick();
+  assert.equal(lists.at(-1).host, "B");
+  assert.equal(lists.at(-1).snapshotId, "snapshot-3");
+  assert.equal(n.range.textContent, "2–2 / 2");
+  assert.deepEqual(mismatches, []);
+});
+
+test("P1-01: global A → B → A invalidates pending detail, late responses and queued return frames", async t => {
+  const { n, change, lists, details, cancelled } = await mountApp(t);
+  await n.all.onclick();
+  const frames = [];
+  t.mock.method(globalThis, "requestAnimationFrame", fn => frames.push(fn));
+  const pane = n["gallery-scroll"];
+  pane.scrollTop = 473;
+  document.activeElement = n.order;
+  const button = find(n.images, "tile-open");
+  const first = button.onclick();
+  await tick();
+  document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  n.viewer.mutated();
+  await first;
+  assert.ok(frames.length, "detail return has not painted yet");
+  const second = button.onclick();
+  await tick();
+  assert.equal(n.viewer.hidden, false);
+  change("B");
+  await tick();
+  assert.equal(n.viewer.hidden, true);
+  n.viewer.mutated();
+  change("A", "tool");
+  await tick();
+  assert.deepEqual(cancelled, details.map(row => row.id));
+  for (const row of details) row.finish();
+  await second;
+  frames.reverse().forEach(fn => fn());
+  assert.deepEqual(lists.slice(-2).map(a => [a.host, a.view, a.offset]), [["B", "folders", 0], ["A", "folders", 0]]);
+  assert.equal(n.viewer.children.length, 0);
+  assert.equal(n.order.focused, undefined);
+  assert.equal(pane.scrollTop, 0);
+  assert.equal(n.back.disabled, true);
+});
+
+test("P1-01: global with no conversation rechecks signals without reloading or losing its cursor", async t => {
+  const { n, samples, lists, change } = await mountApp(t, { initial: null });
+  await n.all.onclick();
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  for (const event of ["context", "tool", "visible", "focus"]) change(null, event);
+  await tick();
+  assert.equal(samples.length, 5);
+  assert.equal(lists.length, 2);
+  await n.more.onclick();
+  assert.equal(lists.at(-1).snapshotId, "snapshot-2");
+  assert.equal(n.all.attributes["aria-pressed"], "true");
+  change("B", "visible");
+  await tick();
+  assert.equal(n.folders.attributes["aria-pressed"], "true");
+});
+
+test("P2-01: a delayed A open cannot serialize away B or roll back a later identity", async t => {
+  const { n, change, barriers, lists, samples } = await mountApp(t);
+  await n.all.onclick();
+  barriers.holdOpen = true;
+  change("A", "focus");
+  await tick();
+  change("B");
+  await tick();
+  assert.deepEqual(samples, ["A", "A", "B"]);
+  assert.equal(lists.at(-1).host, "B");
+  assert.equal(n.back.disabled, true);
+  change("A");
+  await tick();
+  assert.equal(lists.at(-1).host, "A");
+  change("C");
+  await tick();
+  await n.all.onclick();
+  barriers.release();
+  await tick();
+  change("C");
+  await tick();
+  assert.equal(n.all.attributes["aria-pressed"], "true");
+  assert.deepEqual(lists.map(a => a.host), ["A", "A", "B", "A", "C", "C"]);
+});
+
+for (const aux of [false, true]) {
+  test("P2-01: late B after newer A fences old navigation and delivery in " + (aux ? "aux" : "global"), async t => {
+    const { n, change, barriers, samples, lists, updates } = await mountApp(t, { aux });
+    await n.all.onclick();
+    barriers.holdOpen = true;
+    change("B");
+    change("A");
+    await tick();
+    assert.deepEqual(samples, ["A", "B", "A"]);
+    const action = find(n.images, "tile-open").onclick();
+    await tick();
+    assert.equal(updates.length, 0);
+    barriers.release();
+    await tick();
+    assert.equal(n.viewer.hidden, true);
+    assert.equal(n.back.disabled, true);
+    assert.equal(lists.at(-1).host, "A");
+    assert.equal(n[aux ? "conversation" : "folders"].attributes["aria-pressed"], "true");
+    await action;
+    assert.equal(updates.length, 0);
+    change("A");
+    await tick();
+    assert.equal(lists.length, 3, "the late B never becomes the current identity");
+  });
+}

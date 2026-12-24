@@ -1,4 +1,6 @@
 import { createThumbnails, folderCard, imageCard } from "./gallery.mjs";
+import { dismissPreview } from "./hover-preview.mjs";
+import { scrollState } from "./scroll-state.mjs";
 import { el, icon } from "./ui.mjs";
 
 const root = { kind: "root", name: "图片资料库", nodeId: "root" };
@@ -22,13 +24,15 @@ function location(mode, browseNode = root, path = [root]) {
 }
 
 export function createGallery(options) {
-  const { aux, call, loadImage, notify, hasHost = () => true } = options;
+  const { aux, call, loadImage, notify } = options;
   const get = id => document.getElementById(id);
   const images = get("images"), empty = get("empty"), search = get("query"), deep = get("deep");
   const previous = get("previous"), more = get("more"), pager = get("pages");
   const sort = get("sortBy"), order = get("order"), toggle = get("filter-toggle");
+  const panel = get("facets"), scan = get("scan"), stop = get("stop"), meter = get("meter");
   const thumbs = createThumbnails(loadImage);
   const cards = new Map();
+  const scroll = scrollState(get, cards, positionPanel);
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
       const card = cards.get(target);
@@ -36,7 +40,8 @@ export function createGallery(options) {
     }
   });
   const history = [];
-  let state = location(aux ? "conversation" : "folders");
+  const home = () => location(aux ? "conversation" : "folders");
+  let state = home();
   let hidden = false, paused = false, busy = false, composing = false, timer, listing, resume;
   const directory = () => state.mode === "folders" && ["root", "project"].includes(state.browseNode.kind);
   const view = () => directory() && !state.query ? "folders" : "images";
@@ -55,27 +60,40 @@ export function createGallery(options) {
     if (paused === next) return;
     paused = next;
     thumbs.pause(paused);
-    if (paused) cancelRead();
+    if (paused) {
+      dismissPreview();
+      cancelRead();
+    }
     // A settled page, stopped scan or unsubmitted draft has no work to
     // resume. load (not refresh) keeps every acknowledged cursor and offset.
-    else if (resume) return load(resume.force, resume.scroll);
+    else if (resume) return load(resume.force, resume.position, resume.focus);
+    else scroll.flush();
   }
   document.addEventListener("visibilitychange", visibility);
   visibility();
 
-  function filterPanel(open) {
+  function positionPanel() {
+    if (get("filters").hidden) return;
+    const { top, bottom } = toggle.getBoundingClientRect();
+    const below = window.innerHeight - bottom, above = top - get("top").offsetHeight;
+    const up = below < 340 && above > below;
+    panel.dataset.above = String(up);
+    panel.style.setProperty("--room", Math.max(0, (up ? above : below) - 14) + "px");
+  }
+  function filterPanel(open, focus = false) {
     get("filters").hidden = !open;
     toggle.setAttribute("aria-expanded", String(open));
+    if (open) positionPanel();
+    else if (focus) toggle.focus({ preventScroll: true });
   }
 
   function controls() {
     const { browseNode, mode, world, query } = state;
     const count = Object.keys(state.filters).length;
-    toggle.classList.toggle("active", count > 0);
-    toggle.setAttribute("aria-label", "排序与筛选" + (count ? " · " + count : ""));
+    toggle.classList.toggle("active", state.deep || count > 0);
+    toggle.setAttribute("aria-label", "排序与筛选 · " + count + " 项筛选" + (state.deep ? " · 同时搜索详细笔记" : ""));
     get("filter-label").textContent = count ? "筛选 · " + count : "筛选";
     for (const key of ["folders", "conversation", "all"]) pressed(key, key === mode);
-    get("send-hint").hidden = !aux || !hasHost() || (mode === "conversation" && !world);
     get("search-scope").hidden = !query || !local();
     pressed("local", !world);
     pressed("world", world);
@@ -83,10 +101,10 @@ export function createGallery(options) {
       ? "此对话" : browseNode.kind === "project" ? "此项目" : "此目录";
     search.placeholder = world || mode === "all" ? "搜索全部图片" : mode === "conversation" ? "搜索当前对话"
       : browseNode === root ? "搜索文件夹、对话 ID 或图片" : "搜索“" + browseNode.name + "”";
-    deep.disabled = !query;
+    deep.disabled = !state.draft;
     deep.checked = state.deep;
-    get("run-search").hidden = !state.deep;
-    get("run-search").textContent = state.draft === query ? "搜索" : "搜索新词";
+    get("run-search").hidden = !state.deep && state.draft === query;
+    get("run-search").textContent = state.draft === query ? "搜索" : "按 Enter 搜索";
     const fields = view() === "folders" ? folderFields : inThread()
       ? { ...imageFields, conversationActivity: "本对话最近记录" } : imageFields;
     const sorting = state[view()];
@@ -120,22 +138,22 @@ export function createGallery(options) {
     });
   }
 
-  function show(target, scroll) {
+  function show(target, position) {
     state = target;
     search.value = state.draft;
     for (const key of filters) get(key).value = state.filters[key] ?? "";
     filterPanel(false);
     composing = false;
-    return load(false, scroll);
+    return load(false, position);
   }
   function go(target) {
     if (history.length === 50) history.shift();
-    history.push({ state, scroll: globalThis.window?.scrollY ?? 0 });
-    return show(target, 0);
+    history.push({ state, position: saveScroll() });
+    return show(target);
   }
   function back() {
     const entry = history.pop();
-    if (entry) return show(entry.state, entry.scroll);
+    if (entry) return show(entry.state, entry.position);
   }
   function openPath(i) {
     if (i < 0) return;
@@ -151,11 +169,11 @@ export function createGallery(options) {
     // The same query has two independent cursors. Switching to the library
     // must not send a conversation-only sort there, or lose our local page.
     const next = state.alternate;
-    state.alternate = { pages: state.pages, images: state.images, scroll: globalThis.window?.scrollY };
+    state.alternate = { pages: state.pages, images: state.images, position: saveScroll() };
     state.world = world;
     state.images = next?.images ?? { ...state.images };
     state.pages = next?.pages ?? pages();
-    return load(false, next?.scroll);
+    return load(false, next?.position);
   }
 
   function message(title, hint, action, label) {
@@ -175,14 +193,14 @@ export function createGallery(options) {
     cards.clear();
     images.replaceChildren();
   }
-  function render(items, grouped = false) {
+  function render(items, counts) {
     let group;
     for (const item of items) {
       // The server groups before pagination. Insert headings at boundaries
       // without reordering this page or a mixed search result.
-      if (grouped && item.group && item.group !== group) {
+      if (counts && item.group && item.group !== group) {
         group = item.group;
-        images.append(el("h3", "group", groups[group]));
+        images.append(el("h3", "group", groups[group] + " " + counts[group]));
       }
       const card = item.nodeId ? folderCard(item, { enter })
         : imageCard(item, { ...options, sortBy: state.images.sortBy, thumbs });
@@ -208,8 +226,8 @@ export function createGallery(options) {
   }
 
   function progress(data) {
-    get("meter").max = data.totalCandidates || 1;
-    get("meter").value = data.scanned;
+    meter.max = data.totalCandidates || 1;
+    meter.value = data.scanned;
     get("checked").textContent = "已检查 " + data.scanned + " / " + data.totalCandidates + " 张" +
       (data.skipped ? " · 跳过 " + data.skipped : "");
   }
@@ -225,6 +243,12 @@ export function createGallery(options) {
       ...(query && { query }), ...(detailed && { searchIn: "all" }),
     };
     for (;;) {
+      // A host notification may race a click or visibility resume. The
+      // server binds even scope:all snapshots to the issuing conversation.
+      if (cursor.snapshotId && options.confirmedHost) {
+        await options.confirmedHost();
+        signal.throwIfAborted();
+      }
       const { offset } = current;
       const data = await call("list", {
         ...args, offset, ...(cursor.snapshotId ? { snapshotId: cursor.snapshotId } : force && { refresh: true }),
@@ -268,22 +292,23 @@ export function createGallery(options) {
     const unknown = get("unresolved");
     const unresolved = Math.max(0, ...[data.unresolvedCount, matches?.unresolvedCount].filter(Number.isSafeInteger));
     unknown.hidden = !unresolved;
-    if (unresolved) unknown.textContent = unresolved + " 张图片的笔记无法解析，可在「全部图片」中查看。";
-    get("count").textContent = data.total.toLocaleString("zh-CN");
+    if (unresolved) unknown.textContent = unresolved + " 张图片的归属暂未确认，可在「全部图片」中查看。";
     if (matches?.items.length) {
       renderMatches(matches);
       images.append(el("h3", "group", "图片 · " + data.total));
     }
-    render(data.items, type === "folders");
+    render(data.items, type === "folders" && data.groupCounts);
     const { before } = cursor.stack.at(-1);
     const continued = state.deep && !data.scanComplete && cursor.next != null;
-    get("range").textContent = data.items.length ? (before + 1) + "–" + cursor.after + " / " + data.total + (continued ? "+" : "") : "";
-    previous.disabled = cursor.stack.length === 1;
+    const hasPrevious = cursor.stack.length > 1;
+    pager.hidden = !(hasPrevious || data.nextOffset !== null);
+    get("range").textContent = pager.hidden ? "" : continued ? "已找到 " + data.total + " 张 ·" :
+      data.items.length ? (before + 1) + "–" + cursor.after + " / " + data.total : "共 " + data.total + " 张";
+    previous.disabled = !hasPrevious;
+    previous.hidden = continued && !hasPrevious;
     more.disabled = cursor.next == null;
     more.textContent = continued ? "继续检查" : "下一页";
     more.append(icon("chevron-right"));
-    get("page").textContent = "第 " + cursor.stack.length + " 页";
-    pager.hidden = previous.disabled && more.disabled;
     if (data.items.length) return;
     if (inThread() && state.mode === "conversation" && !data.conversationScoped) {
       message("尚未关联对话", "切换到有对话的窗口，或选择「全部图片」浏览资料库。");
@@ -301,32 +326,35 @@ export function createGallery(options) {
   }
 
   function invalidate() {
+    dismissPreview();
+    scroll.cancel();
     cancelRead();
     resume = undefined;
     previous.disabled = more.disabled = busy = true;
-    pager.hidden = empty.hidden = get("scan").hidden = get("all-in-thread").hidden = get("unresolved").hidden = true;
-    get("count").textContent = "…";
+    pager.hidden = empty.hidden = scan.hidden = get("all-in-thread").hidden = get("unresolved").hidden = true;
     get("range").textContent = "";
     clearCards();
     controls();
   }
 
-  async function load(force = false, scroll) {
+  function saveScroll() {
+    return resume?.position ?? scroll.save();
+  }
+  async function load(force = false, position = { scrollTop: 0 }, focus) {
     invalidate();
-    resume = { force, scroll };
+    resume = { force, position, focus };
     if (paused) return;
     listing = new AbortController();
     const { signal } = listing;
     const type = view();
-    get("heading").textContent = state.query ? "搜索结果" : type === "folders" ? "文件夹"
-      : state.mode === "conversation" ? "当前对话" : state.mode === "all" ? "全部图片" : "图片";
     images.setAttribute("aria-busy", "true");
     if (state.deep) {
-      get("scan").hidden = get("stop").hidden = false;
+      scan.hidden = stop.hidden = meter.hidden = false;
+      stop.textContent = "停止";
       if (state.pages.images.progress) progress(state.pages.images.progress);
       else {
-        get("checked").textContent = "正在检查…";
-        get("meter").removeAttribute("value");
+        get("checked").textContent = "已检查 0 / … 张";
+        meter.removeAttribute("value");
       }
     }
     try {
@@ -343,7 +371,6 @@ export function createGallery(options) {
       }
       if (signal.aborted) return;
       results(data, matches);
-      if (scroll !== undefined) globalThis.window?.scrollTo?.(0, scroll);
     } catch (err) {
       if (signal.aborted) return;
       listing.abort();
@@ -357,8 +384,9 @@ export function createGallery(options) {
       if (signal === listing?.signal) {
         listing = resume = undefined;
         busy = false;
-        get("stop").hidden = true;
+        scan.hidden = true;
         images.removeAttribute("aria-busy");
+        scroll.restore(position, focus);
       }
     }
   }
@@ -376,13 +404,15 @@ export function createGallery(options) {
     state.filters = {};
     return refresh();
   }
-  function edited(event) {
+  function edited(event, keyword) {
     if (composing || event?.isComposing) return invalidate();
     state.alternate = null;
-    state.draft = search.value.trim();
-    if (!state.draft) state.world = state.deep = false;
-    // Sorting, faceting, history and refresh read only the committed query.
-    if (!state.deep) state.query = state.draft;
+    if (keyword) {
+      state.draft = search.value.trim();
+      if (!state.draft) state.world = state.deep = false;
+      // Sorting, faceting, history and refresh read only the committed query.
+      if (!state.deep) state.query = state.draft;
+    }
     state.filters = {};
     for (const key of filters) {
       const value = get(key).value.trim();
@@ -390,10 +420,8 @@ export function createGallery(options) {
     }
     state.pages = pages();
     invalidate();
-    if (state.deep) {
-      images.removeAttribute("aria-busy");
-      get("count").textContent = "按 Enter 搜索";
-    } else {
+    if (state.deep && keyword) images.removeAttribute("aria-busy");
+    else {
       resume = {};
       if (!paused) timer = setTimeout(() => load(), 240);
     }
@@ -408,9 +436,7 @@ export function createGallery(options) {
     if (busy || (forward ? cursor.next == null : cursor.stack.length === 1)) return;
     if (forward) cursor.stack.push({ offset: cursor.next, before: cursor.after });
     else cursor.stack.pop();
-    const done = load();
-    get("gallery").scrollIntoView({ block: "start" });
-    return done;
+    return load();
   }
 
   get("conversation").hidden = !aux;
@@ -427,9 +453,12 @@ export function createGallery(options) {
   toggle.onclick = () => filterPanel(get("filters").hidden);
   get("reset").onclick = reset;
   for (const key of ["grid", "list"]) get(key).onclick = () => {
+    dismissPreview();
+    const position = scroll.save();
     images.dataset.layout = key;
     pressed("grid", key === "grid");
     pressed("list", key === "list");
+    if (!busy) scroll.restore(position);
   };
   sort.onchange = () => {
     state[view()].sortBy = sort.value;
@@ -449,30 +478,35 @@ export function createGallery(options) {
   for (const key of ["query", "project", "tag", "client"]) {
     const input = get(key);
     input.oncompositionstart = () => { composing = true; invalidate(); };
-    input.oncompositionend = () => { composing = false; edited(); };
-    input.oninput = edited;
+    input.oncompositionend = () => { composing = false; edited(null, key === "query"); };
+    input.oninput = event => edited(event, key === "query");
     input.onkeydown = event => {
       if (event.key === "Enter" && !composing && !event.isComposing) return key === "query" ? submit() : refresh();
     };
   }
   deep.onchange = () => {
     state.deep = deep.checked;
-    return submit();
+    filterPanel(false, true);
+    return refresh();
   };
   get("run-search").onclick = submit;
-  get("stop").onclick = () => {
-    if (!listing) return;
+  stop.onclick = () => {
+    if (!listing) return load();
     cancelRead();
     resume = undefined;
-    get("stop").hidden = true;
     images.removeAttribute("aria-busy");
-    get("count").textContent = "已停止";
-    message("搜索已停止", "已保留检查进度。", () => load(), "继续检查");
+    meter.hidden = true;
+    const p = state.pages.images.progress;
+    get("checked").textContent = "已停止 · " + (p?.scanned ?? 0) + "/" + (p?.totalCandidates ?? "…");
+    stop.textContent = "继续检查";
   };
 
   function keyboard(event) {
     if (paused || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (event.key === "Escape") filterPanel(false);
+    if (event.key === "Escape" && !get("filters").hidden) {
+      event.preventDefault();
+      return filterPanel(false, true);
+    }
     if (event.ctrlKey || event.metaKey) return;
     if (event.altKey && ["ArrowLeft", "ArrowUp"].includes(event.key)) {
       event.preventDefault();
@@ -485,24 +519,40 @@ export function createGallery(options) {
     }
   }
   function outside(event) {
-    if (globalThis.window?.innerWidth < 620 && !event.target.closest("#facets,#filter-toggle")) filterPanel(false);
+    if (get("filters").hidden || event.target.closest("#facets,#filter-toggle")) return;
+    if (!event.target.closest("button,input,select,textarea,a,[tabindex]")) event.preventDefault();
+    filterPanel(false, true);
   }
   document.addEventListener("keydown", keyboard);
   document.addEventListener("pointerdown", outside);
+  window.addEventListener("scroll", positionPanel);
   return {
-    refresh,
+    refresh, saveScroll,
     hostChanged() {
       history.length = 0;
-      return show(location("conversation"), 0);
+      const next = show(home());
+      hidden = false;
+      return visibility() ?? next;
     },
     refreshSelection() { for (const card of cards.values()) card.refreshSelection?.(); },
-    setHidden(value) { hidden = value; return visibility(); },
+    setHidden(value, previous) {
+      hidden = value;
+      if (hidden) filterPanel(false);
+      if (previous) {
+        if (resume) Object.assign(resume, { position: previous.position, focus: previous.focus });
+        else scroll.restore(previous.position, previous.focus);
+      }
+      return visibility();
+    },
     destroy() {
+      dismissPreview();
+      scroll.destroy();
       cancelRead();
       resume = undefined;
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("keydown", keyboard);
       document.removeEventListener("pointerdown", outside);
+      window.removeEventListener("scroll", positionPanel);
       clearCards();
     },
   };

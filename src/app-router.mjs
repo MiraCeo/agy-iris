@@ -356,7 +356,7 @@ function run(vault, name, args, conversationId, id, signal) {
   }
 }
 
-export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.3", signal } = {}) {
+export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.4", signal } = {}) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
   if (name === "iris_app_logs" && args.cursor && args.offset !== undefined) {

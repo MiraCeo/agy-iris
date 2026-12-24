@@ -14,7 +14,7 @@ const view = get("viewer"), refresh = get("refresh");
 let toastTimer, capture, gallery, viewer, health, active, disposed = false;
 // This value is owned exclusively by iris_app_open. Explorer nodes never
 // participate in queue selection, delivery preflight or consumption checks.
-let hostConversationId, syncTail = Promise.resolve();
+let hostConversationId, hostEpoch = 0, issued = 0, observed = 0, syncTail;
 
 function notify(text) {
   const toast = get("toast");
@@ -46,45 +46,61 @@ async function copyPath(path) {
   }
 }
 
-async function syncConversation() {
-  // Re-read host-injected identity, never infer it from a card or a previous
-  // tool result. Serialize checks so a delayed earlier open cannot win.
-  const task = syncTail.catch(() => {}).then(async () => {
-    if (disposed) return null;
-    const { conversationId } = await call("open");
-    const current = typeof conversationId === "string" ? conversationId.trim() || null : null;
-    if (disposed) return null;
-    // Also rebind after an interrupted consumption check invalidated its
-    // tickets while the host still reports the last known identity.
-    if (hostConversationId !== current || capture?.conversationId !== current) {
-      const changed = hostConversationId !== undefined;
-      hostConversationId = current;
-      capture?.setConversation(current);
-      if (changed) {
-        viewer?.close();
-        gallery?.hostChanged();
-      }
-    }
-    return current;
-  });
-  syncTail = task;
-  // A focus/host notification may have requested another check during the
-  // previous open. Observe every switch, but authorize only with the latest ID.
-  let latest = task, id = await latest;
-  while (latest !== syncTail) {
-    latest = syncTail;
-    id = await latest;
+function observeHost(request, epoch, { conversationId }) {
+  if (disposed) return;
+  const current = typeof conversationId === "string" ? conversationId.trim() || null : null;
+  const first = hostConversationId === undefined;
+  if (request < observed) {
+    // B arrived after the newer A. It still proves an intervening switch
+    // unless we already invalidated that generation. Never adopt stale B.
+    if (epoch !== hostEpoch || current === hostConversationId) return;
+    capture?.setConversation(null);
+  } else {
+    observed = request;
+    // An interrupted consumption check may have detached the tray even
+    // when the newly confirmed identity is the last known one.
+    if (current === hostConversationId && (!capture || capture.conversationId === current)) return;
+    hostConversationId = current;
   }
-  return id;
+  capture?.setConversation(hostConversationId);
+  if (first) return;
+  hostEpoch++;
+  // Invalidate the return target before close queues its mutation.
+  if (active) {
+    active = null;
+    viewer.close();
+    capture?.setHidden(false);
+  }
+  gallery?.hostChanged();
+}
+
+async function confirmedHost() {
+  let pending, result;
+  do {
+    pending = syncTail;
+    result = await pending;
+  } while (pending !== syncTail);
+  if (result.status === "rejected") throw result.reason;
+  return hostConversationId;
+}
+
+function syncConversation() {
+  if (disposed) return Promise.resolve(null);
+  // Sample on every notification, not after the last round trip. Only
+  // authorization and snapshot reuse wait for all overlapping samples.
+  const request = ++issued, epoch = hostEpoch;
+  const read = call("open").then(data => observeHost(request, epoch, data));
+  syncTail = Promise.allSettled([syncTail, read]).then(([, latest]) => latest);
+  return confirmedHost();
 }
 
 async function start() {
   const contextChanged = event => {
-    if (!capture || disposed) return;
-    if (event?.type === "visibilitychange" && document.hidden) return capture.checkConsumption();
+    if (!syncTail || disposed) return;
+    if (event?.type === "visibilitychange" && document.hidden) return capture?.checkConsumption();
     // Observe host switches even in the background (A → B → A). The monitor
     // itself never polls a hidden panel, even on an explicit host event.
-    syncConversation().catch(() => notify("无法确认当前对话，请刷新重试")).then(capture.checkConsumption);
+    syncConversation().then(capture?.checkConsumption).catch(() => notify("无法确认当前对话，请刷新重试"));
   };
   app.onhostcontextchanged = ctx => {
     applyTheme(ctx);
@@ -106,15 +122,16 @@ async function start() {
         viewer?.refreshSelection();
       },
     });
-    await syncConversation();
-    capture.setHidden(false);
-    document.addEventListener("visibilitychange", contextChanged);
-    window.addEventListener("focus", contextChanged);
   } else {
     const toggle = get("health-toggle");
     toggle.hidden = false;
     health = createHealth({ root: get("health"), toggle, call, notify });
   }
+  // Register before the explorer so a visibility resume also fences old cursors.
+  document.addEventListener("visibilitychange", contextChanged);
+  window.addEventListener("focus", contextChanged);
+  await syncConversation();
+  capture?.setHidden(false);
 
   viewer = createViewer({
     root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
@@ -124,22 +141,20 @@ async function start() {
 
   async function open(sha256, region = null) {
     get("toast").hidden = true;
-    active = { sha256, region, focus: document.activeElement, scroll: window.scrollY };
+    const entry = active = { sha256, region, focus: document.activeElement, position: gallery.saveScroll() };
     capture?.setHidden(true);
     gallery.setHidden(true);
     await viewer.open(sha256, region);
-    if (active?.sha256 === sha256 && !view.hidden) view.scrollIntoView({ block: "start" });
+    if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
   }
-  gallery = createGallery({ aux, call, loadImage, open, notify, hasHost: () => !!hostConversationId,
+  gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost,
     selection: capture?.selection, toggleFull: capture?.toggleFull });
   const observer = new MutationObserver(() => {
     if (!view.hidden || !active) return;
     const previous = active;
     active = null;
-    gallery.setHidden(false);
     capture?.setHidden(false);
-    window.scrollTo(0, previous.scroll);
-    previous.focus?.focus({ preventScroll: true });
+    gallery.setHidden(false, previous);
   });
   observer.observe(view, { attributes: true, attributeFilter: ["hidden"] });
 
@@ -148,20 +163,26 @@ async function start() {
     if (event.key === "Escape" && !view.hidden) viewer.close();
   });
   refresh.onclick = async () => {
+    const entry = active, epoch = hostEpoch;
+    const stale = () => disposed || active !== entry || epoch !== hostEpoch;
     refresh.disabled = true;
     try {
-      if (aux) {
-        await syncConversation();
+      await syncConversation();
+      if (stale()) return;
+      if (capture) {
         await capture.checkConsumption();
+        if (stale()) return;
       }
-      if (active && !view.hidden) await viewer.open(active.sha256, active.region);
-      await gallery.refresh(true);
+      if (entry && !view.hidden) await viewer.open(entry.sha256, entry.region);
+      if (!stale()) await gallery.refresh(true);
     } catch { notify("刷新失败，请稍后重试"); }
     finally { refresh.disabled = false; }
   };
   window.addEventListener("pagehide", event => {
     if (event.persisted) return;
     disposed = true;
+    document.removeEventListener("visibilitychange", contextChanged);
+    window.removeEventListener("focus", contextChanged);
     clearTimeout(toastTimer);
     observer.disconnect();
     capture?.destroy();

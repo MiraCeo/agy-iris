@@ -35,10 +35,11 @@
           <button id="folders" aria-pressed="false">文件夹</button>
           <button id="all" aria-pressed="false">全部图片</button>
         </div>
-        <label class="search" data-icon="search">
+        <div class="search" data-icon="search">
           <input id="query" type="search" maxlength="4096" placeholder="搜索标题、文件名、标签或 SHA" aria-label="搜索图片" autocomplete="off">
+          <button id="run-search" hidden>搜索</button>
           <kbd>/</kbd>
-        </label>
+        </div>
         <button id="filter-toggle" class="btn" aria-expanded="false" aria-controls="facets" title="排序与筛选">
           <span aria-hidden="true">⇅</span><span id="filter-label">筛选</span>
         </button>
@@ -52,6 +53,7 @@
             </div>
           </div>
           <div id="filters" hidden>
+            <label class="deep"><input type="checkbox" id="deep" disabled>同时搜索详细笔记</label>
             <label>项目<input id="project" maxlength="4096" placeholder="所有项目"></label>
             <label>来源端<input id="client" maxlength="4096" placeholder="所有客户端"></label>
             <label>标签<input id="tag" maxlength="4096" placeholder="所有标签"></label>
@@ -63,37 +65,31 @@
           </div>
         </div>
       </div>
-      <div id="search-options">
+      <div id="trail">
+        <nav id="nav" aria-label="目录导航">
+          <button class="btn icon-only" id="back" aria-label="返回历史" title="返回历史 (Alt+←)">←</button>
+          <button class="btn icon-only" id="up" aria-label="上一级" title="上一级 (Alt+↑)">↑</button>
+          <div id="crumbs"></div>
+        </nav>
         <div class="switch" id="search-scope" role="group" aria-label="搜索范围" hidden>
           <button id="local">此项目</button><button id="world">全部图片</button>
         </div>
-        <label><input type="checkbox" id="deep" disabled>同时搜索详细笔记</label>
-        <button class="btn" id="run-search" hidden>搜索</button>
       </div>
-      <nav id="nav" aria-label="目录导航">
-        <button class="btn icon-only" id="back" aria-label="返回历史" title="返回历史 (Alt+←)">←</button>
-        <button class="btn icon-only" id="up" aria-label="上一级" title="上一级 (Alt+↑)">↑</button>
-        <div id="crumbs"></div>
-      </nav>
       <div id="scan" role="status" hidden>
         <span id="checked"></span><progress id="meter" aria-label="详细笔记搜索进度"></progress>
         <button class="btn" id="stop">停止</button>
       </div>
-      <div id="send-hint" hidden>选中的图片将添加到当前对话</div>
-      <div id="unresolved" hidden></div>
-      <button class="link" id="all-in-thread" hidden></button>
-      <div class="results">
-        <h2 id="heading">全部图片</h2>
-        <span id="count"></span>
-        <span id="range"></span>
+      <div id="gallery-scroll">
+        <div id="unresolved" hidden></div>
+        <button class="link" id="all-in-thread" hidden></button>
+        <div id="images" data-layout="grid"></div>
+        <div id="empty" hidden></div>
+        <nav id="pages" aria-label="图库翻页" hidden>
+          <button id="previous" class="btn" data-icon="chevron-left">上一页</button>
+          <span id="range"></span>
+          <button id="more" class="btn">下一页</button>
+        </nav>
       </div>
-      <div id="images" data-layout="grid"></div>
-      <div id="empty" hidden></div>
-      <nav id="pages" aria-label="图库翻页" hidden>
-        <button id="previous" class="btn" data-icon="chevron-left">上一页</button>
-        <span id="page"></span>
-        <button id="more" class="btn">下一页</button>
-      </nav>
     </section>
     <section id="boot" aria-live="polite"><span class="spinner"></span></section>
   </main>

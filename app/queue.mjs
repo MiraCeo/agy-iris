@@ -1,12 +1,11 @@
 import { button, el, icon } from "./ui.mjs";
 import { queuePreview } from "./queue-preview.mjs";
+import { bindPreview, dismissPreview } from "./hover-preview.mjs";
 
 // The strip and dialog share a single small URL per live instance. The
 // gallery and viewer may release their own URLs independently at any time.
 export function createQueue({ root, loadImage, remove, open }) {
   const entries = new Map();
-  const listeners = new AbortController();
-  const { signal } = listeners;
   const rail = el("div", "queue-rail");
   const left = button("chevron-left", "向左滚动待发送图片", () => scroll(-1));
   const right = button("chevron-right", "向右滚动待发送图片", () => scroll(1));
@@ -14,7 +13,7 @@ export function createQueue({ root, loadImage, remove, open }) {
   right.className = "queue-arrow queue-right";
   left.hidden = right.hidden = true;
   root.append(rail, left, right);
-  let revealLast = false, hover, dialog, grid;
+  let revealLast = false, dialog, grid;
 
   function edges() {
     if (!rail.clientWidth) return;
@@ -26,7 +25,7 @@ export function createQueue({ root, loadImage, remove, open }) {
     right.hidden = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 1;
   }
   function scroll(direction) {
-    dismiss();
+    dismissPreview();
     rail.scrollLeft += direction * Math.max(120, rail.clientWidth - 36);
     edges();
   }
@@ -34,44 +33,6 @@ export function createQueue({ root, loadImage, remove, open }) {
   rail.onscroll = edges;
   const observer = new ResizeObserver(edges);
   observer.observe(rail);
-
-  function dismiss() {
-    if (!hover) return;
-    clearTimeout(hover.timer);
-    hover.popup?.remove();
-    hover = null;
-  }
-  function show() {
-    if (!hover?.ready || !hover.entry.url || hover.popup) return;
-    const { entry, anchor } = hover;
-    const { region } = entry.item;
-    const popup = hover.popup = el("div", "queue-hover");
-    popup.setAttribute("aria-hidden", "true");
-    const img = el("img");
-    img.alt = "";
-    img.src = entry.url;
-    popup.append(img);
-    if (region) {
-      const { x, y, w, h } = region;
-      popup.append(el("span", "", (entry.located ? "原图定位 · " : "") + "(" + x + ", " + y + ") · " + w + " × " + h));
-    }
-    (dialog?.open ? dialog : document.body).append(popup);
-    const rect = anchor.getBoundingClientRect();
-    const maxLeft = window.innerWidth - popup.offsetWidth - 6, maxTop = window.innerHeight - popup.offsetHeight - 6;
-    const top = rect.bottom + 6 <= maxTop ? rect.bottom + 6 : rect.top - popup.offsetHeight - 6;
-    popup.style.left = Math.max(6, Math.min(maxLeft, rect.left + (rect.width - popup.offsetWidth) / 2)) + "px";
-    popup.style.top = Math.max(6, Math.min(maxTop, top)) + "px";
-  }
-  function schedule(entry, anchor) {
-    dismiss();
-    const pending = hover = { entry, anchor };
-    pending.timer = setTimeout(() => { pending.ready = true; show(); }, 300);
-  }
-  window.addEventListener("scroll", dismiss, { capture: true, passive: true, signal });
-  window.addEventListener("resize", dismiss, { signal });
-  window.addEventListener("blur", dismiss, { signal });
-  document.addEventListener("visibilitychange", dismiss, { signal });
-  document.addEventListener("keydown", event => { if (event.key === "Escape") dismiss(); }, { signal });
 
   function card(entry, parent) {
     const { item } = entry;
@@ -91,12 +52,8 @@ export function createQueue({ root, loadImage, remove, open }) {
     const order = el("span", "queue-order");
     cover.append(placeholder, img, order);
     if (item.region) cover.append(el("span", "queue-region", "区域 " + item.number));
-    const name = item.label.replace(/^(🖼|▣) /u, "");
-    const title = item.region ? name.replace(/ · 区域\d+$/u, "") : name;
-    main.append(cover, el("bdi", "queue-name", title));
-    main.onpointerenter = event => { if (event.pointerType !== "touch") schedule(entry, main); };
-    main.onfocus = () => schedule(entry, main);
-    main.onpointerleave = main.onblur = dismiss;
+    main.append(cover, el("bdi", "queue-name", item.title));
+    img.onload = bindPreview(main, item, item.title, () => img.complete && { img, located: entry.located });
     const drop = button("x", "移除 " + item.label, () => remove(item.key));
     drop.className = "queue-remove";
     tile.append(main, drop);
@@ -118,7 +75,7 @@ export function createQueue({ root, loadImage, remove, open }) {
 
   function expand() {
     if (!entries.size || dialog?.open) return;
-    dismiss();
+    dismissPreview();
     if (!dialog) {
       dialog = el("dialog", "queue-dialog");
       dialog.setAttribute("aria-label", "待发送图片");
@@ -127,7 +84,7 @@ export function createQueue({ root, loadImage, remove, open }) {
       grid = el("div", "queue-grid");
       dialog.append(heading, grid);
       document.body.append(dialog);
-      dialog.onclose = dismiss;
+      dialog.onclose = () => dismissPreview();
       dialog.onclick = event => {
         if (event.target !== dialog) return;
         const rect = dialog.getBoundingClientRect();
@@ -139,7 +96,7 @@ export function createQueue({ root, loadImage, remove, open }) {
     dialog.showModal();
   }
   function close() {
-    dismiss();
+    dismissPreview();
     if (dialog?.open) dialog.close();
   }
 
@@ -156,7 +113,6 @@ export function createQueue({ root, loadImage, remove, open }) {
       entry.url = URL.createObjectURL(blob);
       entry.compact.refresh();
       entry.expanded?.refresh();
-      if (hover?.entry === entry) show();
     }).catch(() => {
       if (controller.signal.aborted) return;
       entry.failed = true;
@@ -169,8 +125,8 @@ export function createQueue({ root, loadImage, remove, open }) {
     let focusIndex;
     for (const [id, entry] of entries) {
       if (ids.has(id)) continue;
-      dismiss();
       const visible = dialog?.open ? entry.expanded : entry.compact;
+      dismissPreview(visible.main);
       if (document.activeElement && visible.tile.contains(document.activeElement)) focusIndex = entry.index - 1;
       entry.controller.abort();
       entry.compact.tile.remove();
@@ -179,7 +135,7 @@ export function createQueue({ root, loadImage, remove, open }) {
       entries.delete(id);
     }
     if (!entries.size) {
-      close();
+      if (dialog?.open) close();
       revealLast = false;
       focusIndex = undefined;
     }
@@ -200,7 +156,6 @@ export function createQueue({ root, loadImage, remove, open }) {
     edges();
   }
   function destroy() {
-    listeners.abort();
     observer.disconnect();
     render([]);
     dialog?.remove();

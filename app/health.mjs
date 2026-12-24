@@ -1,4 +1,5 @@
 import { formatBytes as bytes, icon, el } from "./ui.mjs";
+import { dismissPreview } from "./hover-preview.mjs";
 
 const operations = {
   inspect: "检查图片", overview: "生成概览", crop: "像素裁切", note: "读写笔记",
@@ -275,6 +276,7 @@ export function createHealth({ root, toggle, call }) {
   }
   function open() {
     if (panel?.dialog.open) return close();
+    dismissPreview();
     panel ??= mount({ root, call, close });
     root.hidden = false;
     toggle.setAttribute("aria-expanded", "true");

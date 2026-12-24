@@ -9,14 +9,21 @@ function clean(value) {
     : "";
 }
 
-export function pillLabel(item, number = 0) {
-  const title = [item.userTitle, item.aiTitle, item.originalName, item.originalNames?.[0], item.title, item.shortId]
+function pillTitle(item) {
+  return [item.userTitle, item.aiTitle, item.originalName, item.originalNames?.[0], item.title, item.shortId]
     .map(clean).find(Boolean) || item.sha256.slice(0, 12);
+}
+
+function compactLabel(title, number) {
   const prefix = number ? "▣ " : "🖼 ";
   const suffix = number ? " · 区域" + number : "";
   const available = 48 - [...prefix, ...suffix].length;
   const chars = Array.from(title);
   return prefix + (chars.length > available ? chars.slice(0, available - 1).join("") + "…" : title) + suffix;
+}
+
+export function pillLabel(item, number = 0) {
+  return compactLabel(pillTitle(item), number);
 }
 
 export function makePill(item, region = null, number = 1) {
@@ -31,7 +38,8 @@ export function makePill(item, region = null, number = 1) {
         x + w > width || y + h > height) throw new Error("区域超出原图");
     box = { x, y, w, h }; // canonical field order, regardless of caller
   }
-  const label = pillLabel(item, box ? number : 0);
+  const title = pillTitle(item);
+  const label = compactLabel(title, box ? number : 0);
   const text = box
     ? "[agy-iris] Original 0-based unrotated pixels.\nref=" + sha256 + "\niris_crop boxes=" + JSON.stringify([box])
     : "[agy-iris] Original image " + width + "×" + height + '.\nref=' + sha256 + '\nUse iris_inspect; use layout:"pages" for full reading.';
@@ -39,6 +47,7 @@ export function makePill(item, region = null, number = 1) {
   return {
     key: pillKey(sha256, regionKey), regionKey, sha256, region: box && Object.freeze(box),
     number: box ? number : 0, width, height, format: (item.image ?? item).format,
+    title, bytes: item.bytes ?? item.image?.bytes,
     browserPreviewEligible: item.browserPreviewEligible ?? item.nativePreviewEligible,
     pixelOpsSupported: item.pixelOpsSupported, label, text,
   };
@@ -167,7 +176,7 @@ export class PillSet {
     if (region) {
       // Another ROI may have been added during the capacity check.
       pill.number = this.#draft.nextRegion++;
-      if (pill.number !== nextRegion) pill.label = pillLabel(item, pill.number);
+      if (pill.number !== nextRegion) pill.label = compactLabel(pill.title, pill.number);
     }
     const entry = { ...pill, instanceId: ++this.#nextInstance,
       attachedSeq: null, serverEpoch: null, vaultKey: null, preview };

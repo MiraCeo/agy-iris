@@ -235,6 +235,9 @@ test("P2-04: group before sorting and paging at root; mixed folder search still 
       const first = await list(args);
       const second = await list({ ...args, snapshotId: first.snapshotId, offset: first.nextOffset });
       const last = await list({ ...args, snapshotId: first.snapshotId, offset: second.nextOffset });
+      for (const page of [first, second, last]) {
+        assert.deepEqual(page.groupCounts, { projects: 2, conversations: 2, unlinked: 1 });
+      }
       assert.deepEqual([...first.items, ...second.items, ...last.items].map(i => i.group),
         ["projects", "projects", "conversations", "conversations", "unlinked"]);
       if (sortBy === "name") {
@@ -244,7 +247,60 @@ test("P2-04: group before sorting and paging at root; mixed folder search still 
     }
   }
   const mixed = await list({ ...folders, ...byName, query: "命中" });
+  assert.deepEqual(mixed.groupCounts, { projects: 2, conversations: 2, unlinked: 0 });
   assert.deepEqual(mixed.items.map(i => i.name), ["命中1", "命中2", "命中3", "命中10"]);
+});
+
+test("project groupCounts count filtered folders, not members or page rows, and keep conversations contiguous", async t => {
+  const { list, note } = setup(t, Array.from({ length: 7 }, (_, i) => ({
+    projects: ["P"], tags: i === 6 ? [] : ["visible"],
+  })));
+  note(0, ["single"]);
+  for (const i of [1, 2, 3]) note(i, ["triple"]);
+  for (const i of [4, 5]) note(i);
+  note(6, ["filtered"]);
+  const { nodeId } = (await list(folders)).items[0];
+  const args = { ...folders, nodeId, tag: "visible", sortBy: "count", order: "asc", limit: 1 };
+  const first = await list(args);
+  const next = offset => list({ ...args, snapshotId: first.snapshotId, offset });
+  const pages = [first, await next(1), await next(2)];
+  for (const page of pages) assert.deepEqual(page.groupCounts, { projects: 0, conversations: 2, unlinked: 1 });
+  assert.deepEqual(pages.map(({ items: [item] }) => [item.group, item.count]),
+    [["conversations", 1], ["conversations", 3], ["unlinked", 2]]);
+  assert.deepEqual((await list({ ...args, tag: "absent" })).groupCounts, { projects: 0, conversations: 0, unlinked: 0 });
+  assert.equal((await list({ ...all, nodeId })).groupCounts, undefined);
+});
+
+test("P2-R01: a stalled continuation cannot revive a same-library snapshot evicted by 32 newer pages", async t => {
+  const { list, rpc, note } = setup(t, [{}, {}]);
+  note(0, [], [obs(null, "needle first")]);
+  const sample = await fs.promises.open(note(1, [], [obs(null, "needle second")]), "r");
+  const proto = Object.getPrototypeOf(sample);
+  await sample.close();
+  const args = { ...all, ...deep, limit: 1 };
+  const first = await list(args);
+  assert.equal(first.nextOffset, 1);
+  const next = { ...args, snapshotId: first.snapshotId, offset: first.nextOffset };
+  // Pause the actual asynchronous note read, not a timer or an estimated I/O delay.
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  const read = proto.read;
+  t.mock.method(proto, "read", async function(...params) {
+    entered();
+    await resume;
+    return read.apply(this, params);
+  });
+  const pending = rpc(next);
+  let oldest;
+  try {
+    await started;
+    oldest = await list(all);
+    for (let i = 1; i < 32; i++) await list(all);
+  } finally { release(); }
+  assert.equal((await pending).result.structuredContent.error?.code, "SNAPSHOT_EXPIRED");
+  assert.equal((await rpc(next)).result.structuredContent.error?.code, "SNAPSHOT_EXPIRED");
+  assert.deepEqual((await list({ ...all, snapshotId: oldest.snapshotId })).items, oldest.items);
 });
 
 test("P2-09: evicting a physical library expires its node-bearing snapshots, including in-flight builds", async t => {

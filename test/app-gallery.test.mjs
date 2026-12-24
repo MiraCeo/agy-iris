@@ -3,7 +3,7 @@ import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller, openFileView, applyTheme, readImage } from "../app/bridge.mjs";
-import { createGallery, createThumbnails, previewTier, UrlCache } from "../app/gallery.mjs";
+import { createGallery, createThumbnails, imageCard, previewTier, UrlCache } from "../app/gallery.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { createViewer } from "../app/viewer.mjs";
 
@@ -176,15 +176,18 @@ function galleryDOM(t) {
       this.children = [];
       this.append(...children);
     },
-    focus() {}, scrollIntoView() {}, remove() {}, setPointerCapture() {}, closest() {}, async decode() {},
+    focus() {}, scrollIntoView() {}, setPointerCapture() {}, closest() {}, async decode() {},
+    contains(node) { return descendants(this).includes(node); },
+    querySelector(sel) { return this.children.find(child => child.className?.split(" ").includes(sel.slice(1))); },
+    remove() { this.parentNode?.children.splice(this.parentNode.children.indexOf(this), 1); },
     getBoundingClientRect() { return { left: 0, top: 0, bottom: this.clientHeight }; },
   });
   const document = {
-    getElementById: id => nodes[id] ??= element(),
+    body: element(), documentElement: element(), getElementById: id => nodes[id] ??= element(),
     addEventListener() {}, removeEventListener() {}, createElement: element, createElementNS: element,
   };
   for (const [key, value] of Object.entries({
-    document,
+    document, window: Object.assign(new EventTarget(), { innerWidth: 384, innerHeight: 720 }),
     IntersectionObserver: class {
       constructor(callback) { nodes.visibility = (target, isIntersecting) => callback([{ target, isIntersecting }]); }
       disconnect() {} observe() {}
@@ -210,6 +213,67 @@ const bitmap = () => ({
   blob: new Blob(["preview"]), renderedSize: { width: 1200, height: 600 }, scale: { p: 1, q: 2 }, exifOrientation: 6,
 });
 
+test("gallery: dwell snapshots outlive LRU eviction, not intersection loss; GIFs and action controls never trigger reads", async t => {
+  galleryDOM(t);
+  const calls = [], revoked = [], draws = [];
+  let show, hovered, urls = 0;
+  t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+    assert.equal(delay, 400);
+    show = fn;
+  });
+  t.mock.method(URL, "createObjectURL", () => "blob:" + ++urls);
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  document.elementFromPoint = () => hovered;
+  const create = document.createElement;
+  document.createElement = tag => Object.assign(create(), tag === "canvas" ? {
+    getContext: () => ({ setTransform() {}, drawImage: img => draws.push(img) }),
+  } : {});
+  const thumbs = createThumbnails(async args => {
+    calls.push(args);
+    // Simulate cache pressure without allocating a 40 MiB image.
+    return { ...bitmap(), blob: { size: 40 * 1024 * 1024 } };
+  });
+  t.after(() => thumbs.clear());
+  const dwell = card => {
+    hovered = card.tile.children[0];
+    hovered.onpointerenter({ pointerType: "mouse", clientX: 30, clientY: 50 });
+    show();
+  };
+  const gif = imageCard({ ...image, format: "gif", browserPreviewEligible: true }, { thumbs });
+  thumbs.observe(gif, true);
+  dwell(gif);
+  assert.equal(gif.tile.querySelector(".tile-load").onpointerenter, undefined);
+  assert.equal(calls.length, 0);
+  assert.equal(document.body.children.length, 0);
+  const card = imageCard(image, { thumbs });
+  thumbs.observe(card, true);
+  await tick();
+  const cover = descendants(card.tile).find(node => node.className === "tile-cover");
+  const img = cover.children[0];
+  img.naturalWidth = 1200;
+  img.onload();
+  dwell(card);
+  assert.deepEqual(draws, [img]);
+  const [popup] = document.body.children;
+  const [canvas, title] = popup.children;
+  assert.deepEqual([canvas.width, canvas.height], [120, 240], "oriented thumbnail was drawn once");
+  assert.equal(title.textContent, image.title);
+  assert.deepEqual(calls, [{ sha256: image.sha256, tier: "thumb" }]);
+  assert.equal(urls, 1);
+  const other = imageCard({ ...image, sha256: "b".repeat(64) }, { thumbs });
+  thumbs.observe(other, true);
+  await tick();
+  assert.deepEqual(revoked, ["blob:1"]);
+  assert.equal(img.parentNode, null);
+  thumbs.observe(other, false);
+  assert.equal(document.body.children[0], popup, "unrelated departures do not dismiss the active canvas");
+  thumbs.observe(card, false);
+  assert.equal(document.body.children.length, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(urls, 2);
+  assert.equal(draws.length, 1);
+});
+
 test("aux gallery toggles only the full image directly from list rows and keeps both indicators independent of the thumbnail", async t => {
   const nodes = galleryDOM(t), calls = [], opened = [], attached = [], sources = [], notices = [];
   let gallery;
@@ -229,13 +293,17 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
     notify: text => notices.push(text),
     call: async (name, args) => {
       calls.push({ name, args });
-      return { items: [image], total: 1 };
+      return { items: [image], total: 1, nextOffset: null };
     },
   });
   await gallery.refresh();
   const tile = nodes.images.children[0];
   const part = name => descendants(tile).find(el => el.className === "tile-" + name);
   const main = part("open"), order = part("number"), regions = part("regions");
+  assert.equal(tile.dataset.id, image.sha256);
+  assert.match(main.attributes["aria-label"], /加入整图 · 测试图片/);
+  for (const name of ["open", "meta", "title"]) assert.equal(part(name).title, undefined);
+  assert.ok(descendants(part("actions")).every(node => !node.onpointerenter));
   assert.equal(part("badge").parentNode, part("meta"));
   assert.equal(order.hidden, true);
   assert.equal(regions.textContent, "1 个区域");
@@ -281,7 +349,7 @@ test("global gallery cards only open details and have one location shortcut", as
   const nodes = galleryDOM(t), opened = [];
   const gallery = createGallery({
     aux: false, open: sha => opened.push(sha),
-    call: async () => ({ items: [image], total: 1 }),
+    call: async () => ({ items: [image], total: 1, nextOffset: null }),
   });
   await nodes.all.onclick();
   const [main, actions] = nodes.images.children[0].children;
@@ -351,7 +419,9 @@ test("P2-11: refreshing and typing cancel stale lists immediately; late response
   const nodes = galleryDOM(t);
   const calls = [];
   const gallery = createGallery({ aux: false, call(name, args, signal) {
-    return new Promise(resolve => calls.push({ name, args, signal, finish: total => resolve({ total, items: [] }) }));
+    return new Promise(resolve => calls.push({ name, args, signal,
+      finish: total => resolve({ total, items: total ? [image] : [], nextOffset: total > 1 ? 1 : null }),
+    }));
   } });
   const old = nodes.all.onclick();
   const replaced = gallery.refresh();
@@ -366,7 +436,9 @@ test("P2-11: refreshing and typing cancel stale lists immediately; late response
   calls[0].finish(3);
   calls[1].finish(1);
   await Promise.all([old, replaced]);
-  assert.equal(nodes.count.textContent, "0");
+  assert.equal(nodes.images.children.length, 0);
+  assert.equal(nodes.empty.hidden, false);
+  assert.equal(nodes.pages.hidden, true);
   const last = gallery.refresh();
   gallery.destroy();
   assert.equal(calls[3].signal.aborted, true);

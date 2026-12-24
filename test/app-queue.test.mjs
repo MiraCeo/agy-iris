@@ -4,6 +4,7 @@ import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createQueue } from "../app/queue.mjs";
 import { previewPlan, queuePreview } from "../app/queue-preview.mjs";
+import { makePill } from "../app/pills.mjs";
 
 const transform = {
   originalSize: { width: 1001, height: 601 }, renderedSize: { width: 501, height: 301 },
@@ -11,7 +12,7 @@ const transform = {
 };
 const item = {
   instanceId: 1, key: "full", label: "🖼 海报", sha256: "f".repeat(64), region: null, number: 0,
-  ...transform.originalSize, format: "png", pixelOpsSupported: true,
+  ...transform.originalSize, format: "png", pixelOpsSupported: true, title: "海报",
 };
 const roi = {
   ...item, instanceId: 2, key: "roi", label: "▣ 海报 · 区域7", number: 7,
@@ -85,12 +86,15 @@ function fixture(t) {
         lines: [], setTransform(...m) { this.matrix = m; }, drawImage(img) { this.img = img; },
         resetTransform() {}, strokeRect(...box) { this.lines.push(box); },
       };
-      const canvas = { ctx, getContext: () => ctx, toBlob: fn => fn(new Blob(["preview"])) };
+      const canvas = { ctx, style: {}, getContext: () => ctx, toBlob: fn => fn(new Blob(["preview"])) };
       canvases.push(canvas);
       return canvas;
     }
     return {
       tag, children: [], style: {}, offsetWidth: 330, offsetHeight: 250, scrollLeft: 0,
+      complete: true, naturalWidth: 103, naturalHeight: 102,
+      matches(query) { return query === ":focus-visible" && document.activeElement === this; },
+      closest(query) { return this.open && query === "dialog[open]" ? this : this.parent?.closest(query); },
       append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } },
       remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
       contains(n) { return n === this || this.children.some(child => child.contains(n)); },
@@ -199,7 +203,7 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(main.children[1].textContent, "海报");
   const url = cover.children[1].src;
   let fire;
-  t.mock.method(globalThis, "setTimeout", (fn, ms) => { assert.equal(ms, 300); fire = fn; });
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => { assert.equal(ms, 400); fire = fn; });
   main.focus();
   rail.scrollLeft = 8;
   queue.render([item, roi]); // model ACK without the large preview inputs
@@ -207,8 +211,17 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(rail.children[1], tile);
   assert.equal(document.activeElement, main);
   assert.equal(document.body.children.length, 0);
+  cover.children[1].complete = false;
   fire();
-  assert.equal(document.body.children[0].children[0].src, url);
+  assert.equal(document.body.children.length, 0, "a partial decode is not a valid canvas source");
+  cover.children[1].complete = true;
+  cover.children[1].onload();
+  const [canvas, title, detail] = document.body.children[0].children;
+  assert.equal(canvas.ctx.img, cover.children[1]);
+  assert.equal(canvas.ctx.matrix, undefined, "no second EXIF or ROI transform on the queue bitmap");
+  assert.deepEqual([canvas.width, canvas.height], [103, 102]);
+  assert.equal(title.textContent, "海报");
+  assert.equal(detail.textContent, "(799, 397) · 202 × 204");
   window.dispatchEvent(new Event("scroll"));
   assert.equal(document.body.children.length, 0);
   queue.expand();
@@ -216,6 +229,15 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.ok(dialog.open);
   const expanded = dialog.children[1].children[1];
   assert.equal(expanded.children[0].children[0].children[1].src, url);
+  expanded.children[0].focus();
+  fire();
+  assert.equal(dialog.children[2].className, "hover-preview");
+  assert.equal(document.body.children.length, 1, "dialog-owned preview stays in the top layer");
+  const esc = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+  window.dispatchEvent(esc);
+  assert.ok(esc.defaultPrevented && dialog.open);
+  assert.equal(dialog.children.length, 2);
+  assert.equal(expanded.children[1].onpointerenter, undefined);
   expanded.children[1].onclick();
   assert.deepEqual(removed, [roi.key]);
   expanded.children[0].onclick();
@@ -235,6 +257,15 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(revoked[1], url);
   assert.equal(revoked.length, 2);
   assert.equal(document.body.children.length, 0);
+});
+
+test("queue: preview retains the original title and byte size independently of the compact host label", () => {
+  const userTitle = "未裁剪标题".repeat(20);
+  const pill = makePill({ ...item, userTitle, image: { ...transform.originalSize, bytes: 12345 } });
+  assert.equal(pill.title, userTitle);
+  assert.equal(pill.bytes, 12345);
+  assert.equal([...pill.label].length, 48);
+  assert.ok(!pill.text.includes(userTitle));
 });
 
 test("queue: a late thumbnail cannot claim a new instance of the same SHA or leak a URL", async t => {

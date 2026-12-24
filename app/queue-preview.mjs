@@ -11,12 +11,12 @@ function locatorSpan(start, end, limit) {
 
 // The decoded image has no viewer zoom or pan. Transform its pixel edges
 // directly into a small canvas; never allocate a second full-size canvas.
-export function previewPlan(transform, region) {
+export function previewPlan(transform, region, maxWidth = 272, maxHeight = 192) {
   const unit = { ...transform, zoom: 1, pan: { x: 0, y: 0 } };
   const box = origRectToDisplayRect(region || "full", unit);
   const locate = region && (box.w < 24 || box.h < 24);
   const crop = locate ? origRectToDisplayRect("full", unit) : box;
-  const ratio = Math.min(1, 272 / crop.w, 192 / crop.h);
+  const ratio = Math.min(1, maxWidth / crop.w, maxHeight / crop.h);
   const w = Math.max(1, Math.round(crop.w * ratio)), h = Math.max(1, Math.round(crop.h * ratio));
   const sx = w / crop.w, sy = h / crop.h;
   // Even a one-pixel-wide panorama needs room for a visible locator.
@@ -33,14 +33,18 @@ export function previewPlan(transform, region) {
   return { width, height, matrix, locator };
 }
 
-function snapshot(img, transform, region) {
-  const { width, height, matrix, locator } = previewPlan(transform, region);
+// Queue cards already hold oriented, cropped snapshots. When copying one
+// for the hover layer, don't apply the original's EXIF or ROI a second time.
+export function previewCanvas(img, transform, region, maxWidth, maxHeight) {
+  const { width, height, matrix, locator } = transform
+    ? previewPlan(transform, region, maxWidth, maxHeight)
+    : { width: img.naturalWidth, height: img.naturalHeight };
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext("2d");
   context.imageSmoothingQuality = "high";
-  context.setTransform(...matrix);
+  if (matrix) context.setTransform(...matrix);
   context.drawImage(img, 0, 0);
   if (locator) {
     context.resetTransform();
@@ -51,8 +55,13 @@ function snapshot(img, transform, region) {
     context.strokeStyle = "#ffdc39";
     context.strokeRect(...locator);
   }
+  return { canvas, located: Boolean(locator) };
+}
+
+function snapshot(img, transform, region) {
+  const { canvas, located } = previewCanvas(img, transform, region);
   return new Promise((resolve, reject) => canvas.toBlob(blob => blob
-    ? resolve({ blob, located: Boolean(locator) }) : reject(new Error("无法生成缩略图"))));
+    ? resolve({ blob, located }) : reject(new Error("无法生成缩略图"))));
 }
 
 async function decode(blob, transform, region, signal) {

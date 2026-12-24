@@ -43,7 +43,8 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only
   for (let count = 1; count <= 5; count++) {
     const item = {
       name: "<unsafe>", count, activity: "2026-12-24T04:06:00Z", shortId: "abcde1234", current: true,
-      conversationId: "abcde1234-5", covers: Array.from({ length: count }, (_, i) => image(String(i))),
+      nodeId: "opaque-token", conversationId: "abcde123-7890-4321-8765-abcdef123456",
+      covers: Array.from({ length: count }, (_, i) => image(String(i))),
     };
     const entered = [];
     const card = folderCard(item, { enter: value => entered.push(value) });
@@ -51,9 +52,14 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only
     assert.equal(mosaic.dataset.size, String(Math.min(4, count)));
     assert.equal(mosaic.children.length, Math.min(4, count));
     assert.equal(part(card, "tile-title").textContent, "<unsafe>");
+    assert.equal(part(card, "tile-title").children.length, 0, "no redundant folder glyph");
+    assert.equal(card.tile.dataset.id, item.nodeId);
     assert.ok(part(card, "tile-info").textContent.startsWith(count + " 张 · 2026"));
     assert.equal(part(card, "folder-id").textContent, item.shortId);
     assert.equal(part(card, "folder-id").title, item.conversationId);
+    const thread = part(card, "folder-thread");
+    assert.equal(thread.textContent, "会话 ID：");
+    assert.equal(thread.children[0].textContent, item.conversationId);
     assert.equal(part(card, "folder-current").textContent, "当前对话");
     assert.equal(card.refreshSelection, undefined);
     const button = part(card, "tile-open");
@@ -61,6 +67,8 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only
     button.onclick();
     assert.deepEqual(entered, [item]);
   }
+  const project = folderCard({ nodeId: "opaque-token", name: "项目", count: 1 }, {});
+  assert.equal(part(project, "folder-thread"), undefined, "a navigation token is never a conversation ID");
 });
 
 test("sorted image cards display the active metric, handle missing timestamps and render plain-text hits", t => {
@@ -73,6 +81,8 @@ test("sorted image cards display the active metric, handle missing timestamps an
   })) {
     const card = imageCard(item, { sortBy });
     assert.match(part(card, "tile-info").textContent, pattern);
+    assert.equal(part(card, "tile-extra").textContent, "3840×2160");
+    assert.equal(part(card, "tile-extra").dataset.format, "PNG");
     assert.equal(part(card, "tile-hit").textContent, item.hit.text);
   }
   const empty = imageCard({ ...item, fileMtime: null }, { sortBy: "fileMtime" });

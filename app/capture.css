@@ -55,11 +55,16 @@
   [data-queued=true] .capture-state:is([data-status=syncing],[data-status=attached]) {
     overflow: hidden; width: 0; height: 0;
   }
-  [data-queued=true] .capture-state:is([data-status=pending],[data-status=failed]) {
-    order: 1; flex: 1 0 65%;
+  .capture-heading:has([data-status=pending]) {
+    flex-wrap: nowrap; gap: 2px;
   }
-  .capture-heading:has(.capture-retry:not([hidden])) .capture-info { margin-right: auto; }
-  .capture-retry { order: 2; }
+  .capture-heading:has([data-status=pending]) :is(strong,.capture-state) {
+    min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px;
+  }
+  .capture-heading:has([data-status=pending]) button { flex-shrink: 0; padding-inline: 2px; }
+  [data-queued=true] .capture-state[data-status=failed] { order: 1; flex: 1 0 65%; }
+  .capture-heading:has([data-status=failed]) .capture-info { margin-right: auto; }
+  .capture-state[data-status=failed] + .capture-retry { order: 2; }
 }
 @container capture (max-width: 300px) {
   .capture-heading { gap: 2px; font-size: 11px; }

@@ -17,7 +17,7 @@
 .viewer-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(300px, 28%, 390px);
-  height: max(410px, calc(var(--work-height) - 56px));
+  height: max(300px, calc(var(--work-height) - 56px));
   min-width: 0;
 }
 .viewer-pane {

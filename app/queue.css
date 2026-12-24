@@ -50,7 +50,7 @@
 .queue-remove { top: 4px; right: 4px; width: 26px; height: 26px; }
 .queue-remove:hover { color: var(--red); }
 .queue-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 17px; }
-.queue-dialog, .queue-hover {
+.queue-dialog, .hover-preview {
   color: var(--fg); background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--r); box-shadow: var(--shadow);
 }
@@ -64,15 +64,20 @@
   justify-content: space-between; background: var(--panel); padding: 9px 0;
 }
 .queue-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.queue-hover {
+.hover-preview {
   position: fixed; z-index: 100; pointer-events: none; text-align: center; font-size: 12px;
+  display: flex; flex-direction: column; max-height: calc(100dvh - 12px);
   max-width: calc(100vw - 12px); padding: 5px; font-variant-numeric: tabular-nums;
 }
-.queue-hover img {
-  display: block; object-fit: contain; width: min(320px, 100vw - 24px); height: min(240px, 40dvh);
+.hover-preview canvas {
+  display: block; object-fit: contain; width: 100%; min-height: 0; max-height: 40dvh;
   background: var(--soft); border-radius: 6px;
 }
-.queue-hover span { display: block; padding-top: 4px; }
+.hover-preview bdi {
+  flex: none; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; margin-top: 4px;
+}
+.hover-preview span { flex: none; color: var(--muted); }
 @media (min-width: 620px) {
   .capture-film, .queue-dialog { --frame-w: 136px; --frame-h: 96px; }
   .queue-dialog { width: min(700px, 96vw); }

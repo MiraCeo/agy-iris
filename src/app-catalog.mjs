@@ -461,7 +461,13 @@ async function freeze(vault, args, opts, signal) {
       data.conversationNodeId = issue(state, { kind: "conversation", conversationId: conversation, whole: true });
     }
   }
-  sortRows(page.rows, sortBy, order, folder && node === root && !query);
+  // Both root and project pages render group headers. Mixed search renders
+  // a single sorted folder stream, never one stream per group.
+  sortRows(page.rows, sortBy, order, folder && !query);
+  if (folder) {
+    data.groupCounts = { projects: 0, conversations: 0, unlinked: 0 };
+    for (const { entry } of page.rows) data.groupCounts[entry.group]++;
+  }
   if (!deep) page.scanned = page.matched = page.rows.length;
   return page;
 }
@@ -556,6 +562,8 @@ export async function listCatalog(vault, args, host, signal, paginate) {
     const end = next === null ? page.rows[offset]?.end : rows[next].index;
     data.nextOffset = end < page.rows.length ? end : null;
   } else data.nextOffset = next;
+  // A running scan can outlive its own snapshot even within the same library.
+  if (args.snapshotId && snapshots.get(snapshotId) !== page) fail("SNAPSHOT_EXPIRED");
   retain(snapshotId, page);
   return data;
 }
