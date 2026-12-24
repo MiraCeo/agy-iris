@@ -239,7 +239,7 @@ test("manifest exactly covers staged runtime; missing files heal, local changes 
     });
   }
   const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
-  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.1.3", files });
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.2.0", files });
   assert.ok(files["node_modules/pngjs/lib/png.js"]);
   fs.unlinkSync(path.join(target, "src", "cli.mjs"));
   deployRuntime(root, target);
@@ -283,6 +283,10 @@ function legacyTarget(tmp) {
   const target = path.join(tmp, "plugins", "agy-iris");
   deployRuntime(root, target);
   fs.unlinkSync(path.join(target, manifest));
+  fs.unlinkSync(path.join(target, "assets", "app.html"));
+  for (const mod of ["app-router", "app-upload", "app-images", "image-worker", "operation-log"]) {
+    fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
+  }
   for (const rel of ["package.json", "plugin.json"]) {
     const file = path.join(target, rel);
     writeJSON(file, { ...readJSON(file), version: "0.1.2" });
@@ -320,8 +324,12 @@ test("965450d v0.1.2: both upgrade modes retain the entire original runtime and 
     pkg.scripts.test = "node --test test/*.test.mjs";
     writeJSON(pkgFile, pkg);
     const server = path.join(base, "src", "mcp-server.mjs");
-    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.1.3"', 'version: "0.1.2"'));
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.2.0"', 'version: "0.1.2"'));
   }
+  // Actual hidden lock from an offline npm ci of 965450d, not the current
+  // development node_modules or the root package-lock.json.
+  const hidden = "node_modules/.package-lock.json";
+  fs.copyFileSync(new URL("./fixtures/npm-0.1.2-installed.json", import.meta.url), path.join(base, hidden));
   const before = snapshot(base);
   assert.equal(fs.existsSync(path.join(base, manifest)), false);
   assert.equal(readJSON(path.join(base, "plugin.json")).version, "0.1.2");
@@ -341,8 +349,10 @@ test("965450d v0.1.2: both upgrade modes retain the entire original runtime and 
     busy.mock.restore();
     assert.equal(result.mode, mode);
     assert.equal(path.dirname(result.backupPath), path.join(parent, ".agy-iris-backups"));
+    assert.equal(fs.existsSync(path.join(target, hidden)), false);
+    assert.deepEqual(fs.readFileSync(path.join(result.backupPath, hidden)), fs.readFileSync(path.join(base, hidden)));
     assert.deepEqual(snapshot(result.backupPath), before);
-    assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.2.0");
     assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
     assert.equal(deployRuntime(root, target).backupPath, undefined);
     assert.deepEqual(snapshot(result.backupPath), before);
@@ -367,7 +377,7 @@ test("only complete v0.1.2 deployments migrate, retaining a verified backup outs
   assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
   assert.deepEqual(snapshot(backupPath), before);
   assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.2.0");
   assert.equal(deployRuntime(root, target).backupPath, undefined);
   assert.deepEqual(snapshot(backupPath), before);
 });
@@ -391,7 +401,7 @@ test("migration stops on backup integrity failure, then supports a busy Windows 
   const result = deployRuntime(root, target);
   assert.equal(result.mode, "in-place");
   assert.deepEqual(snapshot(result.backupPath), before);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.1.3");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.2.0");
 });
 
 test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {

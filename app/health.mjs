@@ -1,0 +1,297 @@
+import { formatBytes as bytes, icon, el } from "./ui.mjs";
+
+const operations = {
+  inspect: "检查图片", overview: "生成概览", crop: "像素裁切", note: "读写笔记",
+  "ingest.commit": "上传入库", "ingest.cancel": "取消上传", reveal: "定位原件",
+  verify: "全库校验", recover: "提交恢复", "rebuild-index": "重建索引",
+};
+
+const notices = {
+  VAULT_LOCK: "资料库锁占用", UPLOAD_LOCK: "上传锁占用", THUMB_LOCK: "缩略图锁占用",
+  LOG_LOCK: "日志锁占用", PENDING: "存在待恢复提交", PENDING_INVALID: "无法读取待恢复提交",
+  INDEX_UNAVAILABLE: "索引不可用", CROPS_UNAVAILABLE: "无法统计裁切缓存",
+  THUMBS_UNAVAILABLE: "无法统计缩略图缓存", UPLOADS_UNAVAILABLE: "无法读取上传会话",
+  UPLOADS_NEED_ATTENTION: "存在过期或异常上传",
+};
+
+const number = value => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "—";
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+
+// Filters apply to loaded pages only. Continue from the server cursor, not the
+// number of visible events (a page can contain no matches).
+export function filterOperations(rows, event, result) {
+  return rows.filter(row => (!event || row.event === event) &&
+    (!result || (result === "success" ? row.ok === true : row.ok === false)));
+}
+
+// Rows can rotate out of both live files while the drawer stays open.
+// Continue only the server-issued snapshot, never the rendered row count.
+export function requestLogPage(call, cursor) {
+  return call("logs", { ...(cursor && { cursor }), limit: 100 });
+}
+
+export function auditStatus(report) {
+  const { ok, errorCount = 0, warningCount = 0, lockReleased } = report;
+  if (lockReleased === false) return { title: "资料库锁释放失败 · 需离线恢复", tone: "error" };
+  if (!ok || errorCount) return { title: "校验未通过", tone: "error" };
+  if (warningCount) return { title: "原件校验通过 · 有诊断提醒", tone: "notice" };
+  return { title: "全库校验通过", tone: "ok" };
+}
+
+function metric(label, value, exactBytes) {
+  const item = el("div");
+  const data = el("dd", "", value);
+  if (Number.isFinite(exactBytes)) data.title = number(exactBytes) + " B";
+  item.append(el("dt", "", label), data);
+  return item;
+}
+
+function renderSummary(root, data) {
+  const { byNoteStatus: counts, totalItems, totalBlobBytes, warnings } = data;
+  const totals = el("dl", "health-totals");
+  totals.append(metric("图片总数", number(totalItems)), metric("原件占用", bytes(totalBlobBytes), totalBlobBytes));
+  const scale = el("div", "health-scale");
+  const legend = el("dl", "health-legend");
+  for (const [level, label] of [["verified-1:1", "已核验"], ["overview", "仅概览"], ["none", "无记录"]]) {
+    const count = counts?.[level];
+    const block = el("span");
+    block.style.flexGrow = String(count || 0);
+    scale.append(block);
+    legend.append(metric(label, number(count)));
+  }
+  const metrics = el("dl", "health-metrics");
+  metrics.append(
+    metric("裁切缓存", bytes(data.cropsBytes), data.cropsBytes),
+    metric("缩略图缓存", bytes(data.thumbsBytes), data.thumbsBytes),
+    metric("活动上传", number(data.activeUploads)),
+    metric("预留空间", bytes(data.reservedBytes), data.reservedBytes),
+    metric("提交中", number(data.committingUploads)),
+    metric("过期上传", number(data.expiredUploads)),
+    metric("异常上传", number(data.invalidUploads)),
+    metric("待恢复提交", number(data.pending)),
+    metric("丢弃日志", number(data.droppedEvents)),
+  );
+  const alert = el("div", "health-notices");
+  alert.dataset.tone = warnings.length ? "notice" : "ok";
+  if (!warnings.length) alert.textContent = "无待处理告警";
+  for (const code of warnings) {
+    const warning = el("span", "", notices[code] ?? code);
+    warning.title = code;
+    alert.append(warning);
+  }
+  root.replaceChildren(totals, scale, legend, metrics, alert);
+}
+
+function renderAudit(root, report) {
+  const status = auditStatus(report);
+  const { checkedBlobs, checkedNotes, totalBytes, errorCount, warningCount, temporaryFileCount } = report;
+  const header = el("strong", "", status.title);
+  header.dataset.tone = status.tone;
+  root.replaceChildren(header, el("p", "", "上次校验 " + clock.format(new Date())),
+    el("p", "", "原件 " + number(checkedBlobs) + " · 笔记 " + number(checkedNotes) + " · " + bytes(totalBytes)),
+    el("p", "", "错误 " + number(errorCount) + " · 提醒 " + number(warningCount) + " · 临时文件 " + number(temporaryFileCount)));
+  if (report.lockError) root.append(el("p", "", report.lockError));
+  for (const [name, rows, total] of [["错误", report.errors, errorCount], ["提醒", report.warnings, warningCount]]) {
+    if (!rows?.length) continue;
+    const group = el("details");
+    group.open = true;
+    group.append(el("summary", "", name + "详情" + (rows.length < total ? "（前 " + rows.length + " 条）" : "")));
+    const list = el("ul");
+    for (const row of rows) list.append(el("li", "", row));
+    group.append(list);
+    root.append(group);
+  }
+}
+
+function logRow(item) {
+  const row = el("tr");
+  const time = el("time", "", clock.format(new Date(item.recordedAt)));
+  time.dateTime = item.recordedAt;
+  time.title = new Date(item.recordedAt).toLocaleString();
+  const event = el("td", "", operations[item.event] ?? item.event);
+  event.title = item.event;
+  const status = el("span", "health-result", item.ok ? "成功" : "失败");
+  status.dataset.tone = item.ok ? "ok" : "error";
+  const outcome = el("td");
+  outcome.append(status);
+  if (item.code) outcome.append(el("small", "", item.code));
+  row.insertCell().append(time);
+  row.append(event, outcome, el("td", "", number(item.durationMs) + " ms"), el("td", "", bytes(item.bytes)));
+  return row;
+}
+
+function mount({ root, call, close }) {
+  const dialog = el("dialog", "health-drawer");
+  dialog.setAttribute("aria-labelledby", "health-title");
+  // Static shell only. User-supplied data and diagnostics always use textContent.
+  dialog.innerHTML = `
+    <header class="health-header">
+      <h2 id="health-title">健康与操作日志</h2>
+      <button type="button" class="btn health-refresh">刷新</button>
+      <button type="button" class="btn icon-only health-close" aria-label="收起健康与日志" title="收起 (Esc)" autofocus></button>
+    </header>
+    <div class="health-body">
+      <section class="health-overview">
+        <h3>资料库概览</h3>
+        <div class="health-stats" role="status"></div>
+        <button type="button" class="btn health-verify">执行全库校验</button>
+        <p class="health-hint">只读检查原件、笔记和索引，不自动修复。</p>
+        <div class="health-report" role="status"></div>
+      </section>
+      <section class="health-history">
+        <div class="health-filters">
+          <h3>操作日志</h3>
+          <select class="health-event" aria-label="按事件筛选"><option value="">全部事件</option></select>
+          <select class="health-outcome" aria-label="按结果筛选">
+            <option value="">全部结果</option><option value="success">成功</option><option value="failure">失败</option>
+          </select>
+        </div>
+        <p class="health-counter" role="status"></p>
+        <div class="health-scroll" tabindex="0" role="region" aria-label="操作记录">
+          <table aria-label="最近的操作">
+            <thead><tr><th>时间</th><th>事件</th><th>结果</th><th>耗时</th><th>大小</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="health-empty"></p>
+        </div>
+        <p class="health-log-error" role="alert"></p>
+        <button type="button" class="btn health-more" hidden>加载更多</button>
+      </section>
+    </div>`;
+  const get = selector => dialog.querySelector(selector);
+  const stats = get(".health-stats"), report = get(".health-report"), scroll = get(".health-scroll");
+  const verify = get(".health-verify"), refresh = get(".health-refresh"), more = get(".health-more");
+  const event = get(".health-event"), outcome = get(".health-outcome"), table = get("tbody");
+  const logError = get(".health-log-error");
+  get("h2").prepend(icon("activity", 18));
+  refresh.prepend(icon("refresh", 16));
+  verify.prepend(icon("shield", 16));
+  get(".health-close").append(icon("x", 18));
+  get(".health-close").onclick = close;
+  dialog.oncancel = e => { e.preventDefault(); close(); };
+  dialog.onclick = e => {
+    if (e.target === dialog && e.clientY < dialog.getBoundingClientRect().top) close();
+  };
+  for (const [id, label] of Object.entries(operations)) event.add(new Option(label, id));
+
+  let entries = [], next = null, total = 0, invalid = 0;
+  function renderLogs(append = false) {
+    const matches = filterOperations(entries, event.value, outcome.value);
+    const filtering = event.value || outcome.value;
+    get(".health-counter").textContent = (filtering ? "匹配 " + matches.length + " 条 · " : "") +
+      "已加载 " + entries.length + " / " + total + " 条" + (invalid ? " · 已跳过 " + invalid + " 条异常记录" : "");
+    if (!append) {
+      table.replaceChildren();
+      scroll.scrollTop = 0;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const item of matches.slice(table.rows.length)) fragment.append(logRow(item));
+    table.append(fragment);
+    get(".health-empty").textContent = matches.length ? "" :
+      entries.length ? "已加载的记录中没有匹配项" : "暂无操作记录";
+    more.hidden = next == null;
+  }
+  event.onchange = outcome.onchange = () => renderLogs();
+
+  async function summary() {
+    stats.textContent = "正在读取统计…";
+    try {
+      renderSummary(stats, await call("health", { mode: "summary" }));
+    } catch {
+      stats.textContent = "无法获取统计，请刷新重试。";
+    }
+  }
+  async function logs(append) {
+    logError.textContent = "";
+    if (!append) {
+      get(".health-counter").textContent = "正在读取最近 100 条记录…";
+      get(".health-empty").textContent = "";
+      table.replaceChildren();
+      next = null;
+      entries = [];
+      total = invalid = 0;
+      more.hidden = true;
+    }
+    try {
+      const page = await requestLogPage(call, next);
+      entries.push(...page.items);
+      next = page.nextCursor;
+      total = page.total;
+      invalid = page.invalid;
+      renderLogs(append);
+    } catch (err) {
+      if (err.code === "LOG_CURSOR_EXPIRED") {
+        more.hidden = true;
+        logError.textContent = "日志快照已过期，请刷新后重新浏览。";
+        return;
+      }
+      if (!append) get(".health-counter").textContent = "";
+      logError.textContent = append ? "加载失败，请重试。" : "无法读取日志，请刷新重试。";
+    }
+  }
+  async function audit() {
+    report.textContent = "正在核对全部原件，请稍候…";
+    report.scrollIntoView({ block: "nearest" });
+    try {
+      renderAudit(report, await call("health", { mode: "verify" }));
+    } catch (err) {
+      report.textContent = err?.code === "VERIFY_BUSY" ? "资料库正在使用中，请稍后再试。" : "校验未完成，请稍后重试。";
+    }
+    if (dialog.open) report.scrollIntoView({ block: "nearest" });
+  }
+
+  // Retain the in-flight task across collapse/reopen. Only a direct user
+  // action can start verification; refreshing the drawer never triggers it.
+  let busy = false;
+  async function run(task) {
+    if (busy) return;
+    busy = true;
+    refresh.disabled = verify.disabled = more.disabled = true;
+    task.setAttribute("aria-busy", "true");
+    try {
+      if (task === verify) await audit();
+      else if (task === more) await logs(true);
+      else await Promise.all([summary(), logs(false)]);
+    } finally {
+      task.removeAttribute("aria-busy");
+      refresh.disabled = verify.disabled = more.disabled = busy = false;
+    }
+  }
+  refresh.onclick = () => run(refresh);
+  verify.onclick = () => run(verify);
+  more.onclick = () => run(more);
+  root.append(dialog);
+  return { dialog, refresh: () => run(refresh) };
+}
+
+export function createHealth({ root, toggle, call }) {
+  let panel;
+  function close() {
+    panel?.dialog.close();
+    root.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+  }
+  function open() {
+    if (panel?.dialog.open) return close();
+    panel ??= mount({ root, call, close });
+    root.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    panel.dialog.showModal();
+    panel.refresh();
+  }
+  toggle.setAttribute("aria-controls", root.id);
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-haspopup", "dialog");
+  toggle.addEventListener("click", open);
+  return {
+    close,
+    destroy() {
+      toggle.removeEventListener("click", open);
+      close();
+      root.replaceChildren();
+      panel = undefined;
+    },
+  };
+}

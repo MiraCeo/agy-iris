@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IRIS Vault</title>
+  <style>/* IRIS_CSS */</style>
+</head>
+<body>
+  <header id="top">
+    <div class="wrap top-inner">
+      <h1>
+        <svg aria-hidden="true" class="iris" width="32" height="32" viewBox="0 0 32 32">
+          <rect width="32" height="32" rx="9" fill="var(--fg)"/>
+          <path d="M4 16Q16 0 28 16Q16 32 4 16" fill="var(--panel)"/>
+          <circle cx="16" cy="16" r="6.6" fill="var(--accent)"/>
+          <circle cx="16" cy="16" r="3.8" fill="var(--fg)"/>
+          <circle cx="18" cy="14" r="1.4" fill="var(--panel)"/>
+        </svg>
+        IRIS Vault
+      </h1>
+      <span id="status" role="status">正在连接…</span>
+      <div class="head-actions">
+        <button class="btn icon-only" id="refresh" data-icon="refresh" aria-label="刷新图库" title="刷新图库" disabled></button>
+        <button class="btn" id="health-toggle" data-icon="activity" aria-expanded="false" aria-controls="health" hidden>健康与日志</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="capture" aria-label="投递与待发送药丸" hidden></section>
+    <section id="viewer" aria-label="图片检验工作台" hidden></section>
+    <section id="gallery" aria-label="图库" hidden>
+      <div class="tools">
+        <div class="switch" id="scope" role="group" aria-label="图片范围" hidden>
+          <button id="conversation" aria-pressed="true">当前对话</button>
+          <button id="all" aria-pressed="false">全部图片</button>
+        </div>
+        <label class="search" data-icon="search">
+          <input id="query" type="search" maxlength="4096" placeholder="搜索标题、文件名、标签或 SHA" aria-label="搜索图片" autocomplete="off">
+          <kbd>/</kbd>
+        </label>
+        <div id="facets" hidden>
+          <button id="filter-toggle" class="btn" data-icon="filter" aria-expanded="false" aria-controls="filters">筛选</button>
+          <label class="sort" data-icon="sort">
+            <select id="sortBy" aria-label="排序方式">
+              <option value="lastSeenAt">最近查看</option>
+              <option value="fileMtime">文件修改时间</option>
+            </select>
+          </label>
+          <div class="switch" id="layout" role="group" aria-label="显示方式">
+            <button id="grid" aria-pressed="true" data-icon="grid" aria-label="网格视图" title="网格视图"></button>
+            <button id="list" aria-pressed="false" data-icon="list" aria-label="列表视图" title="列表视图"></button>
+          </div>
+        </div>
+      </div>
+      <div id="filters" hidden>
+        <label>项目<input id="project" maxlength="4096" placeholder="所有项目"></label>
+        <label>来源端<input id="client" maxlength="4096" placeholder="所有客户端"></label>
+        <label>标签<input id="tag" maxlength="4096" placeholder="所有标签"></label>
+        <label>核验精度<select id="noteStatus">
+          <option value="">所有精度</option><option value="verified-1:1">1:1 已核验</option>
+          <option value="overview">仅概览</option><option value="none">无记录</option>
+        </select></label>
+        <button class="btn" id="reset">重置筛选</button>
+      </div>
+      <div class="results">
+        <h2 id="heading">全部图片</h2>
+        <span id="count"></span>
+        <span id="range"></span>
+      </div>
+      <div id="images" data-layout="grid"></div>
+      <div id="empty" hidden></div>
+      <nav id="pages" aria-label="图库翻页" hidden>
+        <button id="previous" class="btn" data-icon="chevron-left">上一页</button>
+        <span id="page"></span>
+        <button id="more" class="btn">下一页</button>
+      </nav>
+    </section>
+    <section id="boot" aria-live="polite"><span class="spinner"></span></section>
+  </main>
+  <section id="health" hidden></section>
+  <div role="status" id="toast" hidden></div>
+  <script>/* IRIS_APP */</script>
+</body>
+</html>

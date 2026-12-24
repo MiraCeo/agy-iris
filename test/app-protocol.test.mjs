@@ -1,0 +1,648 @@
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable, Writable } from "node:stream";
+import test from "node:test";
+import { setImmediate as yieldTurn } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import { PNG } from "pngjs";
+import { ListToolsResultSchema } from "@modelcontextprotocol/core";
+import { createCaller, readImage } from "../app/bridge.mjs";
+import { createThumbnails, previewTier } from "../app/gallery.mjs";
+import { APP_TOOLS } from "../src/app-router.mjs";
+import { MODEL_TOOLS, createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
+import { IrisVault, sha256Buffer } from "../src/vault.mjs";
+import { runNode } from "./run-node.mjs";
+
+const ui = "io.modelcontextprotocol/ui", agy = "com.google.antigravity/ui";
+const cid = "antigravity.google/conversation_id";
+const mimeType = "text/html;profile=mcp-app", uri = "ui://iris/app.html";
+const standard = { [ui]: { mimeTypes: ["text/plain", mimeType] } };
+const both = { ...standard, [agy]: { entrypoints: ["aux_pane", "global"] } };
+const rpc = (id, method, params) => ({ jsonrpc: "2.0", ...(id !== undefined && { id }), method, params });
+const tool = (id, name, args, conversationId) => rpc(id, "tools/call", {
+  name, arguments: args, _meta: { [cid]: conversationId },
+});
+const init = (extensions = both, protocolVersion = "2025-11-25") => rpc(1, "initialize", {
+  protocolVersion, clientInfo: { name: "test", version: "1" }, capabilities: { extensions },
+});
+const ready = rpc(undefined, "notifications/initialized");
+const app = (name, args, conversationId) => tool("app:" + name, "iris_app_" + name, args, conversationId);
+const size = obj => Buffer.byteLength(JSON.stringify(obj));
+
+function session(...args) {
+  const run = createMcpHandler().handlePayload;
+  const handshake = run(init(...args)).result;
+  assert.equal(run(ready), null);
+  const call = async (...a) => {
+    const result = await run(app(...a));
+    assert.equal(result.id, "app:" + a[0]);
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.result.content, []);
+    assert.equal(result.result.structuredContent.ok, true, JSON.stringify(result.result.structuredContent.error));
+    const max = a[0] === "open" ? 512 : a[0] === "image" ? 768 * 1024 : 256 * 1024;
+    assert.ok(size(result) <= max);
+    return result.result.structuredContent.data;
+  };
+  return { run, handshake, call, tools: run(rpc(2, "tools/list")).result.tools };
+}
+
+function setup(t) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-protocol-"));
+  const old = { AGY_IRIS_VAULT: process.env.AGY_IRIS_VAULT, IRIS_APP_HTML: process.env.IRIS_APP_HTML };
+  t.after(() => {
+    for (const [k, v] of Object.entries(old)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  process.env.AGY_IRIS_VAULT = path.join(tmp, "vault");
+  delete process.env.IRIS_APP_HTML;
+  const vault = new IrisVault();
+  const ingest = (n, opts = {}) => {
+    const file = path.join(tmp, "sample-" + n + ".png");
+    const png = new PNG({ width: 25 + n, height: 9 });
+    png.data.fill(n);
+    fs.writeFileSync(file, PNG.sync.write(png));
+    return vault.ingestFile(file, opts);
+  };
+  return { ...session(), tmp, vault, ingest };
+}
+
+test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-only batches", async t => {
+  setup(t);
+  assert.equal(MODEL_TOOLS.length, 5);
+  assert.throws(() => executeTool("iris_app_list"), /Unknown tool/);
+  for (const version of ["2024-11-05", "2025-03-26", "2025-11-25"]) {
+    for (const extensions of [{}, { [agy]: {} }, { [ui]: { mimeTypes: mimeType } },
+      { [ui]: { mimeTypes: ["text/html"] } }, standard, both]) {
+      const modern = version === "2025-11-25";
+      const enabled = modern && [standard, both].includes(extensions);
+      const { run, handshake, tools } = session(extensions, version);
+      assert.equal(handshake.protocolVersion, version);
+      assert.equal(!!handshake.capabilities.resources, enabled);
+      assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
+      assert.equal(tools.length, enabled ? 16 : 5);
+      const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
+      if (modern) assert.equal(batch.error.code, -32600);
+      else {
+        assert.deepEqual(batch.map(b => b.id), ["a", "b"]);
+        assert.ok(Buffer.byteLength(batch[1].result.content[0].text) <= 8000);
+      }
+      if (!enabled) {
+        for (const { name } of APP_TOOLS) assert.equal(run(tool(10, name, {})).error.code, -32602);
+        for (const method of ["resources/list", "resources/read"]) assert.equal(run(rpc(3, method, { uri })).error.code, -32601);
+      }
+    }
+  }
+});
+
+test("P0-01: locked MCP core schema accepts the complete 16-tool wire result and rejects a bare open schema", () => {
+  for (const extensions of [standard, both]) {
+    const { run } = session(extensions);
+    const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 16);
+    raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
+    assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
+  }
+});
+
+test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
+  const { run, call, tmp, tools } = setup(t);
+  const apps = tools.filter(tool => tool._meta);
+  assert.equal(apps.length, 11);
+  assert.equal(new Set(apps.map(tool => tool.name)).size, 11);
+  assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit/.test(t.name)));
+  for (const t of apps) assert.deepEqual(t._meta.ui.visibility, ["app"]);
+  const open = apps.find(t => t.name === "iris_app_open");
+  assert.deepEqual(open.inputSchema, { type: "object", properties: {}, required: [], additionalProperties: false });
+  assert.deepEqual(open.annotations, { readOnlyHint: true });
+  assert.equal(open._meta.ui.resourceUri, uri);
+  assert.deepEqual(open._meta[agy].entrypoints, [
+    { type: "aux_pane", title: "IRIS Vault", hideFloatingComposer: true }, { type: "global", title: "IRIS Vault" },
+  ]);
+  assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
+  assert.deepEqual(await call("open", {}, "  CaseX  "), {
+    version: "0.2.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+  });
+  const [descriptor] = run(rpc(3, "resources/list")).result.resources;
+  assert.equal(descriptor.uri, uri);
+  assert.equal(descriptor.mimeType, mimeType);
+  assert.deepEqual(descriptor._meta, { ui: { prefersBorder: false } });
+  const read = uri => run(rpc(4, "resources/read", { uri }));
+  const resource = read(uri).result.contents[0];
+  assert.equal(resource.mimeType, mimeType);
+  assert.equal(resource.text, fs.readFileSync(new URL("../assets/app.html", import.meta.url), "utf8"));
+  process.env.IRIS_APP_HTML = path.join(tmp, "override.html");
+  fs.writeFileSync(process.env.IRIS_APP_HTML, "<p>热更新</p>");
+  assert.equal(read(uri).result.contents[0].text, "<p>热更新</p>");
+  fs.writeFileSync(process.env.IRIS_APP_HTML, "changed");
+  assert.equal(read(uri).result.contents[0].text, "changed");
+  assert.equal(read(process.env.IRIS_APP_HTML).error.code, -32602);
+  assert.equal(read(uri + "?file=other").error.code, -32602);
+});
+
+test("P2-01: open budgets only structuredContent, independent of the escaped RPC id", async t => {
+  const { run } = setup(t);
+  const id = '超"\\'.repeat(3000);
+  const call = value => run(tool(id, "iris_app_open", {}, value));
+  const available = 512 - size((await call("x")).result.structuredContent) + 1;
+  const response = await call("a".repeat(available));
+  assert.equal(response.id, id);
+  assert.equal(size(response.result.structuredContent), 512);
+  assert.equal(response.result.structuredContent.ok, true);
+  const tooBig = await call("a".repeat(available + 1));
+  assert.equal(tooBig.id, id);
+  assert.equal(tooBig.result.structuredContent.error.code, "RESULT_TOO_LARGE");
+});
+
+test("strict App schemas: no local refs, shell, forged conversation, unknown actions, nested keys or model fallback", async t => {
+  const { run, vault, call } = setup(t);
+  const fallback = t.mock.method(IrisVault.prototype, "queryIndex");
+  const sha256 = "a".repeat(64);
+  const region = { x: 0, y: 0, w: 10, h: 10 };
+  for (const { name } of APP_TOOLS) {
+    for (const key of ["vaultDir", "command", "path", "conversationId"]) {
+      assert.equal((await run(tool(3, name, { [key]: "forged" }))).error.code, -32602);
+    }
+  }
+  for (const [name, args] of [
+    ["open", null], ["edit", {}], ["delete", {}], ["detail", { sha256: sha256.slice(0, 12) }],
+    ["reveal", { sha256: "../image.png" }], ["image", { sha256, tier: "preview", region }],
+    ["image", { sha256, tier: "region", region: { ...region, command: "cmd" } }],
+    ["image", { sha256, tier: "original", maxBytes: 524289 }], ["list", { limit: 101 }],
+    ["health", { mode: "recover" }], ["logs", { limit: 201 }], ["ingest_cancel", { uploadId: ".." }],
+    ["ingest_begin", { originalName: "D:\\x.png", via: "app-picker", bytes: 1 }],
+  ]) assert.equal((await run(app(name, args))).error.code, -32602);
+  assert.deepEqual((await call("list", { scope: "all" })).items, []);
+  assert.equal(fallback.mock.callCount(), 0);
+  assert.ok(!fs.existsSync(vault.root));
+});
+
+test("conversation filtering is exact, missing scope cannot become all; detail separates sources and verification records", async t => {
+  const { call, vault, ingest } = setup(t);
+  const { sha256, blobPath } = ingest(1, { client: "agy", project: "Project One", tags: ["scan"], conversationId: "A" });
+  ingest(2, { conversationId: "a" });
+  vault.appendNote(sha256, { conversationId: "B", client: "agy", observations: [
+    { level: "overview", content: "overview" },
+    { level: "verified-1:1", content: "read", region: { x: 1, y: 2, w: 4, h: 5 } },
+  ] });
+  for (const id of [undefined, " ", 123]) {
+    const result = await call("list", { scope: "conversation" }, id);
+    assert.deepEqual(result.items, []);
+    assert.equal(result.conversationScoped, false);
+  }
+  for (const id of ["  A", "B "]) {
+    const page = await call("list", { scope: "conversation" }, id);
+    assert.deepEqual(page.items.map(i => i.sha256), [sha256]);
+    assert.equal(page.conversationScoped, true);
+  }
+  const filtered = await call("list", { scope: "all", project: "one", client: "AGY", tag: "SCAN",
+    noteStatus: "verified-1:1", query: "sample-1", sortBy: "fileMtime" });
+  assert.equal(filtered.total, 1);
+  const first = await call("list", { scope: "all", limit: 1 });
+  const second = await call("list", { scope: "all", limit: 1, offset: first.nextOffset });
+  assert.equal(first.total, 2);
+  assert.equal(second.nextOffset, null);
+  assert.notEqual(first.items[0].sha256, second.items[0].sha256);
+  const detail = await call("detail", { sha256, obsOffset: 1, obsLimit: 1 });
+  assert.equal(detail.blobPath, blobPath);
+  assert.equal(detail.blobUri, pathToFileURL(blobPath).href);
+  assert.equal(detail.image.width, 26);
+  assert.equal(detail.nativePreviewEligible, false);
+  assert.deepEqual(detail.sources.map(s => s.conversationId), ["A"]);
+  assert.deepEqual(detail.verificationConversationIds, ["B"]);
+  assert.equal(detail.obsTotal, 2);
+  assert.deepEqual(detail.observations, vault.loadNoteDoc(sha256).observations.slice(1));
+});
+
+test("App list and detail agree on thumbnail decoding and browser preview eligibility", async t => {
+  const { call, vault, tmp, ingest } = setup(t);
+  ingest(3);
+  const gif = path.join(tmp, "fallback.gif");
+  fs.writeFileSync(gif, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+  vault.ingestFile(gif);
+  const page = await call("list", { scope: "all", limit: 48 });
+  assert.equal(page.total, 2);
+  for (const item of page.items) {
+    const detail = await call("detail", { sha256: item.sha256 });
+    assert.equal(item.pixelOpsSupported, item.format === "png");
+    assert.equal(item.browserPreviewEligible, item.format === "gif");
+    assert.equal(detail.browserPreviewEligible, item.browserPreviewEligible);
+    assert.equal(detail.nativePreviewEligible, item.browserPreviewEligible);
+    assert.equal(detail.pixelOpsSupported, item.pixelOpsSupported);
+  }
+});
+
+test("P2-10: actual legacy Adam7 worker probe → router → gallery → native bytes, with no index rewrite", async t => {
+  const { call, run, vault, tmp } = setup(t);
+  const file = path.join(tmp, "adam7.png");
+  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAFoEvQfAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==", "base64");
+  fs.writeFileSync(file, bytes);
+  const { sha256 } = vault.ingestFile(file);
+  const old = vault.loadIndexRaw();
+  delete old.items[sha256].interlace;
+  const original = JSON.stringify(old);
+  fs.writeFileSync(vault.indexPath, original);
+  const [item] = (await call("list", { scope: "all" })).items;
+  assert.equal(item.pixelOpsSupported, null);
+  assert.equal(item.browserPreviewEligible, false);
+  const requests = [];
+  const client = createCaller({ async callServerTool(params) {
+    requests.push(params.arguments.tier);
+    const { result } = await run(rpc(12, "tools/call", params));
+    if (requests.length === 1) {
+      const error = result.structuredContent.error;
+      assert.equal(error.code, "IMAGE_UNSUPPORTED");
+      assert.equal(error.browserPreviewEligible, true);
+      assert.equal(error.sha256, sha256);
+      assert.equal(error.mimeType, "image/png");
+      assert.equal(error.bytes, bytes.length);
+    }
+    return result;
+  } });
+  const thumbs = createThumbnails((args, signal) => readImage(client, args, signal));
+  t.after(() => thumbs.clear());
+  const data = await new Promise((resolve, reject) => thumbs.observe({
+    item, tier: previewTier(item), show: resolve, failed: () => reject(new Error("Fallback failed")),
+  }, true));
+  assert.deepEqual(Buffer.from(await data.blob.arrayBuffer()), bytes);
+  assert.deepEqual(requests, ["thumb", "original"]);
+  assert.equal(fs.readFileSync(vault.indexPath, "utf8"), original);
+});
+
+test("bounded App pages preserve progress through oversized metadata and observation rows", async t => {
+  const { call, vault, ingest } = setup(t);
+  const { sha256 } = ingest(3);
+  vault.appendNote(sha256, { level: "overview", content: "长文本🙂".repeat(50000) });
+  vault.appendNote(sha256, { level: "overview", content: "tail" });
+  const first = await call("detail", { sha256 });
+  assert.ok(first.observations[0].truncated);
+  const second = await call("detail", { sha256, obsOffset: 1 });
+  assert.equal(second.observations[0].text, "tail");
+  vault.updateMeta(sha256, { tags: ["标".repeat(120000)] });
+  const list = await call("list", { scope: "all" });
+  assert.equal(list.items[0].sha256, sha256);
+  assert.ok(list.items[0].truncated);
+  const detail = await call("detail", { sha256, obsOffset: 1 });
+  assert.equal(detail.omitted.tags, 1);
+  assert.equal(detail.observations[0].text, "tail");
+});
+
+test("MCP chunk wire format, cross-conversation commit, retained receipt and Base64 response budget", async t => {
+  const { call, vault } = setup(t);
+  const body = PNG.sync.write({ width: 450, height: 320, data: randomBytes(450 * 320 * 4) });
+  const expectedSha256 = sha256Buffer(body);
+  const begin = await call("ingest_begin", { originalName: "photo.png", bytes: body.length, via: "app-drop" }, " start ");
+  const { uploadId, chunkBytes } = begin;
+  assert.equal(chunkBytes, 524288);
+  assert.equal((await call("health", {})).activeUploads, 1);
+  for (let offset = 0; offset < body.length; offset += chunkBytes) {
+    const chunk = body.subarray(offset, offset + chunkBytes);
+    const args = { uploadId, offset, chunkSha256: sha256Buffer(chunk), base64: chunk.toString("base64") };
+    assert.deepEqual(await call("ingest_chunk", args), await call("ingest_chunk", args));
+  }
+  const commit = await call("ingest_commit", { uploadId, expectedSha256 }, "end");
+  assert.equal(commit.attachAllowed, false);
+  assert.equal(commit.reason, "CONVERSATION_CHANGED");
+  assert.equal(commit.beginConversationId, "start");
+  const { sha256, attachAllowed } = await call("ingest_commit", { uploadId }, "start");
+  assert.equal(sha256, expectedSha256);
+  assert.ok(attachAllowed);
+  const detail = await call("detail", { sha256 });
+  assert.equal(detail.seenCount, 1);
+  assert.equal(detail.sources[0].conversationId, "start");
+  assert.equal(detail.sources[0].path, null);
+  assert.equal(detail.uploadCommits, undefined);
+  assert.equal(vault.readNote(sha256).note.uploadCommits, undefined);
+  assert.doesNotMatch(JSON.stringify(vault.loadNoteDoc(sha256)), /\.uploads|payload\.part/);
+  const first = await call("image", { sha256, tier: "original" });
+  const second = await call("image", { sha256, tier: "original", offset: first.nextOffset });
+  assert.equal(first.bytes, 524288);
+  assert.equal(second.eof, true);
+  assert.deepEqual(Buffer.concat([first, second].map(r => Buffer.from(r.base64, "base64"))), body);
+  const logs = await call("logs", {});
+  assert.ok(logs.items.some(l => l.event === "ingest.commit"));
+  assert.ok(!JSON.stringify(logs).includes(uploadId));
+});
+
+async function staged(call, lastModified = 0) {
+  const bytes = PNG.sync.write(new PNG({ width: 45, height: 32 }));
+  const sha256 = sha256Buffer(bytes);
+  const { uploadId } = await call("ingest_begin", {
+    bytes: bytes.length, originalName: "original.png", via: "app-drop", lastModified,
+  }, " host-bound ");
+  await call("ingest_chunk", { uploadId, offset: 0, chunkSha256: sha256, base64: bytes.toString("base64") });
+  return { uploadId, sha256 };
+}
+
+test("G02 / P1-F01: consecutive session replacements fail at completion and reclaim, preserving CAS facts on the wire", async t => {
+  const { call, run, vault } = setup(t);
+  const { uploadId, sha256 } = await staged(call);
+  const session = path.join(vault.uploadsDir, uploadId, "session.json");
+  const rename = fs.renameSync;
+  const failures = [];
+  const edit = t.mock.method(IrisVault.prototype, "edit");
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === session && failures.length < 2) {
+      const state = JSON.parse(fs.readFileSync(from, "utf8")).state;
+      // Arm at the first completed write, then fail *any* next replacement.
+      if (failures.length || state === "completed") {
+        failures.push(state);
+        throw Object.assign(new Error("private IO error"), { code: "EIO" });
+      }
+    }
+    rename(from, to);
+  });
+  const args = { uploadId, expectedSha256: sha256 };
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const { result } = await run(app("ingest_commit", args, "host-bound"));
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent.error, {
+      code: "UPLOAD_RECEIPT_FAILED", sha256, blobPublished: true, archiveCommitted: true,
+      noteCommitted: true, indexUpdated: true, retryable: true,
+    });
+    assert.equal(failures.length, attempt);
+    assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
+  }
+  assert.deepEqual(failures, ["completed", "committing"]);
+  const receipt = await call("ingest_commit", args, "host-bound");
+  assert.equal(edit.mock.callCount(), 1);
+  assert.equal(receipt.seenCount, 1);
+  assert.equal(receipt.attachAllowed, true);
+  assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
+  assert.equal((await call("health", {})).reservedBytes, 0);
+});
+
+test("P1-F02: committed note plus failed vault unlock and receipt write forbids retry on the App wire", async t => {
+  const { call, run, vault } = setup(t);
+  const { uploadId, sha256 } = await staged(call);
+  const session = path.join(vault.uploadsDir, uploadId, "session.json");
+  const { rmdirSync, renameSync } = fs;
+  t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === vault.lockPath) throw Object.assign(new Error("unlock failed"), { code: "EIO" });
+    return rmdirSync(dir, ...args);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === session && JSON.parse(fs.readFileSync(from, "utf8")).state === "completed") {
+      throw Object.assign(new Error("receipt failed"), { code: "EIO" });
+    }
+    return renameSync(from, to);
+  });
+  const { result } = await run(app("ingest_commit", { uploadId }, "host-bound"));
+  assert.equal(result.isError, true);
+  const error = result.structuredContent.error;
+  assert.deepEqual(error, {
+    code: "UPLOAD_RECEIPT_FAILED", sha256, blobPublished: true, archiveCommitted: true,
+    noteCommitted: true, indexUpdated: true, lockReleased: false,
+    lockRecovery: "offline-lock-recovery", retryable: false, receiptCheckable: false,
+  });
+  assert.ok(fs.existsSync(vault.lockPath));
+  assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
+  assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "committing");
+});
+
+test("P2-R01: all ten non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
+  const { run } = setup(t);
+  const seen = new Set();
+  const idPrefix = '长"\\'.repeat(1600);
+  const invoke = async (name, args, large = false) => {
+    const id = idPrefix.repeat(large ? 40 : 1) + name + seen.size;
+    const reply = await run(tool(id, "iris_app_" + name, args, "A"));
+    assert.equal(reply.id, id);
+    assert.equal(reply.result.structuredContent.ok, true, name);
+    seen.add(name);
+    return reply.result.structuredContent.data;
+  };
+  const body = PNG.sync.write(new PNG({ width: 7, height: 9 }));
+  const sha256 = sha256Buffer(body);
+  const meta = { originalName: "wire.png", bytes: body.length, via: "app-drop" };
+  const { uploadId } = await invoke("ingest_begin", meta, true);
+  await invoke("ingest_chunk", { uploadId, offset: 0, chunkSha256: sha256, base64: body.toString("base64") });
+  assert.equal((await invoke("ingest_commit", { uploadId }, true)).sha256, sha256);
+  const other = await invoke("ingest_begin", meta);
+  await invoke("ingest_cancel", { uploadId: other.uploadId });
+  await invoke("list", { scope: "all" });
+  await invoke("detail", { sha256 });
+  await invoke("image", { sha256, tier: "original" });
+  t.mock.method(childProcess, "execFile", (name, args, options, cb) => cb(null));
+  await invoke("reveal", { sha256 });
+  await invoke("health", {});
+  await invoke("logs", {});
+  assert.equal(seen.size, 10);
+});
+
+test("P2-R05: 100 image requests do not block ping/open or cancellation; queued jobs never reach the worker", async t => {
+  const { ingest } = setup(t);
+  const { sha256 } = ingest(7);
+  const jobs = [], replies = [];
+  let release;
+  const post = Worker.prototype.postMessage;
+  t.mock.method(Worker.prototype, "postMessage", function(job) {
+    jobs.push(job.tier);
+    if (jobs.length === 1) release = () => post.call(this, job);
+    else post.call(this, job);
+  });
+  // Hold the first real cold request, leaving one survivor inside the
+  // decoder queue and the majority of the requests in the outer queue.
+  const ids = [0, "0", ...Array.from({ length: 98 }, (_, i) => i + 10)];
+  const image = id => tool(id, "iris_app_image", id === "0"
+    ? { sha256, tier: "region", region: { x: 1, y: 2, w: 3, h: 4 } } : { sha256, tier: "preview" });
+  const cancel = requestId => rpc(undefined, "notifications/cancelled", { requestId });
+  const messages = [init(), ready, ...ids.map(image), rpc("live", "ping"), app("open", {}),
+    ...ids.filter(id => id !== "0").map(cancel), cancel("not-in-flight")];
+  const input = Readable.from([messages.map(m => JSON.stringify(m)).join("\n") + "\n"]);
+  const output = new Writable({
+    write(chunk, encoding, done) { replies.push(JSON.parse(chunk)); done(); },
+  });
+  const done = startStdioServer({ input, output });
+  try {
+    await yieldTurn();
+    assert.deepEqual(jobs, ["preview"]);
+    assert.deepEqual(replies.map(r => r.id), [1, "live", "app:open"]);
+    assert.equal(replies.at(-1).result.structuredContent.ok, true);
+  } finally {
+    release?.();
+    await done;
+  }
+  assert.deepEqual(jobs, ["preview", "region"]);
+  assert.deepEqual(replies.map(r => r.id), [1, "live", "app:open", "0"]);
+  assert.deepEqual(replies.at(-1).result.structuredContent.data.renderedSize, { width: 3, height: 4 });
+});
+
+test("P2-R05: cancellation is session-local and never consumes a later reuse of the same RPC id", async t => {
+  const { ingest, run } = setup(t);
+  const { sha256 } = ingest(4);
+  const peer = session();
+  const request = tool("image", "iris_app_image", { sha256, tier: "thumb" });
+  const first = run(request);
+  const other = peer.run(request);
+  assert.equal(run(rpc(undefined, "notifications/cancelled", { requestId: "image" })), null);
+  const reused = run(request);
+  assert.equal(await first, null);
+  for (const r of await Promise.all([other, reused])) {
+    assert.equal(r.id, "image");
+    assert.equal(r.result.structuredContent.ok, true);
+  }
+});
+
+test("P1-04: a published CAS blob and failed note plus failed lock release survive App error projection", async t => {
+  const { run, call, vault } = setup(t);
+  const { uploadId, sha256 } = await staged(call);
+  t.mock.method(IrisVault.prototype, "saveNoteDoc", () => { throw new Error("private note error"); });
+  const rmdir = fs.rmdirSync;
+  t.mock.method(fs, "rmdirSync", (file, ...args) => {
+    if (file === vault.lockPath) throw new Error("private lock error");
+    return rmdir(file, ...args);
+  });
+  const { result } = await run(app("ingest_commit", { uploadId }, "host-bound"));
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent.error, {
+    code: "NOTE_COMMIT_FAILED", sha256, blobPublished: true, noteCommitted: false, pendingRecovery: true,
+    lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /private|stack|uploadId/);
+  assert.equal(vault.pendingFiles().length, 1);
+});
+
+test("P1-04: committed App receipt and replay preserve both projection and lock recovery instructions", async t => {
+  const { call, vault } = setup(t);
+  const { uploadId, sha256 } = await staged(call);
+  t.mock.method(IrisVault.prototype, "saveIndex", () => { throw new Error("private index error"); });
+  const rmdir = fs.rmdirSync;
+  t.mock.method(fs, "rmdirSync", (file, ...args) => {
+    if (file === vault.lockPath) throw new Error("private lock error");
+    return rmdir(file, ...args);
+  });
+  const data = await call("ingest_commit", { uploadId }, "host-bound");
+  for (const [key, expected] of Object.entries({
+    sha256, beginConversationId: "host-bound", noteCommitted: true, archiveCommitted: true, blobPublished: true,
+    indexUpdated: false, recovery: "rebuild-index", pendingRecovery: true, lockReleased: false,
+    lockRecovery: "offline-lock-recovery", retryable: false,
+  })) assert.equal(data[key], expected, key);
+  assert.doesNotMatch(JSON.stringify(data), /private|indexError|lockError|uploadId/);
+  assert.deepEqual(await call("ingest_commit", { uploadId }, "host-bound"), data);
+  assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
+});
+
+test("P2-02 / P2-04 / P2-09: wire timestamps, replay digest mismatch and truncated upload summary", async t => {
+  const { run, call, vault } = setup(t);
+  const { uploadId, sha256 } = await staged(call);
+  await call("ingest_commit", { uploadId }, "host-bound");
+  const detail = await call("detail", { sha256 });
+  assert.equal(detail.image.fileMtime, "1970-01-01T00:00:00.000Z");
+  assert.equal((await run(app("ingest_commit", { uploadId, expectedSha256: "f".repeat(64) })))
+    .result.structuredContent.error.code, "SHA256_MISMATCH");
+  const other = await staged(call);
+  fs.truncateSync(path.join(vault.uploadsDir, other.uploadId, "payload.part"), 1);
+  const summary = await call("health", { mode: "summary" });
+  assert.equal(summary.invalidUploads, 1);
+  assert.ok(summary.warnings.includes("UPLOADS_NEED_ATTENTION"));
+  for (const lastModified of [1.1, -1, 4102444800000]) {
+    assert.equal((await run(app("ingest_begin", {
+      bytes: 1, originalName: "sample.png", via: "app-picker", lastModified,
+    }))).error.code, -32602);
+  }
+});
+
+test("reveal invokes Explorer without a shell only for existing canonical CAS files", async t => {
+  const { run, call, ingest, tmp } = setup(t);
+  const { sha256, blobPath } = ingest(4);
+  const launch = t.mock.method(childProcess, "execFile", (file, args, opts, done) => done(null));
+  assert.ok((await call("reveal", { sha256 })).revealed);
+  const [file, args, opts] = launch.mock.calls[0].arguments;
+  assert.equal(file, "explorer.exe");
+  assert.deepEqual(args, ["/select," + blobPath]);
+  assert.equal(opts.shell, false);
+  fs.linkSync(blobPath, path.join(tmp, "linked.png"));
+  assert.ok((await run(app("reveal", { sha256 }))).result.isError);
+  fs.unlinkSync(blobPath);
+  assert.ok((await run(app("reveal", { sha256 }))).result.isError);
+  const parent = path.dirname(blobPath);
+  fs.rmdirSync(parent);
+  fs.symlinkSync(path.dirname(parent), parent, "junction");
+  assert.ok((await run(app("reveal", { sha256 }))).result.isError);
+  assert.equal(launch.mock.callCount(), 1);
+});
+
+test("real stdio responds to model requests ahead of a page of cold images, preserving string/number ids through EOF", async t => {
+  const { tmp, ingest } = setup(t);
+  const { sha256 } = ingest(5);
+  const images = Array.from({ length: 48 }, (_, i) => tool("image" + i, "iris_app_image", { sha256, tier: "thumb" }));
+  const requests = [init(), ready, ...images, tool(7, "iris_index", {}), rpc("7", "ping")];
+  const entry = fileURLToPath(new URL("../src/mcp-entry.mjs", import.meta.url));
+  const stdout = await runNode(tmp, [entry], requests.map(r => JSON.stringify(r)).join("\r\n"));
+  const replies = stdout.trim().split("\n").map(s => JSON.parse(s));
+  assert.deepEqual(replies.slice(0, 3).map(r => r.id), [1, 7, "7"]);
+  assert.deepEqual(replies.slice(3).map(r => r.id).sort(), images.map(r => r.id).sort());
+  assert.equal(JSON.parse(replies[1].result.content[0].text).matched, 1);
+  assert.equal(replies[3].result.structuredContent.data.renderedSize.width, 30);
+});
+
+test("a closed pipe releases the pending drain and stops accepting work", async t => {
+  setup(t);
+  const output = new EventEmitter();
+  output.write = () => {
+    queueMicrotask(() => output.emit("close"));
+    return false;
+  };
+  const input = Readable.from([JSON.stringify(rpc(1, "ping")) + "\n"]);
+  await assert.rejects(startStdioServer({ input, output }), /output closed/);
+  assert.equal(output.listenerCount("drain"), 0);
+});
+
+test("stdio pauses consumption at the bounded delivery window and waits for each drain, including parse errors", async t => {
+  setup(t);
+  const output = new EventEmitter();
+  const replies = [];
+  let blocked = false, overlapping = false, produced = 0;
+  output.write = (line, complete) => {
+    if (blocked) overlapping = true;
+    replies.push(JSON.parse(line));
+    blocked = true;
+    queueMicrotask(complete);
+    return false;
+  };
+  const input = Readable.from((async function* () {
+    for (let i = 0; i < 40; i++) {
+      produced++;
+      yield (i === 12 ? "{" : JSON.stringify(rpc(i, "ping"))) + "\n";
+    }
+  })(), { highWaterMark: 1, objectMode: false });
+  const done = startStdioServer({ input, output });
+  await yieldTurn();
+  assert.equal(replies.length, 1);
+  assert.ok(produced < 15);
+  for (let i = 1; i <= 40; i++) {
+    assert.equal(replies.length, i);
+    blocked = false;
+    output.emit("drain");
+    await yieldTurn();
+  }
+  await done;
+  assert.equal(overlapping, false);
+  assert.equal(replies[12].error.code, -32700);
+  assert.equal(replies.at(-1).id, 39);
+});
+
+test("MCP startup expires abandoned uploads, never a committing session", async t => {
+  const { call, vault } = setup(t);
+  const dirs = [];
+  for (const state of ["active", "committing"]) {
+    const { uploadId } = await call("ingest_begin", { bytes: 100, via: "app-paste", originalName: "tmp.png" });
+    const dir = path.join(vault.uploadsDir, uploadId);
+    const file = path.join(dir, "session.json");
+    const session = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify({ ...session, state, updatedAt: Date.now() - 700000 }));
+    dirs.push(dir);
+  }
+  await startStdioServer({ input: Readable.from([]), output: new Writable() });
+  assert.equal(fs.existsSync(dirs[0]), false);
+  assert.equal(fs.existsSync(dirs[1]), true);
+});

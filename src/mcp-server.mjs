@@ -2,26 +2,31 @@
 /**
  * Zero-dependency Stdio MCP server for agy-iris (Immutable Raw Image Store for Antigravity).
  * - Protocol: JSON-RPC 2.0 over newline-delimited stdio
- * - Supported MCP versions: 2025-03-26 (incl. JSON-RPC batch arrays) and 2024-11-05
- * - Object-level structured truncation strictly <= 8000 UTF-8 bytes (always valid JSON, zero U+FFFD)
+ * - 2025-11-25 with optional MCP Apps, or legacy 2025-03-26 / 2024-11-05 with batches
+ * - Model responses strictly <= 8000 UTF-8 bytes (always valid JSON, zero U+FFFD)
  * - Programmatically blocks AI writes from modifying userTitle
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import {
+  AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
+} from "./app-router.mjs";
+import { cleanupUploads } from "./app-upload.mjs";
 import { cropRef, overviewRef } from "./imaging.mjs";
+import { recordResult } from "./operation-log.mjs";
 import { InvalidParamsError, IrisVault } from "./vault.mjs";
 
 export { InvalidParamsError };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.1.3",
+  version: "0.2.0",
 };
 
-export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
+export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
 export const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 export const MAX_INLINE_BYTES = 8000;
 
@@ -147,7 +152,8 @@ export const TOOLS = [
   },
 ];
 
-const TOOL_SCHEMAS = new Map(TOOLS.map((t) => [t.name, t.inputSchema]));
+export const MODEL_TOOLS = TOOLS;
+const TOOL_SCHEMAS = new Map(MODEL_TOOLS.map((t) => [t.name, t.inputSchema]));
 
 /**
  * Shared note-action resolution used by both MCP and CLI so behavior is 100% consistent.
@@ -577,7 +583,8 @@ function rpcError(id, code, message, data) {
 }
 
 function outputPaths(data) {
-  if (Array.isArray(data)) return data.map(item => item.overviewPath).filter(Boolean);
+  if (Array.isArray(data)) return data.filter(item => item.overviewStrategy !== "direct-blob")
+    .map(item => item.overviewPath).filter(Boolean);
   if (data.crops) return data.crops.map(crop => crop.outputPath);
   if (data.pages) return data.pages.map(page => path.join(data.cropsDir, data.filePrefix + page.suffix));
   return data.outputPath && data.strategy !== "direct-blob" ? [data.outputPath] : [];
@@ -585,7 +592,7 @@ function outputPaths(data) {
 
 function expiredOutput(data) {
   const failed = {
-    code: "OUTPUT_EXPIRED", error: "OUTPUT_EXPIRED: a derived output expired before batch delivery",
+    code: "OUTPUT_EXPIRED", error: "OUTPUT_EXPIRED: a derived output expired before delivery",
     sha256: data.sha256, shortId: data.shortId, archiveCommitted: false,
   };
   for (const key of [...COMMIT_FIELDS, "lockError", "indexError", "pendingError"]) {
@@ -631,9 +638,25 @@ function failReview(result, review) {
   result.isError = true;
 }
 
-// A JSON-RPC array owns these reservations only until its response is built.
+// Use the final, bounded receipt as the source of truth. A successful render
+// can still fail delivery; logging it before review would report false success.
+function logModelResult({ vault, name, started, result }, transportFailed) {
+  if (!vault) return;
+  try {
+    const data = JSON.parse(result.content[0].text);
+    if (result.isError) data.ok = false;
+    if (data.items?.some(item => item.code === "OUTPUT_EXPIRED")) data.code = "OUTPUT_EXPIRED";
+    recordResult(vault, name.slice(5), started, data, transportFailed ? { code: "TRANSPORT_FAILED" } : undefined);
+  } catch { /* diagnostics must never affect the model receipt */ }
+}
+
+// One delivery (a single model call or a legacy array) owns its reservations
+// until the writer takes its turn. Never change the shape of its envelope.
 // Retain actual absolute paths, not potentially relative/compacted JSON fields.
 class OutputBatch {
+  constructor(single = false) { this.single = single; }
+  responses = [];
+  events = [];
   protectedByVault = new Map();
   pending = new Map();
   offline = new Map();
@@ -683,12 +706,47 @@ class OutputBatch {
         catch { failReview(request.result, review); }
       }
     }
+    return this.single ? this.responses[0] : this.responses;
+  }
+
+  log(transportFailed = false) {
+    for (const event of this.events) logModelResult(event, transportFailed);
   }
 }
 
-export function createMcpHandler() {
+export function createMcpHandler({ queueImage } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
+  let ui = false, antigravity = false;
+  const images = new Map();
+
+  function cancelImage(id) {
+    const controller = images.get(id);
+    images.delete(id);
+    controller?.abort();
+  }
+
+  // Register before waiting for a stdio slot. A cancellation must reach
+  // both the outer queue and any outstanding worker subscription.
+  function imageRequest(id, execute) {
+    if (images.has(id)) return rpcError(id, -32600, "Duplicate image request id");
+    if (images.size >= 100) return rpcError(id, -32000, "IMAGE_BUSY");
+    const controller = new AbortController();
+    const { signal } = controller;
+    images.set(id, controller);
+    async function run(deliver) {
+      try {
+        if (signal.aborted) return null;
+        const response = await execute(signal);
+        return signal.aborted ? null : await deliver(response, signal);
+      } finally {
+        if (images.get(id) === controller) images.delete(id);
+      }
+    }
+    if (!queueImage) return run(response => response);
+    queueImage(run, signal);
+    return null;
+  }
 
   function handleSingle(msg, batch = null) {
     if (!isPlainObject(msg)) return rpcError(null, -32600, "Invalid Request");
@@ -702,6 +760,7 @@ export function createMcpHandler() {
     const validParams = params === undefined || isPlainObject(params);
     if (!hasId) {
       if (method === "notifications/initialized" && phase === "initializing" && validParams) phase = "ready";
+      if (method === "notifications/cancelled" && validParams) cancelImage(params?.requestId);
       return null;
     }
     if (!validParams) return rpcError(id, -32602, "params must be an object");
@@ -716,26 +775,52 @@ export function createMcpHandler() {
         return rpcError(id, -32602, "initialize requires protocolVersion, capabilities and clientInfo");
       }
       negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+      const extensions = params.capabilities.extensions;
+      const mimes = extensions?.[UI_EXTENSION]?.mimeTypes;
+      ui = negotiatedVersion === "2025-11-25" && Array.isArray(mimes) && mimes.includes(APP_RESOURCE.mimeType);
+      antigravity = ui && isPlainObject(extensions[AGY_EXTENSION]);
       phase = "initializing";
       return {
         jsonrpc: "2.0", id,
         result: {
           protocolVersion: negotiatedVersion,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, ...(ui && { resources: { listChanged: false } }) },
           serverInfo: SERVER_INFO,
         },
       };
     }
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
     if (method === "notifications/initialized") return rpcError(id, -32600, "Notifications must not have an id");
-    if (method !== "tools/list" && method !== "tools/call") return rpcError(id, -32601, "Method not found: " + method);
+    const resource = ui && (method === "resources/list" || method === "resources/read");
+    if (!resource && method !== "tools/list" && method !== "tools/call") return rpcError(id, -32601, "Method not found: " + method);
     if (phase !== "ready") return rpcError(id, -32600, "Initialize the MCP session before using tools");
 
-    if (method === "tools/list") {
-      if (params?.cursor !== undefined) return rpcError(id, -32602, "Invalid tools cursor");
-      return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+    if (method === "resources/read") {
+      if (Object.keys(params ?? {}).some(key => !["uri", "_meta"].includes(key))) return rpcError(id, -32602, "Invalid resource parameters");
+      try { return { jsonrpc: "2.0", id, result: readAppResource(params?.uri) }; }
+      catch (err) {
+        return err instanceof InvalidParamsError ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "UI resource unavailable");
+      }
+    }
+    if (method === "tools/list" || method === "resources/list") {
+      if (params?.cursor !== undefined) return rpcError(id, -32602, "Invalid cursor");
+      if (resource) return { jsonrpc: "2.0", id, result: { resources: [APP_RESOURCE] } };
+      const tools = ui ? [...MODEL_TOOLS, ...negotiatedAppTools(antigravity)] : MODEL_TOOLS;
+      return { jsonrpc: "2.0", id, result: { tools } };
     }
     if (typeof params?.name !== "string" || !params.name) return rpcError(id, -32602, "tools/call requires name");
+    if (isAppTool(params.name)) {
+      if (!ui) return rpcError(id, -32602, "Unknown tool: " + params.name);
+      if (Object.keys(params).some(key => !["name", "arguments", "_meta"].includes(key))) {
+        return rpcError(id, -32602, "Invalid App tool parameters");
+      }
+      const execute = signal => executeAppTool(params.name, params.arguments, {
+        id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal,
+      }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
+        ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
+      return params.name === "iris_app_image" ? imageRequest(id, execute) : execute();
+    }
+    const started = performance.now();
     let out, failure;
     const context = batch ? { batch } : null;
     try {
@@ -754,24 +839,45 @@ export function createMcpHandler() {
     }
     const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
     batch?.record(context, params.name, result);
+    if (params.name !== "iris_index") {
+      const event = { name: params.name, started, result };
+      if (batch) batch.events.push({ ...event, vault: context.vault });
+      else {
+        try { logModelResult({ ...event, vault: new IrisVault(params.arguments?.vaultDir) }); }
+        catch { /* even resolving a broken vault may fail */ }
+      }
+    }
     return { jsonrpc: "2.0", id, result };
   }
 
-  function handlePayload(parsed) {
-    if (!Array.isArray(parsed)) return handleSingle(parsed);
+  function handlePayload(parsed, { deferBatch = false } = {}) {
+    if (!Array.isArray(parsed)) {
+      if (!deferBatch || parsed?.method !== "tools/call" || !TOOL_SCHEMAS.has(parsed.params?.name)) {
+        return handleSingle(parsed);
+      }
+      const delivery = new OutputBatch(true);
+      const response = handleSingle(parsed, delivery);
+      if (response === null) return null;
+      delivery.responses.push(response);
+      return delivery;
+    }
+    if (negotiatedVersion === "2025-11-25") return rpcError(null, -32600, "Batch requests are not supported");
     if (!parsed.length) return rpcError(null, -32600, "Invalid Request: empty batch");
-    const responses = [];
     const batch = new OutputBatch();
     for (const msg of parsed) {
       const resp = handleSingle(msg, batch);
-      if (resp !== null) responses.push(resp);
+      if (resp !== null) batch.responses.push(resp);
     }
-    batch.finish();
-    return responses.length ? responses : null;
+    if (!batch.responses.length) return null;
+    if (deferBatch) return batch;
+    const responses = batch.finish();
+    batch.log();
+    return responses;
   }
 
   return {
     handlePayload,
+    cancelImages() { for (const id of images.keys()) cancelImage(id); },
     getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
   };
 }
@@ -781,25 +887,125 @@ export function handleJsonRpcMessage(parsed) {
   return defaultHandler.handlePayload(parsed);
 }
 
-export function startStdioServer() {
-  const handler = createMcpHandler();
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed;
+// Consume a chunk at a time. A line event emitter can keep materializing
+// requests from stdin while stdout is blocked by a large resource or image.
+async function* lines(input) {
+  let rest = "";
+  for await (const chunk of input.setEncoding("utf8")) {
+    let start = 0;
+    for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", start)) {
+      yield rest + chunk.slice(start, i);
+      rest = "";
+      start = i + 1;
+    }
+    rest += chunk.slice(start);
+  }
+  if (rest) yield rest;
+}
+
+export async function startStdioServer({ input = process.stdin, output = process.stdout } = {}) {
+  const handler = createMcpHandler({ queueImage });
+  try { cleanupUploads(new IrisVault()); } catch { /* an optional directory cannot disable MCP */ }
+  const pending = new Set(), images = new Set(), waiting = new Set();
+  let tail = Promise.resolve(), writeFailure, releaseWrite;
+  const abort = new AbortController();
+  function stop(err) {
+    writeFailure ??= err || new Error("MCP output closed");
+    abort.abort();
+    handler.cancelImages();
+    input.destroy();
+  }
+  function closed() {
+    stop();
+    releaseWrite?.(); // A terminated pipe might never invoke the pending callback.
+  }
+  output.on("error", stop);
+  output.once("close", closed);
+  function send(response, signal) {
+    if (response === null) return;
+    tail = tail.then(async () => {
+      const batch = response instanceof OutputBatch ? response : null;
+      if (signal?.aborted) return;
+      try {
+        if (writeFailure) return;
+        // Recheck only when previous callbacks and drains have settled.
+        // No vault lock is held during the write or the delivery wait.
+        const line = JSON.stringify(batch ? batch.finish() : response) + "\n";
+        const written = new Promise(resolve => { releaseWrite = resolve; });
+        const settle = releaseWrite;
+        const accepted = output.write(line, err => {
+          if (err) stop(err);
+          settle();
+        });
+        const drain = accepted ? null : once(output, "drain", { signal: abort.signal });
+        // true means below highWaterMark, not delivered. A drain error also
+        // must not allow teardown to race the completion callback.
+        await Promise.allSettled([written, drain]);
+      } catch (err) {
+        stop(err);
+      } finally {
+        releaseWrite = undefined;
+        batch?.log(!!writeFailure);
+      }
+    }).catch(stop);
+    return tail;
+  }
+  // Unlike a promise chain, this queue can unlink obsolete work immediately.
+  // Leave stdin available for cancellations and ping even at the image cap.
+  function queueImage(run, signal) {
+    const job = { run };
+    waiting.add(job);
+    signal.addEventListener("abort", () => waiting.delete(job), { once: true });
+    pumpImages();
+  }
+  function pumpImages() {
+    while (!writeFailure && images.size < 4 && waiting.size) {
+      const job = waiting.values().next().value;
+      waiting.delete(job);
+      const task = job.run(send).catch(stop);
+      images.add(task);
+      task.then(() => { images.delete(task); pumpImages(); });
+    }
+  }
+  async function dispatch(msg) {
+    if (writeFailure) return;
     try {
-      parsed = JSON.parse(trimmed);
-    } catch (err) {
-      const errResp = rpcError(null, -32700, "Parse error: " + err.message);
-      process.stdout.write(JSON.stringify(errResp) + "\n");
-      return;
+      const response = handler.handlePayload(msg, { deferBatch: true });
+      return send(response instanceof Promise ? await response : response);
+    } catch {
+      return send(rpcError(msg?.id ?? null, -32603, "Internal error"));
     }
-    const resp = handler.handlePayload(parsed);
-    if (resp !== null) {
-      process.stdout.write(JSON.stringify(resp) + "\n");
+  }
+  function track(set, task) {
+    set.add(task);
+    task.then(() => set.delete(task));
+  }
+  try {
+    for await (const line of lines(input)) {
+      // Each slot is released at delivery, not at the end of rendering.
+      if (pending.size >= 8) await Promise.race(pending);
+      if (writeFailure) break;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let msg;
+      try { msg = JSON.parse(trimmed); }
+      catch (err) {
+        track(pending, send(rpcError(null, -32700, "Parse error: " + err.message)));
+        continue;
+      }
+      track(pending, dispatch(msg));
     }
-  });
+  } catch (err) {
+    stop(err);
+  } finally {
+    await Promise.all(pending);
+    while (images.size) await Promise.all(images);
+    // Node invokes the write callback before emitting its matching error.
+    if (writeFailure) await new Promise(resolve => setImmediate(resolve));
+    output.off("error", stop);
+    output.off("close", closed);
+  }
+  if (writeFailure) throw writeFailure;
 }
 
 export function isDirectExecution(moduleUrl) {
@@ -812,5 +1018,5 @@ export function isDirectExecution(moduleUrl) {
 }
 
 if (isDirectExecution(import.meta.url)) {
-  startStdioServer();
+  await startStdioServer();
 }

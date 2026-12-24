@@ -6,9 +6,15 @@ import path from "node:path";
 import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 
 const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "assets", "src", "node_modules"];
-const modules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
+const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
+const modules = [...legacyModules, "app-router", "app-upload", "app-images", "image-worker", "operation-log"];
+const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
-const excluded = new Set([".git", "test", "docs", "scripts"]);
+const appTools = [
+  "iris_app_detail", "iris_app_health", "iris_app_image", "iris_app_ingest_begin", "iris_app_ingest_cancel",
+  "iris_app_ingest_chunk", "iris_app_ingest_commit", "iris_app_list", "iris_app_logs", "iris_app_open", "iris_app_reveal",
+];
+const excluded = new Set([".git", "test", "docs", "scripts", "node_modules", ".bin"]);
 const manifest = ".agy-iris-manifest.json";
 const stagingPrefix = ".agy-iris-staging-";
 const recovery = "offline-deployment-recovery";
@@ -130,7 +136,7 @@ function snapshot(root) {
         conflicts.push("unexpected entry: " + file);
         continue;
       }
-      if (["blobs", "notes", "crops", ".pending"].includes(lower) || lower.endsWith(".lock")) {
+      if (["blobs", "notes", "crops", ".pending", ".uploads", "thumbs", "logs"].includes(lower) || lower.endsWith(".lock")) {
         conflicts.push("vault or lock: " + file);
         continue;
       }
@@ -173,12 +179,13 @@ function validateRuntime(dir, tree, legacy = false) {
   if (pkg.type !== "module" || pkg.bin?.["agy-iris"] !== "./src/cli.mjs") {
     throw new Error("Invalid CLI entrypoint");
   }
-  for (const mod of modules) {
+  for (const mod of legacy ? legacyModules : modules) {
     const file = required("src/" + mod + ".mjs");
     if (!lstat(file).size) throw new Error("Empty runtime module: " + file);
   }
   required("rules/AGENTS.md");
   required(plugin.logo);
+  if (!legacy && !lstat(required("assets/app.html")).size) throw new Error("Empty runtime app HTML");
   const config = readJSON(required("mcp_config.json")).mcpServers;
   const iris = config?.iris;
   if (Object.keys(config ?? {}).length !== 1 || iris?.command !== "node" ||
@@ -186,7 +193,7 @@ function validateRuntime(dir, tree, legacy = false) {
       Object.keys(iris.tools ?? {}).length !== tools.length || Object.keys(iris.tools).sort().join() !== tools.join()) {
     throw new Error("Invalid MCP configuration or entrypoint");
   }
-  if (Object.keys(pkg.dependencies ?? {}).length !== 2 || !pkg.dependencies["jpeg-js"] || !pkg.dependencies.pngjs ||
+  if (Object.keys(pkg.dependencies ?? {}).length !== dependencies.length || !dependencies.every(n => pkg.dependencies[n]) ||
       (!legacy && pkg.dependencies["jpeg-js"] !== "0.4.4")) {
     throw new Error("Invalid runtime dependencies");
   }
@@ -196,12 +203,49 @@ function validateRuntime(dir, tree, legacy = false) {
     const dep = readJSON(required(base + "package.json"));
     const main = required(base + safePath(dep.main?.replace(/^\.\//, "")));
     // No fallback to an ancestor install or an alternate ESM conditional export.
-    if (dep.name !== name || dep.exports !== undefined || require.resolve(name) !== main ||
+    if (dep.name !== name || dep.exports !== undefined || Object.keys(dep.dependencies ?? {}).length || require.resolve(name) !== main ||
         (name === "jpeg-js" && dep.version !== "0.4.4")) {
       throw new Error("Invalid staged dependency: " + name);
     }
   }
   return pkg.version;
+}
+
+function stageRuntime(source, next) {
+  // Check every parent before copying an individual file across it. In
+  // particular, never traverse the checkout's node_modules as a whole.
+  function checked(rel, directory) {
+    const file = path.join(source, rel);
+    if (!lstat(file)) throw Object.assign(new Error("Missing runtime file: " + rel), { code: "ENOENT" });
+    if (regularNode(file).isDirectory() !== directory) throw new Error("Invalid runtime path: " + rel);
+    return file;
+  }
+  for (const rel of runtime) {
+    const dir = !rel.endsWith(".json");
+    const from = checked(rel, dir);
+    const to = path.join(next, rel);
+    if (dir) fs.mkdirSync(to);
+    else if (rel === "package.json") {
+      const pkg = readJSON(from);
+      delete pkg.devDependencies;
+      if (pkg.scripts) delete pkg.scripts["build:app"];
+      fs.writeFileSync(to, JSON.stringify(pkg, null, 2) + "\n");
+    } else fs.copyFileSync(from, to);
+  }
+  for (const rel of ["rules/AGENTS.md", "assets/logo.svg", "assets/app.html", ...modules.map(m => "src/" + m + ".mjs")]) {
+    fs.copyFileSync(checked(rel, false), path.join(next, rel));
+  }
+  for (const name of dependencies) {
+    const rel = "node_modules/" + name;
+    fs.cpSync(checked(rel, true), path.join(next, rel), {
+      recursive: true,
+      filter(file) {
+        if (excluded.has(path.basename(file).toLowerCase())) return false;
+        regularNode(file);
+        return true;
+      },
+    });
+  }
 }
 
 // Run from stdin in the staged root, not from this installer's node_modules.
@@ -279,23 +323,90 @@ function smokeTest(next, tmp, version) {
   }
   const help = run(["src/cli.mjs", "--help"]);
   if (!help.includes("agy-iris v" + version) || !help.includes("Usage:")) throw new Error("Invalid staging CLI help");
-  const requests = [
-    { id: 1, method: "initialize", params: {
-      protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "install", version },
-    } },
-    { method: "notifications/initialized" },
-    { id: 2, method: "tools/list" },
-  ];
-  const replies = run(["src/mcp-entry.mjs"], requests.map(r => JSON.stringify({ jsonrpc: "2.0", ...r }) + "\n").join(""))
-    .split(/\r?\n/).map(line => JSON.parse(line));
-  const info = replies[0]?.result?.serverInfo;
-  const entries = replies[1]?.result?.tools;
-  if (replies.length !== 2 || replies.some((r, i) => r.jsonrpc !== "2.0" || r.id !== i + 1 || r.error) ||
-      info?.name !== "agy-iris" || info.version !== version || !Array.isArray(entries) ||
-      replies[0].result.protocolVersion !== "2025-03-26" || entries.length !== tools.length ||
-      entries.map(t => t.name).sort().join() !== tools.join()) {
-    throw new Error("Invalid staging MCP initialization or tools/list");
+  for (const ui of [false, true]) {
+    checkHandshake(input => run(["src/mcp-entry.mjs"], input), next, version, ui);
   }
+}
+
+function checkHandshake(run, next, version, ui) {
+  const protocolVersion = ui ? "2025-11-25" : "2025-03-26";
+  const uri = "ui://iris/app.html";
+  const mimeType = "text/html;profile=mcp-app";
+  const agy = "com.google.antigravity/ui";
+  const capabilities = ui ? { extensions: {
+    "io.modelcontextprotocol/ui": { mimeTypes: [mimeType] }, [agy]: { entrypoints: ["aux_pane", "global"] },
+  } } : {};
+  const rpc = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+  const requests = [
+    rpc(1, "initialize", { protocolVersion, capabilities, clientInfo: { name: "install", version } }),
+    rpc(undefined, "notifications/initialized"),
+    rpc(2, "tools/list"),
+    rpc(3, "resources/list"),
+    rpc(4, "resources/read", { uri }),
+    rpc(5, "tools/call", { name: "iris_app_open", arguments: {} }),
+    [rpc(6, "ping"), rpc(7, "tools/call", { name: "iris_index", arguments: {} })],
+  ];
+  const output = run(requests.map(r => JSON.stringify(r) + "\n").join(""));
+  function check(valid, what) {
+    if (!valid) throw new Error("Invalid staging MCP " + protocolVersion + ": " + what);
+  }
+  // App replies may legitimately finish out of order. Never pair by line number.
+  const lines = output.split(/\r?\n/).map(line => JSON.parse(line));
+  const replies = new Map();
+  let batch;
+  for (const msg of lines) {
+    if (Array.isArray(msg)) {
+      check(!ui && !batch, "unexpected batch");
+      batch = msg;
+    } else {
+      check(msg?.jsonrpc === "2.0" && !replies.has(msg.id) &&
+        Object.hasOwn(msg, "result") !== Object.hasOwn(msg, "error"), "invalid envelope or duplicate id");
+      replies.set(msg.id, msg);
+    }
+  }
+  check(lines.length === 6 && [1, 2, 3, 4, 5].every(id => replies.has(id)), "missing reply");
+  const init = replies.get(1).result;
+  const entries = replies.get(2).result?.tools;
+  check(init?.serverInfo?.name === "agy-iris" && init.serverInfo.version === version &&
+    init.protocolVersion === protocolVersion && init.capabilities?.tools &&
+    (ui ? init.capabilities.resources : !Object.hasOwn(init.capabilities, "resources")), "initialization");
+  check(Array.isArray(entries) && entries.every(t => typeof t?.name === "string"), "tools/list");
+  const apps = entries.filter(t => t.name.startsWith("iris_app_"));
+  const model = entries.filter(t => !t.name.startsWith("iris_app_"));
+  const matches = (actual, names) => actual.length === names.length &&
+    actual.map(t => t.name).sort().every((name, i) => name === names[i]);
+  check(matches(model, tools) && model.every(t => !t._meta?.ui?.visibility || t._meta.ui.visibility.includes("model")) &&
+    matches(apps, ui ? appTools : []) && apps.every(t => JSON.stringify(t._meta?.ui?.visibility) === '["app"]'), "tools/list");
+  if (!ui) {
+    check(replies.get(3).error?.code === -32601 && replies.get(4).error?.code === -32601 &&
+      replies.get(5).error?.code === -32602, "non-UI access to resources or app tools");
+    const text = batch?.[1]?.result?.content?.[0]?.text;
+    check(batch?.length === 2 && batch.every((r, i) => r.jsonrpc === "2.0" && r.id === i + 6 && r.result && !r.error) &&
+      !batch[1].result.isError && typeof text === "string" && Buffer.byteLength(text) <= 8000 &&
+      Array.isArray(JSON.parse(text).items), "legacy batch");
+    return;
+  }
+  check(replies.get(null)?.error?.code === -32600, "unexpected batch acceptance");
+  const entry = apps.find(t => t.name === "iris_app_open");
+  const points = entry._meta[agy]?.entrypoints;
+  check(entry._meta.ui.resourceUri === uri && entry.annotations?.readOnlyHint === true &&
+    entry.inputSchema?.type === "object" && JSON.stringify(entry.inputSchema.properties) === "{}" &&
+    !(entry.inputSchema.required?.length) &&
+    Array.isArray(points) && points.length === 2 && points.every(p => p.title === "IRIS Vault") &&
+    points.some(p => p.type === "aux_pane" && p.hideFloatingComposer === true) && points.some(p => p.type === "global"),
+    "app entrypoints");
+  const resources = replies.get(3).result?.resources;
+  const contents = replies.get(4).result?.contents;
+  const single = list => Array.isArray(list) && list.length === 1 && list[0].uri === uri && list[0].mimeType === mimeType;
+  check(single(resources) && resources[0]._meta?.ui?.prefersBorder === false, "resources/list");
+  check(single(contents) && typeof contents[0].text === "string" &&
+    sha(contents[0].text) === sha(fs.readFileSync(path.join(next, "assets/app.html"))), "resources/read");
+  const open = replies.get(5).result;
+  const data = open?.structuredContent?.data;
+  check(open?.structuredContent?.ok === true && !open.isError && JSON.stringify(open.content) === "[]" &&
+    Buffer.byteLength(JSON.stringify(open.structuredContent)) <= 512 && data?.version === version && data.appProtocol === 1 &&
+    data.conversationId === null && Array.isArray(data.surfaceHints) &&
+    ["aux_pane", "global"].every(surface => data.surfaceHints.includes(surface)), "iris_app_open");
 }
 
 function readManifest(target) {
@@ -482,8 +593,8 @@ function reportInterrupted(target, transactionPath) {
   throw Object.assign(new Error(message), { ...details, details });
 }
 
-// A legacy deployment has no deletion authority. Keep its verified snapshot
-// outside both the staging tree and the plugin search root, even on success.
+// A legacy deployment has no manifest. Keep its verified snapshot outside
+// both the staging tree and the plugin search root, even on success.
 function migrateBackup(target, old) {
   const parent = path.dirname(target);
   const root = path.resolve(parent, "..", ".agy-iris-backups");
@@ -493,6 +604,29 @@ function migrateBackup(target, old) {
   const saved = fs.mkdtempSync(path.join(root, "v0.1.2-"));
   backup(target, saved, old);
   return saved;
+}
+
+// The v0.1.2 copier included npm's generated installed-tree lock. Permit
+// only that exact path and digest, never a wildcard over node_modules.
+function authorizeLegacyLock(old, staged, saved) {
+  const extras = [...old.files.keys()].filter(rel => !staged.files.has(rel));
+  if (!extras.length) return;
+  const rel = "node_modules/.package-lock.json";
+  if (extras.length !== 1 || extras[0] !== rel || !saved) {
+    throw new Error("No deletion authority for legacy files: " + extras.join(", "));
+  }
+  verifyCopy(old, saved);
+  const lock = readJSON(path.join(saved, rel));
+  if (lock?.name !== "agy-iris" || lock.version !== "0.1.2" || lock.lockfileVersion !== 3 ||
+      lock.requires !== true || Object.keys(lock).some(key => !["name", "version", "lockfileVersion", "requires", "packages"].includes(key)) ||
+      Object.keys(lock.packages ?? {}).length !== dependencies.length || !dependencies.every(dep => {
+        const key = "node_modules/" + dep;
+        const version = readJSON(path.join(saved, key, "package.json")).version;
+        return lock.packages[key]?.version === version && !lock.packages[key].link;
+      })) {
+    throw new Error("Unrecognized legacy npm lock: " + rel);
+  }
+  old.owned = new Map([[rel, old.files.get(rel)]]);
 }
 
 function rollbackFailed(error, rollback, previous) {
@@ -683,10 +817,7 @@ function publish(tmp, target, assertOwner, transactionPath) {
     } catch (err) {
       if (lstat(previous)) restorePrevious(previous, target, err);
       if (err.code !== "EBUSY" && err.code !== "EPERM") throw err;
-      if (old.legacy) {
-        const extras = [...old.files.keys()].filter(rel => !staged.files.has(rel));
-        if (extras.length) throw new Error("No deletion authority for legacy files: " + extras.join(", "));
-      }
+      if (old.legacy) authorizeLegacyLock(old, staged, result.backupPath);
       return publishInPlace(tmp, target, old, staged, result, assertOwner, transactionPath);
     }
   }
@@ -715,16 +846,7 @@ export function deployRuntime(sourceDir, targetDir, vaultDir) {
     try {
       const next = path.join(tmp, "next");
       fs.mkdirSync(next);
-      for (const name of runtime) {
-        fs.cpSync(path.join(source, name), path.join(next, name), {
-          recursive: true,
-          filter(src) {
-            if (excluded.has(path.basename(src))) return false;
-            regularNode(src);
-            return true;
-          },
-        });
-      }
+      stageRuntime(source, next);
       result = publish(tmp, target, assertOwner, transactionPath);
     } catch (err) {
       failure = err;

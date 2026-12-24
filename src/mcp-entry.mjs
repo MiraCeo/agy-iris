@@ -5,4 +5,4 @@
  */
 import { startStdioServer } from "./mcp-server.mjs";
 
-startStdioServer();
+await startStdioServer();

@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
+import { deployRuntime } from "../scripts/deployment.mjs";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const manifest = ".agy-iris-manifest.json";
+const read = (dir, rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+const json = (dir, rel) => JSON.parse(read(dir, rel));
+const html = read(root, "assets/app.html");
+const htmlSha = createHash("sha256").update(html).digest("hex");
+
+test("package, installed lock graph, plugin and server agree on the release and runtime dependency boundary", async () => {
+  const pkg = json(root, "package.json");
+  const lock = json(root, "package-lock.json");
+  const { SERVER_INFO } = await import("../src/mcp-server.mjs");
+  for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
+    assert.equal(descriptor.version, "0.2.0");
+  }
+  assert.deepEqual(pkg.dependencies, { "jpeg-js": "0.4.4", pngjs: "^7.0.0" });
+  assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
+  assert.deepEqual(lock.packages[""].devDependencies, pkg.devDependencies);
+  for (const name of ["esbuild", "@modelcontextprotocol/ext-apps", "zod"]) {
+    assert.ok(pkg.devDependencies[name]);
+    assert.equal(lock.packages["node_modules/" + name].dev, true);
+  }
+  assert.deepEqual(Object.keys(lock.packages).filter(name => name && !lock.packages[name].dev).sort(),
+    ["node_modules/jpeg-js", "node_modules/pngjs"]);
+});
+
+function fixture(t) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "iris-app-deploy-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }));
+  return { tmp, target: path.join(tmp, "plugin"), vault: path.join(tmp, "vault") };
+}
+
+// Test the shipped bytes (including the real bundled SDK) with a tiny iframe
+// host. No browser storage, network APIs, npm runtime imports or eval.
+test("self-contained app connects and selects conversation/all from host capabilities", async () => {
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scripts.length, 1);
+  assert.ok(Buffer.byteLength(html) <= 384 * 1024);
+  assert.doesNotMatch(html, /<script[^>]+src=|<link\b|sourceMappingURL|@import\b|localStorage|indexedDB/i);
+  assert.doesNotMatch(html.split("<script>")[0], /url\s*\(|\b(?:href|src|download)\s*=/i);
+  for (const [surface, capabilities, scope] of [
+    ["global", { message: {} }, "all"], // messaging alone cannot mount a pill
+    ["aux_pane", { updateModelContext: {} }, "conversation"],
+    ["global", {}, "all"],
+  ]) {
+    const calls = [];
+    let listener;
+    const parent = {
+      postMessage(message) {
+        const { method, id, params } = message;
+        calls.push(structuredClone(message));
+        if (id === undefined) return;
+        const result = method === "ui/initialize" ? {
+          protocolVersion: params.protocolVersion, hostInfo: { name: "test", version: "1" },
+          hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: {},
+        } : params.name === "iris_app_open" ? {
+          content: [], structuredContent: { ok: true, data: { conversationId: "A" } },
+        } : {
+          content: [], structuredContent: { ok: true, data: {
+            total: 1, conversationScoped: scope === "conversation", nextOffset: null,
+            items: [{ title: "<unsafe>", width: 4, height: 2, format: "png", sha256: "a".repeat(64), noteStatus: "none" }],
+          } },
+        };
+        queueMicrotask(() => listener({ source: parent, data: { jsonrpc: "2.0", id, result } }));
+      },
+    };
+    const element = () => ({
+      children: [], dataset: {}, style: {}, classList: { toggle() {} }, value: "", lastChild: {},
+      append(...nodes) { this.children.push(...nodes); }, prepend(...nodes) { this.children.unshift(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; }, setAttribute() {}, removeAttribute() {}, addEventListener() {},
+    });
+    const nodes = Object.fromEntries([...html.split("<script>")[0].matchAll(/\bid="([^"]+)"/g)].map(m => [m[1], element()]));
+    nodes.sortBy.value = "lastSeenAt";
+    const document = { getElementById: id => nodes[id], createElement: element, createElementNS: element,
+      body: element(), documentElement: element(), addEventListener() {}, querySelectorAll: () => [] };
+    class Observer { observe() {} disconnect() {} }
+    runInNewContext(scripts[0][1], {
+      window: { parent, addEventListener(name, fn) { if (name === "message") listener = fn; }, removeEventListener() {} },
+      document, IntersectionObserver: Observer, MutationObserver: Observer, ResizeObserver: Observer, requestAnimationFrame() {},
+      URL, AbortController, TextEncoder, TextDecoder, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
+    }, { contextCodeGeneration: { strings: false, wasm: false } });
+    await new Promise(resolve => setImmediate(resolve));
+    const aux = surface === "aux_pane";
+    assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized", ...(aux ? ["tools/call"] : []), "tools/call"]);
+    assert.equal(calls[0].params.appInfo.version, "0.2.0");
+    if (aux) assert.equal(calls[2].params.name, "iris_app_open");
+    assert.equal(calls.at(-1).params.name, "iris_app_list");
+    assert.deepEqual(calls.at(-1).params.arguments, { scope, offset: 0, limit: 48, ...(!aux && { sortBy: "lastSeenAt" }) });
+    assert.equal(document.body.dataset.surface, surface);
+    assert.equal(nodes.scope.hidden, !aux);
+    assert.equal(nodes.facets.hidden, aux);
+    assert.equal(nodes.images.children[0].children[0].children[1].children[0].textContent, "<unsafe>");
+  }
+});
+
+test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
+  const { tmp, target, vault } = fixture(t);
+  const lock = json(root, "package-lock.json");
+  assert.equal(lock.version, "0.2.0");
+  assert.equal(lock.packages[""].version, lock.version);
+  assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
+    ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
+  deployRuntime(root, target, vault);
+  const source = path.join(tmp, "source");
+  fs.cpSync(target, source, { recursive: true });
+  for (const rel of [".bin", "esbuild", "zod", "@modelcontextprotocol/ext-apps", "pngjs/node_modules/zod"]) {
+    const dir = path.join(source, "node_modules", rel);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "dev.js"), "not for release");
+  }
+  fs.writeFileSync(path.join(source, "src", "unlisted.mjs"), "// dev only");
+  fs.copyFileSync(path.join(root, "package.json"), path.join(source, "package.json"));
+  deployRuntime(source, target, vault);
+  assert.deepEqual(fs.readdirSync(path.join(target, "node_modules")).sort(), ["jpeg-js", "pngjs"]);
+  assert.equal(json(target, "package.json").devDependencies, undefined);
+  assert.deepEqual(json(target, "package.json").dependencies, { "jpeg-js": "0.4.4", pngjs: "^7.0.0" });
+  const { files } = json(target, manifest);
+  assert.equal(files["assets/app.html"], htmlSha);
+  assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
+  for (const mod of ["app-router", "app-upload", "app-images", "image-worker", "operation-log"]) {
+    assert.ok(files["src/" + mod + ".mjs"]);
+  }
+  assert.equal(fs.existsSync(vault), false);
+});
+
+test("dual handshake rejects broken ordinary and App replies before publication", t => {
+  const { tmp, target, vault } = fixture(t);
+  deployRuntime(root, target, vault);
+  const source = path.join(tmp, "source");
+  fs.cpSync(target, source, { recursive: true });
+  const control = read(target, manifest);
+  const entry = read(source, "src/mcp-entry.mjs");
+  for (const [mutation, expected] of [
+    ["if (r.id === 5 && r.error) { delete r.error; r.result = {} }", /non-UI access/],
+    ["if (Array.isArray(r)) r.pop()", /legacy batch/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.pop()", /2025-11-25: tools\/list/],
+    ["if (r.id === 4 && r.result) r.result.contents[0].text += '!'", /resources\/read/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_open').inputSchema = {}", /app entrypoints/],
+    ["if (r.id === 5 && r.result) r.result.structuredContent.extra = 'x'.repeat(512)", /iris_app_open/],
+  ]) {
+    fs.writeFileSync(path.join(source, "src/mcp-entry.mjs"), `
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk, ...args) => {
+        const r = JSON.parse(chunk);
+        ${mutation};
+        return write(JSON.stringify(r) + "\\n", ...args);
+      };
+      ${entry.slice(entry.indexOf("\n") + 1)}`);
+    assert.throws(() => deployRuntime(source, target, vault), expected);
+    assert.equal(read(target, manifest), control);
+    assert.equal(read(target, "src/mcp-entry.mjs"), entry);
+  }
+});
+
+test("deployment protects auxiliary vault directories even when nested or empty", t => {
+  const { target, vault } = fixture(t);
+  deployRuntime(root, target, vault);
+  for (const marker of [".uploads", "thumbs", "logs"]) {
+    const dir = path.join(target, "src", marker);
+    fs.mkdirSync(dir);
+    assert.throws(() => deployRuntime(root, target, vault), /vault or lock/);
+    fs.rmdirSync(dir);
+  }
+});
+
+async function historicalInstaller(t, tmp, vault, rev) {
+  const git = (args, stdio) => spawnSync("git", args, {
+    cwd: root, windowsHide: true, stdio, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", AGY_IRIS_VAULT: vault },
+  });
+  if (git(["cat-file", "-e", rev + ":scripts/deployment.mjs"], "ignore").status !== 0) {
+    t.skip("Historical checkout unavailable: " + rev);
+    return;
+  }
+  const source = path.join(tmp, rev);
+  for (const rel of ["scripts/deployment.mjs", "package.json", "package-lock.json", "plugin.json", "mcp_config.json", "assets/logo.svg",
+    "rules/AGENTS.md", "src/cli.mjs", "src/headers.mjs", "src/imaging.mjs", "src/mcp-entry.mjs",
+    "src/mcp-server.mjs", "src/shared.mjs", "src/vault.mjs"]) {
+    const dest = path.join(source, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const fd = fs.openSync(dest, "wx");
+    try {
+      const result = git(["show", rev + ":" + rel], ["ignore", fd, "inherit"]);
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, rel);
+    } finally { fs.closeSync(fd); }
+  }
+  for (const dep of ["jpeg-js", "pngjs"]) {
+    fs.cpSync(path.join(root, "node_modules", dep), path.join(source, "node_modules", dep), { recursive: true });
+  }
+  // npm's installed-tree lock was included by the old recursive copier.
+  const hiddenLock = "node_modules/.package-lock.json";
+  if (rev.startsWith("965450d")) {
+    fs.copyFileSync(new URL("./fixtures/npm-0.1.2-installed.json", import.meta.url), path.join(source, hiddenLock));
+  } else {
+    const installed = json(source, "package-lock.json");
+    delete installed.packages[""];
+    fs.writeFileSync(path.join(source, hiddenLock), JSON.stringify(installed, null, 2) + "\n");
+  }
+  const old = await import(pathToFileURL(path.join(source, "scripts", "deployment.mjs")));
+  return { source, hiddenLock, old };
+}
+
+test("P2-12: real 965450d copier, busy root, permanent backup, narrow npm lock exception and rollback", async t => {
+  const { tmp, vault } = fixture(t);
+  const legacy = await historicalInstaller(t, tmp, vault, "965450d971f0a8eb2d5b42ae45f4653391cca150");
+  if (!legacy) return;
+  const { source, hiddenLock, old } = legacy;
+  const target = path.join(tmp, "plugins", "legacy");
+  old.deployRuntime(source, target, vault);
+  assert.equal(fs.existsSync(path.join(target, manifest)), false);
+  const original = read(target, hiddenLock);
+  const rename = fs.renameSync;
+  let interrupt = true;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (from === target) throw Object.assign(new Error("busy"), { code: "EPERM" });
+    if (interrupt && to === path.join(target, manifest)) {
+      assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
+      throw new Error("stop at manifest");
+    }
+    rename(from, to);
+  });
+  const extra = path.join(target, "node_modules", ".private.json");
+  fs.writeFileSync(extra, "unowned");
+  assert.throws(() => deployRuntime(root, target, vault), /No deletion authority/);
+  assert.equal(fs.readFileSync(extra, "utf8"), "unowned");
+  fs.unlinkSync(extra);
+  fs.writeFileSync(path.join(target, hiddenLock), "{}");
+  assert.throws(() => deployRuntime(root, target, vault), /Unrecognized legacy npm lock/);
+  assert.equal(read(target, hiddenLock), "{}");
+  fs.writeFileSync(path.join(target, hiddenLock), original);
+  assert.throws(() => deployRuntime(root, target, vault), /stop at manifest/);
+  assert.equal(read(target, hiddenLock), original);
+  assert.equal(json(target, "plugin.json").version, "0.1.2");
+  interrupt = false;
+  const result = deployRuntime(root, target, vault);
+  assert.equal(result.mode, "in-place");
+  assert.equal(read(result.backupPath, hiddenLock), original);
+  assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
+  assert.equal(json(target, manifest).version, "0.2.0");
+});
+
+test("85f91f4: upgrade real v0.1.3 installer manifests by replacement and in-place", async t => {
+  const { tmp, vault } = fixture(t);
+  const history = await historicalInstaller(t, tmp, vault, "85f91f4bae54ea1a142b0f4305a574304e2f35c0");
+  if (!history) return;
+  const { source, old, hiddenLock } = history;
+  for (const mode of ["atomic", "in-place"]) {
+    const target = path.join(tmp, mode);
+    old.deployRuntime(source, target, vault);
+    assert.equal(json(target, manifest).version, "0.1.3");
+    assert.ok(json(target, manifest).files[hiddenLock]);
+    assert.equal(fs.existsSync(path.join(target, "assets", "app.html")), false);
+    const rename = fs.renameSync;
+    const busy = t.mock.method(fs, "renameSync", (from, to) => {
+      if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return rename(from, to);
+    });
+    const result = deployRuntime(root, target, vault);
+    busy.mock.restore();
+    assert.equal(result.mode, mode);
+    assert.equal(result.version, "0.2.0");
+    assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
+    assert.equal(json(target, manifest).files["assets/app.html"], htmlSha);
+    assert.equal(read(target, "assets/app.html"), html);
+  }
+});

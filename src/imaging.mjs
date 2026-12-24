@@ -401,6 +401,15 @@ function reduced(p, q) {
   return { p: p / d, q: q / d };
 }
 
+// App previews have a single exact sampling grid, no ruler/fold/page margins.
+// Clip the last sample on the short axis, rather than fitting the axes separately.
+export function planAppScale({ width, height }, maxSide) {
+  const longest = Math.max(width, height);
+  const scale = reduced(Math.min(longest, maxSide), longest);
+  const scaled = n => Math.ceil(n * scale.p / scale.q);
+  return { scale, renderedSize: { width: scaled(width), height: scaled(height) } };
+}
+
 /** Keep the single planner independent of layout selection and cache limits. */
 export function planOverviewScale(origW, origH, opts = {}) {
   const target = clampMaxSide(opts.maxSide);
@@ -590,10 +599,11 @@ function cacheHash(file) {
 
 // Validate the exact cache identity and bytes, without inflating the PNG.
 // Chunked hashing also bounds the scratch space for large autoTile:false crops.
-export function validCache(vault, file, width, height) {
+export function validCache(vault, file, width, height, destination = null) {
   const png = checkNode(vault.absPath(file));
   const sidecar = vault.absPath(file + ".sha256");
-  if (!png || png.size < 33 || checkNode(sidecar)?.size !== 64) return false;
+  if (!png || png.size < 33 || checkNode(sidecar)?.size !== 64 ||
+      (destination && destination.length !== png.size)) return false;
   const digest = fs.readFileSync(sidecar, "utf8");
   const fd = fs.openSync(file, "r");
   try {
@@ -610,6 +620,9 @@ export function validCache(vault, file, width, height) {
             (width && (header.width !== width || header.height !== height))) return false;
       }
       hash.update(buf.subarray(0, n));
+      // A small thumbnail may be returned inline. Use the verified bytes
+      // rather than reopening the path after validation.
+      if (destination) buf.copy(destination, pos, 0, n);
       pos += n;
     }
     return fs.fstatSync(fd).size === png.size && hash.digest("hex") === digest;
@@ -619,10 +632,15 @@ export function validCache(vault, file, width, height) {
 }
 
 function saveCache(vault, file, image) {
-  const png = encodePng(image);
+  saveCacheBytes(vault, file, encodePng(image));
+}
+
+export function saveCacheBytes(vault, file, png) {
   const digest = cacheHash(file).update(png).digest("hex");
-  atomicWriteFile(vault.absPath(file), png, { durable: false });
-  atomicWriteFile(vault.absPath(file + ".sha256"), digest, { durable: false });
+  const target = vault.absPath(file);
+  const sidecar = vault.absPath(file + ".sha256");
+  atomicWriteFile(target, png, { durable: false });
+  atomicWriteFile(sidecar, digest, { durable: false });
 }
 
 // Only successful reservations become promises to later requests in a batch.

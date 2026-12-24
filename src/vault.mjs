@@ -14,6 +14,8 @@ import {
   MIME_BY_FORMAT, needsImageProbe, parseImageHeader, pixelOpsReason, pixelOpsSupported, probeImageFile,
 } from "./headers.mjs";
 import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
+import { uploadStats } from "./app-upload.mjs";
+import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
   ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, TRANSIENT_FS_CODES,
   atomicWriteFile, checkNode, managedPath, physicalKey, physicalRoot, retryTransient,
@@ -28,6 +30,7 @@ export const NOTE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_CROPS = 120;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const UPLOAD_OPERATION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HEX_PREFIX_RE = /^[0-9a-f]{8,64}$/;
 const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
@@ -212,7 +215,8 @@ export function validateRegion(region, imgW = null, imgH = null) {
 function addSourceRecord(sources, candidate) {
   const existing = sources.find((s) =>
     s.client === candidate.client && s.via === candidate.via &&
-    (s.conversationId ?? null) === candidate.conversationId && (s.path ?? null) === candidate.path
+    (s.conversationId ?? null) === candidate.conversationId && (s.path ?? null) === candidate.path &&
+    (s.originalName ?? null) === (candidate.originalName ?? null)
   );
   if (existing) {
     existing.recordedAt = candidate.recordedAt;
@@ -285,6 +289,16 @@ function noteReceipt({ item, notePath, pending, indexUpdated, deduplicated, arch
     ...status,
     userTitle, aiTitle, summary, tags, clients, notePath,
   };
+}
+
+// A sibling staging writer owns hidden temporary files. It may finish and
+// unlink one after readdir(), even while we hold the CAS lock. Don't mask
+// missing authorities, links, permission failures or errors from onTemp.
+function reportTemp(vault, file, onTemp) {
+  let stat;
+  try { stat = checkNode(vault.absPath(file)); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+  if (stat) onTemp?.(file, stat.size);
 }
 
 function hasAnyFilesRecursive(dir) {
@@ -366,10 +380,20 @@ export function validateNoteDocument(doc, expectedSha256 = null) {
       const s = doc.sources[i];
       if (!isPlainObject(s) || typeof s.client !== "string" || typeof s.via !== "string" || !validDate(s.recordedAt)
           || (s.path != null && typeof s.path !== "string")
+          || (s.originalName != null && typeof s.originalName !== "string")
           || (s.conversationId != null && typeof s.conversationId !== "string")) {
         errors.push(`Invalid source record at sources[${i}]`);
       }
     }
+  }
+
+  // Optional v1 transaction witnesses belong only to the authoritative note.
+  // IDs are independent of upload credentials and survive source de-duplication.
+  if (doc.uploadCommits !== undefined && (!isPlainObject(doc.uploadCommits) ||
+      Object.entries(doc.uploadCommits).some(([id, count]) =>
+        !UPLOAD_OPERATION_RE.test(id) ||
+        !Number.isSafeInteger(count) || count < 1 || count > doc.seenCount))) {
+    errors.push("Invalid upload commit witnesses");
   }
 
   const imgW = Number.isInteger(doc.image?.width) ? doc.image.width : null;
@@ -540,6 +564,11 @@ export class IrisVault {
     this.blobsDir = path.join(this.root, "blobs");
     this.notesDir = path.join(this.root, "notes");
     this.cropsDir = path.join(this.root, "crops");
+    // Optional data is checked at each use, not in checkLayout(): a failed
+    // cache, log or upload must never make the authoritative CAS unreadable.
+    this.uploadsDir = path.join(this.root, ".uploads");
+    this.thumbsDir = path.join(this.root, "thumbs");
+    this.logsDir = path.join(this.root, "logs");
     this.indexPath = path.join(this.root, "index.json");
     this.lockPath = path.join(this.root, ".vault.lock");
     this.maxCrops = resolveMaxCrops(opts.maxCrops);
@@ -572,10 +601,14 @@ export class IrisVault {
 
   // Synchronous, reentrant per instance. Never steal based on time, PID or a stale stat.
   // A crashed owner's directory must be removed offline with all writers stopped.
-  #acquireLock(createRoot, waitUntil = Infinity) {
+  #acquireLock(createRoot, waitUntil = Infinity, uploadOperation) {
     this.directory(this.root, createRoot);
     this.directory(this.lockPath);
-    const owner = path.join(this.lockPath, `${process.pid}-${crypto.randomUUID()}`);
+    // Only an upload can reuse its independent transaction UUID as proof
+    // of lock ownership after interruption. Never use an upload credential.
+    const token = typeof uploadOperation === "string" && UPLOAD_OPERATION_RE.test(uploadOperation)
+      ? uploadOperation : crypto.randomUUID();
+    const owner = path.join(this.lockPath, `${process.pid}-${token}`);
     const deadline = Math.min(waitUntil, performance.now() + this.lockTimeoutMs);
     for (;;) {
       try {
@@ -587,6 +620,11 @@ export class IrisVault {
         const remaining = deadline - performance.now();
         if (remaining > 0) sleepSync(Math.min(20, remaining));
         if (performance.now() >= deadline) {
+          // An upload can race another owner between its lock check and
+          // acquisition. Contention is not proof of a failed unlock.
+          if (uploadOperation) {
+            throw Object.assign(new Error("VAULT_BUSY"), { code: "VAULT_BUSY", details: { retryable: true } });
+          }
           throw new Error(`Timed out waiting for ${this.lockPath}; never remove a live lock. Stop all writers before manual recovery.`);
         }
       }
@@ -609,9 +647,10 @@ export class IrisVault {
     };
   }
 
-  withLock(fn, { createRoot = true } = {}) {
+  withLock(fn, { createRoot = true, uploadOperation } = {}) {
     if (this._lockDepth) return fn();
-    const release = this.#acquireLock(createRoot);
+    const release = this.#acquireLock(createRoot, Infinity, uploadOperation);
+    this.recoveryEvent = null;
     let result, failure;
     try {
       result = fn();
@@ -625,6 +664,13 @@ export class IrisVault {
       if (failure) failure.details = { ...failure.details, ...diagnostic };
       else if (result && typeof result === "object") Object.assign(result, diagnostic);
       else throw Object.assign(err, { details: diagnostic });
+    }
+    if (this.recoveryEvent && !this._lockDepth && result?.lockReleased !== false &&
+        failure?.details?.lockReleased !== false) {
+      // The business operation may have failed *after* a successful recovery.
+      if (!this.recoveryEvent.ok) this.recoveryEvent.code = failure?.details?.code ?? failure?.code;
+      recordOperation(this, "recover", this.recoveryEvent);
+      this.recoveryEvent = null;
     }
     if (failure) throw failure;
     return result;
@@ -657,11 +703,11 @@ export class IrisVault {
     if (!fs.existsSync(this.pendingDir)) return [];
     const pending = [];
     for (const name of fs.readdirSync(this.pendingDir)) {
-      const file = this.absPath(path.join(".pending", name));
       if (name.startsWith(".") && name.endsWith(".tmp")) {
-        onTemp?.(file, checkNode(file).size);
+        reportTemp(this, path.join(this.pendingDir, name), onTemp);
         continue; // interrupted atomic write, never a commit intent
       }
+      const file = this.absPath(path.join(".pending", name));
       if (!/^[a-f0-9]{64}\.json$/.test(name)) throw new Error(`Invalid pending filename: ${name}`);
       pending.push(file);
     }
@@ -723,6 +769,7 @@ export class IrisVault {
     const files = this.pendingFiles();
     const recovery = { files, shards: new Set() };
     if (!files.length) return recovery;
+    this.recoveryEvent = { started: performance.now(), ok: false };
     const missingIndex = !checkNode(this.absPath("index.json"));
     // A broken *projection* for a reindex intent does not invalidate the
     // authoritative pair. Validate the resulting map, not that stale value.
@@ -768,6 +815,8 @@ export class IrisVault {
     } else if (changed) this.saveIndex(index);
     this.#syncRecovery(recovery);
     for (const file of files) this.removeIntent(file);
+    this.recoveryEvent.ok = true;
+    this.recoveryEvent.finished = performance.now();
   }
 
   checkBlobNames(sha, ext) {
@@ -855,17 +904,20 @@ export class IrisVault {
   /**
    * Read-only unless the caller explicitly requests large-file staging.
    */
-  probeLocalFile(filePath, { decode = false, stage = false } = {}) {
+  probeLocalFile(filePath, { decode = false, stage = false, forceStream = false, onStreamChunk } = {}) {
     if (typeof filePath !== "string" || !filePath.trim()) throw new InvalidParamsError("Image file path is required");
     const relative = path.relative(this.root, path.resolve(filePath));
     if (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep)) {
       this.absPath(relative); // Explicit paths into the managed tree still obey the same boundary.
+      if (!forceStream && physicalKey(relative.split(path.sep)[0]) === ".uploads") {
+        throw new InvalidParamsError("Upload staging files are not local image sources");
+      }
     }
     const stagePath = stage ? () => {
       this.directory(this.blobsDir, true);
       return path.join(this.blobsDir, `.${crypto.randomUUID()}.tmp`);
     } : undefined;
-    return probeImageFile(filePath, { decode, stagePath });
+    return probeImageFile(filePath, { decode, stagePath, forceStream, onStreamChunk });
   }
 
   // SHA keys and prefixes win over bare filenames. Prefix a hex filename with ./ to force a path.
@@ -1020,7 +1072,7 @@ export class IrisVault {
       // Reject deterministic render failures before a fresh vault exists.
       if (snapshot) meta.beforeIngest?.({
         ...snapshot.header, sha256: snapshot.sha256, bytes: snapshot.bytes,
-        fileMtime: snapshot.stat.mtime.toISOString(),
+        fileMtime: snapshot.fileMtime ?? snapshot.stat.mtime.toISOString(),
       });
       return this.withLock(() => {
         const index = this.loadIndex();
@@ -1030,7 +1082,7 @@ export class IrisVault {
           snapshot = this.probeLocalFile(ref, { stage: true });
         }
         return this.editLocked(index, match, snapshot, meta, bySha, noteAction);
-      });
+      }, { uploadOperation: snapshot?.uploadOperation });
     } finally {
       cleanupTemp(snapshot?.stagedPath);
     }
@@ -1050,7 +1102,7 @@ export class IrisVault {
     let image, template;
     if (snapshot) {
       const { ext, ...header } = snapshot.header;
-      image = { ...header, bytes: snapshot.bytes, fileMtime: snapshot.stat.mtime.toISOString() };
+      image = { ...header, bytes: snapshot.bytes, fileMtime: snapshot.fileMtime ?? snapshot.stat.mtime.toISOString() };
       template = {
         schemaVersion: NOTE_SCHEMA_VERSION, sha256: sha, blobRelPath: this.blobRelPath(sha, ext),
         image, userTitle: "", aiTitle: "", summary: "", tags: [], projects: [], clients: [],
@@ -1066,6 +1118,10 @@ export class IrisVault {
       }
     }
     const note = this.loadNoteDoc(sha, { allowCreate: !previous, template });
+    const operationId = snapshot?.uploadOperation;
+    if (operationId && note.uploadCommits?.[operationId]) {
+      throw Object.assign(new Error("Upload already committed"), { code: "UPLOAD_COMPLETED" });
+    }
     const blobPath = this.absPath(note.blobRelPath);
     const pending = noteAction === "append" ? prepareObservations(meta, note.image) : [];
     const verified = pending.some(row => row.level === "verified-1:1");
@@ -1091,27 +1147,29 @@ export class IrisVault {
     if (Array.isArray(meta.tags)) for (const tag of meta.tags) dedupePush(note.tags, tag);
     if (snapshot || meta.client || pending.length || bySha) dedupePush(note.clients, client);
     if (snapshot) {
-      dedupePush(note.originalNames, path.basename(snapshot.absInput));
+      dedupePush(note.originalNames, snapshot.originalName ?? path.basename(snapshot.absInput));
       note.image.fileMtime ??= image.fileMtime;
     }
     if (snapshot || (bySha && conversationId)) {
       addSourceRecord(note.sources, {
         client, conversationId, via: normalizeVia(meta.via || (snapshot ? "local-path" : "sha-ref")),
         path: snapshot?.absInput ?? null, recordedAt: now,
+        ...(snapshot?.originalName && { originalName: snapshot.originalName }),
       });
       if (note !== template) note.seenCount++;
     }
     note.lastSeenAt = now;
+    if (operationId) (note.uploadCommits ??= {})[operationId] = note.seenCount;
     const errors = validateNoteDocument(note, sha);
     if (errors.length) throw new Error(`Invalid note: ${errors.join("; ")}`);
     const item = projectIndexItemFromNote(note);
-    return this.commitLocked(index, note, item, pending, previous ? null : snapshot, blobPath, notePath);
+    return this.commitLocked(index, note, item, pending, previous ? null : snapshot, blobPath, notePath, operationId);
   }
 
-  commitLocked(index, note, item, pending, snapshot, blobPath, notePath) {
+  commitLocked(index, note, item, pending, snapshot, blobPath, notePath, operationId = crypto.randomUUID()) {
     const sha = note.sha256;
     const intent = {
-      schemaVersion: 1, kind: snapshot ? "create" : "reindex", sha256: sha, operationId: crypto.randomUUID(),
+      schemaVersion: 1, kind: snapshot ? "create" : "reindex", sha256: sha, operationId,
       ...(snapshot && { noteDigest: digestNote(note), note }),
     };
     this.directory(this.pendingDir, true);
@@ -1238,7 +1296,7 @@ export class IrisVault {
 
   readNote(ref) {
     const item = this.resolveRef(ref, { autoIngest: false });
-    const noteDoc = this.loadNoteDoc(item.sha256, { allowCreate: false });
+    const { uploadCommits, ...noteDoc } = this.loadNoteDoc(item.sha256, { allowCreate: false });
     const absNote = this.absPath(this.noteRelPath(item.sha256));
     return {
       sha256: item.sha256,
@@ -1280,13 +1338,13 @@ export class IrisVault {
       const walk = dir => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, entry.name);
-          const stat = checkNode(full, entry.isDirectory() ? "dir" : "file");
-          if (entry.isDirectory()) {
-            walk(full);
+          if (!entry.isDirectory() && entry.name.startsWith(".") && entry.name.endsWith(".tmp")) {
+            reportTemp(this, full, onTemp);
             continue;
           }
-          if (entry.name.startsWith(".") && entry.name.endsWith(".tmp")) {
-            onTemp?.(full, stat.size);
+          checkNode(full, entry.isDirectory() ? "dir" : "file");
+          if (entry.isDirectory()) {
+            walk(full);
             continue;
           }
           const match = pattern.exec(entry.name);
@@ -1369,6 +1427,10 @@ export class IrisVault {
       const result = { ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: migrations.length };
       try {
         for (const file of pending.files) this.removeIntent(file);
+        if (this.recoveryEvent) {
+          this.recoveryEvent.ok = true;
+          this.recoveryEvent.finished = performance.now();
+        }
       } catch (err) {
         return { ...result, indexUpdated: true, pendingRecovery: true, retryable: false, pendingError: shorten(err.message, 240) };
       }
@@ -1605,6 +1667,41 @@ export class IrisVault {
     });
   }
 
+  // Ancillary data is neither an input to audit() nor a reason to repair the
+  // index. Report problems independently, even with a pending CAS intent.
+  #diagnoseOptional(warnings) {
+    try { diagnoseLogs(this, warnings); }
+    catch { warnings.push("logs: unsafe or unreadable log files"); }
+    try {
+      const { expiredUploads, invalidUploads } = uploadStats(this);
+      if (checkNode(this.directory(path.join(this.uploadsDir, ".upload.lock")), "dir")) {
+        warnings.push(".uploads: upload lock present");
+      }
+      if (expiredUploads) warnings.push(".uploads: " + expiredUploads + " expired sessions");
+      if (invalidUploads) warnings.push(".uploads: " + invalidUploads + " invalid sessions");
+    } catch { warnings.push(".uploads: unsafe or unreadable upload sessions"); }
+    try {
+      const dir = this.directory(this.thumbsDir);
+      if (!checkNode(dir, "dir")) return;
+      const names = new Set(fs.readdirSync(dir));
+      for (const name of names) {
+        if (name === ".cache.lock") {
+          this.directory(path.join(dir, name));
+          warnings.push("thumbs: cache lock present");
+          continue;
+        }
+        if (/^[0-9a-f]{64}_th_t1_m320\.png\.sha256$/.test(name) && names.has(name.slice(0, -7))) continue;
+        const file = this.absPath(path.join(dir, name));
+        const stat = checkNode(file);
+        if (!/^[0-9a-f]{64}_th_t1_m320\.png$/.test(name) || stat?.nlink !== 1 || stat.size > 524288 ||
+            checkNode(this.absPath(file + ".sha256"))?.nlink !== 1 || !validCache(this, file)) {
+          warnings.push("thumbs: unexpected entry or invalid cache pair");
+          break;
+        }
+      }
+    } catch { warnings.push("thumbs: unsafe or unreadable cache"); }
+  }
+
   verify() {
     const result = {
       vaultDir: this.root, warnings: [], temporaryFiles: [], checkedBlobs: 0, checkedNotes: 0, totalBytes: 0,
@@ -1614,6 +1711,7 @@ export class IrisVault {
         return { ...result, ok: false, code: "VAULT_NOT_FOUND", errors: [`Vault does not exist: ${this.root}`] };
       }
       return this.withLock(() => {
+        this.#diagnoseOptional(result.warnings);
         const onTemp = (file, bytes) => {
           result.temporaryFiles.push({ path: file, bytes });
           result.warnings.push(`Temporary file left in vault: ${file} (${bytes} bytes)`);

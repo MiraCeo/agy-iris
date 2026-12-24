@@ -1,0 +1,169 @@
+import { App } from "@modelcontextprotocol/ext-apps";
+import { applyTheme, createCaller, openFileView, readImage } from "./bridge.mjs";
+import { createCapture } from "./capture.mjs";
+import { createGallery } from "./gallery.mjs";
+import { createHealth } from "./health.mjs";
+import { createViewer } from "./viewer.mjs";
+import { el, icon } from "./ui.mjs";
+
+const app = new App({ name: "IRIS Vault", version: IRIS_APP_VERSION }, {}, { autoResize: false, webMcpBridge: false });
+const get = name => document.getElementById(name);
+const call = createCaller(app);
+const loadImage = (args, signal) => readImage(call, args, signal);
+const view = get("viewer"), refresh = get("refresh");
+let toastTimer, capture, gallery, viewer, health, active, disposed = false;
+let conversation, syncTail = Promise.resolve();
+
+function notify(text) {
+  const toast = get("toast");
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+}
+
+async function copyPath(path) {
+  try {
+    await navigator.clipboard.writeText(path);
+    notify("原图路径已复制");
+  } catch {
+    // Clipboard permission may be unavailable inside sandboxed host frames.
+    const prompt = el("dialog", "copy-dialog");
+    const label = el("label", "", "请按 Ctrl+C 复制原图路径");
+    const input = el("textarea");
+    input.readOnly = true;
+    input.value = path;
+    label.append(input);
+    const close = el("button", "btn", "关闭");
+    close.onclick = () => prompt.close();
+    prompt.onclose = () => prompt.remove();
+    prompt.append(label, close);
+    document.body.append(prompt);
+    prompt.showModal();
+    input.select();
+  }
+}
+
+async function syncConversation() {
+  // Re-read host-injected identity, never infer it from a card or a previous
+  // tool result. Serialize checks so a delayed earlier open cannot win.
+  const task = syncTail.catch(() => {}).then(async () => {
+    if (disposed) return null;
+    const { conversationId } = await call("open");
+    const current = typeof conversationId === "string" ? conversationId.trim() || null : null;
+    if (disposed) return null;
+    if (conversation !== current) {
+      const changed = conversation !== undefined;
+      conversation = current;
+      capture?.setConversation(current);
+      if (changed) {
+        viewer?.close();
+        gallery?.refresh();
+      }
+    }
+    return current;
+  });
+  syncTail = task;
+  // A focus/host notification may have requested another check during the
+  // previous open. Observe every switch, but authorize only with the latest ID.
+  let latest = task, id = await latest;
+  while (latest !== syncTail) {
+    latest = syncTail;
+    id = await latest;
+  }
+  return id;
+}
+
+async function start() {
+  const contextChanged = () => {
+    if (capture && !document.hidden) syncConversation().catch(() => notify("无法确认当前对话，请刷新重试"));
+  };
+  app.onhostcontextchanged = ctx => {
+    applyTheme(ctx);
+    contextChanged();
+  };
+  app.ontoolresult = contextChanged;
+  await app.connect();
+  applyTheme(app.getHostContext());
+  const aux = Boolean(app.getHostCapabilities()?.updateModelContext);
+  document.body.dataset.surface = aux ? "aux_pane" : "global";
+  for (const n of document.querySelectorAll("[data-icon]")) n.prepend(icon(n.dataset.icon, 17));
+
+  if (aux) {
+    capture = createCapture({
+      root: get("capture"), call, updateModelContext: params => app.updateModelContext(params),
+      syncConversation, refresh: () => gallery.refresh(), notify,
+    });
+    await syncConversation();
+    get("capture").hidden = false;
+    document.addEventListener("visibilitychange", contextChanged);
+    window.addEventListener("focus", contextChanged);
+  } else {
+    const toggle = get("health-toggle");
+    toggle.hidden = false;
+    health = createHealth({ root: get("health"), toggle, call, notify });
+  }
+
+  viewer = createViewer({
+    root: view, aux, call, loadImage, copyPath, notify,
+    fileView: detail => openFileView(app, detail),
+    attach: (detail, region) => capture.attach(detail, region),
+  });
+
+  async function open(sha256) {
+    active = { sha256, focus: document.activeElement, scroll: window.scrollY };
+    gallery.setHidden(true);
+    await viewer.open(sha256);
+    if (active?.sha256 === sha256 && !view.hidden) view.scrollIntoView({ block: "start" });
+  }
+  gallery = createGallery({ aux, call, loadImage, open, copyPath, notify });
+  const observer = new MutationObserver(() => {
+    if (!view.hidden || !active) return;
+    const previous = active;
+    active = null;
+    gallery.setHidden(false);
+    window.scrollTo(0, previous.scroll);
+    previous.focus?.focus({ preventScroll: true });
+  });
+  observer.observe(view, { attributes: true, attributeFilter: ["hidden"] });
+
+  document.addEventListener("keydown", event => {
+    if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+    if (event.key === "Escape" && !view.hidden) viewer.close();
+    if (event.key === "/" && view.hidden && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        !event.target.matches("input, textarea, select, [contenteditable]")) {
+      event.preventDefault();
+      get("query").focus();
+    }
+  });
+  refresh.onclick = async () => {
+    refresh.disabled = true;
+    try {
+      if (aux) await syncConversation();
+      if (active && !view.hidden) await viewer.open(active.sha256);
+      await gallery.refresh();
+    } catch { notify("刷新失败，请稍后重试"); }
+    finally { refresh.disabled = false; }
+  };
+  window.addEventListener("pagehide", event => {
+    if (event.persisted) return;
+    disposed = true;
+    observer.disconnect();
+    capture?.destroy();
+    health?.destroy();
+    gallery.destroy();
+    viewer.close();
+  });
+  get("boot").hidden = true;
+  get("status").textContent = aux ? "对话辅栏" : "本地资料库";
+  refresh.disabled = false;
+  await gallery.refresh();
+}
+
+start().catch(() => {
+  get("status").textContent = "连接失败";
+  const retry = el("button", "btn", "重新连接");
+  retry.onclick = () => location.reload();
+  get("boot").replaceChildren(el("strong", "", "无法连接 IRIS Vault"),
+    el("span", "", "请在支持 MCP Apps 的宿主中重新打开。"), retry);
+});

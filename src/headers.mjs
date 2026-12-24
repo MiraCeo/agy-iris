@@ -98,13 +98,13 @@ export function readDecodeBuffer(filePath) {
 // Small files have a single, immutable in-memory snapshot. Large inputs are
 // hashed while being spooled; a read-only SHA lookup needs no temporary file.
 // On success, ownership of stagedPath (if present) passes to the caller.
-export function probeImageFile(filePath, { decode = false, stagePath } = {}) {
+export function probeImageFile(filePath, { decode = false, stagePath, forceStream = false, onStreamChunk } = {}) {
   let stagedPath;
   try {
     return withInputFile(filePath, decode, (fd, info) => {
       const { bytes } = info;
       const hash = crypto.createHash("sha256");
-      if (bytes <= MAX_DECODE_FILE_BYTES) {
+      if (!forceStream && bytes <= MAX_DECODE_FILE_BYTES) {
         const buf = readExact(fd, 0, bytes);
         return { ...info, buf, header: parseImageHeader(buf), sha256: hash.update(buf).digest("hex") };
       }
@@ -118,6 +118,7 @@ export function probeImageFile(filePath, { decode = false, stagePath } = {}) {
         const scratch = Buffer.allocUnsafe(256 * 1024);
         for (let offset = 0; offset < bytes; offset += scratch.length) {
           const chunk = readExact(fd, offset, Math.min(scratch.length, bytes - offset), scratch);
+          onStreamChunk?.(chunk);
           hash.update(chunk);
           if (stagedFd === undefined) continue;
           for (let pos = 0; pos < chunk.length;) {
@@ -128,7 +129,7 @@ export function probeImageFile(filePath, { decode = false, stagePath } = {}) {
         }
         if (stagedFd !== undefined) fs.fsyncSync(stagedFd);
         const readAt = (pos, n) => readExact(stagedFd ?? fd, pos, n);
-        const header = parseImageHeader(readAt(0, 64 * 1024), bytes, readAt);
+        const header = parseImageHeader(readAt(0, Math.min(bytes, 64 * 1024)), bytes, readAt);
         return { ...info, stagedPath, header, sha256: hash.digest("hex") };
       } finally {
         if (stagedFd !== undefined) fs.closeSync(stagedFd);

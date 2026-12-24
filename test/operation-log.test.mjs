@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { PNG } from "pngjs";
+import { executeAppTool } from "../src/app-router.mjs";
+import { beginUpload } from "../src/app-upload.mjs";
+import { createMcpHandler } from "../src/mcp-server.mjs";
+import { droppedEvents, MAX_LOG_BYTES, readOperations, recordOperation } from "../src/operation-log.mjs";
+import { IrisVault } from "../src/vault.mjs";
+import { runNode } from "./run-node.mjs";
+
+function fixture(t) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-log-"));
+  const old = process.env.AGY_IRIS_VAULT;
+  process.env.AGY_IRIS_VAULT = path.join(tmp, "vault");
+  t.after(() => {
+    if (old === undefined) delete process.env.AGY_IRIS_VAULT;
+    else process.env.AGY_IRIS_VAULT = old;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const vault = new IrisVault();
+  const current = path.join(vault.logsDir, "iris.jsonl");
+  const previous = path.join(vault.logsDir, "iris.1.jsonl");
+  const lock = path.join(vault.logsDir, ".writer.lock");
+  const file = path.join(tmp, "secret-name.png");
+  fs.writeFileSync(file, PNG.sync.write(new PNG({ width: 100, height: 100 })));
+  const run = createMcpHandler().handlePayload;
+  run({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+    protocolVersion: "2025-03-26", clientInfo: { name: "log", version: "1" }, capabilities: {},
+  } });
+  run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const model = (name, args) => {
+    const response = run({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "iris_" + name, arguments: args } });
+    assert.equal(response.result.isError, false);
+    return JSON.parse(response.result.content[0].text);
+  };
+  return { vault, tmp, file, current, previous, lock, model };
+}
+
+const app = (name, args) => executeAppTool("iris_app_" + name, args);
+const read = file => fs.readFileSync(file, "utf8");
+
+test("P2-05: CLI verify neither creates logs nor repairs or rotates a full torn generation", async t => {
+  const { vault, tmp, file, current, previous } = fixture(t);
+  vault.ingestFile(file);
+  const verify = async () => JSON.parse(await runNode(tmp, [
+    fileURLToPath(new URL("../src/cli.mjs", import.meta.url)), "verify", "--vault", vault.root,
+  ]));
+  assert.equal((await verify()).ok, true);
+  assert.equal(fs.existsSync(vault.logsDir), false);
+  vault.directory(vault.logsDir, true);
+  fs.writeFileSync(current, "x".repeat(MAX_LOG_BYTES - 8) + "\npartial");
+  fs.writeFileSync(previous, "old\n");
+  const state = () => [current, previous].map(f => [fs.statSync(f).mtimeMs, fs.readFileSync(f)]);
+  const before = state();
+  const report = await verify();
+  assert.equal(report.ok, true);
+  assert.ok(report.warnings.some(w => w.startsWith("logs:")));
+  assert.deepEqual(state(), before);
+});
+
+test("P2-06: both undefined lstat and ENOENT after enumeration are benign for staging temporaries only", t => {
+  const { vault, file } = fixture(t);
+  const { blobPath, notePath } = vault.ingestFile(file);
+  const dirs = [path.dirname(blobPath), path.dirname(notePath), vault.pendingDir];
+  const gone = new Set(), errors = new Set();
+  for (const dir of dirs) {
+    gone.add(path.join(dir, ".gone.tmp"));
+    errors.add(path.join(dir, ".throw.tmp"));
+  }
+  for (const f of [...gone, ...errors]) fs.writeFileSync(f, "x");
+  const stat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (name, ...args) => {
+    if (gone.delete(name)) fs.unlinkSync(name);
+    if (errors.delete(name)) {
+      fs.unlinkSync(name);
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    }
+    return stat(name, ...args);
+  });
+  const report = vault.verify();
+  assert.equal(report.ok, true, JSON.stringify(report.errors));
+  assert.deepEqual(report.temporaryFiles, []);
+  assert.equal(gone.size + errors.size, 0);
+  fs.unlinkSync(notePath);
+  assert.equal(vault.verify().ok, false);
+});
+
+test("P2-07: a later failure under the same lock cannot turn completed recovery into a failed event", t => {
+  const { vault, file } = fixture(t);
+  const interrupt = t.mock.method(vault, "saveIndex", () => { throw new Error("interrupted"); });
+  vault.ingestFile(file);
+  interrupt.mock.restore();
+  assert.throws(() => vault.withLock(() => {
+    vault.loadIndex();
+    assert.equal(vault.pendingFiles().length, 0);
+    throw Object.assign(new Error("following business failed"), { code: "ENOSPC" });
+  }), /following business/);
+  const [event] = readOperations(vault).items;
+  assert.equal(event.event, "recover");
+  assert.equal(event.ok, true);
+  assert.equal(event.code, undefined);
+  assert.equal(vault.verify().ok, true);
+});
+
+test("P2-08: stable anchors survive insertion, two real rotations, retries, and reject cross-vault use", async t => {
+  const { vault, current, tmp } = fixture(t);
+  vault.ensureLayout();
+  const add = bytes => recordOperation(vault, "crop", { bytes });
+  for (let i = 1; i <= 8; i++) add(i);
+  const page = async cursor => (await app("logs", { cursor, limit: 2 })).structuredContent.data;
+  const first = (await app("logs", { limit: 2 })).structuredContent.data;
+  assert.ok(first.nextCursor.endsWith(":" + first.items[1].id));
+  add(9);
+  const second = await page(first.nextCursor);
+  assert.deepEqual(second.items.map(r => r.bytes), [6, 5]);
+  for (const n of [10, 11]) {
+    fs.appendFileSync(current, "x".repeat(MAX_LOG_BYTES - fs.statSync(current).size - 1) + "\n");
+    add(n);
+  }
+  const third = await page(second.nextCursor);
+  const last = await page(third.nextCursor);
+  assert.deepEqual(await page(first.nextCursor), second);
+  assert.equal(last.nextCursor, null);
+  const rows = [first, second, third, last].flatMap(p => p.items);
+  assert.deepEqual(rows.map(r => r.bytes), [8, 7, 6, 5, 4, 3, 2, 1]);
+  assert.equal(new Set(rows.map(r => r.id)).size, 8);
+  assert.deepEqual(readOperations(vault).items.map(r => r.bytes), [11, 10]);
+  const other = new IrisVault(path.join(tmp, "other"));
+  assert.throws(() => readOperations(other, { cursor: first.nextCursor }), { code: "LOG_CURSOR_EXPIRED" });
+  await assert.rejects(app("logs", { cursor: first.nextCursor, offset: 1 }), /cursor or offset/);
+});
+
+test("P2-08: identical legacy lines have independent anchors and stale snapshots never silently restart", async t => {
+  const { vault, current } = fixture(t);
+  vault.directory(vault.logsDir, true);
+  const old = { event: "note", recordedAt: new Date().toISOString(), durationMs: 0, ok: true };
+  fs.writeFileSync(current, (JSON.stringify(old) + "\n").repeat(4));
+  const { items, nextCursor } = readOperations(vault, { limit: 2 });
+  const more = readOperations(vault, { cursor: nextCursor });
+  assert.equal(new Set([...items, ...more.items].map(r => r.id)).size, 4);
+  for (let i = 0; i < 5; i++) readOperations(vault, { limit: 1 });
+  assert.equal((await app("logs", { cursor: nextCursor })).structuredContent.error.code, "LOG_CURSOR_EXPIRED");
+});
+
+test("bounded JSONL rotates both 1 MiB generations and recovers a partial UTF-8 tail before appending", async t => {
+  const { vault, current, previous } = fixture(t);
+  vault.ensureLayout();
+  recordOperation(vault, "inspect", { bytes: 1 });
+  const line = read(current);
+  const n = Math.floor(MAX_LOG_BYTES / Buffer.byteLength(line));
+  fs.writeFileSync(current, line.repeat(n));
+  fs.writeFileSync(previous, line);
+  recordOperation(vault, "overview", { bytes: 2 });
+  assert.equal(read(previous), line.repeat(n));
+  assert.equal(JSON.parse(read(current)).event, "overview");
+  fs.appendFileSync(current, Buffer.from([123, 34, 228, 184]));
+  recordOperation(vault, "crop", { bytes: 3 });
+  const page = (await app("logs", { limit: 2 })).structuredContent.data;
+  assert.deepEqual(page.items.map(r => r.bytes), [3, 2]);
+  assert.equal(page.nextOffset, 2);
+  assert.equal(page.invalid, 0);
+  assert.equal(page.total, n + 2);
+  const next = await app("logs", { offset: 2, limit: 200 });
+  assert.ok(Buffer.byteLength(JSON.stringify(next)) < 256 * 1024);
+  assert.equal(next.structuredContent.data.items.length, 200);
+  assert.equal(next.structuredContent.data.items[0].bytes, 1);
+  assert.equal(readOperations(vault).items.length, 100);
+  for (const file of [current, previous]) assert.ok(fs.statSync(file).size <= 1048576);
+});
+
+test("model and upload events use an allowlist; browsing, thumbnails and caller text are never logged", async t => {
+  const { vault, current, model, file } = fixture(t);
+  const secret = "secret-私人";
+  const { sha256 } = model("inspect", { paths: [file], conversationId: secret }).items[0];
+  model("overview", { ref: sha256 });
+  model("crop", { ref: sha256, boxes: [{ x: 0, y: 0, w: 5, h: 5 }] });
+  model("note", { ref: sha256, aiTitle: secret, summary: secret, content: secret, level: "overview" });
+  const { uploadId } = (await app("ingest_begin", { originalName: "private.png", bytes: 10, via: "app-picker" })).structuredContent.data;
+  await app("ingest_cancel", { uploadId });
+  recordOperation(vault, "reveal", { code: "SECRET", ok: false, sha256, base64: "SECRET", stack: "SECRET",
+    uploadId, originalName: "private.png", conversationId: secret, path: file, title: secret.repeat(1000) });
+  const log = read(current);
+  for (const token of ["secret", "SECRET", "private.png", sha256, uploadId, vault.root, "iVBORw0"]) {
+    assert.ok(!log.includes(token));
+  }
+  const lines = log.trim().split("\n");
+  assert.ok(lines.every(row => Buffer.byteLength(row) + 1 <= 1024));
+  const rows = lines.map(row => JSON.parse(row));
+  assert.deepEqual(rows.map(r => r.event), ["inspect", "overview", "crop", "note", "ingest.cancel", "reveal"]);
+  assert.equal(rows[0].bytes, fs.statSync(file).size);
+  assert.equal(rows.at(-1).code, "FAILED");
+  assert.ok(rows.every(r => Number.isInteger(r.durationMs) && r.durationMs >= 0));
+  await app("list", { scope: "all" });
+  await app("detail", { sha256 });
+  for (let i = 0; i < 2; i++) await app("image", { sha256, tier: "thumb" });
+  assert.equal(read(current), log);
+  fs.appendFileSync(current, JSON.stringify({ ...rows[0], title: secret, stack: secret }) + "\n");
+  assert.ok(!JSON.stringify(await app("logs", {})).includes(secret));
+});
+
+test("writer contention, disk failures and hard links cannot replace or block an archive receipt", async t => {
+  const { vault, file, current, lock, model, tmp } = fixture(t);
+  const { sha256 } = model("inspect", { paths: [file] }).items[0];
+  const before = droppedEvents;
+  fs.mkdirSync(lock);
+  const note = () => model("note", { ref: sha256, content: "safe", level: "overview" });
+  assert.equal(note().appended, 1);
+  assert.equal(droppedEvents, before + 1);
+  assert.ok(fs.existsSync(lock));
+  fs.rmdirSync(lock);
+  const write = t.mock.method(fs, "appendFileSync", () => { throw new Error("disk failed"); });
+  assert.equal(note().appended, 1);
+  write.mock.restore();
+  assert.equal(droppedEvents, before + 2);
+  assert.ok(!fs.existsSync(lock));
+  const other = path.join(tmp, "outside");
+  fs.linkSync(current, other);
+  const body = read(other);
+  assert.equal(note().appended, 1);
+  assert.equal(read(other), body);
+  assert.equal(droppedEvents, before + 3);
+  assert.equal(vault.loadNoteDoc(sha256).observations.length, 3);
+  assert.equal((await app("health", { mode: "summary" })).structuredContent.data.droppedEvents, droppedEvents);
+  assert.ok(vault.verify().ok);
+});
+
+test("summary is non-mutating, pending and lock diagnostics stay separate; recovery logs only after vault release", async t => {
+  const { vault, file, lock, current } = fixture(t);
+  const inspect = t.mock.method(vault, "saveIndex", () => { throw new Error("interrupt"); });
+  const item = vault.ingestFile(file);
+  inspect.mock.restore();
+  const intent = vault.pendingFiles()[0];
+  const before = read(intent);
+  fs.mkdirSync(lock, { recursive: true });
+  const summary = (await app("health", { mode: "summary" })).structuredContent.data;
+  assert.equal(summary.pending, 1);
+  for (const key of ["PENDING", "LOG_LOCK", "INDEX_UNAVAILABLE"]) assert.ok(summary.warnings.includes(key));
+  assert.ok(!fs.existsSync(vault.indexPath));
+  assert.equal(read(intent), before);
+  fs.rmdirSync(lock);
+  const mkdir = fs.mkdirSync;
+  const states = [];
+  t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    if (dir === lock) states.push(fs.existsSync(vault.lockPath));
+    return mkdir(dir, ...args);
+  });
+  assert.equal(vault.loadIndex().items[item.sha256].seenCount, 1);
+  assert.deepEqual(states, [false]);
+  assert.equal(JSON.parse(read(current)).event, "recover");
+  const health = (await app("health", { mode: "summary" })).structuredContent.data;
+  assert.equal(health.totalItems, 1);
+  assert.equal(health.totalBlobBytes, fs.statSync(file).size);
+  assert.deepEqual(health.byNoteStatus, { none: 1, overview: 0, "verified-1:1": 0 });
+  assert.equal(health.pending, 0);
+});
+
+test("verify is exclusive and read-only: malformed logs, expired uploads and corrupt thumbs warn, not CAS failures", async t => {
+  const { vault, file, current } = fixture(t);
+  const { sha256, blobPath } = vault.ingestFile(file);
+  const { uploadId } = beginUpload(vault, { bytes: 25, originalName: "x", via: "app-paste" });
+  const session = path.join(vault.uploadsDir, uploadId, "session.json");
+  fs.writeFileSync(session, JSON.stringify({ ...JSON.parse(read(session)), updatedAt: 0 }));
+  const thumb = path.join(vault.directory(vault.thumbsDir, true), sha256 + "_th_t1_m320.png");
+  fs.writeFileSync(thumb, "invalid");
+  vault.directory(vault.logsDir, true);
+  fs.writeFileSync(current, "bad\nhalf");
+  const files = [current, session, thumb, blobPath, vault.indexPath, vault.absPath(vault.noteRelPath(sha256))];
+  const snapshot = () => files.map(f => [fs.statSync(f).mtimeMs, fs.readFileSync(f)]);
+  const before = snapshot();
+  const first = app("health", { mode: "verify" });
+  const second = await app("health", { mode: "verify" });
+  assert.equal(second.structuredContent.error.code, "VERIFY_BUSY");
+  const report = (await first).structuredContent.data;
+  assert.equal(report.ok, true);
+  assert.equal(report.checkedBlobs, 1);
+  assert.equal(report.checkedNotes, 1);
+  assert.deepEqual(report.errors, []);
+  for (const key of ["logs", "thumbs", ".uploads"]) assert.ok(report.warnings.some(w => w.startsWith(key)));
+  assert.deepEqual(snapshot(), before);
+  recordOperation(vault, "inspect");
+  assert.deepEqual(readOperations(vault).items.map(i => i.event), ["inspect", "verify", "verify"]);
+  fs.writeFileSync(blobPath, "corrupt");
+  assert.equal(vault.verify().ok, false);
+});
+
+test("linked optional directories are not followed, and cannot turn a good CAS into a bad one", async t => {
+  const { vault, file, tmp, model } = fixture(t);
+  const { sha256 } = vault.ingestFile(file);
+  const outside = path.join(tmp, "untouched");
+  fs.mkdirSync(outside);
+  for (const dir of [vault.logsDir, vault.thumbsDir, vault.uploadsDir]) fs.symlinkSync(outside, dir, "junction");
+  assert.equal(model("note", { ref: sha256, level: "overview", content: "still available" }).appended, 1);
+  const result = vault.verify();
+  assert.equal(result.ok, true);
+  assert.equal(result.warnings.length, 3);
+  assert.equal((await app("logs", {})).isError, true);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});

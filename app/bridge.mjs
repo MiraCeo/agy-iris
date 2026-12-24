@@ -1,0 +1,120 @@
+// Keep four slots for the entire view, not four per component. Never start
+// another chunk of an obsolete read, including jobs waiting in this queue.
+export function createCaller(app) {
+  let active = 0;
+  const waiting = new Set();
+  function pump() {
+    while (active < 4 && waiting.size) {
+      const job = waiting.values().next().value;
+      waiting.delete(job);
+      const { name, args, signal, resolve, reject } = job;
+      signal?.removeEventListener("abort", job.cancelQueued);
+      if (signal?.aborted) { reject(signal.reason); continue; }
+      active++;
+      const run = async () => {
+        const result = await app.callServerTool({ name: "iris_app_" + name, arguments: args }, {
+          signal, ...(name === "health" && args.mode === "verify" && { timeout: 600000 }),
+        });
+        signal?.throwIfAborted();
+        const body = result.structuredContent;
+        if (result.isError || !body?.ok) {
+          const code = body?.error?.code || "APP_OPERATION_FAILED";
+          throw Object.assign(new Error(code), { code, details: body?.error });
+        }
+        return body.data;
+      };
+      // SDK cancellation is propagated to the transport. Also free our
+      // own slot if a host ignores cancellation and replies much later.
+      let done = false;
+      const abort = () => settle(reject, signal.reason);
+      function settle(callback, value) {
+        if (done) return;
+        done = true;
+        signal?.removeEventListener("abort", abort);
+        active--;
+        callback(value);
+        // Allow the SDK to post notifications/cancelled before admitting
+        // a replacement request to the view's four-call window.
+        if (signal?.aborted) queueMicrotask(pump);
+        else pump();
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      run().then(data => settle(resolve, data), err => settle(reject, err));
+    }
+  }
+  return (name, args = {}, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const job = { name, args, signal, resolve, reject };
+    job.cancelQueued = () => {
+      waiting.delete(job);
+      reject(signal.reason);
+    };
+    signal?.addEventListener("abort", job.cancelQueued, { once: true });
+    waiting.add(job);
+    pump();
+  });
+}
+
+// SDK 2.x needs a Standard Schema for non-spec methods. Validate the host
+// acknowledgement directly; this extension needs no extra schema library.
+const acknowledgement = {
+  "~standard": {
+    version: 1, vendor: "iris",
+    validate(value) {
+      return value && typeof value === "object" && !Array.isArray(value) &&
+        (value.isError === undefined || typeof value.isError === "boolean")
+        ? { value } : { issues: [{ message: "Expected a fileView acknowledgement" }] };
+    },
+  },
+};
+
+export async function openFileView(app, { blobUri }) {
+  if (!blobUri?.startsWith("file:///")) throw new Error("原图地址无效");
+  try {
+    const result = await app.request({
+      method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri: blobUri },
+    }, acknowledgement, { timeout: 10000 });
+    if (result.isError) throw new Error("fileView failed");
+  } catch (err) {
+    throw new Error(err.code === -32601 ? "宿主不支持文件视图，请用 Explorer 定位" : "打开原图失败，请用 Explorer 定位");
+  }
+}
+
+const MiB = 1024 * 1024;
+const limits = { thumb: MiB / 2, original: 4 * MiB, preview: 20 * MiB, region: 16 * MiB };
+export async function readImage(call, request, signal) {
+  const chunks = [];
+  let first, offset = 0;
+  for (;;) {
+    signal?.throwIfAborted();
+    const { base64, ...meta } = await call("image", { ...request, offset, maxBytes: MiB / 2 }, signal);
+    signal?.throwIfAborted();
+    first ??= meta;
+    if (meta.offset !== offset || meta.sha256 !== request.sha256 || meta.tier !== request.tier ||
+        !Number.isSafeInteger(meta.totalBytes) || meta.totalBytes > limits[request.tier] ||
+        meta.totalBytes !== first.totalBytes || meta.mimeType !== first.mimeType ||
+        !/^image\/(png|jpeg|webp|gif|bmp)$/.test(meta.mimeType) ||
+        typeof base64 !== "string" || base64.length > 699052) throw new Error("图像分片信息无效");
+    const raw = atob(base64);
+    if (!raw.length || raw.length > MiB / 2 || meta.bytes !== raw.length || meta.nextOffset !== offset + raw.length ||
+        meta.nextOffset > meta.totalBytes || meta.eof !== (meta.nextOffset === meta.totalBytes)) {
+      throw new Error("图像分片不完整");
+    }
+    const part = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) part[i] = raw.charCodeAt(i);
+    chunks.push(part);
+    offset = meta.nextOffset;
+    if (meta.eof) return { ...first, blob: new Blob(chunks, { type: meta.mimeType }), bytes: offset, nextOffset: offset, eof: true };
+  }
+}
+
+export function applyTheme({ theme, styles } = {}, root = document.documentElement) {
+  if (theme === "dark" || theme === "light") {
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
+  }
+  for (const [key, value] of Object.entries(styles?.variables ?? {})) {
+    if (!/^(?:--color-(?:background|text|border|ring)-[a-z-]+|--font-sans)$/.test(key)) continue;
+    if (typeof value === "string" && !/url\s*\(|[{};]/i.test(value)) root.style.setProperty(key, value);
+  }
+}
