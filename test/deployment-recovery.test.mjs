@@ -153,7 +153,7 @@ test("CLI: migration success survives simultaneous staging cleanup and deploy un
   assert.equal(receipt.published, true);
   assert.equal(receipt.mode, "in-place");
   assert.equal(receipt.targetDir, state.target);
-  assert.equal(receipt.version, "0.2.4");
+  assert.equal(receipt.version, "0.2.5");
   assert.equal(receipt.cleanupCompleted, false);
   assert.equal(receipt.lockReleased, false);
   assert.equal(receipt.retryable, false);

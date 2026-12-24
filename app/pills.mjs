@@ -68,12 +68,14 @@ export class PillSet {
   #draft = null;
   #update;
   #sync;
+  #pendingHost;
   #onChange;
   #status = "idle";
 
-  constructor({ updateModelContext, syncConversation, readConsumption, onChange = () => {} }) {
+  constructor({ updateModelContext, syncConversation, pendingHost, readConsumption, onChange = () => {} }) {
     this.#update = updateModelContext;
     this.#sync = syncConversation;
+    this.#pendingHost = pendingHost;
     this.#read = readConsumption;
     this.#onChange = onChange;
   }
@@ -156,6 +158,14 @@ export class PillSet {
   }
 
   async add(item, region = null, ticket = this.ticket(), receipt, preview) {
+    // Keep the click-time ticket, but do not put an unverified edit into
+    // the draft. A later edit sends the entire draft, not just its delta.
+    const pending = this.#pendingHost?.();
+    // A failed check is a hard stop, not a promise that can be awaited.
+    if (pending === true) return "changed";
+    if (pending) {
+      try { await pending; } catch { return "failed"; }
+    }
     const reason = this.blocked(ticket, receipt);
     if (reason) return reason;
     if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
@@ -190,6 +200,14 @@ export class PillSet {
   }
 
   async remove(key) {
+    const pending = this.#pendingHost?.();
+    if (pending === true) return "changed";
+    if (pending) {
+      const ticket = this.ticket(), item = this.#draft?.pills.get(key);
+      try { await pending; } catch { return "failed"; }
+      if (this.blocked(ticket)) return "changed";
+      if (this.#draft?.pills.get(key) !== item) return "superseded";
+    }
     if (!this.#draft?.pills.delete(key)) return "absent";
     const waiting = this.#waitingAdds.get(key);
     if (waiting) waiting.removals++;
@@ -200,6 +218,14 @@ export class PillSet {
   }
 
   async clear() {
+    const pending = this.#pendingHost?.();
+    if (pending === true) return "changed";
+    if (pending) {
+      const ticket = this.ticket();
+      try { await pending; } catch { return "failed"; }
+      const reason = this.blocked(ticket);
+      if (reason) return reason;
+    }
     ++this.#generation;
     if (!this.#draft) return "missing";
     this.#draft.pills.clear();

@@ -6,11 +6,16 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { fold, matchesMetadata, skippableNoteError, snippet, timestamp } from "./index-query.mjs";
-import { InvalidParamsError, truncateUtf8Safe } from "./shared.mjs";
+import { InvalidParamsError, sha256Buffer, truncateUtf8Safe } from "./shared.mjs";
 import { indexVersion, indexWrites } from "./vault.mjs";
 
 export const imageSorts = ["firstSeenAt", "lastSeenAt", "fileMtime", "bytes", "name", "pixels", "conversationActivity"];
 export const folderSorts = ["activity", "count", "name"];
+const albumSorts = {
+  date: ["firstSeenAt", "fileMtime"], project: ["project"], size: ["bytes"],
+  none: imageSorts.filter(key => key !== "conversationActivity"),
+};
+export const albumGroups = Object.keys(albumSorts);
 const collator = new Intl.Collator("zh-CN", { numeric: true });
 const invalid = message => { throw new InvalidParamsError(message); };
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -62,10 +67,10 @@ function revision(vault, state) {
   return { pending, version, stamp: [version, ...pending].join("/") };
 }
 
-const maxBytes = 4 * 1024 * 1024;
+const maxBytes = 4 * 1024 * 1024, maxNotes = 128;
 const defer = Symbol("next slice");
 const slice = () => ({ bytes: 0, notes: 0, deadline: performance.now() + 100 });
-const full = b => b.notes >= 128 || b.bytes >= maxBytes || (b.notes > 0 && performance.now() >= b.deadline);
+const full = b => b.notes >= maxNotes || b.bytes >= maxBytes || (b.notes > 0 && performance.now() >= b.deadline);
 
 // As in bindHeader, never accept a contradiction. Unlike the write path,
 // neither v1 projection needs to supply missing legacy fields to the other.
@@ -80,7 +85,7 @@ export function matchesAppHeader(note, item) {
 
 // Pin a single version by handle. Refuse an oversized note before allocating,
 // and parse only the bytes charged to this slice, using the v1 validator.
-async function readNote(vault, item, budget, signal) {
+async function readNote(vault, item, budget, signal, preserveCompleted = false) {
   signal?.throwIfAborted();
   if (full(budget)) return defer;
   budget.notes++;
@@ -98,7 +103,9 @@ async function readNote(vault, item, budget, signal) {
       if (!bytesRead) return null;
       pos += bytesRead;
     }
-    signal?.throwIfAborted();
+    // Project scans must finish a fully read note even if the last await
+    // raced cancellation. Partial reads still stop before the next chunk.
+    if (!preserveCompleted) signal?.throwIfAborted();
     const note = vault.loadNoteDoc(item.sha256, { forApp: true, readBytes: () => buf });
     return matchesAppHeader(note, item) ? note : null;
   } catch (err) {
@@ -195,6 +202,13 @@ function subscribe(flight, signal) {
   });
 }
 
+// A note-only repair need not change the disk stamp. Fence older scans
+// before yielding, once per shared refresh (even if aborted).
+function invalidate(state) {
+  state.catalogRev++;
+  state.catalog = state.generation = state.rawVersion = null;
+}
+
 async function catalogFor(vault, state, force, signal) {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
@@ -202,12 +216,7 @@ async function catalogFor(vault, state, force, signal) {
     let flight = state.flight;
     if (!flight || flight.controller.signal.aborted || flight.stamp !== rev.stamp || (force && !flight.force)) {
       if (!force && state.catalog?.stamp === rev.stamp && rev.version !== "missing") return state.catalog;
-      if (force) {
-        // A note-only repair need not change the disk stamp. Fence older
-        // scans *before* yielding, once per shared refresh (even if aborted).
-        state.catalogRev++;
-        state.catalog = state.generation = state.rawVersion = null;
-      }
+      if (force) invalidate(state);
       const controller = new AbortController();
       state.flight = flight = { controller, stamp: rev.stamp, users: 0, force };
       flight.promise = build(vault, state, rev, force, controller.signal).finally(() => {
@@ -408,22 +417,75 @@ function imageRow(row) {
   return { ...brief(row), title: title(item), userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount };
 }
 
+// Sort unique images once; inserting in that order sorts every bucket.
+// Only the immutable index item is shared. Each occurrence owns its scan
+// position, slice boundary and selection as a distinct display row.
+function projectRows(rows) {
+  sortRows(rows, "firstSeenAt", "desc");
+  const buckets = new Map();
+  for (const row of rows) {
+    const names = new Set(row.item.projects.filter(p => p.trim()));
+    if (!names.size) names.add(null);
+    for (const name of names) {
+      let bucket = buckets.get(name);
+      if (!bucket) {
+        // A truncated label (including the literal "未标记项目") is not an ID.
+        bucket = {
+          groupKey: name === null ? "unassigned" : sha256Buffer(JSON.stringify(name)),
+          groupLabel: name === null ? "未标记项目" : label(name), rows: [],
+        };
+        buckets.set(name, bucket);
+      }
+      bucket.rows.push({ ...row, groupKey: bucket.groupKey, groupLabel: bucket.groupLabel });
+    }
+  }
+  const names = [...buckets.keys()].sort((a, b) => {
+    if (a === null || b === null) return a === null ? 1 : -1;
+    return collator.compare(a, b) || orderKey(a, b);
+  });
+  return names.flatMap(name => buckets.get(name).rows);
+}
+
+function albumRow(page, row, compact = false) {
+  const { item, value, hit } = row;
+  let { groupKey = null, groupLabel = null } = row;
+  if (page.groupBy === "size") {
+    [groupKey, groupLabel] = item.bytes >= 2_000_000 ? ["large", "大图"] :
+      item.bytes >= 500_000 ? ["medium", "中图"] : ["small", "小图"];
+  }
+  // Days are local to the browser, not the server. No UTC day grouping.
+  const sortMs = ["firstSeenAt", "lastSeenAt", "fileMtime", "project"].includes(page.sortBy) ? value : null;
+  const fields = brief(row);
+  if (compact) {
+    // Even otherwise valid v1 timestamps can have unbounded fractional digits.
+    for (const k of ["firstSeenAt", "lastSeenAt", "fileMtime"]) {
+      if (fields[k]?.length > 64) fields[k] = new Date(timestamp(fields[k])).toISOString();
+    }
+  }
+  return { ...fields, title: compact ? label(title(item)) : title(item), groupKey, groupLabel, sortMs,
+    ...(hit && { hit: { ...hit } }) };
+}
+
 function options(args, host) {
-  const { view = "images", scope = "conversation", nodeId = "root", order = "desc" } = args;
+  const { view = "images", scope = "conversation", nodeId = "root", groupBy,
+    order = groupBy === "project" ? "asc" : "desc" } = args;
   const folder = view === "folders";
-  const sortBy = args.sortBy ?? (folder ? "activity" : "lastSeenAt");
+  if (groupBy && (scope !== "all" || view !== "images" || args.nodeId !== undefined)) invalid("Groups require all images without a node");
+  if (groupBy === "project" && order !== "asc") invalid("Project groups are ascending");
+  const sorts = groupBy ? albumSorts[groupBy] : folder ? folderSorts : imageSorts;
+  const sortBy = args.sortBy ?? (groupBy ? sorts[0] : folder ? "activity" : "lastSeenAt");
   const query = fold(args.query?.trim() ?? ""), deep = args.searchIn === "all";
-  if (!(folder ? folderSorts : imageSorts).includes(sortBy)) invalid("sortBy does not apply to view");
+  if (!sorts.includes(sortBy)) invalid("sortBy does not apply to view");
   if (scope !== "all" && (folder || args.nodeId !== undefined)) invalid("Browsing nodes requires scope: all");
   if (deep && (!query || folder)) invalid("Detailed search requires an image query");
   if (args.refresh && args.snapshotId) invalid("Start refresh without a snapshot");
-  const identity = JSON.stringify([host, view, scope, nodeId, order, sortBy, query, deep,
+  const identity = JSON.stringify([host, view, scope, nodeId, groupBy, order, sortBy, query, deep,
     args.project, args.client, args.tag, args.noteStatus]);
-  return { scope, nodeId, folder, sortBy, order, query, deep, identity, host };
+  return { scope, nodeId, folder, groupBy, sortBy, order, query, deep, identity, host };
 }
 
 async function freeze(vault, args, opts, signal) {
-  const { scope, nodeId, folder, sortBy, order, query, deep, host } = opts;
+  const { scope, nodeId, folder, groupBy, sortBy, order, query, deep, host } = opts;
   const state = library(vault);
   const node = nodeId === "root" ? root : state.nodes.get(nodeId);
   if (!node || (folder && !["root", "project"].includes(node.kind))) invalid("Unknown or incompatible node");
@@ -437,9 +499,12 @@ async function freeze(vault, args, opts, signal) {
   // Plain all/project image lists must not open thousands of unrelated notes
   // before the first deep-search slice. Only membership queries need links.
   let catalog;
-  if (folder || conversation || node.kind === "unlinked" || args.refresh) {
+  if (folder || conversation || node.kind === "unlinked" || (args.refresh && !groupBy)) {
     catalog = await catalogFor(vault, state, args.refresh, signal);
   } else {
+    // An album refresh must not do an association scan and then read each
+    // note again for search. Invalidate cached links; rebuild them on demand.
+    if (args.refresh) invalidate(state);
     const rev = revision(vault, state);
     catalog = rev.version !== "missing" && state.catalog?.stamp === rev.stamp ? state.catalog :
       { index: raw(vault, state, rev.version, false), stamp: rev.stamp, catalogRev: state.catalogRev };
@@ -463,7 +528,10 @@ async function freeze(vault, args, opts, signal) {
   }
   // Both root and project pages render group headers. Mixed search renders
   // a single sorted folder stream, never one stream per group.
-  sortRows(page.rows, sortBy, order, folder && !query);
+  if (groupBy === "project") {
+    page.rows = projectRows(page.rows);
+    if (deep) page.decisions = new Map();
+  } else sortRows(page.rows, sortBy, order, folder && !query);
   if (folder) {
     data.groupCounts = { projects: 0, conversations: 0, unlinked: 0 };
     for (const { entry } of page.rows) data.groupCounts[entry.group]++;
@@ -501,17 +569,24 @@ async function scan(vault, page, offset, limit, signal) {
     const pending = new Set(scanRevision(vault, page).pending);
     const budget = slice(), decisions = [];
     let matched = 0, skipped = 0;
-    for (let i = offset; i < rows.length && matched < limit && !full(budget); i++) {
+    for (let i = offset; i < rows.length && i - offset < maxNotes && matched < limit && !full(budget); i++) {
       const row = rows[i];
-      let note;
-      if (pending.has(row.sha256)) budget.notes++;
-      else note = await readNote(vault, row.item, budget, signal);
-      if (note === defer) break;
-      if (!note) skipped++;
-      const hit = note && findHit(note, page);
-      const match = !!hit || row.metadata;
-      if (match) matched++;
-      decisions.push({ match, hit, index: i });
+      let decision = page.decisions?.get(row.sha256);
+      if (!decision) {
+        let note;
+        if (pending.has(row.sha256)) budget.notes++;
+        else note = await readNote(vault, row.item, budget, signal, !!page.decisions);
+        if (note === defer) break;
+        const hit = note && findHit(note, page);
+        // Preserve completed reads across a cancelled slice without advancing
+        // its frontier or counters. Charge an unreadable SHA at its first row.
+        decision = { match: !!hit || row.metadata, hit, skippedAt: note ? null : i };
+        page.decisions?.set(row.sha256, decision);
+        signal?.throwIfAborted();
+      }
+      if (decision.skippedAt === i) skipped++;
+      if (decision.match) matched++;
+      decisions.push({ match: decision.match, hit: decision.hit, index: i });
     }
     signal?.throwIfAborted();
     scanRevision(vault, page);
@@ -525,6 +600,28 @@ async function scan(vault, page, offset, limit, signal) {
     }
   }
   return rows.slice(offset, rows[offset].end).filter(row => row.match);
+}
+
+// Concurrent continuations at the project scan frontier must share actual
+// reads, not just reuse the winner's rows. Each caller paginates separately.
+async function searchRows(vault, page, offset, limit, signal) {
+  if (!page.decisions || offset !== page.scanned) return scan(vault, page, offset, limit, signal);
+  signal?.throwIfAborted();
+  let flight = page.flight;
+  if (flight?.controller.signal.aborted) {
+    // A full read may be awaiting its final bytes or handle.close(). Let
+    // it cache the decision before a retry touches the same frontier.
+    try { await flight.promise; } catch { /* cancelled request */ }
+    return searchRows(vault, page, offset, limit, signal);
+  }
+  if (!flight || flight.offset !== offset) {
+    const controller = new AbortController();
+    page.flight = flight = { offset, controller, users: 0 };
+    flight.promise = scan(vault, page, offset, limit, controller.signal).finally(() => {
+      if (page.flight === flight) page.flight = null;
+    });
+  }
+  return subscribe(flight, signal);
 }
 
 function retain(id, page) {
@@ -550,14 +647,15 @@ export async function listCatalog(vault, args, host, signal, paginate) {
     library(vault); // a page hit also touches its node table in the library LRU
   } else page = await freeze(vault, args, opts, signal);
 
-  const rows = page.deep ? await scan(vault, page, offset, limit, signal) : page.rows;
+  const rows = page.deep ? await searchRows(vault, page, offset, limit, signal) : page.rows;
   signal?.throwIfAborted();
   const data = { ...page.data, snapshotId, offset, total: page.matched, nextOffset: null,
     scanned: page.scanned, totalCandidates: page.rows.length, scanComplete: page.scanned === page.rows.length,
     skipped: page.skipped };
   const next = paginate(data, rows, page.deep ? 0 : offset, limit,
-    page.folder ? row => row.entry : imageRow,
-    page.folder ? ({ entry }) => ({ ...entry, covers: [], conversationId: undefined, shortId: undefined }) : brief);
+    page.folder ? row => row.entry : page.groupBy ? row => albumRow(page, row) : imageRow,
+    page.folder ? ({ entry }) => ({ ...entry, covers: [], conversationId: undefined, shortId: undefined }) :
+      page.groupBy ? row => albumRow(page, row, true) : brief);
   if (page.deep) {
     const end = next === null ? page.rows[offset]?.end : rows[next].index;
     data.nextOffset = end < page.rows.length ? end : null;

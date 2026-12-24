@@ -123,6 +123,33 @@ test("P0-01: locked MCP core schema accepts the complete 17-tool wire result and
   }
 });
 
+test("the App list schema adds only optional groupBy, with no model or extra App tool", async t => {
+  const { run, tools, ingest, call } = setup(t);
+  const grouped = tools.filter(tool => Object.hasOwn(tool.inputSchema.properties, "groupBy"));
+  assert.deepEqual(grouped.map(tool => tool.name), ["iris_app_list"]);
+  const { properties, required, additionalProperties } = grouped[0].inputSchema;
+  assert.deepEqual(Object.keys(properties).sort(), [
+    "scope", "project", "client", "tag", "noteStatus", "query", "view", "nodeId", "order",
+    "searchIn", "snapshotId", "refresh", "sortBy", "offset", "limit", "groupBy",
+  ].sort());
+  assert.deepEqual(required, []);
+  assert.equal(additionalProperties, false);
+  assert.deepEqual([...properties.groupBy.enum].sort(), ["date", "none", "project", "size"]);
+  assert.ok(properties.sortBy.enum.includes("project"));
+  const album = { scope: "all", view: "images", groupBy: "date" };
+  for (const patch of [{ groupBy: "day" }, { groupBy: null }, { scope: "conversation" },
+    { nodeId: "root" }, { view: "folders" }, { sortBy: "bytes" }]) {
+    assert.equal((await run(app("list", { ...album, ...patch }, "A"))).error.code, -32602);
+  }
+  const { sha256 } = ingest(1, { project: "2026" });
+  for (const groupBy of properties.groupBy.enum) {
+    const { items } = await call("list", { ...album, groupBy });
+    assert.deepEqual(items.map(row => row.sha256), [sha256]);
+    assert.ok(!("projects" in items[0]) && !("summary" in items[0]));
+  }
+  assert.deepEqual((await call("list", { scope: "all", view: "images" })).items[0].projects, ["2026"]);
+});
+
 test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
   const { run, call, tmp, tools } = setup(t);
   const apps = tools.filter(tool => tool._meta);
@@ -139,7 +166,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.2.4", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.2.5", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
   assert.equal(descriptor.uri, uri);

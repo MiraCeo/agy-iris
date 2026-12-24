@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller, openFileView, applyTheme, readImage } from "../app/bridge.mjs";
-import { createGallery, createThumbnails, imageCard, previewTier, UrlCache } from "../app/gallery.mjs";
+import { albumGroup, createGallery, createThumbnails, imageCard, previewTier, UrlCache } from "../app/gallery.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { createViewer } from "../app/viewer.mjs";
 
@@ -159,6 +160,108 @@ test("P2-11: queued abort rejects before any of four occupied slots is released"
   assert.equal(started.length, 4);
 });
 
+test("P2-R02: a saturated caller drains every open FIFO before normal FIFO, without serialization or a fifth slot", async () => {
+  const started = [], completed = [];
+  const call = createCaller({ callServerTool({ name, arguments: { id } }) {
+    started.push([name, id]);
+    return new Promise(resolve => completed.push(() => resolve({ structuredContent: { ok: true, data: id } })));
+  } });
+  const foreground = Array.from({ length: 4 }, (_, id) => call("image", { id }));
+  const normal = [call("list", { id: 4 }), call("detail", { id: 5 })];
+  const first = call("open", { id: 6 });
+  const cancelled = new AbortController();
+  const removed = assert.rejects(call("open", { id: 7 }, cancelled.signal), { name: "AbortError" });
+  const second = call("open", { id: 8 });
+  cancelled.abort();
+  await removed;
+  assert.equal(started.length, 4);
+  completed[1]();
+  await tick();
+  assert.deepEqual(started.slice(4), [["iris_app_open", 6]]);
+  completed[3]();
+  await tick();
+  assert.deepEqual(started.slice(4), [["iris_app_open", 6], ["iris_app_open", 8]]);
+  completed[0]();
+  completed[2]();
+  await tick();
+  assert.deepEqual(started.slice(6), [["iris_app_list", 4], ["iris_app_detail", 5]]);
+  completed.slice(4).forEach(done => done());
+  assert.deepEqual(await Promise.all([...foreground, ...normal, first, second]), [0, 1, 2, 3, 4, 5, 6, 8]);
+});
+
+test("6.3 P1-02: a snapshot waits for all identity observers and fails closed on an unconfirmed host", async () => {
+  const requests = [], events = [];
+  const call = createCaller({ callServerTool({ name }) {
+    events.push(name);
+    return new Promise(resolve => requests.push(ok => resolve({
+      content: [], structuredContent: { ok, data: {} },
+    })));
+  } });
+  const first = call("open", {}, undefined, () => events.push("first"));
+  const cursor = call("list", { snapshotId: "old" });
+  const second = call("open", {}, undefined, () => events.push("second"));
+  requests[1](true);
+  await second;
+  assert.deepEqual(events, ["iris_app_open", "iris_app_open", "second"]);
+  requests[0](true);
+  await first;
+  assert.deepEqual(events.slice(-2), ["first", "iris_app_list"]);
+  requests[2](true);
+  await cursor;
+
+  const failed = assert.rejects(call("open"), /APP_OPERATION_FAILED/);
+  const blocked = assert.rejects(call("list", { snapshotId: "old" }), /APP_OPERATION_FAILED/);
+  requests[3](false);
+  await Promise.all([failed, blocked]);
+  assert.equal(requests.length, 4);
+  const retry = call("open");
+  const fresh = call("list", { snapshotId: "confirmed" });
+  requests[4](true);
+  await retry;
+  requests[5](true);
+  await fresh;
+});
+
+test("P2-R02: a dense gallery leaves the fourth slot for the intermediate B in A → B → A", async t => {
+  let host = "A";
+  const reads = [], samples = [];
+  const call = createCaller({ callServerTool({ name }, { signal }) {
+    const conversationId = host;
+    if (name === "iris_app_open") samples.push(conversationId);
+    return new Promise(resolve => reads.push({ name, signal, done: () => resolve({
+      structuredContent: { ok: true, data: name === "iris_app_image" ? bitmap() : conversationId },
+    }) }));
+  } });
+  const first = call("open");
+  reads[0].done();
+  assert.equal(await first, "A");
+  const thumbs = createThumbnails((args, signal) => call("image", args, signal), { maxConcurrent: 3 });
+  t.after(() => thumbs.clear());
+  for (let i = 0; i < 48; ++i) {
+    thumbs.observe({ item: { sha256: String(i) }, tier: "thumb", show() {}, failed: assert.fail }, true);
+  }
+  assert.equal(reads.length, 4);
+  host = "B";
+  const middle = call("open");
+  assert.deepEqual(samples, ["A", "B"]);
+  const blocked = call("list");
+  host = "A";
+  const last = call("open");
+  assert.equal(reads.length, 5);
+  reads[1].done();
+  await tick();
+  assert.deepEqual(samples, ["A", "B", "A"]);
+  assert.equal(reads.length, 6, "a replacement thumbnail and ordinary calls wait");
+  reads[5].done();
+  reads[4].done();
+  assert.deepEqual(await Promise.all([middle, last]), ["B", "A"]);
+  assert.deepEqual(reads.slice(6).map(r => r.name), ["iris_app_list", "iris_app_image"]);
+  reads[6].done();
+  await blocked;
+  thumbs.clear();
+  assert.ok([2, 3, 7].every(index => reads[index].signal.aborted));
+});
+
 function galleryDOM(t) {
   const nodes = {};
   const element = () => ({
@@ -213,6 +316,148 @@ const bitmap = () => ({
   blob: new Blob(["preview"]), renderedSize: { width: 1200, height: 600 }, scale: { p: 1, q: 2 }, exifOrientation: 6,
 });
 
+test("P2-04: only hover-capable devices hide idle grid and album shortcuts", () => {
+  const css = readFileSync(new URL("../app/gallery.css", import.meta.url), "utf8");
+  const hover = /@media\s*\(hover:\s*hover\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g;
+  const desktop = css.match(hover).join("\n"), touch = css.replace(hover, "");
+  for (const layout of ["grid", "album"]) {
+    const selector = "[data-layout=" + layout + "] .tile:not(:hover,:focus-within) .tile-actions";
+    assert.ok(desktop.includes(selector), selector + " must be hover-only");
+    assert.ok(!touch.includes(selector), selector + " must not disable touch shortcuts");
+  }
+});
+
+test("album: local day keys survive midnight, year rollover and a 23-hour yesterday", t => {
+  const tz = process.env.TZ;
+  t.after(() => {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  });
+  process.env.TZ = "America/New_York";
+  const day = (sortMs, now) => albumGroup({ sortMs }, "date", now);
+  const old = +new Date(2026, 11, 31, 23, 59, 59, 999), midnight = old + 1;
+  assert.equal(day(old, old).label, "今天");
+  assert.equal(day(old, midnight).label, "昨天");
+  assert.equal(day(old, old).key, day(old, midnight).key);
+  assert.notEqual(day(old, midnight).key, day(midnight, midnight).key);
+  assert.equal(day(old, +new Date(2027, 0, 2)).label, "2026年12月31日");
+  assert.equal(day(+new Date(2026, 2, 8, 12), +new Date(2026, 2, 9, 0, 30)).label, "昨天");
+  assert.equal(day(0, 0).label, "今天");
+  for (const value of [null, undefined, Infinity, NaN, "0", 9e15]) {
+    assert.deepEqual(day(value, midnight), { key: "undated", label: "未记录日期" });
+  }
+  const project = { groupKey: "p:key", groupLabel: "未标记项目" };
+  assert.deepEqual(albumGroup(project, "project"), { key: "p:key", label: "未标记项目（项目名）" });
+  assert.deepEqual(albumGroup({ ...project, groupKey: "unassigned" }, "project"),
+    { key: "unassigned", label: "未标记项目" });
+  assert.deepEqual(albumGroup(project, "none"), { key: null, label: null });
+  assert.deepEqual(albumGroup({ groupKey: "medium", groupLabel: "中图" }, "size"), { key: "medium", label: "中图" });
+});
+
+test("album: two project occurrences share one URL and one queue selection, not one navigation anchor", async t => {
+  galleryDOM(t);
+  const calls = [], revoked = [], cards = [], opened = [];
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  const thumbs = createThumbnails(async args => {
+    calls.push(args);
+    return bitmap();
+  }, { maxConcurrent: 3 });
+  t.after(() => thumbs.clear());
+  const pills = new PillSet({
+    updateModelContext: async () => {},
+    onChange: () => cards.forEach(card => card.refreshSelection()),
+  });
+  pills.setConversation("current");
+  const options = {
+    aux: true, album: true, thumbs, open: sha => opened.push(sha),
+    selection: sha => pills.selection(sha), toggleFull: item => pills.toggleFull(item),
+  };
+  const part = (card, name) => descendants(card.tile).find(node => node.className === "tile-" + name);
+  for (const groupKey of ["A", "B"]) {
+    const card = imageCard({ ...image, groupKey, hit: { text: "not a footer" } }, options);
+    cards.push(card);
+    assert.equal(card.tile.dataset.id, groupKey + "\0" + image.sha256);
+    assert.ok(descendants(card.tile).every(node => !node.title));
+    assert.equal(part(card, "meta"), undefined);
+    const buttons = part(card, "actions").children;
+    assert.deepEqual(buttons.map(b => b.attributes["aria-label"]), ["查看详情", "打开原图位置"]);
+    assert.ok(buttons.every(b => b.children[0].attributes.width === 14));
+    thumbs.observe(card, true);
+  }
+  await tick();
+  assert.deepEqual(calls, [{ sha256: image.sha256, tier: "thumb" }]);
+  const [a, b] = cards;
+  const url = part(a, "cover").children[0].src;
+  assert.equal(url, part(b, "cover").children[0].src);
+  await part(a, "open").onclick();
+  assert.equal(pills.size, 1);
+  assert.equal(pills.items[0].key, image.sha256 + ":full");
+  await pills.add(image, region);
+  await pills.add(image, { ...region, x: 0 });
+  for (const card of cards) {
+    assert.equal(part(card, "open").attributes["aria-pressed"], "true");
+    assert.equal(part(card, "number").textContent, "1");
+    assert.equal(part(card, "regions").textContent, "2区");
+  }
+  thumbs.observe(a, false);
+  assert.deepEqual(revoked, []);
+  await part(b, "actions").children[0].onclick();
+  assert.deepEqual(opened, [image.sha256]);
+  await part(b, "open").onclick();
+  assert.equal(pills.size, 2);
+  assert.ok(pills.items.every(item => item.region));
+  for (const card of cards) {
+    assert.equal(part(card, "open").attributes["aria-pressed"], "false");
+    assert.ok(part(card, "number").hidden);
+    assert.equal(part(card, "regions").textContent, "2区");
+  }
+  thumbs.observe(b, false);
+  assert.deepEqual(revoked, [url]);
+});
+
+test("album: compact unsupported format and unplayed GIF have no automatic reads or native tooltips", t => {
+  galleryDOM(t);
+  const reads = [];
+  const thumbs = createThumbnails(async request => { reads.push(request); return bitmap(); });
+  t.after(() => thumbs.clear());
+  const options = { thumbs, album: true };
+  const gif = imageCard({ ...image, format: "gif", browserPreviewEligible: true }, options);
+  const webp = imageCard({ ...image, format: "webp", pixelOpsSupported: false }, options);
+  for (const card of [gif, webp]) {
+    thumbs.observe(card, true);
+    assert.ok(descendants(card.tile).every(node => !node.title));
+    assert.equal(card.tile.dataset.id, image.sha256);
+  }
+  assert.equal(gif.tile.querySelector(".tile-load").attributes["aria-label"], "播放 GIF");
+  assert.equal(descendants(webp.tile).find(node => node.className === "tile-placeholder").textContent, "WEBP");
+  assert.deepEqual(reads, []);
+});
+
+test("P2-R02: the production album scheduler bounds 48 intersecting cards to three concurrent reads", async t => {
+  const nodes = galleryDOM(t), jobs = [];
+  const items = Array.from({ length: 48 }, (_, i) => ({
+    ...image, sha256: i.toString(16).padStart(64, "0"), sortMs: 0,
+  }));
+  const gallery = createGallery({
+    aux: false, call: async () => ({ items, total: 48, nextOffset: null }),
+    loadImage: (_, signal) => new Promise(resolve => jobs.push({ signal, finish: () => resolve(bitmap()) })),
+  });
+  await nodes.overview.onclick();
+  const cards = nodes.images.children.filter(node => node.className === "tile");
+  assert.equal(cards.length, 48);
+  for (const card of cards) nodes.visibility(card, true);
+  assert.equal(jobs.length, 3);
+  jobs[0].finish();
+  await tick();
+  assert.equal(jobs.length, 4);
+  gallery.setHidden(true);
+  assert.ok(jobs.slice(1).every(job => job.signal.aborted));
+  jobs.slice(1).forEach(job => job.finish());
+  await tick();
+  assert.equal(jobs.length, 4);
+  gallery.destroy();
+});
+
 test("gallery: dwell snapshots outlive LRU eviction, not intersection loss; GIFs and action controls never trigger reads", async t => {
   galleryDOM(t);
   const calls = [], revoked = [], draws = [];
@@ -245,7 +490,7 @@ test("gallery: dwell snapshots outlive LRU eviction, not intersection loss; GIFs
   assert.equal(gif.tile.querySelector(".tile-load").onpointerenter, undefined);
   assert.equal(calls.length, 0);
   assert.equal(document.body.children.length, 0);
-  const card = imageCard(image, { thumbs });
+  const card = imageCard(image, { thumbs, album: true });
   thumbs.observe(card, true);
   await tick();
   const cover = descendants(card.tile).find(node => node.className === "tile-cover");
@@ -284,7 +529,7 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   pills.setConversation("A");
   await pills.add(image, region);
   gallery = createGallery({
-    aux: true, open: sha => opened.push(sha), selection: sha => pills.selection(sha),
+    aux: true, hasConversation: () => true, open: sha => opened.push(sha), selection: sha => pills.selection(sha),
     toggleFull(item, source) {
       sources.push({ item, source });
       return pills.toggleFull(item, source);
@@ -293,7 +538,7 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
     notify: text => notices.push(text),
     call: async (name, args) => {
       calls.push({ name, args });
-      return { items: [image], total: 1, nextOffset: null };
+      return { items: [image], total: 1, nextOffset: null, conversationScoped: true };
     },
   });
   await gallery.refresh();
@@ -351,11 +596,11 @@ test("global gallery cards only open details and have one location shortcut", as
     aux: false, open: sha => opened.push(sha),
     call: async () => ({ items: [image], total: 1, nextOffset: null }),
   });
-  await nodes.all.onclick();
-  const [main, actions] = nodes.images.children[0].children;
+  await nodes.overview.onclick();
+  const [main, actions] = nodes.images.children.find(node => node.className === "tile").children;
   await main.onclick();
   assert.deepEqual(opened, [image.sha256]);
-  assert.deepEqual(actions.children.map(b => b.title), ["打开原图位置"]);
+  assert.deepEqual(actions.children.map(b => b.attributes["aria-label"]), ["打开原图位置"]);
   assert.equal(main.attributes["aria-pressed"], undefined);
   gallery.destroy();
 });
@@ -423,7 +668,7 @@ test("P2-11: refreshing and typing cancel stale lists immediately; late response
       finish: total => resolve({ total, items: total ? [image] : [], nextOffset: total > 1 ? 1 : null }),
     }));
   } });
-  const old = nodes.all.onclick();
+  const old = nodes.overview.onclick();
   const replaced = gallery.refresh();
   assert.equal(calls[0].signal.aborted, true);
   nodes.query.value = "new";
@@ -454,12 +699,14 @@ test("P2-R04: text edits invalidate both pagination controls before the 240 ms d
     assert.equal(ms, 240);
     fire = callback;
   });
-  const gallery = createGallery({ aux: false, call: async (name, args) => {
-    requests.push(args);
-    return { total: 120, items: [{ format: "png", sha256: "a".repeat(64), noteStatus: "none" }],
-      nextOffset: args.offset + 48 };
-  } });
-  await nodes.all.onclick();
+  const gallery = createGallery({
+    aux: true, hasConversation: () => true, selection: () => ({ canAttach: false }),
+    call: async (name, args) => {
+      requests.push(args);
+      return { conversationScoped: true, total: 120, items: [image], nextOffset: args.offset + 48 };
+    },
+  });
+  await gallery.refresh();
   for (const key of ["query", "client", "tag", "project"]) {
     nodes.more.onclick();
     await tick();

@@ -97,8 +97,37 @@
 [data-layout=grid] .tile-actions { position: absolute; right: 8px; top: 8px; }
 [data-layout=grid] .tile-load { left: 50%; top: max(60px, (100% - 83px) / 2); box-shadow: var(--shadow); }
 @media (hover:hover) {
-  [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions { opacity: 0; pointer-events: none; }
+  [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions,
+  [data-layout=album] .tile:not(:hover,:focus-within) .tile-actions { opacity: 0; pointer-events: none; }
 }
+
+/* Cap the entire wall, not individual columns: N = floor((width + gap) /
+   (minimum + gap)), max width = N * (maximum + gap) - gap. This keeps the
+   last row aligned and the gutters constant even in a narrow side pane. */
+#images[data-layout=album] {
+  display: grid; align-self: center; width: 100%; gap: 6px; --min-tile: 110px;
+  grid-template-columns: repeat(auto-fill,minmax(min(100%,var(--min-tile)),1fr));
+  max-width: max(110px, round(down, (100% + 6px) / 116, 1px) * 134 - 6px);
+}
+[data-surface=aux_pane] #images[data-layout=album] {
+  gap: 4px; --min-tile: 88px;
+  max-width: max(88px, round(down, (100% + 4px) / 92, 1px) * 100 - 4px);
+}
+[data-layout=album] .group { min-width: 0; color: var(--fg); font-weight: 600; }
+[data-layout=album] .tile { aspect-ratio: 1; border-radius: 6px; }
+[data-layout=album] .tile-open { display: block; width: 100%; }
+[data-layout=album] .tile-frame { display: block; height: 100%; border-radius: inherit; }
+[data-layout=album] .tile-cover { height: 100%; border-radius: inherit; }
+[data-layout=album] .tile-cover img { object-fit: cover; }
+[data-layout=album] .tile-number { top: 4px; left: 4px; width: 18px; height: 18px; font-size: 11px; }
+[data-layout=album] .tile-regions {
+  bottom: 4px; right: 4px; min-width: 22px; padding: 0 3px; font-size: 10px; line-height: 15px; text-align: center;
+}
+[data-layout=album] .tile-actions { position: absolute; right: 4px; top: 4px; gap: 2px; }
+[data-layout=album] .tile-actions .btn.icon-only {
+  min-width: 24px; min-height: 24px; width: 24px; height: 24px; padding: 0; border-radius: 5px;
+}
+[data-layout=album] .tile-load { left: 50%; top: 50%; min-height: 24px; padding: 2px 6px; gap: 2px; font-size: 11px; }
 
 /* Explorer rows use the actual results width, not the host viewport. */
 #images[data-layout=list] { container: rows / inline-size; gap: 0; }

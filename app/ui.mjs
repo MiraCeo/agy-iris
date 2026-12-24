@@ -1,5 +1,8 @@
 const paths = {
   "arrow-left": "M20 12H4m7-7-7 7 7 7",
+  "arrow-right": "M4 12h16m-7-7 7 7-7 7",
+  "arrow-up": "M12 20V4m-7 7 7-7 7 7",
+  home: "m3 10 9-8 9 8v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z",
   "chevron-left": "m15 5-7 7 7 7",
   "chevron-right": "m9 5 7 7-7 7",
   "chevron-down": "m5 9 7 7 7-7",

@@ -1,16 +1,29 @@
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
 export function createCaller(app) {
-  let active = 0;
-  const waiting = new Set();
+  let active = 0, sampling = 0, latestOpen = 0, openError;
+  // Every host notification is a separate identity sample. Admit those
+  // first, preserving FIFO order within each class and the same four slots.
+  const priority = new Set(), normal = new Set();
   function pump() {
-    while (active < 4 && waiting.size) {
+    while (active < 4 && (priority.size || normal.size)) {
+      const waiting = priority.size ? priority : normal;
       const job = waiting.values().next().value;
-      waiting.delete(job);
       const { name, args, signal, resolve, reject } = job;
+      // A cursor may already have passed the explorer's preflight when a
+      // new open overtakes it. Keep its FIFO position until all samples
+      // have been applied. Waiting consumes no slot and never blocks open.
+      const continuation = name === "list" && args.snapshotId;
+      if (continuation && sampling) return;
+      waiting.delete(job);
       signal?.removeEventListener("abort", job.cancelQueued);
       if (signal?.aborted) { reject(signal.reason); continue; }
+      if (continuation && openError) { reject(openError); continue; }
       active++;
+      if (name === "open") {
+        job.sequence = ++latestOpen;
+        sampling++;
+      }
       const run = async () => {
         const result = await app.callServerTool({ name: "iris_app_" + name, arguments: args }, {
           signal, ...(name === "health" && args.mode === "verify" && { timeout: 600000 }),
@@ -36,6 +49,14 @@ export function createCaller(app) {
         if (done) return;
         done = true;
         signal?.removeEventListener("abort", abort);
+        if (name === "open") {
+          // Apply the observation before releasing the slot. A .then on
+          // the caller's promise would run *after* the next pump.
+          try { job.observe?.(callback === resolve ? value : undefined, job.queued); }
+          catch (error) { callback = reject; value = error; }
+          sampling--;
+          if (latestOpen === job.sequence) openError = callback === reject ? value : null;
+        }
         active--;
         callback(value);
         // Allow the SDK to post notifications/cancelled before admitting
@@ -47,12 +68,15 @@ export function createCaller(app) {
       run().then(data => settle(resolve, data), err => settle(reject, err));
     }
   }
-  return (name, args = {}, signal) => new Promise((resolve, reject) => {
+  return (name, args = {}, signal, observe) => new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
-    const job = { name, args, signal, resolve, reject };
+    const waiting = name === "open" ? priority : normal;
+    const job = { name, args, signal, resolve, reject, observe, queued: active === 4 };
     job.cancelQueued = () => {
       waiting.delete(job);
       reject(signal.reason);
+      // A gated continuation may have been the head with spare capacity.
+      if (active < 4 && waiting.size) queueMicrotask(pump);
     };
     signal?.addEventListener("abort", job.cancelQueued, { once: true });
     waiting.add(job);

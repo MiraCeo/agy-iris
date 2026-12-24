@@ -13,7 +13,7 @@ const { chromium } = createRequire(import.meta.url)(process.env.IRIS_PLAYWRIGHT 
 const cwd = fileURLToPath(new URL("../../", import.meta.url));
 const out = mkdtempSync(join(tmpdir(), "iris-edge-"));
 const html = readFileSync(join(cwd, "assets/app.html"), "utf8");
-const old = execFileSync("git", ["show", "f42e5e7:assets/app.html"], {
+const old = execFileSync("git", ["show", "v0.2.4:assets/app.html"], {
   cwd, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" }, encoding: "utf8", windowsHide: true,
 });
 console.log(out);
@@ -68,11 +68,21 @@ function host({ source, aux, dark }) {
     switch (params.name) {
       case "iris_app_open": return ok({ conversationId: window.conversation });
       case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null) });
+      case "iris_app_reveal":
+        window.revealed = a.sha256;
+        return ok({});
       case "iris_app_list": {
         window.lastList = a;
+        const album = images.map((image, i) => ({
+          ...image, sortMs: Date.parse(date) - Math.floor(i / 16) * 86400000,
+          groupKey: "b", groupLabel: "项目 B",
+        }));
+        if (a.groupBy === "project") album.splice(0, 0, { ...album[0], groupKey: "a", groupLabel: "项目 A" });
+        const scoped = a.scope === "conversation";
         const data = {
-          items: a.query === "empty" ? [] : a.view === "folders" ? folders : images,
-          nextOffset: null, conversationScoped: true,
+          items: a.query === "empty" || scoped && (!window.conversation || window.emptyThread) ? [] : a.view === "folders" ? folders :
+            a.groupBy ? album.slice(0, 48) : images,
+          nextOffset: null, conversationScoped: scoped && !!window.conversation,
           groupCounts: { projects: 0, conversations: 24, unlinked: 0 },
         };
         if (a.searchIn) {
@@ -87,7 +97,8 @@ function host({ source, aux, dark }) {
         window.imageCalls++;
         const base64 = thumbs[parseInt(a.sha256, 16) % thumbs.length], bytes = atob(base64).length;
         return ok({ ...a, base64, bytes, totalBytes: bytes, nextOffset: bytes, eof: true, mimeType: "image/png",
-          renderedSize: { width: 320, height: 180 }, scale: { p: 1, q: 2 }, exifOrientation: 1 });
+          renderedSize: { width: 320, height: 180 }, scale: { p: 1, q: 2 },
+          exifOrientation: a.sha256 === images[0].sha256 && window.lastList.groupBy ? 6 : 1 });
       }
       case "iris_app_detail": {
         if (window.holdDetail) { window.reading = true; return; }
@@ -108,12 +119,59 @@ const browser = await chromium.launch({
   channel: "msedge", headless: true, ignoreDefaultArgs: ["--hide-scrollbars"],
   args: ["--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"],
 });
-const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"), http: [], cases: [] };
+const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"), http: [], cases: [], touch: [] };
 
-async function check(width, height, aux) {
-  const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height } });
+async function offlineContext(width, height, hasTouch = false) {
+  const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height }, hasTouch });
   await context.route(/^https?:/i, route => { report.http.push(route.request().url()); return route.abort(); });
   context.setDefaultTimeout(4500);
+  return context;
+}
+
+// P2-04: no mouse movement, focus or first tap on the card to reveal its buttons.
+async function checkTouch(aux) {
+  const context = await offlineContext(360, 720, true);
+  const tag = (aux ? "aux" : "global") + "-touch-360x720";
+  try {
+    const page = await context.newPage(), errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.evaluate(host, { source: html, aux });
+    const f = page.frameLocator("iframe");
+    await f.locator(".tile").first().waitFor();
+    await f.locator("#overview").tap();
+    const tiles = f.locator("[data-layout=album] .tile");
+    await tiles.first().locator("img").waitFor();
+    const actions = tiles.first().locator(".tile-actions");
+    const buttons = await actions.evaluate(el => {
+      const style = getComputedStyle(el);
+      if (!matchMedia("(hover: none)").matches || el.closest(".tile").matches(":hover,:focus-within") ||
+          style.opacity !== "1" || style.pointerEvents === "none") return [];
+      return [...el.children].map(button => {
+        const { left, top, width, height } = button.getBoundingClientRect();
+        const target = document.elementFromPoint(left + width / 2, top + height / 2);
+        return button.contains(target) && button.getAttribute("aria-label");
+      });
+    });
+    assert.deepEqual(buttons, aux ? ["查看详情", "打开原图位置"] : ["打开原图位置"]);
+    await page.screenshot({ path: join(out, tag + ".png") });
+    await actions.locator('[aria-label="打开原图位置"]').tap();
+    await page.waitForFunction(() => window.revealed);
+    assert.equal(await page.evaluate(() => window.revealed), "1".padStart(64, "0"));
+    assert.equal(await f.locator("#viewer").isVisible(), false);
+    if (aux) {
+      await tiles.nth(1).locator('[aria-label="查看详情"]').tap();
+      await f.locator(".viewer-stage img").waitFor();
+      assert.equal(await f.locator("#capture").getAttribute("data-queued"), "false");
+    }
+    assert.deepEqual(await page.evaluate(() => window.failures), []);
+    assert.deepEqual(errors, []);
+    report.touch.push({ tag, buttons });
+    console.log(tag, "hover:none", buttons);
+  } finally { await context.close(); }
+}
+
+async function check(width, height, aux) {
+  const context = await offlineContext(width, height);
   const errors = [], tag = (aux ? "aux-" : "global-") + width + "x" + height;
   let page, f;
   const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
@@ -146,6 +204,154 @@ async function check(width, height, aux) {
       y: pane?.scrollTop || scrollY,
     };
   });
+  const checkAlbum = async () => {
+    assert.deepEqual(await f.locator("#scope button").allTextContents(), ["文件夹", "总览"]);
+    assert.equal(await f.isVisible("#home"), aux);
+    assert.equal(await f.textContent("#crumbs"), aux ? "资料库›当前对话" : "资料库");
+    assert.ok(await f.evaluate(() => {
+      const address = document.getElementById("address"), style = getComputedStyle(address);
+      return style.backgroundColor !== "rgba(0, 0, 0, 0)" && parseFloat(style.borderRadius) >= 6 &&
+        address.getBoundingClientRect().top >= document.getElementById("query").getBoundingClientRect().bottom &&
+        [...document.querySelectorAll("#nav > button")].every(button => {
+          const css = getComputedStyle(button);
+          return css.borderWidth === "0px" && css.backgroundColor === "rgba(0, 0, 0, 0)" && button.querySelector("svg");
+        });
+    }));
+    await shot("navigation");
+    await f.click("#overview");
+    await f.waitForSelector('[data-layout=album] .tile img');
+    await paint();
+    assert.equal(await f.isVisible("#trail"), false);
+    assert.equal(await f.locator("#trail").count(), 1);
+    assert.equal(await f.isVisible("#layout"), false);
+    assert.equal(await f.locator("#images .tile-meta, #images [title]").count(), 0);
+    assert.equal(await f.locator("#images .group").count(), 3);
+    assert.equal((await measure()).overflow, 0);
+    const size = await f.locator(".tile").first().evaluate(tile => {
+      const rect = tile.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, gap: getComputedStyle(tile.parentNode).gap,
+        fit: getComputedStyle(tile.querySelector("img")).objectFit };
+    });
+    assert.equal(size.fit, "cover");
+    assert.equal(size.width, size.height);
+    assert.equal(size.gap, aux ? "4px" : "6px");
+    assert.ok(size.width >= (aux ? 88 : 110) && size.width <= (aux ? 96 : 128), JSON.stringify(size));
+    await shot("album");
+    if (width === 360 && height === 720 || width === 1280 && height === 800) {
+      const first = f.locator(".tile-open").first();
+      await page.mouse.move(0, 0);
+      await f.waitForFunction(() => document.querySelector(".tile img")?.naturalWidth);
+      await paint();
+      await first.evaluate(el => el.addEventListener("pointerenter", () => {
+        const start = performance.now();
+        const observer = new MutationObserver(() => {
+          if (!document.querySelector(".hover-preview canvas")) return;
+          window.dwellMs = performance.now() - start;
+          observer.disconnect();
+        });
+        observer.observe(document.body, { childList: true });
+      }, { capture: true, once: true }));
+      await first.hover();
+      const reads = await page.evaluate(() => window.imageCalls);
+      await f.waitForSelector(".hover-preview canvas");
+      size.dwellMs = await f.evaluate(() => window.dwellMs);
+      size.canvas = await f.locator(".hover-preview canvas").evaluate(c => [c.width, c.height]);
+      size.extraReads = (await page.evaluate(() => window.imageCalls)) - reads;
+      assert.ok(size.dwellMs >= 395, "400 ms dwell must not fire early");
+      assert.deepEqual(size.canvas, [135, 240]);
+      assert.equal(size.extraReads, 0, "EXIF dwell reuses the existing bitmap");
+      await shot("album-preview");
+      await page.mouse.move(0, 0);
+      if (width < 620) await f.click("#filter-toggle");
+      await f.selectOption("#groupBy", "project");
+      if (width < 620) await page.keyboard.press("Escape");
+      await f.waitForSelector(".group:text('项目 B')");
+      await paint();
+      const copies = f.locator(".tile").filter({ has: f.locator('[aria-label*="提案 1 ·"]') });
+      assert.equal(await copies.count(), 2);
+      if (aux) {
+        // Exercise the lower bound in the actual browser, including the
+        // current OS scrollbar gutter (not a fixed platform assumption).
+        const chrome = await f.evaluate(() => innerWidth - document.getElementById("gallery-scroll").clientWidth);
+        await page.setViewportSize({ width: chrome + 364, height });
+        await paint();
+        const before = await measure();
+        await first.click();
+        await f.waitForSelector(".queue-rail img:not([hidden])");
+        await paint();
+        const after = await measure();
+        assert.deepEqual([before.stage, after.stage, after.toolbar], [216, 216, before.toolbar]);
+        assert.deepEqual(await copies.locator(".tile-number").allTextContents(), ["1", "1"]);
+        assert.equal(await copies.locator('[aria-pressed=true]').count(), 2);
+        assert.equal(await f.locator(".queue-rail .queue-open").count(), 1);
+        await first.hover();
+        const dimensions = await copies.first().evaluate(tile => {
+          const rect = el => el.getBoundingClientRect();
+          const badge = rect(tile.querySelector(".tile-number")), actions = tile.querySelector(".tile-actions");
+          return [rect(tile).width, rect(tile).height, badge.width, badge.height, badge.left - rect(tile).left,
+            rect(actions).left - badge.right, getComputedStyle(actions).opacity,
+            ...Array.from(actions.children, el => [rect(el).width, rect(el).height, rect(el.querySelector("svg")).width])];
+        });
+        assert.deepEqual(dimensions, [88, 88, 18, 18, 4, 12, "1", [24, 24, 14], [24, 24, 14]]);
+        size.minimum = dimensions;
+        await shot("album-selected-88");
+        await copies.last().locator(".tile-open").click();
+        await f.waitForSelector("#capture[data-queued=false]");
+        assert.equal(await copies.locator('[aria-pressed=true]').count(), 0);
+        await page.setViewportSize({ width, height });
+        await paint();
+      }
+      if (width === 360) {
+        const second = copies.last();
+        await second.evaluate(el => {
+          const pane = document.getElementById("gallery-scroll");
+          pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top - 3;
+        });
+        await paint();
+        const position = (await measure()).y;
+        assert.ok(position > 90);
+        await second.locator(aux ? ".tile-actions button" : ".tile-open").first().click();
+        await f.waitForSelector(".viewer-stage img");
+        await f.click("#refresh");
+        await f.waitForSelector("#refresh:enabled");
+        await page.keyboard.press("Escape");
+        await f.waitForSelector("#gallery-scroll .tile");
+        await paint();
+        assert.equal((await measure()).y, position);
+        assert.ok(await f.evaluate(() => document.activeElement.closest(".tile")?.dataset.id.startsWith("b\0")));
+      }
+    }
+    await f.click("#folders");
+    await f.waitForSelector("#trail");
+    await paint();
+    assert.equal(await f.isDisabled("#back"), true);
+    return size;
+  };
+  const checkEmpty = async () => {
+    for (const id of [null, "empty"]) {
+      await page.evaluate(id => { window.conversation = id; window.emptyThread = true; }, id);
+      await f.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await f.waitForSelector(id ? "#empty strong:text('当前对话还没有图片')" : "#empty strong:text('尚未关联对话')");
+      await paint();
+      assert.equal(await f.isVisible("#home"), !!id);
+      assert.equal(await f.textContent("#crumbs"), "资料库›当前对话");
+      assert.equal(await page.evaluate(() => window.lastList.scope), "conversation");
+      assert.equal(await page.evaluate(() => "nodeId" in window.lastList), false);
+      assert.equal(await f.isDisabled("#back"), true);
+      assert.equal(await f.isDisabled("#forward"), true);
+      await shot(id ? "empty" : "no-host");
+      assert.equal(await f.locator("#capture").evaluate(el => el.offsetHeight), 216);
+      if (!id) {
+        await f.click("#empty button");
+        await f.waitForSelector(".folder");
+        assert.equal(await f.textContent("#crumbs"), "资料库");
+      }
+    }
+    await page.evaluate(() => { window.conversation = "A"; window.emptyThread = false; });
+    await f.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await f.waitForSelector(".tile-open");
+    await paint();
+  };
   try {
     await start(old);
     if (!aux) await f.click("#all");
@@ -154,7 +360,9 @@ async function check(width, height, aux) {
     await page.close();
 
     await start(html);
-    if (aux) await f.click("#folders");
+    const album = await checkAlbum();
+    if (aux && width === 360 && height === 720) await checkEmpty();
+    if (aux) await f.click("#up");
     await f.waitForSelector(".tile-mosaic img");
     await paint();
     const grid = await measure();
@@ -188,14 +396,14 @@ async function check(width, height, aux) {
     const id = await f.locator(".folder-thread").first().evaluate(el => [el.textContent, el.scrollWidth <= el.clientWidth]);
     assert.deepEqual(id, ["会话 ID：00000000-1234-4123-8888-e1e210abcdef", width > 360]);
     await shot("threads");
-    await f.click(aux ? "#conversation" : "#all");
+    await f.click(aux ? "#home" : ".tile-open");
     await f.waitForSelector(".tile:not(.folder) img");
     await paint();
     const rows = await measure();
     assert.equal(rows.height, 46);
     assert.equal(rows.in600, 13);
-    assert.ok(rows.in600 > baseline.in600);
-    assert.ok(rows.visible > baseline.visible);
+    assert.equal(rows.in600, baseline.in600);
+    assert.ok(rows.visible >= baseline.visible - 1, JSON.stringify({ rows, baseline }));
     assert.equal(rows.overflow, 0);
     assert.equal(await f.isVisible("#pages"), false);
     await shot("images");
@@ -317,7 +525,7 @@ async function check(width, height, aux) {
       await paint();
       assert.equal((await measure()).y, 0);
       assert.ok(await f.isDisabled("#back"));
-      assert.equal(await f.getAttribute(aux ? "#conversation" : "#folders", "aria-pressed"), "true");
+      assert.equal(await f.getAttribute("#folders", "aria-pressed"), "true");
       assert.equal(await page.evaluate(() => window.lastList.refresh), undefined);
     }
     if (width === 620 || width === 1280 && height === 800) {
@@ -365,7 +573,7 @@ async function check(width, height, aux) {
     }
     assert.deepEqual(await page.evaluate(() => window.failures), []);
     assert.deepEqual(errors, []);
-    const result = { tag, baseline, grid, folder, rows, detail };
+    const result = { tag, baseline, grid, folder, rows, detail, album };
     report.cases.push(result);
     console.log(tag, "visible", baseline.visible, "->", rows.visible, "per 600px", baseline.in600, "->", rows.in600);
   } catch (error) {
@@ -376,6 +584,7 @@ async function check(width, height, aux) {
 }
 
 try {
+  for (const aux of [true, false]) await checkTouch(aux);
   for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
     for (const aux of [true, false]) await check(w, h, aux);
   }

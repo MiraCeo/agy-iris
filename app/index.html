@@ -30,10 +30,9 @@
     <section id="viewer" aria-label="图片检验工作台" hidden></section>
     <section id="gallery" aria-label="图库" hidden>
       <div class="tools">
-        <div class="switch" id="scope" role="group" aria-label="图片范围">
-          <button id="conversation" aria-pressed="true">当前对话</button>
-          <button id="folders" aria-pressed="false">文件夹</button>
-          <button id="all" aria-pressed="false">全部图片</button>
+        <div class="switch" id="scope" role="group" aria-label="图库视图">
+          <button id="folders" aria-pressed="true">文件夹</button>
+          <button id="overview" aria-pressed="false">总览</button>
         </div>
         <div class="search" data-icon="search">
           <input id="query" type="search" maxlength="4096" placeholder="搜索标题、文件名、标签或 SHA" aria-label="搜索图片" autocomplete="off">
@@ -45,7 +44,13 @@
         </button>
         <div id="facets">
           <div id="sorting">
-            <label class="sort" data-icon="sort"><select id="sortBy" aria-label="排序方式"></select></label>
+            <label id="grouping" class="sort" data-icon="layers" hidden>
+              <select id="groupBy" aria-label="分组方式">
+                <option value="date">按日期</option><option value="project">按项目</option>
+                <option value="size">按大小</option><option value="none">不分组</option>
+              </select>
+            </label>
+            <label id="sort-field" class="sort" data-icon="sort"><select id="sortBy" aria-label="排序方式"></select></label>
             <button class="btn icon-only" id="order"></button>
             <div class="switch" id="layout" role="group" aria-label="显示方式">
               <button id="grid" aria-pressed="true" data-icon="grid" aria-label="网格视图" title="网格视图"></button>
@@ -54,8 +59,8 @@
           </div>
           <div id="filters" hidden>
             <label class="deep"><input type="checkbox" id="deep" disabled>同时搜索详细笔记</label>
-            <label>项目<input id="project" maxlength="4096" placeholder="所有项目"></label>
-            <label>来源端<input id="client" maxlength="4096" placeholder="所有客户端"></label>
+            <label id="project-field">项目<input id="project" maxlength="4096" placeholder="所有项目"></label>
+            <label id="client-field">来源端<input id="client" maxlength="4096" placeholder="所有客户端"></label>
             <label>标签<input id="tag" maxlength="4096" placeholder="所有标签"></label>
             <label>核验精度<select id="noteStatus">
               <option value="">所有精度</option><option value="verified-1:1">1:1 已核验</option>
@@ -67,9 +72,11 @@
       </div>
       <div id="trail">
         <nav id="nav" aria-label="目录导航">
-          <button class="btn icon-only" id="back" aria-label="返回历史" title="返回历史 (Alt+←)">←</button>
-          <button class="btn icon-only" id="up" aria-label="上一级" title="上一级 (Alt+↑)">↑</button>
-          <div id="crumbs"></div>
+          <button id="back" data-icon="arrow-left" aria-label="后退" title="后退 (Alt+←)"></button>
+          <button id="forward" data-icon="arrow-right" aria-label="前进" title="前进 (Alt+→)"></button>
+          <button id="up" data-icon="arrow-up" aria-label="上一级" title="上一级 (Alt+↑)"></button>
+          <button id="home" data-icon="home" aria-label="回到当前对话" title="回到当前对话" hidden></button>
+          <div id="address" data-icon="folder"><div id="crumbs"></div></div>
         </nav>
         <div class="switch" id="search-scope" role="group" aria-label="搜索范围" hidden>
           <button id="local">此项目</button><button id="world">全部图片</button>

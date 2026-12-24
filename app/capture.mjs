@@ -56,13 +56,13 @@ export function monitorConsumption(pills, visible, clock = globalThis) {
   return { schedule, check, resume, stop() { stopped = true; cancel(); } };
 }
 
-export function createCapture({ root, call, loadImage, open, updateModelContext, syncConversation,
+export function createCapture({ root, call, loadImage, open, updateModelContext, syncConversation, pendingHost,
   refresh, notify, onSelection = () => {} }) {
   const listeners = new AbortController();
   const active = new Set();
   const checks = new Map();
   const pills = new PillSet({
-    updateModelContext, syncConversation, onChange: render,
+    updateModelContext, syncConversation, pendingHost, onChange: render,
     readConsumption: args => call("consumption", args, listeners.signal),
   });
   const visible = () => !document.hidden && !root.hidden;

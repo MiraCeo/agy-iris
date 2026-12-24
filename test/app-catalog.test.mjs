@@ -11,6 +11,7 @@ import { createMcpHandler } from "../src/mcp-server.mjs";
 import { getAppImage } from "../src/app-images.mjs";
 
 const all = { scope: "all" };
+const album = groupBy => ({ ...all, view: "images", groupBy });
 const folders = { ...all, view: "folders" };
 const byName = { sortBy: "name", order: "asc" };
 const deep = { query: "needle", searchIn: "all" };
@@ -437,7 +438,15 @@ test("bad, oversized, missing and pending notes stay unresolved, never unlinked;
   note(0, ["repaired"]);
   assert.equal((await list(folders)).unresolvedCount, 3);
   assert.equal((await list({ ...folders, refresh: true })).unresolvedCount, 2);
-  const searched = await list({ ...all, ...deep });
+  // Even five candidates can span multiple time slices. Only the last
+  // page includes the cumulative skipped count for the entire fixture.
+  let searched = await list({ ...all, ...deep });
+  while (searched.nextOffset !== null) {
+    assert.ok(searched.nextOffset > searched.offset);
+    searched = await list({ ...all, ...deep, snapshotId: searched.snapshotId, offset: searched.nextOffset });
+  }
+  assert.equal(searched.scanned, keys.length);
+  assert.equal(searched.scanComplete, true);
   assert.equal(searched.skipped, 2);
   assert.equal(searched.total, 0);
 });
@@ -464,8 +473,210 @@ test("image order is global, millisecond-accurate, collated and stable both ways
       const second = await list({ ...opts, snapshotId: first.snapshotId, offset: first.nextOffset }, "C");
       assert.deepEqual([...shas(first), ...shas(second)], [...expected].map(i => keys[i]), sortBy + order);
       assert.equal(second.nextOffset, null);
+      if (sortBy === "conversationActivity") continue;
+      const wall = await list({ ...album("none"), sortBy, order });
+      assert.deepEqual(shas(wall), [...expected].map(i => keys[i]));
+      assert.ok(wall.items.every(item => item.groupKey === null && item.groupLabel === null));
+      if (["firstSeenAt", "fileMtime"].includes(sortBy)) {
+        const dates = await list({ ...album("date"), sortBy, order });
+        assert.deepEqual(shas(dates), shas(wall));
+        const valid = [Date.parse(earlier), Date.parse(later)];
+        assert.deepEqual(dates.items.map(i => i.sortMs), [...(order === "asc" ? valid : valid.reverse()), null, null]);
+      }
     }
   }
+});
+
+test("album arguments are all-image only; the grouping is part of the snapshot identity", async t => {
+  const { list, rpc, keys } = setup(t, [{ lastSeenAt: "2020-12-31" }, { firstSeenAt: "2020-12-31" }]);
+  const legacy = await list(all);
+  assert.deepEqual(shas(legacy), keys.toReversed());
+  assert.ok("summary" in legacy.items[0] && !("sortMs" in legacy.items[0]));
+  const dates = await list(album("date"));
+  assert.deepEqual(shas(dates), keys);
+  assert.deepEqual(shas(await list(album("none"))), keys);
+  const { snapshotId } = dates;
+  assert.deepEqual((await list({ ...album("date"), sortBy: "firstSeenAt", order: "desc", snapshotId })).items, dates.items);
+  for (const args of [
+    { ...album("date"), scope: "conversation" }, { groupBy: "project" }, { ...folders, groupBy: "date" },
+    { ...album("none"), nodeId: "root" }, { ...album("size"), nodeId: "a".repeat(24) }, album("unknown"),
+    { ...album("date"), sortBy: "lastSeenAt" }, { ...album("size"), sortBy: "pixels" },
+    { ...album("project"), sortBy: "firstSeenAt" }, { ...album("project"), order: "desc" },
+    { ...album("none"), sortBy: "conversationActivity" }, { ...all, sortBy: "project" },
+    { ...album("none"), snapshotId }, { ...all, sortBy: "firstSeenAt", snapshotId },
+    { ...album("date"), snapshotId: legacy.snapshotId }, { ...album("date"), order: "asc", snapshotId },
+  ]) assert.equal((await rpc(args)).error?.code, -32602, JSON.stringify(args));
+});
+
+test("size uses decimal inclusive thresholds, global byte ordering and SHA ties before pagination", async t => {
+  const sizes = [499999, 500000, 1999999, 2000000, 2000001, 499998, 500000, 2000000];
+  const { list, keys } = setup(t, sizes.map(bytes => ({ bytes })));
+  for (const [options, expected] of [[{}, "43721605"], [{ sortBy: "bytes", order: "asc" }, "50162374"]]) {
+    const args = { ...album("size"), ...options, limit: 3 };
+    const page = await list(args);
+    const rows = [...page.items];
+    for (const offset of [3, 6]) rows.push(...(await list({ ...args, offset, snapshotId: page.snapshotId })).items);
+    assert.deepEqual(rows.map(i => i.sha256), [...expected].map(i => keys[i]));
+    for (const i of rows) {
+      assert.deepEqual([i.groupKey, i.groupLabel, i.sortMs], i.bytes < 500000 ? ["small", "小图", null] :
+        i.bytes < 2000000 ? ["medium", "中图", null] : ["large", "大图", null]);
+    }
+  }
+});
+
+test("project display rows are independent, naturally sorted, terse and distinct from the null bucket", async t => {
+  const { list, keys } = setup(t, [
+    { projects: ["项目10", "项目2", "项目10"], firstSeenAt: "2020-01-01", userTitle: "共享图" },
+    { projects: ["项目2"] }, { projects: ["项目2", "项目10"] }, { projects: ["未标记项目"] },
+    { projects: [] }, { projects: [" ", ""] }, { projects: ["项目02"] },
+  ]);
+  const args = album("project");
+  const page = await list(args);
+  assert.equal(page.total, 9);
+  assert.deepEqual(shas(page), [..."361202045"].map(i => keys[i]));
+  assert.deepEqual(page.items.map(i => i.groupLabel),
+    ["未标记项目", "项目02", "项目2", "项目2", "项目2", "项目10", "项目10", "未标记项目", "未标记项目"]);
+  const grouped = page.items.map(i => i.groupKey);
+  assert.notEqual(grouped[0], grouped[7]);
+  assert.equal(grouped[7], grouped[8]);
+  assert.notEqual(grouped[4], grouped[6]);
+  assert.equal(page.items[4].title, "共享图");
+  for (const row of page.items) {
+    for (const field of ["summary", "originalNames", "tags", "projects", "clients", "userTitle", "aiTitle"]) {
+      assert.ok(!(field in row));
+    }
+  }
+  const next = await list({ ...args, sortBy: "project", order: "asc", snapshotId: page.snapshotId, offset: 4, limit: 3 });
+  assert.deepEqual(next.items, page.items.slice(4, 7));
+  assert.equal(next.nextOffset, 7);
+});
+
+test("a many-project album paginates 48 display rows, not 48 unique SHA values", async t => {
+  const many = Array.from({ length: 55 }, (_, i) => "组" + i);
+  const { list } = setup(t, [{ projects: many }]);
+  const first = await list(album("project"));
+  assert.equal(first.total, 55);
+  assert.equal(first.items.length, 48);
+  assert.equal(first.nextOffset, 48);
+  assert.deepEqual(first.items.map(i => i.groupLabel), many.slice(0, 48));
+});
+
+test("project deep search reads each SHA once across slices, concurrent continuations, duplicates and replay", async t => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({ projects: ["P2", "P10"], summary: i === 3 ? "needle" : "" }));
+  const { list, note, keys } = setup(t, rows);
+  for (let i = 0; i < rows.length; i++) {
+    const file = note(i, [], [obs(null, i < 2 ? "针".repeat(400) + "needle" : "unrelated")]);
+    if (i < 3) continue;
+    const doc = JSON.parse(fs.readFileSync(file));
+    doc.image.bytes++;
+    fs.writeFileSync(file, JSON.stringify(doc));
+  }
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const args = { ...album("project"), ...deep, limit: 1 };
+  const first = await list({ ...args, refresh: true });
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(first.totalCandidates, 10);
+  const next = offset => list({ ...args, snapshotId: first.snapshotId, offset });
+  const [second, twin] = await Promise.all([next(first.nextOffset), next(first.nextOffset)]);
+  assert.deepEqual(second, twin);
+  assert.equal(read.mock.callCount(), 2);
+  const found = [...first.items, ...second.items];
+  let page = second;
+  while (page.nextOffset !== null) {
+    assert.ok(page.nextOffset > page.offset);
+    page = await next(page.nextOffset);
+    found.push(...page.items);
+  }
+  assert.equal(page.total, 6);
+  assert.equal(page.scanned, 10);
+  assert.equal(page.skipped, 2);
+  assert.deepEqual(found.map(i => i.sha256), [..."013013"].map(i => keys[i]));
+  assert.deepEqual(found.map(i => i.groupLabel), ["P2", "P2", "P2", "P10", "P10", "P10"]);
+  assert.equal(found[2].hit, undefined);
+  assert.deepEqual(found[0].hit, found[3].hit);
+  assert.notEqual(found[0].hit, found[3].hit);
+  assert.ok(Buffer.byteLength(found[0].hit.text) <= 120 && found[0].hit.text.includes("needle"));
+  assert.deepEqual((await next(0)).items, first.items);
+  assert.deepEqual(read.mock.calls.map(c => c.arguments[0]), keys);
+});
+
+test("P2-03: cancel after the final project note read but before parsing; immediate retry does not reread disk", async t => {
+  const { list, note, keys, rpc, cancel } = setup(t, [{ projects: ["A", "B"] }, { projects: ["A", "B"] }]);
+  note(0, [], [obs(null, "needle first")]);
+  const file = note(1, [], [obs(null, "needle second" + "文".repeat(1000))]);
+  const args = { ...album("project"), ...deep, limit: 1 };
+  const first = await list(args);
+  const next = { ...args, snapshotId: first.snapshotId, offset: first.nextOffset };
+  const probe = await fs.promises.open(file, "r");
+  const proto = Object.getPrototypeOf(probe);
+  await probe.close();
+  const original = proto.read;
+  const size = fs.statSync(file).size;
+  let retry;
+  const reads = t.mock.method(proto, "read", async function(...params) {
+    const result = await original.apply(this, params);
+    if (!retry) {
+      assert.equal(result.bytesRead, size);
+      cancel("abort-final-read");
+      retry = list(next);
+    }
+    return result;
+  });
+  assert.equal(await rpc(next, null, "abort-final-read"), null);
+  const resumed = await retry;
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(shas(resumed), [keys[1]]);
+  assert.deepEqual([resumed.scanned, resumed.total, resumed.skipped], [2, 2, 0]);
+  assert.match(resumed.items[0].hit.text, /needle second/);
+  assert.ok(Buffer.byteLength(resumed.items[0].hit.text) <= 120);
+  const copies = await list({ ...next, offset: resumed.nextOffset, limit: 2 });
+  assert.deepEqual(shas(copies), keys);
+  assert.deepEqual(copies.items[1].hit, resumed.items[0].hit);
+  assert.equal(reads.mock.callCount(), 1);
+});
+
+test("cancelling after a project note is parsed and immediately retrying does not read it again", async t => {
+  const { list, note, keys, rpc, cancel } = setup(t, [{ projects: ["A", "B"] }, { projects: ["A", "B"] }]);
+  note(0, [], [obs(null, "needle first")]);
+  note(1, [], [obs(null, "needle second")]);
+  const args = { ...album("project"), ...deep, limit: 1 };
+  const first = await list(args);
+  const next = { ...args, snapshotId: first.snapshotId, offset: first.nextOffset };
+  const original = IrisVault.prototype.loadNoteDoc;
+  let retry;
+  const reads = t.mock.method(IrisVault.prototype, "loadNoteDoc", function(...params) {
+    const doc = original.apply(this, params);
+    // Abort before the asynchronous handle.close() can finish.
+    if (!retry) {
+      cancel("abort-project");
+      retry = list(next);
+    }
+    return doc;
+  });
+  assert.equal(await rpc(next, null, "abort-project"), null);
+  assert.deepEqual(shas(await retry), [keys[1]]);
+  assert.equal(reads.mock.callCount(), 1);
+});
+
+test("oversized album rows retain distinct stable group identity, title and preview eligibility", async t => {
+  const prefix = "项目".repeat(1000);
+  const { list } = setup(t, [{ projects: [prefix + "1", prefix + "2"], bitDepth: 8, interlace: 0, exifOrientation: 1,
+    userTitle: "相同的超长标题".repeat(30000), summary: "大".repeat(200000) }]);
+  const args = album("project");
+  const first = await list(args);
+  assert.equal(first.nextOffset, 1);
+  const second = await list({ ...args, snapshotId: first.snapshotId, offset: first.nextOffset });
+  assert.equal(second.nextOffset, null);
+  assert.notEqual(first.items[0].groupKey, second.items[0].groupKey);
+  for (const page of [first, second]) {
+    const [item] = page.items;
+    assert.equal(item.truncated, true);
+    assert.match(item.title, /^相同的超长标题/);
+    assert.equal(item.pixelOpsSupported, true);
+    assert.equal(typeof item.browserPreviewEligible, "boolean");
+    assert.ok(!("projects" in item) && !("summary" in item));
+  }
+  assert.deepEqual((await list(args)).items, first.items);
 });
 
 test("a pending intent appearing during aggregation invalidates the just-read associations before publication", async t => {

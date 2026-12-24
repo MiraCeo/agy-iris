@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { appIndex, folderSorts, imageSorts, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
+import { albumGroups, appIndex, folderSorts, imageSorts, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
@@ -66,7 +66,8 @@ export const APP_TOOLS = [
     view: choice("folders", "images"), nodeId: { type: "string", pattern: "^(?:root|[A-Za-z0-9_-]{24})$" },
     order: choice("asc", "desc"), searchIn: choice("metadata", "all"),
     snapshotId: { type: "string", pattern: "^[A-Za-z0-9_-]{24}$" }, refresh: { type: "boolean" },
-    sortBy: choice(...new Set([...imageSorts, ...folderSorts])), offset, limit: integer(1, 100),
+    groupBy: choice(...albumGroups),
+    sortBy: choice(...new Set([...imageSorts, ...folderSorts, "project"])), offset, limit: integer(1, 100),
   })),
   tool("detail", "Read metadata, sources and an observation page.", object({
     sha256, obsOffset: offset, obsLimit: integer(1, 100),
@@ -356,7 +357,7 @@ function run(vault, name, args, conversationId, id, signal) {
   }
 }
 
-export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.4", signal } = {}) {
+export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.5", signal } = {}) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
   if (name === "iris_app_logs" && args.cursor && args.offset !== undefined) {

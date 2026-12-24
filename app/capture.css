@@ -21,6 +21,9 @@
 .capture-invitation > span { color: var(--muted); font-size: 12px; }
 .capture-more { color: var(--accent); font-weight: 550; }
 [data-queued=false] .capture-more, [data-queued=true] .capture-invitation { display: none; }
+/* Keep an empty tray's status (notably "no conversation") inside the same
+   stage as the invitation, rather than pushing the navigator down a row. */
+[data-queued=false]:has(.capture-tray:not([hidden])) .capture-drop { height: calc(var(--stage) - 36px); }
 [data-queued=true] .capture-drop { height: calc(var(--stage) - var(--tray)); }
 .capture-tray { min-width: 0; }
 [data-queued=true] .capture-tray { min-height: var(--tray); }

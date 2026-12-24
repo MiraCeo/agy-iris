@@ -1,4 +1,4 @@
-import { button, el, formatBytes, icon } from "./ui.mjs";
+import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
 
@@ -46,7 +46,8 @@ export class UrlCache {
   clear() { for (const key of this.#entries.keys()) this.drop(key); }
 }
 
-export function createThumbnails(loadImage) {
+export function createThumbnails(loadImage, { maxConcurrent = 4 } = {}) {
+  if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4) throw new RangeError("maxConcurrent");
   // One read and one object URL per visible SHA/tier, even across a search
   // result's folder mosaics and individual image tiles.
   const visible = new Set(), entries = new Map(), binding = new Map(), cache = new UrlCache();
@@ -128,7 +129,7 @@ export function createThumbnails(loadImage) {
         priority = Math.min(priority, slot == null ? 0 : slot === 0 ? 1 : 2);
       }
       // A shared read's priority follows its live subscribers, including
-      // when all four slots are occupied. Keep preempted subscribers bound
+      // when all slots are occupied. Keep preempted subscribers bound
       // so the next available slot can retry without a new visibility event.
       if (!entry.job) queues[priority].push(entry);
       else if (!entry.meta) {
@@ -143,7 +144,7 @@ export function createThumbnails(loadImage) {
     }
     for (const [i, queue] of queues.entries()) {
       for (const entry of queue) {
-        if (active >= 4 || (i === 2 && (mainPending || filling >= 2))) return;
+        if (active >= maxConcurrent || (i === 2 && (mainPending || filling >= 2))) return;
         // Let the entire IntersectionObserver batch register its main covers
         // before filling (the first folder might have a GIF as its lead).
         if (i === 2 && !fill) {
@@ -183,6 +184,23 @@ export function createThumbnails(loadImage) {
     pump();
   }
   return { observe, pause, clear() { reset(); visible.clear(); } };
+}
+
+// Local calendar dates, not UTC and not fixed 24-hour windows. Only the
+// label is relative: the key must still match a prior page after midnight.
+const day = d => d.getFullYear() + "年" + (d.getMonth() + 1) + "月" + d.getDate() + "日";
+export function albumGroup({ groupKey, groupLabel, sortMs }, groupBy, now = Date.now()) {
+  if (groupBy === "none") return { key: null, label: null };
+  if (groupBy === "project" && groupLabel === "未标记项目" && groupKey !== "unassigned") {
+    return { key: groupKey, label: "未标记项目（项目名）" };
+  }
+  if (groupBy !== "date") return { key: groupKey, label: groupLabel };
+  const date = new Date(sortMs);
+  if (!Number.isFinite(sortMs) || !Number.isFinite(date.getTime())) return { key: "undated", label: "未记录日期" };
+  const key = day(date), today = new Date(now);
+  if (key === day(today)) return { key, label: "今天" };
+  today.setDate(today.getDate() - 1);
+  return { key, label: key === day(today) ? "昨天" : key };
 }
 
 const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short" });
@@ -269,11 +287,15 @@ export function folderCard(item, { enter }) {
 }
 
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
-export function imageCard(item, { aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt" }) {
+export function imageCard(item, {
+  aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt", album, groupKey = item.groupKey,
+}) {
   const { sha256, format, width, height, noteStatus } = item;
   const name = item.title || item.userTitle || item.aiTitle || item.originalNames?.[0] || sha256.slice(0, 12);
   const tile = el("article", "tile"), main = el("button", "tile-open");
-  tile.dataset.id = sha256;
+  // A single CAS can occur in multiple projects. Only navigation uses the
+  // occurrence key; queue membership and thumbnail sharing stay SHA-based.
+  tile.dataset.id = groupKey ? groupKey + "\0" + sha256 : sha256;
   // The thumbnail may be released while the selection stays active. Keep
   // both indicators outside the replaceable bitmap, not in the URL cache.
   const frame = el("span", "tile-frame");
@@ -289,7 +311,7 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
     number.hidden = !fullIndex;
     number.textContent = fullIndex ? String(fullIndex) : "";
     regions.hidden = !regionCount;
-    regions.textContent = regionCount ? regionCount + " 个区域" : "";
+    regions.textContent = regionCount ? regionCount + (album ? "区" : " 个区域") : "";
     regions.dataset.count = regionCount;
     main.setAttribute("aria-label", [action, name, titles[noteStatus], regions.textContent].filter(Boolean).join(" · "));
     if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
@@ -301,24 +323,32 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
     try { await toggleFull(item, preview); }
     catch { notify("添加失败，请重试"); }
   };
-  const info = el("span", "tile-meta");
-  const extra = el("span", "tile-extra", width + "×" + height);
-  extra.dataset.format = format.toUpperCase();
-  info.append(el("bdi", "tile-title", name), el("span", "tile-info", metric(item, sortBy)), extra);
-  const badge = el("span", "tile-badge", titles[noteStatus]);
-  badge.dataset.level = noteStatus;
-  if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
-  info.append(badge);
-  if (item.hit) info.append(el("span", "tile-hit", item.hit.text));
-  main.append(frame, info);
+  main.append(frame);
+  if (!album) {
+    const info = el("span", "tile-meta");
+    const extra = el("span", "tile-extra", width + "×" + height);
+    extra.dataset.format = format.toUpperCase();
+    info.append(el("bdi", "tile-title", name), el("span", "tile-info", metric(item, sortBy)), extra);
+    const badge = el("span", "tile-badge", titles[noteStatus]);
+    badge.dataset.level = noteStatus;
+    if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
+    info.append(badge);
+    if (item.hit) info.append(el("span", "tile-hit", item.hit.text));
+    main.append(info);
+  }
   const actions = el("div", "tile-actions");
   function shortcut(glyph, label, run) {
-    const control = button(glyph, label, async () => {
+    const control = el("button", "btn icon-only");
+    control.type = "button";
+    if (!album) control.title = label;
+    control.setAttribute("aria-label", label);
+    control.append(icon(glyph, album ? 14 : 16));
+    control.onclick = async () => {
       control.disabled = true;
       try { await run(); }
       catch { notify(label + "失败，请在详情中重试"); }
       finally { control.disabled = false; }
-    });
+    };
     actions.append(control);
   }
   if (aux) shortcut("maximize", "查看详情", () => open(sha256));
@@ -329,7 +359,8 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
   tile.append(main, actions);
   function placeholder(text) {
     const note = el("span", "tile-placeholder");
-    note.append(icon("image", 24), el("b", "", format.toUpperCase()), text);
+    if (album) note.textContent = format.toUpperCase();
+    else note.append(icon("image", 24), el("b", "", format.toUpperCase()), text);
     cover.replaceChildren(note);
   }
   const card = {
@@ -350,7 +381,8 @@ export function imageCard(item, { aux, open, call, notify, selection, toggleFull
   function animate() {
     card.tier = null;
     if (tile.querySelector(".tile-load")) return;
-    const play = el("button", "tile-load btn", "加载动画");
+    const play = el("button", "tile-load btn", album ? "GIF" : "加载动画");
+    if (album) play.setAttribute("aria-label", "播放 GIF");
     play.prepend(icon("play", 13));
     play.onclick = () => {
       play.remove();

@@ -111,13 +111,21 @@ option { color:var(--fg); background:var(--panel); }
 #trail > * { margin-top:8px; }
 #search-scope { margin-left:auto; flex:none; }
 #stop, #search-scope button { min-height:24px; font-size:12px; padding:2px 7px; }
-#nav { gap:6px; min-width:0; white-space:nowrap; }
-#nav .btn { min-height:30px; min-width:30px; padding:2px; font-size:17px; }
-#crumbs { min-width:0; padding-left:4px; gap:7px; overflow:hidden; }
-#crumbs button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--fg); }
-#crumbs [aria-current] { font-weight:600; }
-#crumbs button:hover, #all-in-thread { color:var(--accent); }
-#all-in-thread:hover, #crumbs button:hover { text-decoration:underline; }
+#nav { flex:1; gap:2px; min-width:0; white-space:nowrap; color:var(--fg); }
+#nav button { border-radius:5px; }
+#nav > button { flex:none; display:grid; place-items:center; width:30px; height:30px; }
+#nav > button:enabled:hover { background:var(--soft); }
+#nav > button:disabled { opacity:.35; }
+#address {
+  flex:1; min-width:0; display:flex; align-items:center; gap:4px; padding:3px 6px 3px 10px;
+  margin-left:6px; height:34px; background:var(--soft); border-radius:8px; color:var(--muted);
+}
+#crumbs { min-width:0; gap:2px; }
+#crumbs button { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--fg); padding:3px 6px; }
+#crumbs [aria-current] { font-weight:550; }
+#crumbs button:hover { background:var(--hover); }
+#all-in-thread { color:var(--accent); }
+#all-in-thread:hover { text-decoration:underline; }
 #scan { height:28px; margin-top:5px; font-size:12px; white-space:nowrap; }
 #checked { overflow:hidden; text-overflow:ellipsis; }
 #stop { flex:none; }
@@ -176,9 +184,14 @@ body[data-surface=aux_pane] #capture { margin-bottom:18px; }
     display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:12px;
   }
   .sort { min-width:0; }
+  #trail { flex-wrap:wrap; gap:0; }
+  #nav { flex-basis:100%; }
+  #address { margin-left:3px; padding-inline:7px 3px; }
+  #crumbs button { padding-inline:4px; }
   #filters { position:static; padding:0; border:0; box-shadow:none; overflow:visible; max-height:none; }
 }
 @media(max-width:360px) {
+  #nav > button { width:27px; }
   #sorting { flex-wrap:wrap; }
   .top-inner .btn { padding:4px 6px; font-size:12px; }
 }

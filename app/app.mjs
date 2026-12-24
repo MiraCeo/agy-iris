@@ -15,6 +15,8 @@ let toastTimer, capture, gallery, viewer, health, active, disposed = false;
 // This value is owned exclusively by iris_app_open. Explorer nodes never
 // participate in queue selection, delivery preflight or consumption checks.
 let hostConversationId, hostEpoch = 0, issued = 0, observed = 0, syncTail;
+let resetThrough = 0, lastHostCheck = 0, pendingHostChecks = 0;
+let hostUnconfirmed = false, pendingOpens = 0;
 
 function notify(text) {
   const toast = get("toast");
@@ -46,25 +48,52 @@ async function copyPath(path) {
   }
 }
 
-function observeHost(request, epoch, { conversationId }) {
-  if (disposed) return;
-  const current = typeof conversationId === "string" ? conversationId.trim() || null : null;
-  const first = hostConversationId === undefined;
-  if (request < observed) {
-    // B arrived after the newer A. It still proves an intervening switch
-    // unless we already invalidated that generation. Never adopt stale B.
-    if (epoch !== hostEpoch || current === hostConversationId) return;
-    capture?.setConversation(null);
-  } else {
-    observed = request;
-    // An interrupted consumption check may have detached the tray even
-    // when the newly confirmed identity is the last known one.
-    if (current === hostConversationId && (!capture || capture.conversationId === current)) return;
-    hostConversationId = current;
+function observeHost(serial, data, { external, queued, forList }) {
+  if (disposed || serial <= resetThrough) return;
+  const id = data?.conversationId;
+  // Explicit null means a confirmed host without a conversation. A missing
+  // or malformed identity is not a successful sample.
+  if (id !== null && !(typeof id === "string" && id.trim())) {
+    if (external) {
+      // A newer successful sample may already cover this late failure.
+      // Otherwise invalidate without reopening the last known draft.
+      if (serial > observed) hostUnconfirmed = true;
+      rebindHost(serial);
+    }
+    if (data !== undefined) throw new Error("无效的对话身份");
+    return;
   }
-  capture?.setConversation(hostConversationId);
-  if (first) return;
+  const current = id?.trim() ?? null;
+  const uncertain = external && queued && serial < lastHostCheck;
+  if (serial < observed) {
+    // Late B is evidence of a switch, never a destination. An earlier
+    // conservative reset may have preceded B's own draft and cursors.
+    if (uncertain || current !== hostConversationId) rebindHost(serial);
+    return;
+  }
+  if (hostUnconfirmed && serial !== issued) return;
+  const recovering = hostUnconfirmed;
+  hostUnconfirmed = false;
+  observed = serial;
+  // An interrupted consumption check may have detached the tray even
+  // when the newly confirmed identity is the last known one.
+  if (!recovering && !uncertain && current === hostConversationId && (!capture || capture.conversationId === current)) return;
+  const first = hostConversationId === undefined;
+  hostConversationId = current;
+  // The failure already cleared both tabs. Let the navigation that retried
+  // open finish its first page rather than resetting it back to CURRENT.
+  if (first || (recovering && forList)) capture?.setConversation(current);
+  else rebindHost(serial);
+}
+
+function rebindHost(serial) {
+  // Cover only samples up to the one that caused this reset. Neither the
+  // latest issued request nor a later same-ID ACK proves a reset occurred.
+  resetThrough = serial;
   hostEpoch++;
+  // Rebinding the same ID must still retire outstanding pill/receipt tickets.
+  if (hostUnconfirmed || capture?.conversationId === hostConversationId) capture?.setConversation(null);
+  if (!hostUnconfirmed) capture?.setConversation(hostConversationId);
   // Invalidate the return target before close queues its mutation.
   if (active) {
     active = null;
@@ -74,6 +103,12 @@ function observeHost(request, epoch, { conversationId }) {
   gallery?.hostChanged();
 }
 
+function confirmBrowseHost() {
+  // A later navigation may retry once. The reset caused by a failed open
+  // runs while that open is pending; never recursively retry on failure.
+  return hostUnconfirmed && !pendingOpens ? syncConversation("list") : confirmedHost();
+}
+
 async function confirmedHost() {
   let pending, result;
   do {
@@ -81,32 +116,45 @@ async function confirmedHost() {
     result = await pending;
   } while (pending !== syncTail);
   if (result.status === "rejected") throw result.reason;
+  if (hostUnconfirmed || hostConversationId === undefined) throw new Error("尚未确认当前对话");
   return hostConversationId;
 }
 
-function syncConversation() {
+function syncConversation(source) {
   if (disposed) return Promise.resolve(null);
-  // Sample on every notification, not after the last round trip. Only
-  // authorization and snapshot reuse wait for all overlapping samples.
-  const request = ++issued, epoch = hostEpoch;
-  const read = call("open").then(data => observeHost(request, epoch, data));
+  // Every open contributes to confirmation. Only external notifications
+  // fence draft edits and count as overlapping host changes; a send's own
+  // preflight must not create a second host event.
+  const serial = ++issued;
+  const external = source === "external";
+  if (external) {
+    lastHostCheck = serial;
+    pendingHostChecks++;
+  }
+  pendingOpens++;
+  const read = call("open", {}, undefined, (data, queued) => {
+    observeHost(serial, data, { external, queued, forList: source === "list" });
+  }).finally(() => {
+    pendingOpens--;
+    if (external) pendingHostChecks--;
+  });
   syncTail = Promise.allSettled([syncTail, read]).then(([, latest]) => latest);
   return confirmedHost();
 }
 
 async function start() {
-  const contextChanged = event => {
+  const checkHost = event => {
     if (!syncTail || disposed) return;
     if (event?.type === "visibilitychange" && document.hidden) return capture?.checkConsumption();
     // Observe host switches even in the background (A → B → A). The monitor
     // itself never polls a hidden panel, even on an explicit host event.
-    syncConversation().then(capture?.checkConsumption).catch(() => notify("无法确认当前对话，请刷新重试"));
+    syncConversation("external").then(capture?.checkConsumption).catch(() => notify("无法确认当前对话，请刷新重试"));
   };
   app.onhostcontextchanged = ctx => {
     applyTheme(ctx);
-    contextChanged();
+    checkHost();
   };
-  app.ontoolresult = contextChanged;
+  app.ontoolresult = () => checkHost();
   await app.connect();
   applyTheme(app.getHostContext());
   const aux = Boolean(app.getHostCapabilities()?.updateModelContext);
@@ -116,7 +164,8 @@ async function start() {
   if (aux) {
     capture = createCapture({
       root: get("capture"), call, loadImage, open, updateModelContext: params => app.updateModelContext(params),
-      syncConversation, refresh: () => gallery.refresh(), notify,
+      syncConversation, pendingHost: () => hostUnconfirmed || (pendingHostChecks ? confirmedHost() : null),
+      refresh: () => gallery.refresh(), notify,
       onSelection() {
         gallery?.refreshSelection();
         viewer?.refreshSelection();
@@ -128,8 +177,8 @@ async function start() {
     health = createHealth({ root: get("health"), toggle, call, notify });
   }
   // Register before the explorer so a visibility resume also fences old cursors.
-  document.addEventListener("visibilitychange", contextChanged);
-  window.addEventListener("focus", contextChanged);
+  document.addEventListener("visibilitychange", checkHost);
+  window.addEventListener("focus", checkHost);
   await syncConversation();
   capture?.setHidden(false);
 
@@ -140,6 +189,7 @@ async function start() {
   });
 
   async function open(sha256, region = null) {
+    if (hostUnconfirmed) return notify("无法确认当前对话，请刷新重试");
     get("toast").hidden = true;
     const entry = active = { sha256, region, focus: document.activeElement, position: gallery.saveScroll() };
     capture?.setHidden(true);
@@ -147,7 +197,9 @@ async function start() {
     await viewer.open(sha256, region);
     if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
   }
-  gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost,
+  gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost: confirmBrowseHost,
+    hostUnconfirmed: () => hostUnconfirmed,
+    hasConversation: () => !hostUnconfirmed && !!hostConversationId,
     selection: capture?.selection, toggleFull: capture?.toggleFull });
   const observer = new MutationObserver(() => {
     if (!view.hidden || !active) return;
@@ -163,8 +215,8 @@ async function start() {
     if (event.key === "Escape" && !view.hidden) viewer.close();
   });
   refresh.onclick = async () => {
-    const entry = active, epoch = hostEpoch;
-    const stale = () => disposed || active !== entry || epoch !== hostEpoch;
+    const entry = active, epoch = hostEpoch, revision = gallery.revision;
+    const stale = () => disposed || active !== entry || epoch !== hostEpoch || revision !== gallery.revision;
     refresh.disabled = true;
     try {
       await syncConversation();
@@ -181,8 +233,8 @@ async function start() {
   window.addEventListener("pagehide", event => {
     if (event.persisted) return;
     disposed = true;
-    document.removeEventListener("visibilitychange", contextChanged);
-    window.removeEventListener("focus", contextChanged);
+    document.removeEventListener("visibilitychange", checkHost);
+    window.removeEventListener("focus", checkHost);
     clearTimeout(toastTimer);
     observer.disconnect();
     capture?.destroy();
