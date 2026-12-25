@@ -47,26 +47,16 @@ jobs:
       - name: Verify deterministic App bundle
         shell: bash
         run: |
-          node --input-type=module <<'EOF'
-          import { spawnSync } from "node:child_process";
-          import { createHash } from "node:crypto";
-          import { readFileSync } from "node:fs";
-
-          const hash = () => {
-            const buf = readFileSync("assets/app.html");
-            return { bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") };
-          };
-          const before = hash();
-          const res = spawnSync(process.execPath, ["scripts/build-app.mjs"], { stdio: "inherit" });
-          if (res.error) throw res.error;
-          if (res.status !== 0) process.exit(res.status ?? 1);
-          const after = hash();
-          if (before.sha256 !== after.sha256 || before.bytes !== after.bytes) {
-            console.error(`Deterministic build mismatch: committed=${before.sha256} (${before.bytes} B), rebuilt=${after.sha256} (${after.bytes} B)`);
-            process.exit(1);
-          }
-          console.log(`Verified assets/app.html byte-for-byte: ${after.sha256} (${after.bytes} B)`);
-          EOF
+          report=$(node scripts/build-app.mjs --check)
+          echo "$report"
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" && "${{ matrix.node-version }}" == "22" ]]; then
+            {
+              echo '### App bundle attribution'
+              echo '```'
+              echo "$report"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Run full test suite
         run: npm test

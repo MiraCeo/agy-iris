@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
+import { cropRef, overviewRef } from "../src/imaging.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 
 const writer = fileURLToPath(new URL("./fixtures/crash-writer.mjs", import.meta.url));
@@ -36,14 +37,14 @@ function offline(vault) {
   fs.rmdirSync(vault.lockPath);
 }
 
-function crash({ vault, file }, at) {
+function crash({ vault, file }, at, { keepLock = false } = {}) {
   const child = spawnSync(process.execPath, [writer, vault.root, file, at], {
     stdio: "inherit", windowsHide: true, timeout: 15_000,
   });
   assert.ifError(child.error);
   assert.equal(child.status, 86, at);
   if (at === "unlock") assert.ok(!fs.existsSync(vault.lockPath));
-  else offline(vault);
+  else if (!keepLock) offline(vault);
 }
 
 for (const at of ["staged", "pending", "blob", "note", "index", "cleanup", "owner", "unlock"]) {
@@ -55,6 +56,7 @@ for (const at of ["staged", "pending", "blob", "note", "index", "cleanup", "owne
     assert.equal(fs.existsSync(blob), committed);
     assert.equal(fs.existsSync(note), committed && at !== "blob");
     assert.equal(fs.existsSync(vault.indexPath), committed && !["blob", "note"].includes(at));
+    let raw = fs.existsSync(note) ? fs.readFileSync(note) : null;
     const pending = ["pending", "blob", "note", "index"].includes(at);
     assert.equal(fs.existsSync(intent), pending);
     if (pending) {
@@ -64,7 +66,9 @@ for (const at of ["staged", "pending", "blob", "note", "index", "cleanup", "owne
       assert.equal(doc.kind, "create");
       assert.equal(doc.sha256, sha);
       assert.equal(doc.note.observations[0].id, "obs_1");
-      assert.match(vault.verify().errors.join(" "), /pending/i);
+      const diagnostic = vault.verify();
+      assert.match(diagnostic.errors.join(" "), /pending/i);
+      assert.notEqual(diagnostic.code, "HARDLINK_REPAIR_REQUIRED");
       assert.deepEqual(json(intent), doc);
       assert.equal(fs.existsSync(note), committed && at !== "blob");
     }
@@ -73,16 +77,84 @@ for (const at of ["staged", "pending", "blob", "note", "index", "cleanup", "owne
       assert.equal(fs.existsSync(intent), false);
       assert.deepEqual(Object.keys(index.items), committed ? [sha] : []);
       if (committed) {
+        raw ??= fs.readFileSync(note);
+        assert.deepEqual(fs.readFileSync(note), raw);
         const saved = vault.readNote(sha).note;
         assert.equal(saved.seenCount, 1);
         assert.equal(saved.userTitle, "Pinned");
         assert.deepEqual(saved.observations.map(o => [o.id, o.text]), [["obs_1", "once"]]);
       }
-      assert.equal(vault.verify().ok, true);
-      vault.rebuildIndex();
     }
+    // The blob staging link lives through the entire commit, including
+    // the first note link and index publication, until finally runs.
+    if (!["blob", "note", "index", "cleanup"].includes(at)) {
+      assert.equal(vault.verify().ok, true);
+      assert.equal(vault.rebuildIndex().ok, true);
+      return;
+    }
+    const noteLinks = Number(at === "note");
+    const diagnostic = vault.verify();
+    assert.equal(diagnostic.ok, false);
+    assert.equal(diagnostic.code, "HARDLINK_REPAIR_REQUIRED");
+    assert.equal(diagnostic.repairRequired, true);
+    assert.equal(diagnostic.repairableBlobLinks, 1);
+    assert.equal(diagnostic.repairableNoteLinks, noteLinks);
+    assert.match(diagnostic.errors.join(" "), /rebuild-index --repair-links/);
+    assert.deepEqual(vault.verifyReadOnly(), diagnostic);
+    const index = fs.readFileSync(vault.indexPath);
+    assert.throws(() => vault.rebuildIndex(), /--repair-links/);
+    assert.deepEqual(fs.readFileSync(vault.indexPath), index);
+    assert.equal(fs.lstatSync(blob).nlink, 2);
+    assert.equal(fs.lstatSync(note).nlink, 1 + noteLinks);
+    const repaired = vault.rebuildIndex({ repairLinks: true });
+    assert.equal(repaired.repairedBlobLinks, 1);
+    assert.equal(repaired.repairedNoteLinks, noteLinks);
+    assert.equal(fs.lstatSync(blob).nlink, 1);
+    assert.equal(fs.lstatSync(note).nlink, 1);
+    assert.equal(vault.verify().ok, true);
+    assert.equal(overviewRef(vault, sha, { ruler: true }).ruler, true);
+    const crop = cropRef(vault, sha, { boxes: [{ x: 1, y: 0, w: 2, h: 3 }] });
+    assert.equal(crop.crops[0].size, "2x3");
+    const target = vault.readDeleteTarget(sha);
+    assert.equal(target.state, "111");
+    assert.equal(target.noteRev, sha256Buffer(raw));
+    const again = vault.rebuildIndex({ repairLinks: true });
+    assert.equal(again.repairedBlobLinks, 0);
+    assert.equal(again.repairedNoteLinks, 0);
+    assert.equal(sha256Buffer(fs.readFileSync(blob)), sha);
+    assert.deepEqual(fs.readFileSync(note), raw);
+    const saved = vault.loadNoteWithRevision(sha);
+    assert.equal(saved.noteRev, target.noteRev);
+    assert.equal(saved.note.seenCount, 1);
+    assert.deepEqual(saved.note.observations.map(o => o.id), ["obs_1"]);
   });
 }
+
+test("direct repair never takes over the crashed writer's lock or clears the intent on refusal", t => {
+  const state = fixture(t);
+  const { vault, intent, blob, note, sha } = state;
+  crash(state, "note", { keepLock: true });
+  const owner = fs.readdirSync(vault.lockPath);
+  const pending = fs.readFileSync(intent);
+  const raw = fs.readFileSync(note);
+  assert.throws(() => vault.rebuildIndex({ repairLinks: true }), {
+    code: "VAULT_BUSY", message: /Timed out/, details: { code: "VAULT_BUSY", retryable: true },
+  });
+  assert.deepEqual(fs.readdirSync(vault.lockPath), owner);
+  offline(vault);
+  assert.throws(() => vault.rebuildIndex(), /--repair-links/);
+  assert.deepEqual(fs.readFileSync(intent), pending);
+  assert.equal(fs.existsSync(vault.indexPath), false);
+  assert.equal(fs.lstatSync(blob).nlink, 2);
+  assert.equal(fs.lstatSync(note).nlink, 2);
+  const repaired = vault.rebuildIndex({ repairLinks: true });
+  assert.equal(repaired.repairedBlobLinks, 1);
+  assert.equal(repaired.repairedNoteLinks, 1);
+  assert.equal(fs.existsSync(intent), false);
+  assert.deepEqual(fs.readFileSync(note), raw);
+  assert.equal(vault.loadIndex().items[sha].seenCount, 1);
+  assert.equal(vault.verify().ok, true);
+});
 
 test("reindex recovers only the authoritative state on either side of note rename", t => {
   for (const at of ["pending", "note", "index"]) {
@@ -122,6 +194,9 @@ test("create completion respects an existing authoritative note and rebuilds eve
   assert.equal(items[sha].userTitle, "Authoritative");
   assert.deepEqual(fs.readFileSync(note), before);
   assert.ok(fs.existsSync(file));
+  assert.equal(vault.verify().code, "HARDLINK_REPAIR_REQUIRED");
+  vault.rebuildIndex({ repairLinks: true });
+  assert.deepEqual(fs.readFileSync(note), before);
   assert.equal(vault.verify().ok, true);
 });
 
@@ -407,8 +482,12 @@ test("verify lists interrupted temporary files alongside pending diagnostics wit
   }
   vault.loadIndex();
   const after = vault.verify();
-  assert.equal(after.ok, true);
+  assert.equal(after.code, "HARDLINK_REPAIR_REQUIRED");
   assert.deepEqual(after.temporaryFiles, result.temporaryFiles);
+  vault.rebuildIndex({ repairLinks: true });
+  const repaired = vault.verify();
+  assert.equal(repaired.ok, true);
+  assert.deepEqual(repaired.temporaryFiles.map(file => file.path).sort(), paths.sort());
 });
 
 test("verify reports the primary audit error without acquiring or releasing a filesystem lock", t => {

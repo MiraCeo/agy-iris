@@ -32,6 +32,7 @@ const sha = data => createHash("sha256").update(data).digest("hex");
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const readJSON = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const physicalKey = file => process.platform === "win32" ? file.toLowerCase() : file;
+const deploymentPrefix = target => path.join(path.dirname(target), ".agy-iris-deploy-" + sha(physicalKey(target)));
 
 function contains(parent, child) {
   const rel = path.relative(parent, child);
@@ -49,7 +50,17 @@ function canonical(requested) {
 }
 
 function destination(source, requested, options) {
-  if (lstat(requested)?.isSymbolicLink()) throw new Error("Refusing a symlink or junction target");
+  if (lstat(requested)?.isSymbolicLink()) {
+    // Never resolve a substituted leaf. The physical parent still locates the journal.
+    const targetDir = path.join(canonical(path.dirname(requested)), path.basename(requested));
+    const transactionPath = deploymentPrefix(targetDir) + ".tx.json";
+    const err = new Error("Refusing a symlink or junction target");
+    if (lstat(transactionPath)) {
+      const details = { targetDir, transactionPath, phase: "conflict", recovery, retryable: false };
+      Object.assign(err, details, { details });
+    }
+    throw err;
+  }
   const target = canonical(requested);
   if (contains(source, target) || contains(target, source) || path.dirname(target) === target) {
     throw new Error("Target must be a dedicated plugin directory outside the source tree");
@@ -72,8 +83,21 @@ function incomplete(result, details) {
   return Object.assign(result, { cleanupCompleted: false, recovery, retryable: false }, details);
 }
 
+function directoryIdentity(dir) {
+  const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino) throw new Error("Invalid deployment directory: " + dir);
+  return stat.dev + ":" + stat.ino;
+}
+
+function checkDirectory(dir, identity) {
+  if (directoryIdentity(dir) !== identity) throw new Error("Deployment directory changed: " + dir);
+}
+
 function withDeployLock(target, deploy) {
-  const prefix = path.join(path.dirname(target), ".agy-iris-deploy-" + sha(physicalKey(target)));
+  const parent = path.dirname(target);
+  const parentIdentity = directoryIdentity(parent);
+  const prefix = deploymentPrefix(target);
   const transactionPath = prefix + ".tx.json";
   const lock = prefix + ".lock";
   const marker = path.join(lock, "owner");
@@ -90,16 +114,19 @@ function withDeployLock(target, deploy) {
     }
     throw err;
   }
+  const lockIdentity = directoryIdentity(lock);
   function assertOwner() {
-    if (!lstat(lock)?.isDirectory() || !lstat(marker)?.isFile() || fs.readFileSync(marker, "utf8") !== owner) {
+    checkDirectory(parent, parentIdentity);
+    if (directoryIdentity(lock) !== lockIdentity || !lstat(marker)?.isFile() || fs.readFileSync(marker, "utf8") !== owner) {
       throw new Error("Deployment lock ownership changed: " + lock);
     }
   }
   let result, failure;
   try {
     fs.writeFileSync(marker, owner, { flag: "wx" });
+    assertOwner();
     if (lstat(transactionPath)) reportInterrupted(target, transactionPath);
-    result = deploy(assertOwner, transactionPath);
+    result = deploy(assertOwner, transactionPath, parentIdentity);
   } catch (err) {
     failure = err;
   }
@@ -176,6 +203,7 @@ function verifyCopy(expected, dir) {
       expected.files.size !== actual.files.size || [...expected.files].some(([rel, hash]) => actual.files.get(rel) !== hash)) {
     throw new Error("Deployment contents changed or copy incomplete: " + dir);
   }
+  return actual;
 }
 
 function validateRuntime(dir, tree, legacy = false) {
@@ -437,6 +465,11 @@ function checkHandshake(run, next, version, ui) {
     ["aux_pane", "global"].every(surface => data.surfaceHints.includes(surface)), "iris_app_open");
 }
 
+function runtimeFile(rel) {
+  const parts = safePath(rel).split("/");
+  return runtime.includes(parts[0]) && parts[0].endsWith(".json") === (parts.length === 1);
+}
+
 function readManifest(target) {
   const text = fs.readFileSync(path.join(target, manifest), "utf8");
   const data = JSON.parse(text);
@@ -451,14 +484,11 @@ function readManifest(target) {
   const files = new Map(Object.entries(data.files));
   const paths = new Map();
   for (const [rel, hash] of files) {
-    const parts = safePath(rel).split("/");
-    const top = parts[0];
-    if (!runtime.includes(top) || top.endsWith(".json") !== (parts.length === 1) ||
-        typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) {
+    if (!runtimeFile(rel) || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) {
       throw new Error("Invalid deployment manifest entry: " + rel);
     }
     let prefix = "";
-    for (const part of parts) {
+    for (const part of rel.split("/")) {
       prefix = prefix ? prefix + "/" + part : part;
       const key = prefix.toLowerCase();
       if ((paths.has(key) && paths.get(key) !== prefix) || (prefix !== rel && files.has(prefix))) {
@@ -473,9 +503,9 @@ function readManifest(target) {
   return { files, version: data.version };
 }
 
-function assessTarget(target) {
+function assessTarget(target, tree) {
   if (!lstat(target)) return null;
-  const old = snapshot(target);
+  const old = tree ?? snapshot(target);
   if (!old.files.size && !old.dirs.size) return old;
   const conflicts = [];
   try {
@@ -567,47 +597,158 @@ function readTransaction(file) {
     });
     if (!interrupted) throw new Error("Unexpected deployment transaction link");
   }
-  return readJSON(file);
+  const text = fs.readFileSync(file, "utf8");
+  const tx = JSON.parse(text);
+  // Both journal formats are flat; duplicate keys must not change the mode or location.
+  if (!tx || typeof tx !== "object" || Array.isArray(tx) ||
+      [...text.matchAll(/"(?:\\.|[^"\\])*"\s*(:?)/g)].filter(m => m[1]).length !== Object.keys(tx).length) {
+    throw new Error("Invalid deployment transaction fields");
+  }
+  return tx;
 }
 
-// A leftover transaction is diagnostic evidence, NOT authorization to write
-// or delete anything. Reconstruct both allowed locations independently of
-// supplied paths; never read an arbitrary backup path from a JSON document.
+function transactionPaths(target, tx) {
+  if (tx.canonicalTarget !== physicalKey(target) ||
+      typeof tx.transactionId !== "string" || !/^[A-Za-z0-9]{6}$/.test(tx.transactionId)) {
+    throw new Error("Invalid deployment transaction or target");
+  }
+  const parent = path.dirname(target);
+  const tmp = path.join(parent, stagingPrefix + tx.transactionId);
+  return { target, parent, tmp, previous: path.join(tmp, "previous"), next: path.join(tmp, "next") };
+}
+
+function checkPlan(tmp, digest) {
+  const plan = path.join(tmp, manifest);
+  if (!regularNode(plan).isFile() || sha(fs.readFileSync(plan)) !== digest) {
+    throw new Error("Invalid saved deployment manifest");
+  }
+}
+
+function validateAtomicRecord(tx) {
+  const identities = [tx.parentIdentity, tx.stagingIdentity, tx.oldDirectoryIdentity, tx.newDirectoryIdentity];
+  const digests = [tx.newManifestDigest, tx.oldTreeDigest, tx.newTreeDigest];
+  const migration = Object.hasOwn(tx, "migrationBackupId");
+  if (tx.oldManifestDigest !== null) digests.push(tx.oldManifestDigest);
+  if (Object.keys(tx).length !== (migration ? 13 : 12) ||
+      !["prepared", "previous-moved", "published", "cleanup"].includes(tx.phase) ||
+      identities.some(id => typeof id !== "string" || !/^\d+:[1-9]\d*$/.test(id)) || new Set(identities).size !== 4 ||
+      digests.some(hash => typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) ||
+      (!migration && tx.oldManifestDigest === null && tx.oldTreeDigest !== treeDigest({ dirs: [], files: [] })) ||
+      (migration && (tx.oldManifestDigest !== null || typeof tx.migrationBackupId !== "string" ||
+        !/^[A-Za-z0-9]{6}$/.test(tx.migrationBackupId)))) {
+    throw new Error("Invalid atomic deployment transaction");
+  }
+}
+
+// A rename can be one step ahead of the durable phase. Directory identities,
+// not matching file digests, distinguish a reinstall from an untouched target.
+function atomicState({ parent, target, tmp, previous, next }, tx, allowPruned = false) {
+  checkDirectory(parent, tx.parentIdentity);
+  const cleanup = allowPruned && tx.phase === "cleanup";
+  const staging = directoryIdentity(tmp);
+  if (staging !== tx.stagingIdentity && !(cleanup && staging === null)) throw new Error("Invalid staging directory");
+  if (staging) {
+    for (const name of fs.readdirSync(tmp)) {
+      if (![manifest, "next", "previous"].includes(name)) throw new Error("Unexpected staging entry: " + name);
+    }
+    if (!cleanup || lstat(path.join(tmp, manifest))) checkPlan(tmp, tx.newManifestDigest);
+  }
+  const live = directoryIdentity(target);
+  const saved = staging && directoryIdentity(previous);
+  const pending = staging && directoryIdentity(next);
+  if (pending === tx.newDirectoryIdentity) {
+    if (tx.phase === "prepared" && live === tx.oldDirectoryIdentity && !saved) return "unchanged";
+    if (["prepared", "previous-moved"].includes(tx.phase) && !live && saved === tx.oldDirectoryIdentity) return "partial";
+  } else if (!pending && live === tx.newDirectoryIdentity && tx.phase !== "prepared" &&
+             (saved === tx.oldDirectoryIdentity || (cleanup && !saved))) return "committed";
+  throw new Error("Conflicting atomic deployment directories or phase");
+}
+
+function verifyOld(dir, tx, cleaning = false) {
+  const tree = snapshot(dir);
+  const digest = tree.files.get(manifest) ?? null;
+  if (treeDigest(tree) !== tx.oldTreeDigest || digest !== tx.oldManifestDigest) {
+    // Recursive cleanup may already have removed the manifest or some files.
+    // A surviving manifest must still be the old one and cover every file.
+    if (!cleaning || (digest && digest !== tx.oldManifestDigest) || tree.dirs.has(manifest) ||
+        (!digest && [...tree.files.keys()].some(rel => !runtimeFile(rel))) ||
+        (!tx.migrationBackupId && !tx.oldManifestDigest)) throw new Error("Incomplete or changed backup: " + dir);
+    if (digest) assessTarget(dir, tree);
+    return false;
+  }
+  if (!!assessTarget(dir, tree)?.legacy !== !!tx.migrationBackupId) throw new Error("Invalid migration evidence");
+  return true;
+}
+
+function verifyNew(dir, tx) {
+  const tree = assessTarget(dir);
+  if (!tree?.owned || tree.files.size !== tree.owned.size + 1 || tree.files.get(manifest) !== tx.newManifestDigest ||
+      treeDigest(tree) !== tx.newTreeDigest) throw new Error("Incomplete or changed deployment: " + dir);
+  return readJSON(path.join(dir, "plugin.json")).version;
+}
+
+function migrationBackup(parent, tx) {
+  const root = path.resolve(parent, "..", ".agy-iris-backups");
+  if (contains(parent, root) || !directoryIdentity(root)) throw new Error("Invalid migration backup location");
+  const dir = path.join(root, "v0.1.2-" + tx.migrationBackupId);
+  verifyOld(dir, tx);
+  return dir;
+}
+
+function diagnoseAtomic(paths, tx, details) {
+  validateAtomicRecord(tx);
+  const { parent, target, tmp, previous, next } = paths;
+  checkDirectory(parent, tx.parentIdentity);
+  const permanent = tx.migrationBackupId && migrationBackup(parent, tx);
+  details.phase = "conflict";
+  const state = atomicState(paths, tx, true);
+  const version = verifyNew(state === "committed" ? target : next, tx);
+  let backupPath = permanent;
+  if (state === "unchanged") verifyOld(target, tx);
+  else if (lstat(previous) && verifyOld(previous, tx, tx.phase === "cleanup")) backupPath ??= previous;
+  if (atomicState(paths, tx, true) !== state) throw new Error("Deployment changed during diagnosis");
+  Object.assign(details, { phase: state, mode: "atomic", transactionId: tx.transactionId, stagingPath: tmp,
+    version, published: state === "committed", ...(backupPath && { backupPath }) });
+}
+
+function diagnoseInPlace({ target, parent, tmp, previous }, tx, details) {
+  if ((tx.mode !== undefined && tx.mode !== "in-place") ||
+      !["applying", "committed"].includes(tx.phase) || typeof tx.backupPath !== "string") {
+    throw new Error("Invalid in-place deployment transaction");
+  }
+  if (!regularNode(tmp).isDirectory()) throw new Error("Invalid staging directory");
+  let saved = previous;
+  if (physicalKey(tx.backupPath) !== physicalKey(saved)) {
+    const name = path.basename(tx.backupPath);
+    const root = path.resolve(parent, "..", ".agy-iris-backups");
+    saved = path.join(root, name);
+    if (contains(parent, root) || !/^v0\.1\.2-[A-Za-z0-9]{6}$/.test(name) ||
+        physicalKey(tx.backupPath) !== physicalKey(saved) || !regularNode(root).isDirectory()) {
+      throw new Error("Invalid migration backup location");
+    }
+  }
+  const old = assessTarget(saved);
+  if (!old || treeDigest(old) !== tx.backupDigest || (old.files.get(manifest) ?? null) !== tx.oldManifestDigest ||
+      !!old.legacy !== (path.dirname(saved) !== tmp)) throw new Error("Invalid or incomplete transaction backup");
+  Object.assign(details, { transactionId: tx.transactionId, stagingPath: tmp, backupPath: saved });
+  checkPlan(tmp, tx.newManifestDigest);
+  const planned = readManifest(tmp);
+  planned.files.set(manifest, tx.newManifestDigest);
+  details.phase = "conflict";
+  details.phase = classifyInterrupted(target, old, planned.files, tx);
+  details.published = details.phase === "committed";
+  details.version = planned.version;
+}
+
+// Leftover evidence is never authorization to replay, restore or delete.
 function reportInterrupted(target, transactionPath) {
   const details = { targetDir: target, transactionPath, phase: "invalid", recovery, retryable: false };
   let instruction;
   try {
     const tx = readTransaction(transactionPath);
-    if (tx?.canonicalTarget !== physicalKey(target) || !["applying", "committed"].includes(tx.phase) ||
-        typeof tx.transactionId !== "string" || !/^[A-Za-z0-9]{6}$/.test(tx.transactionId) ||
-        typeof tx.backupPath !== "string") throw new Error("Invalid deployment transaction or target");
-    const parent = path.dirname(target);
-    const tmp = path.join(parent, stagingPrefix + tx.transactionId);
-    if (!regularNode(tmp).isDirectory()) throw new Error("Invalid staging directory");
-    let saved = path.join(tmp, "previous");
-    if (physicalKey(tx.backupPath) !== physicalKey(saved)) {
-      const name = path.basename(tx.backupPath);
-      const root = path.resolve(parent, "..", ".agy-iris-backups");
-      saved = path.join(root, name);
-      if (contains(parent, root) || !/^v0\.1\.2-[A-Za-z0-9]{6}$/.test(name) ||
-          physicalKey(tx.backupPath) !== physicalKey(saved) || !regularNode(root).isDirectory()) {
-        throw new Error("Invalid migration backup location");
-      }
-    }
-    const old = assessTarget(saved);
-    if (!old || treeDigest(old) !== tx.backupDigest || (old.files.get(manifest) ?? null) !== tx.oldManifestDigest ||
-        !!old.legacy !== (path.dirname(saved) !== tmp)) throw new Error("Invalid or incomplete transaction backup");
-    Object.assign(details, { transactionId: tx.transactionId, stagingPath: tmp, backupPath: saved });
-    const plan = path.join(tmp, manifest);
-    if (!regularNode(plan).isFile() || sha(fs.readFileSync(plan)) !== tx.newManifestDigest) {
-      throw new Error("Invalid saved deployment manifest");
-    }
-    const planned = readManifest(tmp);
-    planned.files.set(manifest, tx.newManifestDigest);
-    details.phase = "conflict";
-    details.phase = classifyInterrupted(target, old, planned.files, tx);
-    details.published = details.phase === "committed";
-    details.version = planned.version;
+    const paths = transactionPaths(target, tx);
+    if (tx.mode === "atomic") diagnoseAtomic(paths, tx, details);
+    else diagnoseInPlace(paths, tx, details);
     instruction = {
       unchanged: "No target changes. Verify and retire the stale transaction and staging offline before retrying.",
       partial: "Partial update. Restore the verified backup offline before retiring the transaction and retrying.",
@@ -662,14 +803,11 @@ function rollbackFailed(error, rollback, previous) {
   return Object.assign(new AggregateError([error, rollback], message), { backupPath: previous });
 }
 
-function restorePrevious(previous, target, error) {
-  try {
-    if (lstat(target)) throw new Error("Cannot restore over an occupied target: " + target);
-    fs.renameSync(previous, target);
-  } catch (rollback) {
-    throw rollbackFailed(error, rollback, previous);
+function checkTransaction(assertOwner, file, tx) {
+  assertOwner();
+  if (!regularNode(file).isFile() || !fs.readFileSync(file).equals(Buffer.from(JSON.stringify(tx)))) {
+    throw new Error("Deployment transaction ownership changed");
   }
-  throw error;
 }
 
 // Windows may keep the plugin root open as a process cwd. Publish individual
@@ -765,34 +903,23 @@ function publishInPlace(tmp, target, old, staged, result, assertOwner, transacti
   if (!identity.isDirectory() || identity.isSymbolicLink()) throw new Error("Invalid in-place deployment root");
   const backupPath = result.backupPath ?? path.join(tmp, "previous");
   if (!result.backupPath) backup(target, backupPath, old);
-  // Keep a separate planned manifest: the one under next/ moves into the
-  // target last. Diagnosis must not depend on today's checkout or file set.
-  const plan = fs.readFileSync(path.join(next, manifest));
-  if (sha(plan) !== staged.files.get(manifest)) throw new Error("Staged manifest changed");
-  atomicWriteFile(path.join(tmp, manifest), plan, { durable: true });
+  checkPlan(tmp, staged.files.get(manifest));
   const transactionId = path.basename(tmp).slice(stagingPrefix.length);
   const tx = {
-    transactionId, canonicalTarget: physicalKey(target), backupPath,
+    mode: "in-place", transactionId, canonicalTarget: physicalKey(target), backupPath,
     backupDigest: treeDigest(old), oldManifestDigest: old.files.get(manifest) ?? null,
     newManifestDigest: staged.files.get(manifest), phase: "applying",
   };
   const evidence = { transactionId, transactionPath, stagingPath: tmp, backupPath };
-  function checkTransaction() {
-    assertOwner();
-    if (!regularNode(transactionPath).isFile() ||
-        fs.readFileSync(transactionPath, "utf8") !== JSON.stringify(tx)) {
-      throw new Error("Deployment transaction ownership changed");
-    }
-  }
   function clearTransaction() {
-    checkTransaction();
+    checkTransaction(assertOwner, transactionPath, tx);
     fs.unlinkSync(transactionPath);
     syncDirectory(path.dirname(transactionPath));
   }
   assertOwner();
   try {
     atomicWriteFile(transactionPath, JSON.stringify(tx), { durable: true, exclusive: true });
-    checkTransaction();
+    checkTransaction(assertOwner, transactionPath, tx);
     syncInPlace(next, target, backupPath, old, staged, identity);
   } catch (err) {
     if (!err.backupPath && lstat(transactionPath)) {
@@ -810,7 +937,7 @@ function publishInPlace(tmp, target, old, staged, result, assertOwner, transacti
   // Publication succeeded. No error beyond this line may trigger rollback
   // or ordinary staging cleanup that would discard outstanding evidence.
   try {
-    checkTransaction();
+    checkTransaction(assertOwner, transactionPath, tx);
     tx.phase = "committed";
     atomicWriteFile(transactionPath, JSON.stringify(tx), { durable: true });
     clearTransaction();
@@ -820,46 +947,211 @@ function publishInPlace(tmp, target, old, staged, result, assertOwner, transacti
   return result;
 }
 
-function publish(tmp, target, assertOwner, transactionPath, verifyDestination) {
+const removeStaging = dir => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+
+function publishAtomic(tx, target, result, assertOwner, transactionPath, verifyDestination) {
+  validateAtomicRecord(tx);
+  const paths = transactionPaths(target, tx);
+  const { parent, tmp, next, previous } = paths;
+  const evidence = { transactionId: tx.transactionId, transactionPath, stagingPath: tmp };
+  function guard(expected, allowPruned = false) {
+    checkTransaction(assertOwner, transactionPath, tx);
+    const state = atomicState(paths, tx, allowPruned);
+    if (expected && state !== expected) throw new Error("Unexpected deployment state: " + state);
+    return state;
+  }
+  function advance(phase, state) {
+    guard(state);
+    const updated = { ...tx, phase };
+    try {
+      atomicWriteFile(transactionPath, JSON.stringify(updated), { durable: true });
+    } catch (err) {
+      // A directory sync can fail *after* the journal replacement took effect.
+      // Only accept the exact bytes of one of this run's two adjacent states.
+      try {
+        checkTransaction(assertOwner, transactionPath, updated);
+        tx = updated;
+      } catch { /* The rollback guard checks the original bytes. */ }
+      throw err;
+    }
+    tx = updated;
+  }
+  function syncMove() {
+    syncDirectory(parent);
+    syncDirectory(tmp);
+  }
+  function retire(state) {
+    guard(state, state === "committed");
+    fs.unlinkSync(transactionPath);
+    syncDirectory(parent);
+  }
+  function verifyPublished() {
+    guard("committed");
+    verifyNew(target, tx);
+    verifyOld(previous, tx);
+    if (tx.migrationBackupId) migrationBackup(parent, tx);
+  }
+  function recordBackup() {
+    try {
+      checkDirectory(parent, tx.parentIdentity);
+      if (tx.migrationBackupId) evidence.backupPath = migrationBackup(parent, tx);
+      else if (directoryIdentity(tmp) === tx.stagingIdentity && lstat(previous)) {
+        checkDirectory(previous, tx.oldDirectoryIdentity);
+        verifyOld(previous, tx);
+        evidence.backupPath = previous;
+      }
+    } catch (err) {
+      delete result.backupPath;
+      evidence.backupError = err.message;
+    }
+  }
+
+  assertOwner();
+  if (atomicState(paths, tx) !== "unchanged") throw new Error("Unexpected initial deployment state");
+  atomicWriteFile(transactionPath, JSON.stringify(tx), { durable: true, exclusive: true });
+  let busy = false, publishing = false, published = false;
+  try {
+    guard("unchanged");
+    verifyOld(target, tx);
+    verifyNew(next, tx);
+    verifyDestination();
+    guard("unchanged");
+    try {
+      fs.renameSync(target, previous);
+    } catch (err) {
+      // No journal I/O or second rename can qualify for the Windows fallback.
+      busy = err.code === "EBUSY" || err.code === "EPERM";
+      throw err;
+    }
+    syncMove();
+    advance("previous-moved", "partial");
+    guard("partial");
+    verifyOld(previous, tx);
+    verifyNew(next, tx);
+    verifyDestination();
+    guard("partial");
+    publishing = true;
+    fs.renameSync(next, target);
+    published = true;
+    syncMove();
+    advance("published", "committed");
+    verifyPublished();
+    advance("cleanup", "committed");
+    verifyPublished();
+    guard("committed");
+    removeStaging(tmp);
+    syncDirectory(parent);
+    checkDirectory(tmp, null);
+    verifyNew(target, tx);
+    retire("committed");
+    return result;
+  } catch (error) {
+    // An exception from rename itself does not prove that it had no effect.
+    if (publishing && !published) {
+      try { published = directoryIdentity(target) === tx.newDirectoryIdentity; }
+      catch { /* An unknown occupant must never be overwritten. */ }
+    }
+    if (published) {
+      recordBackup();
+      return incomplete(result, { ...evidence, cleanupError: error.message });
+    }
+
+    try {
+      const state = guard();
+      if (state === "partial") {
+        // Roll the journal back first so either side of the restore is
+        // diagnosable even if the installer dies a second time.
+        busy = false;
+        verifyOld(previous, tx);
+        if (tx.phase !== "prepared") {
+          advance("prepared", "partial");
+          guard("partial");
+          verifyOld(previous, tx);
+        }
+        guard("partial");
+        fs.renameSync(previous, target);
+        syncMove();
+      }
+      guard("unchanged");
+      verifyOld(target, tx);
+      verifyNew(next, tx);
+      retire("unchanged");
+      if (busy) {
+        assertOwner();
+        verifyDestination();
+        if (lstat(transactionPath) || atomicState(paths, tx) !== "unchanged") throw new Error("Unsafe in-place fallback");
+        verifyOld(target, tx);
+        return null; // Only a clean, verified, no-move failure may switch modes.
+      }
+    } catch (rollback) {
+      recordBackup();
+      const failure = new AggregateError([error, rollback],
+        "Update failed (" + error.message + "); rollback failed (" + rollback.message + ")");
+      const details = { ...evidence, mode: "atomic", recovery, retryable: false };
+      throw Object.assign(failure, details, { details });
+    }
+    throw error;
+  }
+}
+
+function publish(context, verifyDestination) {
+  const { tmp, target, assertOwner, transactionPath, parentIdentity, stagingIdentity, newDirectoryIdentity } = context;
   const next = path.join(tmp, "next");
-  const previous = path.join(tmp, "previous");
   const staged = snapshot(next);
   const version = validateRuntime(next, staged);
+  const oldDirectoryIdentity = directoryIdentity(target);
   const old = assessTarget(target);
-  smokeTest(next, tmp, version);
-  const content = JSON.stringify({
-    schemaVersion: 1, plugin: "agy-iris", version, files: Object.fromEntries(staged.files),
-  }, null, 2) + "\n";
-  fs.writeFileSync(path.join(next, manifest), content, { flag: "wx" });
-  staged.files.set(manifest, sha(content));
-  verifyCopy(staged, next);
+  const smoke = path.join(tmp, "smoke");
+  fs.mkdirSync(smoke);
+  smokeTest(next, smoke, version);
   assertOwner();
+  checkDirectory(tmp, stagingIdentity);
+  checkDirectory(next, newDirectoryIdentity);
+  removeStaging(smoke);
   verifyDestination();
+  checkDirectory(target, oldDirectoryIdentity);
   const result = { published: true, target, targetDir: target, version, mode: "atomic", cleanupCompleted: true };
   if (old) {
     result.previousDigest = treeDigest(old);
     verifyCopy(old, target);
     if (old.legacy) result.backupPath = migrateBackup(target, old);
-    assertOwner();
+  }
+  const content = JSON.stringify({
+    schemaVersion: 1, plugin: "agy-iris", version, files: Object.fromEntries(staged.files),
+  }, null, 2) + "\n";
+  fs.writeFileSync(path.join(next, manifest), content, { flag: "wx" });
+  staged.files.set(manifest, sha(content));
+  // treeDigest preserves insertion order. Only a fresh walk after writing
+  // the manifest has the same ordering as the eventual published directory.
+  const installed = verifyCopy(staged, next);
+  assertOwner();
+  if (!old) {
+    checkDirectory(next, newDirectoryIdentity);
+    checkDirectory(target, null);
+    if (lstat(transactionPath)) reportInterrupted(target, transactionPath);
     try {
-      fs.renameSync(target, previous);
+      fs.renameSync(next, target);
     } catch (err) {
-      if (lstat(previous)) restorePrevious(previous, target, err);
-      if (err.code !== "EBUSY" && err.code !== "EPERM") throw err;
-      if (old.legacy) authorizeLegacyLock(old, staged, result.backupPath);
-      return publishInPlace(tmp, target, old, staged, result, assertOwner, transactionPath);
+      if (directoryIdentity(target) !== newDirectoryIdentity) throw err;
+      return incomplete(result, { cleanupError: err.message });
     }
+    return result;
   }
-  try {
-    if (old) verifyCopy(old, previous);
-    if (lstat(target)) throw new Error("Target appeared during deployment: " + target);
-    assertOwner();
-    fs.renameSync(next, target);
-  } catch (error) {
-    if (old) restorePrevious(previous, target, error);
-    throw error;
-  }
-  return result;
+
+  // This copy stays in staging even after next/ becomes the new target.
+  atomicWriteFile(path.join(tmp, manifest), content, { durable: true });
+  const tx = {
+    mode: "atomic", transactionId: path.basename(tmp).slice(stagingPrefix.length),
+    canonicalTarget: physicalKey(target), phase: "prepared",
+    parentIdentity, stagingIdentity, oldDirectoryIdentity, newDirectoryIdentity,
+    oldManifestDigest: old.files.get(manifest) ?? null, newManifestDigest: staged.files.get(manifest),
+    oldTreeDigest: result.previousDigest, newTreeDigest: treeDigest(installed),
+    ...(result.backupPath && { migrationBackupId: path.basename(result.backupPath).slice("v0.1.2-".length) }),
+  };
+  const atomic = publishAtomic(tx, target, result, assertOwner, transactionPath, verifyDestination);
+  if (atomic) return atomic;
+  if (old.legacy) authorizeLegacyLock(old, staged, result.backupPath);
+  return publishInPlace(tmp, target, old, staged, result, assertOwner, transactionPath);
 }
 
 export function deployRuntime(sourceDir, targetDir, vaultDir, env = process.env) {
@@ -869,14 +1161,16 @@ export function deployRuntime(sourceDir, targetDir, vaultDir, env = process.env)
   const target = destination(source, requested, { vaultDir, env });
   const parent = path.dirname(target);
   fs.mkdirSync(parent, { recursive: true });
-  return withDeployLock(target, (assertOwner, transactionPath) => {
+  return withDeployLock(target, (assertOwner, transactionPath, parentIdentity) => {
     const tmp = fs.mkdtempSync(path.join(parent, stagingPrefix));
+    const stagingIdentity = directoryIdentity(tmp);
     let result, failure;
     try {
       const next = path.join(tmp, "next");
       fs.mkdirSync(next);
+      const newDirectoryIdentity = directoryIdentity(next);
       stageRuntime(source, next);
-      result = publish(tmp, target, assertOwner, transactionPath, () => {
+      result = publish({ tmp, target, assertOwner, transactionPath, parentIdentity, stagingIdentity, newDirectoryIdentity }, () => {
         // Staging includes subprocesses. Recheck the live preferences and
         // target aliases at publication, not just at the original preflight.
         const current = destination(source, requested, { vaultDir, env });
@@ -885,10 +1179,19 @@ export function deployRuntime(sourceDir, targetDir, vaultDir, env = process.env)
     } catch (err) {
       failure = err;
     }
-    if (!failure?.transactionPath && !result?.transactionPath) {
-      const cleanup = failure?.backupPath && contains(tmp, failure.backupPath) ? path.join(tmp, "next") : tmp;
+    // Even a throwing exclusive creation can leave a durable transaction.
+    // Do not sweep its evidence, or a substituted staging directory.
+    const replaced = result?.mode === "atomic" && result.previousDigest !== undefined;
+    if (!failure?.transactionPath && !result?.transactionPath && !replaced) {
       try {
-        fs.rmSync(cleanup, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+        assertOwner();
+        checkDirectory(tmp, stagingIdentity);
+        if (lstat(transactionPath)) {
+          const details = { transactionPath, stagingPath: tmp, recovery, retryable: false };
+          if (failure) Object.assign(failure, details, { details });
+          throw new Error("Outstanding transaction: " + transactionPath);
+        }
+        removeStaging(tmp);
       } catch (err) {
         if (failure) failure.message += "; staging cleanup failed: " + err.message;
         else {

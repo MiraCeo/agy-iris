@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
+import { InvalidParamsError, IrisVault, sha256Buffer } from "../src/vault.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = path.join(REPO_ROOT, "src", "cli.mjs");
@@ -58,6 +59,14 @@ test("a failed hardlink must never publish by rename; cleanup failure is not a f
   cleanup.mock.restore(); // Node 20's recursive fixture cleanup calls unlinkSync with Buffer paths.
   assert.equal(published.deduplicated, false);
   assert.deepEqual(fs.readFileSync(published.blobPath), fs.readFileSync(img));
+  const report = vault.verify();
+  assert.equal(report.ok, false);
+  assert.equal(report.code, "HARDLINK_REPAIR_REQUIRED");
+  assert.equal(report.repairableBlobLinks, 1);
+  assert.throws(() => vault.rebuildIndex(), { code: report.code, message: /--repair-links/ });
+  assert.equal(vault.rebuildIndex({ repairLinks: true }).repairedBlobLinks, 1);
+  assert.equal(fs.lstatSync(published.blobPath).nlink, 1);
+  assert.equal(vault.verify().ok, true);
 });
 
 test("first verified write rejects a damaged staging file before publishing to a fresh vault", (t) => {
@@ -507,6 +516,94 @@ test("verifyReadOnly and CLI verify audit the same raw state without writing .va
   assert.equal(locks.mock.callCount(), 0);
 });
 
+test("read-only index never initializes, locks or recovers; its default query mode is not a corruption fallback", t => {
+  const { vault, img } = sample(t);
+  const writer = new IrisVault(vault.root);
+  const locks = t.mock.method(vault, "withLock");
+  const recoveries = t.mock.method(vault, "recoverPendingLocked");
+  const mkdir = t.mock.method(fs, "mkdirSync");
+  assert.deepEqual(vault.loadIndexReadOnly().items, {});
+  assert.equal(mkdir.mock.callCount(), 0);
+  assert.equal(fs.existsSync(vault.root), false);
+  mkdir.mock.restore();
+  const { sha256 } = writer.ingestFile(img);
+  const index = writer.loadIndex();
+  delete index.items[sha256].lastSeenAt;
+  fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+  writer.withLock(() => assert.deepEqual(vault.loadIndexReadOnly(), index));
+  assert.throws(() => vault.loadIndexReadOnly({ forQuery: false }), { code: "VAULT_INVALID" });
+  fs.writeFileSync(vault.indexPath, "{");
+  assert.throws(() => vault.loadIndexReadOnly(), { code: "VAULT_INVALID", message: /JSON/ });
+  fs.unlinkSync(vault.indexPath);
+  assert.throws(() => vault.loadIndexReadOnly(), { code: "VAULT_INVALID", message: /missing/ });
+  assert.equal(locks.mock.callCount(), 0);
+  assert.equal(recoveries.mock.callCount(), 0);
+});
+
+test("read-only index validates every draft before reporting pending recovery and gives deletes precedence", t => {
+  const { vault, img } = sample(t);
+  const { sha256 } = vault.ingestFile(img);
+  const { note, noteRev, blobIdentity, item } = vault.readDeleteTarget(sha256);
+  const file = path.join(vault.pendingDir, sha256 + ".json");
+  const other = path.join(vault.pendingDir, "f".repeat(64) + ".json");
+  const intent = { schemaVersion: 1, operationId: randomUUID(), sha256 };
+  const index = fs.readFileSync(vault.indexPath);
+  const locks = t.mock.method(vault, "withLock");
+  const raw = t.mock.method(vault, "loadIndexRaw");
+  const pending = {
+    code: "PENDING_RECOVERY",
+    details: { code: "PENDING_RECOVERY", pendingRecovery: true, recovery: "rebuild-index", retryable: false },
+  };
+  for (const draft of [
+    { ...intent, kind: "create", note, noteDigest: sha256Buffer(JSON.stringify(note)) },
+    { ...intent, kind: "reindex" },
+  ]) {
+    fs.writeFileSync(file, JSON.stringify(draft));
+    assert.throws(() => vault.assertIndexReadable(), pending);
+    assert.throws(() => vault.loadIndexReadOnly(), pending);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), draft);
+  }
+  fs.writeFileSync(other, "{");
+  assert.throws(() => vault.loadIndexReadOnly(), SyntaxError);
+  fs.writeFileSync(other, "{}");
+  assert.throws(() => vault.assertIndexReadable(), /Invalid pending intent/);
+  fs.writeFileSync(file, JSON.stringify({ ...intent, kind: "delete" }));
+  assert.throws(() => vault.assertIndexReadable(), { code: "DELETE_RECOVERY_REQUIRED" });
+  fs.writeFileSync(file, JSON.stringify({ ...intent, kind: "delete", ext: item.ext, noteDigest: noteRev, blobIdentity }));
+  assert.throws(() => vault.loadIndexReadOnly(), { code: "DELETE_PENDING" });
+  fs.linkSync(file, img + ".alias");
+  assert.throws(() => vault.loadIndexReadOnly(), { code: "UNSAFE_VAULT_ENTRY" });
+  assert.equal(raw.mock.callCount(), 0);
+  assert.equal(locks.mock.callCount(), 0);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), index);
+  assert.equal(fs.existsSync(vault.lockPath), false);
+});
+
+test("read-only pending races re-enumerate once on disappearance, never hiding I/O errors", t => {
+  const { vault, img } = sample(t);
+  const { sha256 } = vault.ingestFile(img);
+  const file = path.join(vault.pendingDir, sha256 + ".json");
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, operationId: randomUUID(), kind: "reindex", sha256 }));
+  const read = vault.readIntent.bind(vault);
+  for (const code of ["EACCES", "EIO", "ENOENT"]) {
+    const fault = t.mock.method(vault, "readIntent", (file, options) => {
+      if (options?.deleteOnly) return read(file, options);
+      throw Object.assign(new Error(code), { code });
+    });
+    assert.throws(() => vault.loadIndexReadOnly(), { code });
+    assert.equal(fault.mock.callCount(), code === "ENOENT" ? 4 : 2);
+    fault.mock.restore();
+  }
+  const enumerate = vault.pendingFiles.bind(vault);
+  const race = t.mock.method(vault, "pendingFiles", () => {
+    const files = enumerate();
+    if (files.length) fs.unlinkSync(file);
+    return files;
+  });
+  assert.equal(vault.loadIndexReadOnly().items[sha256].seenCount, 1);
+  assert.equal(race.mock.callCount(), 2);
+});
+
 test("a live writer keeps its lock beyond 30s; a timed-out writer can retry after release", (t) => {
   const { vault, img } = sample(t);
   const { sha256 } = vault.ingestFile(img);
@@ -515,7 +612,9 @@ test("a live writer keeps its lock beyond 30s; a timed-out writer can retry afte
   vault.withLock(() => {
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(vault.lockPath, old, old);
-    assert.throws(appendB, /timed out|timeout/i);
+    assert.throws(appendB, {
+      code: "VAULT_BUSY", message: /Timed out/, details: { code: "VAULT_BUSY", retryable: true },
+    });
     vault.appendNote(sha256, { level: "overview", content: "A" });
   });
   appendB();

@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { executeAppTool } from "../src/app-router.mjs";
 import { beginUpload } from "../src/app-upload.mjs";
-import { createMcpHandler } from "../src/mcp-server.mjs";
-import { droppedEvents, MAX_LOG_BYTES, readOperations, recordOperation, recordResult, resultDiagnostics } from "../src/operation-log.mjs";
+import { createMcpHandler, MAX_INLINE_BYTES } from "../src/mcp-server.mjs";
+import {
+  droppedEvents, inspectTotalBytes, MAX_LOG_BYTES, readOperations, recordOperation, recordResult, resultDiagnostics,
+} from "../src/operation-log.mjs";
 import { sha256Buffer } from "../src/shared.mjs";
 import { IrisVault } from "../src/vault.mjs";
 import { runNode } from "./run-node.mjs";
@@ -39,7 +41,7 @@ function fixture(t) {
     assert.equal(response.result.isError, false);
     return JSON.parse(response.result.content[0].text);
   };
-  return { vault, tmp, file, current, previous, lock, model };
+  return { vault, tmp, file, current, previous, lock, model, run };
 }
 
 const app = (name, args) => executeAppTool("iris_app_" + name, args);
@@ -101,6 +103,99 @@ test("diagnostics use resolved identities and cache-backed layouts, never raw re
       assert.deepEqual(project(parts), { ref, strategy });
     }
   }
+});
+
+test("H3: inspect bytes count resolved originals, not failed slots or preview bytes; invalid totals stay absent", t => {
+  const { vault, current } = fixture(t);
+  vault.ensureLayout();
+  const row = { sha256: "a".repeat(64), bytes: 13 };
+  assert.equal(inspectTotalBytes([row, row, { ...row, archiveCommitted: true, overviewError: "no preview" },
+    { error: "missing", bytes: 101 }, { ...row, noteCommitted: false }]), 39);
+  assert.equal(inspectTotalBytes([{ error: "missing" }]), 0);
+  assert.equal(inspectTotalBytes([{ ...row, bytes: Number.MAX_SAFE_INTEGER }]), Number.MAX_SAFE_INTEGER);
+  for (const bytes of [undefined, -1, 0.5, "1", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(inspectTotalBytes([row, { ...row, bytes }]), undefined);
+  }
+  // An explicitly unknown pre-truncation total must not fall back to a
+  // plausible but incomplete sum of the remaining receipt fields.
+  const compact = { truncated: true, items: [{ bytes: 13 }] };
+  for (const totalBytes of [undefined, 0, 26]) {
+    recordResult(vault, "inspect", performance.now(), compact, null, { source: "mcp", totalBytes });
+  }
+  recordResult(vault, "inspect", performance.now(), { items: [row, row] }, null, { source: "cli" });
+  const logs = read(current).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(logs.map(entry => entry.bytes), [undefined, 0, 26, 26]);
+  assert.ok(logs.every(entry => !("totalBytes" in entry) && !("items" in entry)));
+});
+
+test("H3: a failed overview keeps archived bytes; completely unresolved input logs zero", t => {
+  const { vault, file, tmp, model, run } = fixture(t);
+  fs.writeFileSync(file, fs.readFileSync(file).subarray(0, 33)); // Valid IHDR without pixels.
+  const report = model("inspect", { paths: [file], overview: true });
+  assert.ok(report.items[0].archiveCommitted && report.items[0].overviewError);
+  const missing = run({ jsonrpc: "2.0", id: 3, method: "tools/call", params: {
+    name: "iris_inspect", arguments: { paths: [path.join(tmp, "missing.png")] },
+  } });
+  assert.equal(missing.result.isError, true);
+  const [unresolved, preview] = readOperations(vault).items;
+  assert.equal(unresolved.bytes, 0);
+  assert.equal(preview.bytes, fs.statSync(file).size);
+  assert.equal(preview.ok, false);
+  assert.ok(!("cached" in preview));
+});
+
+test("H3: overflow cannot become a partial sum when inspect drops per-row bytes", t => {
+  const { vault, file, run } = fixture(t);
+  const image = vault.ingestFile(file);
+  const rows = Array.from({ length: 20 }, () => ({ ...image }));
+  rows.at(-1).bytes = Number.MAX_SAFE_INTEGER;
+  t.mock.method(IrisVault.prototype, "inspect", () => rows);
+  const reply = run({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+    name: "iris_inspect", arguments: { paths: rows.map(row => row.sha256) },
+  } });
+  const report = JSON.parse(reply.result.content[0].text);
+  assert.ok(report.truncated && report.items.some(row => row.bytes === undefined));
+  const [log] = readOperations(vault).items;
+  assert.equal(log.ok, true);
+  assert.ok(!("bytes" in log));
+});
+
+test("H3: 15/19/20-slot inspect receipts log pre-truncation bytes once per input, including repeated SHA", t => {
+  const { vault, tmp, file, current, run } = fixture(t);
+  const other = path.join(tmp, "other.png");
+  fs.writeFileSync(other, PNG.sync.write(new PNG({ width: 17, height: 29 })));
+  const { sha256 } = vault.ingestFile(file, { userTitle: "私密\u0001".repeat(40) });
+  const second = vault.ingestFile(other);
+  const bytes = fs.statSync(file).size, otherBytes = fs.statSync(other).size;
+  const missing = path.join(tmp, "缺失".repeat(30) + ".png");
+  let omittedBytes = false;
+  for (const count of [15, 19, 20]) {
+    const failed = count === 19 ? 1 : 0;
+    const paths = Array(count - 1 - failed).fill(count === 20 ? file : sha256);
+    if (failed) paths.unshift(missing);
+    paths.push(second.shortId);
+    const expected = (count - 1 - failed) * bytes + otherBytes;
+    const delivery = run({ jsonrpc: "2.0", id: count, method: "tools/call", params: {
+      name: "iris_inspect", arguments: { paths },
+    } }, { deferBatch: true });
+    const [event] = delivery.events;
+    assert.equal(event.totalBytes, expected);
+    assert.deepEqual(event.diagnostics, { source: "mcp" });
+    assert.ok(!("data" in event) && !("items" in event));
+    const text = delivery.finish().result.content[0].text;
+    assert.ok(Buffer.byteLength(text) <= MAX_INLINE_BYTES);
+    const report = JSON.parse(text);
+    assert.ok(report.truncated && !("totalBytes" in report));
+    assert.deepEqual([report.count, report.failed, report.partial], [count, failed, !!failed]);
+    omittedBytes ||= report.items.some(item => item.ok && !("bytes" in item));
+    delivery.log();
+    const [log] = readOperations(vault).items;
+    assert.deepEqual([log.event, log.ok, log.bytes], ["inspect", !failed, expected]);
+  }
+  assert.ok(omittedBytes, "fixture must exercise a lossy bytes projection");
+  const raw = read(current);
+  assert.equal(raw.trim().split("\n").length, 3);
+  for (const token of [sha256, second.sha256, file, "私密", "缺失", "totalBytes"]) assert.ok(!raw.includes(token));
 });
 
 test("32 deferred audits survive a prewarm overflow and both queues flush only to their own vault", t => {
@@ -431,4 +526,16 @@ test("linked optional directories are not followed, and cannot turn a good CAS i
   assert.equal(result.warnings.length, 3);
   assert.equal((await app("logs", {})).isError, true);
   assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test("H1: operation log allowlist preserves HARDLINK_REPAIR_REQUIRED without downgrading to FAILED", t => {
+  const { vault } = fixture(t);
+  vault.ensureLayout();
+  recordOperation(vault, "verify", { ok: false, code: "HARDLINK_REPAIR_REQUIRED", source: "app" });
+  recordOperation(vault, "rebuild-index", { ok: false, code: "HARDLINK_REPAIR_REQUIRED", source: "cli" });
+  const rows = readOperations(vault).items;
+  assert.deepEqual(rows.map(r => [r.event, r.ok, r.code, r.source]), [
+    ["rebuild-index", false, "HARDLINK_REPAIR_REQUIRED", "cli"],
+    ["verify", false, "HARDLINK_REPAIR_REQUIRED", "app"],
+  ]);
 });

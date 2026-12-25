@@ -179,10 +179,10 @@ export class IndexQueries {
     this.#cache.delete(key);
   }
 
-  // Bracket the index read and serialization. A fresh page must not bind
-  // pre-delete rows to a post-delete generation during a concurrent rename.
+  // Bracket the index read and serialization, including frozen continuations.
+  // Pending intents block this attempt; only a changed deleteGen expires it.
   checkGeneration(page, vault) {
-    vault.assertNoDeletePending();
+    vault.assertIndexReadable();
     const { deleteGen } = readGenerations(vault.root);
     if (page.deleteGen === undefined) page.deleteGen = deleteGen;
     if (page.deleteGen !== deleteGen) {

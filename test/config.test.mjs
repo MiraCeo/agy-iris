@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { deploymentPaths, previewVault, resolveConfig, updateConfig, withConfigLock } from "../src/config.mjs";
 import { beginUpload, cancelUpload } from "../src/app-upload.mjs";
+import { executeTool, startStdioServer } from "../src/mcp-server.mjs";
 import { recordOperation } from "../src/operation-log.mjs";
 import { physicalKey } from "../src/shared.mjs";
 import { IrisVault } from "../src/vault.mjs";
@@ -91,6 +93,52 @@ test("Windows UI-only preferences do not suppress read-only adoption of a Vault 
   assert.equal(fs.existsSync(vault.lockPath), false);
   assert.equal(resolveConfig(opts).source, "config");
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ["prefs.json"]);
+});
+
+test("H6: stdio startup cleans expired legacy uploads without pinning a first-run preference", async t => {
+  const { legacyDir, file, opts } = fixture(t, "win32");
+  const vault = new IrisVault(legacyDir);
+  const { uploadId } = beginUpload(vault, { originalName: "tmp.png", bytes: 100, via: "app-paste" });
+  const dir = path.join(vault.uploadsDir, uploadId);
+  const session = path.join(dir, "session.json");
+  fs.writeFileSync(session, JSON.stringify({ ...JSON.parse(fs.readFileSync(session)), updatedAt: Date.now() - 700000 }));
+
+  await startStdioServer({ input: Readable.from([]), output: new Writable(), configOptions: opts });
+  assert.equal(fs.existsSync(dir), false);
+  assert.equal(fs.existsSync(path.dirname(file)), false);
+});
+
+test("H6: iris_index reads one Windows preference snapshot without adopting or waiting for either lock", t => {
+  const { legacyDir, file, opts, write, read } = fixture(t, "win32");
+  const vault = new IrisVault(legacyDir);
+  vault.saveIndex({ items: {} });
+  write(); // UI preferences only: the first writer would pin the legacy archive.
+  const locks = [file + ".lock", vault.lockPath];
+  for (const lock of locks) fs.mkdirSync(lock);
+
+  // Keep the read-only query contract local to this request. The Windows
+  // selection probe still runs against the actual vault and preferences.
+  t.mock.method(IrisVault, "forRequest", root => {
+    assert.equal(root, vault.root);
+    return {
+      root, physicalKey: vault.physicalKey,
+      assertIndexReadable() {},
+      loadIndexReadOnly(options) {
+        assert.deepEqual(options, { forQuery: true });
+        return vault.loadIndexRaw(options);
+      },
+    };
+  });
+  const open = t.mock.method(fs, "openSync");
+  const mkdir = t.mock.method(fs, "mkdirSync");
+  const sleep = t.mock.method(Atomics, "wait");
+  const result = executeTool("iris_index", {}, { configOptions: { ...opts, lockTimeoutMs: 0 } });
+  assert.deepEqual(JSON.parse(result.text), { matched: 0, items: [], nextCursor: null });
+  assert.equal(open.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+  assert.equal(mkdir.mock.callCount(), 0);
+  assert.equal(sleep.mock.callCount(), 0);
+  assert.deepEqual(read(), prefs);
+  for (const lock of locks) assert.ok(fs.statSync(lock).isDirectory());
 });
 
 for (const mode of ["missing", "empty", "unrelated"]) {

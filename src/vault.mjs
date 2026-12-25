@@ -391,9 +391,69 @@ function noteReceipt({ item, notePath, pending, indexUpdated, deduplicated, arch
 // missing authorities, links, permission failures or errors from onTemp.
 function reportTemp(vault, file, onTemp) {
   let stat;
-  try { stat = checkNode(vault.absPath(file)); }
+  try { stat = fs.lstatSync(vault.absPath(file), { bigint: true }); }
   catch (err) { if (err.code !== "ENOENT") throw err; }
-  if (stat) onTemp?.(file, stat.size);
+  if (stat && !stat.isFile()) throw governanceError("UNSAFE_VAULT_ENTRY");
+  if (stat) onTemp?.(file, Number(stat.size));
+  return stat;
+}
+
+// Only the three exact names used by commitLocked, probeLocalFile and
+// atomicWriteFile(exclusive) can witness a stranded publication. In particular
+// the stream staging name says nothing about the SHA of its eventual blob.
+function publicationName(root, canonical, alias) {
+  const { kind, sha, file } = canonical;
+  const dir = path.dirname(alias.file);
+  const name = path.basename(alias.file);
+  if (kind !== alias.kind || !alias.temp) return false;
+  if (kind === "blob" && dir === path.join(root, "blobs")) {
+    return OPERATION_ID_RE.test(name.slice(1, -4));
+  }
+  if (dir !== path.dirname(file)) return false;
+  if (kind === "blob") {
+    return name.startsWith("." + sha + ".") && OPERATION_ID_RE.test(name.slice(sha.length + 2, -4));
+  }
+  const prefix = "." + sha + ".json.";
+  if (!name.startsWith(prefix)) return false;
+  const match = /^([1-9]\d{0,9})\.[0-9a-f]{12}\.tmp$/.exec(name.slice(prefix.length));
+  return !!match && Number(match[1]) <= 0xffffffff;
+}
+
+// First prove the two names exhaust the physical link set. The pair audit
+// below must still prove the shard, extension, digest, header and note.
+function inspectPublicationLinks({ root, entries }) {
+  const groups = new Map(), candidates = [], unsafe = [];
+  for (const entry of entries.values()) {
+    const { dev, ino, nlink } = entry;
+    if (nlink === 1n) continue;
+    const key = dev + ":" + ino;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(entry);
+  }
+  for (const group of groups.values()) {
+    const canonical = group.find(entry => entry.sha);
+    const alias = group.find(entry => entry.temp);
+    if (group.length !== 2 || !canonical || !alias || canonical.ino === 0n ||
+        canonical.nlink !== 2n || alias.nlink !== 2n || !publicationName(root, canonical, alias)) {
+      unsafe.push("Unproven archive link: " + group.map(entry => entry.file).join(", "));
+      continue;
+    }
+    candidates.push({ canonical, alias });
+  }
+  return { candidates, unsafe };
+}
+
+function linkDiagnostic(linkIssues, repairPlan) {
+  if (linkIssues.length) {
+    return { code: "UNSAFE_VAULT_ENTRY", message: "UNSAFE_VAULT_ENTRY: " + linkIssues.join(" | ") };
+  }
+  if (!repairPlan.length) return null;
+  const repairableBlobLinks = repairPlan.filter(link => link.canonical.kind === "blob").length;
+  return {
+    code: "HARDLINK_REPAIR_REQUIRED", repairRequired: true,
+    repairableBlobLinks, repairableNoteLinks: repairPlan.length - repairableBlobLinks,
+    message: "Residual publication hardlinks: stop all writers and run agy-iris rebuild-index --repair-links.",
+  };
 }
 
 function hasAnyFilesRecursive(dir) {
@@ -671,6 +731,8 @@ function recommend(item) {
 }
 
 export class IrisVault {
+  #ownedLock;
+
   // Config-lock timeouts and config path overrides aren't vault options.
   static forRequest(root, { maxCrops, maxThumbs, maxThumbBytes } = {}) {
     return new IrisVault(root, { maxCrops, maxThumbs, maxThumbBytes });
@@ -753,10 +815,11 @@ export class IrisVault {
         if (performance.now() >= deadline) {
           // An upload can race another owner between its lock check and
           // acquisition. Contention is not proof of a failed unlock.
-          if (uploadOperation) {
-            throw Object.assign(new Error("VAULT_BUSY"), { code: "VAULT_BUSY", details: { retryable: true } });
-          }
-          throw new Error(`Timed out waiting for ${this.lockPath}; never remove a live lock. Stop all writers before manual recovery.`);
+          const message = uploadOperation ? "VAULT_BUSY" :
+            `Timed out waiting for ${this.lockPath}; never remove a live lock. Stop all writers before manual recovery.`;
+          throw Object.assign(new Error(message), {
+            code: "VAULT_BUSY", details: { code: "VAULT_BUSY", retryable: true },
+          });
         }
       }
     }
@@ -813,8 +876,10 @@ export class IrisVault {
       }
       throw err;
     }
+    this.#ownedLock = { owner, lockId };
     this._lockDepth = 1;
     return beforeUnlock => {
+      this.#ownedLock = undefined;
       this._lockDepth = 0;
       beforeUnlock?.();
       let ownerRemoved = false, inAsyncRetry = false;
@@ -913,7 +978,7 @@ export class IrisVault {
 
   pendingFiles(onTemp) {
     this.directory(this.pendingDir);
-    if (!fs.existsSync(this.pendingDir)) return [];
+    if (!checkNode(this.pendingDir, "dir")) return [];
     const pending = [];
     for (const name of fs.readdirSync(this.pendingDir)) {
       if (name.startsWith(".") && name.endsWith(".tmp")) {
@@ -925,6 +990,40 @@ export class IrisVault {
       pending.push(file);
     }
     return pending;
+  }
+
+  // A read-only consumer may neither recover nor silently skip drafts. Give
+  // deletes precedence, then validate *all* remaining files before reporting
+  // an ordinary recovery requirement. Only a disappearing intent is benign.
+  assertIndexReadable() {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const files = this.pendingFiles();
+        this.assertNoDeletePending(files);
+        for (const file of files) {
+          if (this.readIntent(file).kind === "delete") throw deletePending();
+        }
+        if (files.length) throw governanceError("PENDING_RECOVERY", {
+          pendingRecovery: true, recovery: "rebuild-index", retryable: false,
+        });
+        return;
+      } catch (err) {
+        if (err.code === "ENOENT" && !attempt) continue;
+        if (err instanceof InvalidVaultEntryError) throw governanceError("UNSAFE_VAULT_ENTRY");
+        throw err;
+      }
+    }
+  }
+
+  loadIndexReadOnly({ forQuery = true } = {}) {
+    this.assertIndexReadable();
+    try {
+      return this.loadIndexRaw({ forQuery });
+    } catch (err) {
+      // Keep the parser/validation diagnostic and propagate OS failures as-is.
+      if (!err.code) Object.assign(err, { code: "VAULT_INVALID", details: { code: "VAULT_INVALID" } });
+      throw err;
+    }
   }
 
   loadIndex(options) {
@@ -1432,7 +1531,10 @@ export class IrisVault {
   }
 
   resolveRef(ref, opts = {}) {
-    const index = this.loadIndex();
+    return this.#resolveFromIndex(this.loadIndex(), ref, opts);
+  }
+
+  #resolveFromIndex(index, ref, opts) {
     // Recovery can succeed but leave its lock behind. Notify the batch
     // before any SHA lookup or layout validation can throw.
     if (index.lockReleased === false) opts.onRecoveryLockFailure?.(releaseStatus(index));
@@ -1459,6 +1561,47 @@ export class IrisVault {
     return item;
   }
 
+  #inspectVersion() {
+    const root = dirIdentityState(this.root);
+    if (root.error) throw root.error;
+    if (root.state === "changed") throw governanceError("UNSAFE_VAULT_ENTRY");
+    return {
+      physicalKey: this.physicalKey, rootIdentity: root.id, indexVersion: indexVersion(this),
+      deleteGen: readGenerations(this.root).deleteGen,
+    };
+  }
+
+  #inspectIndex(reader) {
+    const snapshot = reader.snapshot;
+    reader.snapshot = null; // no stale fallback on an error, recovery or failed unlock
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.pendingFiles().length) return this.loadIndex();
+      const before = this.#inspectVersion();
+      const reuse = !attempt && snapshot && snapshot.physicalKey === before.physicalKey &&
+        snapshot.rootIdentity === before.rootIdentity && snapshot.indexVersion === before.indexVersion &&
+        snapshot.deleteGen === before.deleteGen;
+      let index;
+      try {
+        index = reuse ? snapshot.index : this.loadIndexRaw();
+      } catch (err) {
+        // A concurrent publication can also produce the missing-index
+        // diagnostic rather than ENOENT. Never retry a stable corrupt index.
+        if (err.code && err.code !== "ENOENT") throw err;
+        if (this.pendingFiles().length) return this.loadIndex();
+        if (!isDeepStrictEqual(before, this.#inspectVersion())) continue;
+        throw err;
+      }
+      if (index.lockReleased === false || index.pendingRecovery) return index;
+      if (this.pendingFiles().length) return this.loadIndex();
+      if (!isDeepStrictEqual(before, this.#inspectVersion())) continue;
+      if (before.rootIdentity && !before.rootIdentity.endsWith(":0") && before.indexVersion !== "missing") {
+        reader.snapshot = reuse ? snapshot : { ...before, index };
+      }
+      return index;
+    }
+    throw governanceError("VAULT_CHANGED");
+  }
+
   // Keep the projected item until rendering finishes. Each edit and each cache
   // operation takes its own lock; no lock spans this batch.
   inspect(paths, meta = {}, join) {
@@ -1482,6 +1625,7 @@ export class IrisVault {
       throw new InvalidParamsError("overview=true accepts at most 3 items");
     }
     const previews = new Map();
+    const reader = { snapshot: null };
     const protectedPaths = meta.protectedPaths ?? new Set();
     const auto = meta.overview === undefined && paths.length === 1;
     let offline = false;
@@ -1496,7 +1640,7 @@ export class IrisVault {
       }
       try {
         const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
-        const record = this.inspectRecord(ref, meta, bySha);
+        const record = this.inspectRecord(ref, meta, bySha, reader);
         offline = record.lockReleased === false;
         const { item } = record;
         const result = this.buildInspectResult(item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
@@ -1506,6 +1650,7 @@ export class IrisVault {
         if (!result.pixelOpsSupported || !(meta.overview || eligible)) continue;
 
         if (!previews.has(item.sha256)) {
+          reader.snapshot = null; // never carry an index across cache work or a yield
           try {
             const plan = prepareOverview(this, item, { layout: "auto", protectedPaths });
             const pending = join?.(item, plan.artifacts);
@@ -1536,16 +1681,18 @@ export class IrisVault {
           } catch (err) {
             offline = err.details?.lockReleased === false;
             previews.set(item.sha256, {
-              code: "RENDER_FAILED", renderCompleted: false, retryBy: "sha256",
+              code: err.code === "VAULT_BUSY" ? err.code : "RENDER_FAILED", renderCompleted: false, retryBy: "sha256",
               ...err.details, overviewError: shorten(err.message, 240),
             });
           }
         }
       } catch (err) {
-        offline = err.details?.lockReleased === false;
+        reader.snapshot = null;
+        offline ||= err.details?.lockReleased === false;
         items.push({ input: shorten(ref, 240), code: err.code || "INSPECT_FAILED", ...err.details, error: shorten(err.message, 240) });
       }
     }
+    reader.snapshot = null;
     if (paths.length > 1 && !meta.protectedPaths && protectedPaths.size && !offline) {
       const refresh = this.refreshOutputs(protectedPaths);
       for (const [sha, preview] of previews) {
@@ -1559,19 +1706,27 @@ export class IrisVault {
       const preview = previews.get(item.sha256);
       if (!preview || item.error || item.indexUpdated === false || item.pendingRecovery) continue;
       Object.assign(item, preview);
+      // A preview is shared by SHA, but only some slots committed an ingest.
+      if (item.code === "VAULT_BUSY" && item.archiveCommitted) item.retryable = false;
       item.recommendation = recommend(item);
       if (preview.overviewPath) preview.overviewCached = true; // later references reuse this result
     }
     return items;
   }
 
-  inspectRecord(ref, meta, bySha) {
-    if (!bySha) return this.edit(ref, meta, { forcePath: true });
-    if (!meta.project && !meta.tags?.length && meta.userTitle === undefined && !normalizeConversationId(meta.conversationId)) {
-      const item = this.resolveRef(ref, { autoIngest: false });
-      return { item, deduplicated: true, ...releaseStatus(item) };
+  inspectRecord(ref, meta, bySha, reader) {
+    if (!bySha || meta.project || meta.tags?.length || meta.userTitle !== undefined || normalizeConversationId(meta.conversationId)) {
+      if (reader) reader.snapshot = null;
+      return this.edit(ref, meta, bySha ? { bySha: true } : { forcePath: true });
     }
-    return this.edit(ref, meta, { bySha: true });
+    const index = reader ? this.#inspectIndex(reader) : this.loadIndex();
+    try {
+      const item = this.#resolveFromIndex(index, ref, { autoIngest: false });
+      return { item, deduplicated: true, ...releaseStatus(item) };
+    } catch (err) {
+      if (index.lockReleased === false) err.details = { ...err.details, ...releaseStatus(index) };
+      throw err;
+    }
   }
 
   ingestFile(filePath, meta = {}) {
@@ -1909,38 +2064,53 @@ export class IrisVault {
   #inventory(onTemp) {
     this.checkLayout();
     const errors = [];
-    const collect = (root, pattern) => {
+    const entries = new Map();
+    const dirs = new Map([[this.root, dirIdentity(this.root)]]);
+    const collect = (root, kind, pattern) => {
       const files = new Map();
       const walk = dir => {
+        const directory = dirIdentityState(dir);
+        if (directory.error) throw directory.error;
+        if (directory.state !== "ok") throw governanceError("UNSAFE_VAULT_ENTRY");
+        dirs.set(dir, directory.id);
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, entry.name);
-          if (!entry.isDirectory() && entry.name.startsWith(".") && entry.name.endsWith(".tmp")) {
-            reportTemp(this, full, onTemp);
-            continue;
-          }
-          checkNode(full, entry.isDirectory() ? "dir" : "file");
+          const temp = entry.name.startsWith(".") && entry.name.endsWith(".tmp");
           if (entry.isDirectory()) {
+            if (temp || pattern.test(entry.name)) throw governanceError("UNSAFE_VAULT_ENTRY");
             walk(full);
             continue;
           }
+          const stat = temp ? reportTemp(this, full, onTemp) : fs.lstatSync(full, { bigint: true });
+          if (temp && !stat) continue; // a staging writer finished between readdir and lstat
+          if (!stat?.isFile()) throw governanceError("UNSAFE_VAULT_ENTRY");
+          const { dev, ino, nlink, size, mtimeNs, ctimeNs } = stat;
+          const identity = { file: full, kind, temp, dev, ino, nlink, size, mtimeNs, ctimeNs };
+          entries.set(full, identity);
+          if (temp) continue;
           const match = pattern.exec(entry.name);
           if (!entry.isFile() || !match || files.has(match[1])) {
             errors.push(`Unexpected or duplicate archive file: ${full}`);
             continue;
           }
+          identity.sha = match[1];
           files.set(match[1], full);
         }
       };
-      if (fs.existsSync(root)) walk(root);
+      if (checkNode(root, "dir")) walk(root);
       return files;
     };
-    const blobs = collect(this.blobsDir, /^([a-f0-9]{64})\.[a-z0-9]+$/);
-    const notes = collect(this.notesDir, /^([a-f0-9]{64})\.json$/);
-    return { blobs, notes, errors };
+    const blobs = collect(this.blobsDir, "blob", /^([a-f0-9]{64})\.[a-z0-9]+$/);
+    const notes = collect(this.notesDir, "note", /^([a-f0-9]{64})\.json$/);
+    return { root: this.root, blobs, notes, errors, entries, dirs };
   }
 
   // Both recovery and verification validate physical pairs, including entries not in the index.
-  audit(previous, rebuilding, { blobs, notes, errors } = this.#inventory()) {
+  audit(previous, rebuilding, inventory = this.#inventory()) {
+    const { blobs, notes, errors } = inventory;
+    const { candidates, unsafe: linkIssues } = inspectPublicationLinks(inventory);
+    const linked = new Set(candidates.map(({ canonical }) => canonical.sha));
+    const verified = new Map();
     const candidate = emptyIndex();
     const migrations = [];
     let checkedBlobs = 0, checkedNotes = 0, totalBytes = 0;
@@ -1956,12 +2126,13 @@ export class IrisVault {
         if (blobs.get(sha) !== this.absPath(this.blobRelPath(sha, image.ext))) throw new Error("Noncanonical blob path");
         checkedBlobs++;
         totalBytes += image.bytes;
-        const note = this.loadNoteDoc(sha);
+        const { note, noteRev } = linked.has(sha) ? this.loadNoteWithRevision(sha) : { note: this.loadNoteDoc(sha) };
         const legacy = note.image.bitDepth === undefined || note.image.exifOrientation === undefined || !validStats(note);
         bindImage(note, image, old);
         const projected = projectIndexItemFromNote(note);
         const issues = validateIndexItem(sha, projected);
         if (issues.length) throw new Error(issues.join("; "));
+        if (noteRev) verified.set(sha, noteRev);
         if (legacy) {
           if (!rebuilding) throw new Error("Incomplete legacy fields; run rebuild-index");
           migrations.push(sha);
@@ -1981,11 +2152,59 @@ export class IrisVault {
         errors.push(`${sha}: ${err.message}`);
       }
     }
-    return { candidate, migrations, errors, checkedBlobs, checkedNotes, totalBytes };
+    // Link cleanup is never implicit in pending recovery. A stranded alias
+    // must not prevent a valid create draft from restoring a missing index.
+    const repairPlan = [];
+    for (const link of candidates) {
+      const noteRev = verified.get(link.canonical.sha);
+      if (noteRev) repairPlan.push({ ...link, noteRev });
+      else linkIssues.push("Unverified linked pair: " + link.canonical.file);
+    }
+    return { candidate, migrations, errors, linkIssues, repairPlan, checkedBlobs, checkedNotes, totalBytes };
   }
 
-  rebuildIndex() {
-    return this.withLock(() => {
+  #repairPublicationLink({ canonical, alias, noteRev }, inventory, item) {
+    const { sha } = canonical;
+    const pair = [inventory.blobs.get(sha), inventory.notes.get(sha)].map(file => inventory.entries.get(file));
+    const ancestors = new Set([this.root, this.blobsDir, this.notesDir, ...pair.map(entry => path.dirname(entry.file))]);
+    const unsafe = () => { throw governanceError("UNSAFE_VAULT_ENTRY"); };
+    const checkPaths = removed => {
+      if (!this.#ownedLock) unsafe();
+      const { owner, lockId } = this.#ownedLock;
+      captureOwnedLockId(this.directory(this.lockPath), owner, lockId, false);
+      for (const dir of ancestors) {
+        const id = inventory.dirs.get(dir);
+        if (!id || id.endsWith(":0") || dirIdentity(this.directory(dir)) !== id) unsafe();
+      }
+      for (const entry of [...pair, alias]) {
+        const stat = fs.lstatSync(this.absPath(entry.file), { bigint: true, throwIfNoEntry: false });
+        if (removed && entry === alias) {
+          if (stat) unsafe();
+          continue;
+        }
+        const unlinked = removed && entry === canonical;
+        if (!stat?.isFile() || stat.ino === 0n || stat.dev !== entry.dev || stat.ino !== entry.ino ||
+            stat.nlink !== (unlinked ? 1n : entry.nlink) || stat.size !== entry.size ||
+            stat.mtimeNs !== entry.mtimeNs || (!unlinked && stat.ctimeNs !== entry.ctimeNs)) unsafe();
+        // The other half of this pair might itself be next in the plan.
+        // Unlink changes ctime, not the identity or bytes of the survivor.
+        if (unlinked) Object.assign(entry, { nlink: 1n, ctimeNs: stat.ctimeNs });
+      }
+    };
+    const confirm = removed => {
+      checkPaths(removed);
+      this.verifyBlob(item);
+      if (this.loadNoteWithRevision(sha).noteRev !== noteRev) unsafe();
+      checkPaths(removed);
+    };
+    confirm(false);
+    fs.unlinkSync(alias.file);
+    this.syncDir(path.dirname(alias.file));
+    confirm(true);
+  }
+
+  rebuildIndex({ repairLinks = false } = {}) {
+    const rebuild = () => {
       this.checkLayout();
       const pending = this.recoverPendingLocked({ rebuilding: true });
       const previous = fs.existsSync(this.indexPath) ? this.readIndexMap() : emptyIndex();
@@ -2000,13 +2219,24 @@ export class IrisVault {
         }
         inventory.notes.delete(intent.sha256);
       }
-      const { candidate, migrations, errors, checkedNotes } = this.audit(previous, true, inventory);
+      const { candidate, migrations, errors, checkedNotes, linkIssues, repairPlan } = this.audit(previous, true, inventory);
+      const diagnostic = linkDiagnostic(linkIssues, repairPlan);
+      if (diagnostic && (linkIssues.length || repairLinks !== true)) {
+        const { message, ...details } = diagnostic;
+        throw Object.assign(new Error("rebuild-index aborted: " + [message, ...errors].join(" | ")), {
+          code: details.code, details,
+        });
+      }
       if (errors.length) throw new Error(`rebuild-index aborted: ${errors.join(" | ")}`);
+      for (const link of repairPlan) this.#repairPublicationLink(link, inventory, candidate.items[link.canonical.sha]);
       // Keep the exact raw digest of a retained 111/110 note valid until
       // its intent removal has been synced. A second crash must not turn a
       // routine v1 backfill into a contradictory delete witness.
       const deferred = new Set(Array.from(pending.deletes.values(), row => row.intent.sha256));
-      const result = { ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: 0 };
+      const result = {
+        ok: true, vaultDir: this.root, indexPath: this.indexPath, rebuiltItems: checkedNotes, migratedNotes: 0,
+        repairedBlobLinks: diagnostic?.repairableBlobLinks ?? 0, repairedNoteLinks: diagnostic?.repairableNoteLinks ?? 0,
+      };
       const migrate = sha => {
         const note = this.loadNoteDoc(sha);
         const item = candidate.items[sha];
@@ -2038,7 +2268,16 @@ export class IrisVault {
         return { ...result, indexUpdated: true, pendingRecovery: true, retryable: false, pendingError: shorten(err.message, 240) };
       }
       return result;
-    });
+    };
+    try {
+      return this.withLock(rebuild);
+    } catch (err) {
+      if (err instanceof InvalidVaultEntryError) {
+        err.code = "UNSAFE_VAULT_ENTRY";
+        err.details = { ...err.details, code: err.code };
+      }
+      throw err;
+    }
   }
 
   indexStats(index, projectClients = names => names) {
@@ -2131,7 +2370,7 @@ export class IrisVault {
         return { expired };
       }, { createRoot: false });
     } catch (err) {
-      return { expired: new Set(paths), ...err.details };
+      return { expired: new Set(paths), ...(err?.code === "VAULT_BUSY" ? {} : err?.details) };
     }
   }
 
@@ -2152,7 +2391,7 @@ export class IrisVault {
     const waitUntil = performance.now() + DELIVERY_LOCK_TIMEOUT_MS;
     let refreshedAt;
     const refuse = (group, err) => {
-      group.review = { ...err.details, expired: new Set(group.paths) };
+      group.review = { ...(err?.code === "VAULT_BUSY" ? {} : err?.details), expired: new Set(group.paths) };
     };
     try {
       for (const key of [...groups.keys()].sort()) {
@@ -2384,9 +2623,25 @@ export class IrisVault {
         }
       }
       if (pending.length && !index) return { ...result, ok: false, errors: inventory.errors };
-      const { errors, checkedBlobs, checkedNotes, totalBytes } = this.audit(index ?? this.loadIndexRaw(), false, inventory);
+      try {
+        index ??= this.loadIndexRaw();
+      } catch (err) {
+        // A missing or broken projection must not hide the required offline
+        // repair. Retain its diagnostic and audit only the physical pairs.
+        if (err.code || !Array.from(inventory.entries.values()).some(entry => entry.nlink !== 1n)) throw err;
+        inventory.errors.push(err.message);
+      }
+      const { errors, checkedBlobs, checkedNotes, totalBytes, linkIssues, repairPlan } =
+        this.audit(index ?? emptyIndex(), !index, inventory);
+      const diagnostic = linkDiagnostic(linkIssues, repairPlan);
+      if (diagnostic && !pending.length) {
+        const { message, ...details } = diagnostic;
+        Object.assign(result, details);
+        errors.push(message);
+      }
       return { ...result, checkedBlobs, checkedNotes, totalBytes, errors, ok: !errors.length };
     } catch (err) {
+      if (err instanceof InvalidVaultEntryError) result.code = "UNSAFE_VAULT_ENTRY";
       return { ...result, ...err.details, errors: [err.message], ok: false };
     }
   }

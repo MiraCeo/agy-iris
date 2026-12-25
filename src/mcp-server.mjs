@@ -22,7 +22,7 @@ import { cropEvidence } from "./crop-evidence.mjs";
 import { DeleteTokenStore, readGenerations } from "./governance.mjs";
 import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
-import { recordResult, resultDiagnostics } from "./operation-log.mjs";
+import { inspectTotalBytes, recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
 import { cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
@@ -31,7 +31,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.4.3",
+  version: "0.4.4",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -56,7 +56,7 @@ const observation = {
   level: { type: "string", enum: ["overview", "verified-1:1"] },
   content: string,
   region: {
-    type: "object",
+    type: "object", additionalProperties: false,
     properties: { x: integer, y: integer, w: integer, h: integer },
     required: coordinates,
   },
@@ -68,7 +68,7 @@ export const TOOLS = [
     name: "iris_inspect",
     description: "Archive paths or look up SHA refs. Single large supported images get one single/fold preview unless verified. Skip with overview:false for pages.",
     inputSchema: {
-      type: "object",
+      type: "object", additionalProperties: false,
       properties: {
         paths: { type: "array", items: string, minItems: 1, maxItems: 20 },
         overview: { type: "boolean", description: "Force previews (max 3 inputs) or skip. Batches default to metadata only." },
@@ -81,7 +81,7 @@ export const TOOLS = [
     name: "iris_overview",
     description: "Navigate with single/fold or read pages in order. Coordinates are original 0-based pixels. Honor pixelExact and maxNoteLevel.",
     inputSchema: {
-      type: "object",
+      type: "object", additionalProperties: false,
       properties: {
         ref,
         layout: { type: "string", enum: ["auto", "single", "fold", "pages"], description: "Auto selects single or fold. For pages join cropsDir and filePrefix + suffix." },
@@ -98,13 +98,13 @@ export const TOOLS = [
     name: "iris_crop",
     description: "Read 1:1 boxes OR a grid, max 32 tiles. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Overlap defaults to 60 px (120 for strips suggested). Grid expands both sides (2×overlap shared). Read outputPath or cropsDir/file.",
     inputSchema: {
-      type: "object",
+      type: "object", additionalProperties: false,
       properties: {
         ref,
         boxes: {
           type: "array", minItems: 1, maxItems: 32,
           items: {
-            type: "object",
+            type: "object", additionalProperties: false,
             properties: {
               x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" }, label: string,
             },
@@ -112,7 +112,7 @@ export const TOOLS = [
           },
         },
         grid: {
-          type: "object",
+          type: "object", additionalProperties: false,
           properties: {
             cols: integer, rows: integer,
             overlap: { ...integer, description: "Overrides top-level overlap. Both sides expand by this many pixels (2×overlap shared before clipping)." },
@@ -151,7 +151,7 @@ export const TOOLS = [
     name: "iris_index",
     description: 'Find past images by whitespace-separated AND terms. Rank by relevance, then sortBy newest first. Filter [since,until) with ISO timestamps or YYYY-MM-DD (UTC). Use fields:[] or fields:["title"] for compact sweeps. Follow nextCursor even on empty pages.',
     inputSchema: {
-      type: "object",
+      type: "object", additionalProperties: false,
       properties: {
         ...source, tag: string, query: string,
         noteStatus: { type: "string", enum: ["none", "overview", "verified-1:1"] },
@@ -406,7 +406,7 @@ function serializeOverview(result, vaultDir) {
 
 const COMMIT_FIELDS = [
   "blobPublished", "archiveCommitted", "noteCommitted", "indexUpdated", "pendingRecovery",
-  "recovery", "lockReleased", "lockRecovery", "retryable", "deduplicated",
+  "recovery", "recoveryRequired", "lockReleased", "lockRecovery", "retryable", "deduplicated",
   "renderCompleted", "retryBy", "retryAfterMs",
 ];
 
@@ -433,40 +433,97 @@ export function inspectReport(vault, results) {
   return { vaultDir: vault.root, count, succeeded, failed, overviewFailed, partial, truncated: false, items };
 }
 
-// No generic pagination here: a failure in slot 20 is as important as slot 0.
-// Add whole fields, breadth-first across the batch, measuring actual escaped JSON.
+const INSPECT_FACTS = [...COMMIT_FIELDS, "code", "overviewCode"];
+const INSPECT_ROUTING = ["noteStatus", "fitsLosslessReadFile", "pixelOpsSupported", "maxNoteLevel"];
+const INSPECT_PATHS = ["overviewPath", "notePath", "blobPath"];
+const INSPECT_PREVIEW = ["overviewLayout", "foldAxis", "foldCount", "pageCount", "bandsOmitted",
+  "overviewSize", "overviewStrategy", "overviewCached"];
+
+function inspectSummary(message, code, budget) {
+  // A single control character can cost six bytes after JSON escaping.
+  const line = cleanUnicode(message ?? "").replace(/[\s\x00-\x1f]+/gu, " ").trim();
+  return truncateUtf8Safe(line || code, budget);
+}
+
+// No generic pagination: reserve all slots and their routing decisions before
+// spending a single byte on paths, extended diagnostics or user metadata.
 function serializeInspect(report) {
   const complete = fit(report, MAX_INLINE_BYTES);
   if (complete) return complete;
   const { vaultDir, items, ...stats } = report;
+  // P0: totals and identities are bounded by the 20-slot input limit.
   const out = { ...stats, truncated: true, items: items.map(({ i, ok, shortId }) => ({ i, ok, shortId })) };
   const add = (key, get = item => item[key]) => {
     for (const item of items) includeField(out, out.items[item.i], key, get(item));
   };
-  for (const key of [...COMMIT_FIELDS, "code", "overviewCode"]) add(key);
-  for (const budget of [64, 240]) {
-    for (const key of ["error", "overviewError", "indexError", "lockError", "pendingError", "input"]) {
-      add(key, item => item[key] && truncateUtf8Safe(item[key], budget));
+
+  // P1 + P2: shorten summaries together, never at the expense of a later
+  // slot's recovery facts or a false-valued routing flag.
+  const core = items.map(item => ({
+    ...out.items[item.i], ...fields(item, INSPECT_FACTS), ...(item.ok && fields(item, INSPECT_ROUTING)),
+  }));
+  for (const budget of [64, 16, 4]) {
+    for (const item of items) {
+      if (!item.ok) core[item.i].error = inspectSummary(item.error, item.code, budget);
+      if (item.overviewError) core[item.i].overviewError = inspectSummary(item.overviewError, item.code, budget);
+    }
+    if (fit({ ...out, items: core }, MAX_INLINE_BYTES)) {
+      out.items = core;
+      break;
     }
   }
-  for (const key of ["sha256", "pixelExact", "maxNoteLevel", "pagesPixelExact"]) add(key);
+  if (out.items !== core) {
+    // Out-of-contract codes or metadata: keep the cap even if the mandatory
+    // fields alone cannot fit. Do not spend anything on lower tiers.
+    for (const key of [...INSPECT_FACTS, "error", ...INSPECT_ROUTING, "overviewError"]) {
+      add(key, item => core[item.i][key]);
+    }
+    return modelJson(out);
+  }
 
-  // Prefer absolute paths. Switch all paths together when repeating the
-  // vault prefix would otherwise obscure a preview or a readable original.
-  const paths = ["overviewPath", "blobPath", "notePath"];
-  const absolute = items.map(item => Object.fromEntries(paths.map(key => [key, item[key]])));
-  const relative = !fit({
-    ...out, vaultDir, items: out.items.map((item, i) => ({ ...item, ...absolute[i] })),
-  }, MAX_INLINE_BYTES) && includeField(out, out, "relativeToVault", true);
-  if (!relative) includeField(out, out, "vaultDir", vaultDir);
-  for (const key of paths) add(key, item => relative && item[key] ? path.relative(vaultDir, item[key]) : item[key]);
+  // P3: retry references and precision first. Never infer preview fields
+  // from the original image's dimensions or format.
+  add("sha256", item => item.retryBy === "sha256" ? item.sha256 : undefined);
+  for (const key of ["pixelExact", "pagesPixelExact"]) add(key);
+  add("sha256", item => item.retryBy !== "sha256" ? item.sha256 : undefined);
+  const absolute = {
+    ...out, vaultDir,
+    items: items.map(item => ({ ...core[item.i], ...fields(item, [...INSPECT_PATHS, ...INSPECT_PREVIEW]) })),
+  };
+  if (fit(absolute, MAX_INLINE_BYTES)) {
+    Object.assign(out, absolute);
+  } else {
+    // Use one path convention across the batch, prioritizing the path
+    // indicated by each reading decision over secondary paths.
+    const relative = includeField(out, out, "relativeToVault", true);
+    const addPath = (key, when) => {
+      if (relative) add(key, item => item[key] && when(item) ? path.relative(vaultDir, item[key]) : undefined);
+    };
+    addPath("overviewPath", () => true);
+    addPath("notePath", item => item.noteStatus === "verified-1:1");
+    addPath("blobPath", item => item.fitsLosslessReadFile);
+    for (const key of INSPECT_PREVIEW) add(key);
+    addPath("blobPath", item => !item.fitsLosslessReadFile);
+    addPath("notePath", item => item.noteStatus !== "verified-1:1");
+    if (!out.items.some(row => INSPECT_PATHS.some(key => row[key]))) delete out.relativeToVault;
+  }
+
+  // P4: original image facts and detailed navigation tables.
   for (const key of [
-    "noteStatus", "fitsReadFileSize", "fitsLosslessReadFile", "pixelOpsSupported", "pixelOpsReason",
-    "width", "height", "format", "exifOrientation", "isLongStrip", "overviewLayout", "foldAxis",
-    "foldCount", "pageCount", "overviewSize", "overviewStrategy", "overviewCached", "strips",
-    "readingBands", "bandsOmitted", "bandsOmittedReason", "recommendation", "orientationNote",
-    "bitDepth", "bytes", "mimeType", "seenCount", "sourcesCount", "fileMtime", "userTitle",
-    "aiTitle", "summary", "tags", "projects", "clients", "originalNames",
+    "bytes", "width", "height", "format", "exifOrientation", "fitsReadFileSize", "isLongStrip",
+    "bitDepth", "strips", "readingBands", "bandsOmittedReason", "pixelOpsReason", "orientationNote",
+  ]) add(key);
+
+  // P5: expand diagnostics only after the entire batch has had a chance.
+  for (const key of ["error", "overviewError"]) {
+    add(key, item => item[key] ? inspectSummary(item[key], item.code, 240) : undefined);
+  }
+  for (const key of ["indexError", "lockError", "pendingError", "input"]) {
+    add(key, item => item[key] ? truncateUtf8Safe(item[key], 240) : undefined);
+  }
+  for (const key of [
+    "recommendation", "mimeType", "seenCount", "sourcesCount", "fileMtime", "userTitle",
+    "aiTitle", "summary", "tags", "projects", "clients", "originalNames", "sources",
   ]) add(key);
   return modelJson(out);
 }
@@ -661,7 +718,7 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
     // read-only before awaiting any lock barrier. Never swallow config read
     // errors and re-select a different default after an async wait.
     const preview = resolveConfig({ ...context?.configOptions, adopt: false });
-    if (!needsAdoption(context?.configOptions)) {
+    if (name === "iris_index" || !needsAdoption(context?.configOptions)) {
       config = preview;
     } else {
       const adoptAndVerify = () => {
@@ -693,14 +750,11 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
 
 function finishModelForVault(name, a, action, page, config, vault, context, queries, allowJoin) {
   if (context) context.vault = vault;
-  // Cursor continuations read an already-frozen snapshot and never acquire
-  // .vault.lock; run them synchronously so one-time cursors stay atomic.
-  const vaultUnlock = allowJoin && !page?.root ? pendingUnlockFor(vault.physicalKey) : null;
+  // Index reads never take .vault.lock, even on the first page. Keep the
+  // entire cursor check/serialize/commit sequence synchronous.
+  const vaultUnlock = allowJoin && name !== "iris_index" ? pendingUnlockFor(vault.physicalKey) : null;
   if (vaultUnlock) {
-    return vaultUnlock.then(() => {
-      const freshPage = name === "iris_index" ? queries.prepare(a) : page;
-      return runBoundModel(name, a, action, freshPage, config, vault, context, queries, allowJoin);
-    });
+    return vaultUnlock.then(() => runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin));
   }
   return runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin);
 }
@@ -764,15 +818,16 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
   }
 
   queries.checkGeneration(page, vault);
-  const index = page.root ? null : vault.loadIndex({ forQuery: true });
+  const index = page.root ? null : vault.loadIndexReadOnly({ forQuery: true });
   if (index) page.recovery = releaseStatus(index);
-  if (context && page.recovery.lockReleased === false) context.data = page.recovery;
+  if (context && page.recovery?.lockReleased === false) context.data = page.recovery;
   try {
     if (page.stats) {
       // Only the model projection merges cleaned keys, once per image.
       const stats = vault.indexStats(index, names => new Set(names.map(cleanUnicode)));
+      const text = serializeIndexStats(stats);
       queries.checkGeneration(page, vault);
-      return { text: serializeIndexStats(stats) };
+      return { text };
     }
     if (index) queries.freeze(page, vault, index, encodeIndexItem, MAX_INLINE_BYTES);
     const text = serializeIndexPage(page, vault, queries.scan);
@@ -780,7 +835,7 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
     queries.commit(page);
     return { text };
   } catch (err) {
-    if (page.recovery.lockReleased === false) err.details = { ...err.details, ...page.recovery };
+    if (page.recovery?.lockReleased === false) err.details = { ...err.details, ...page.recovery };
     throw err;
   }
 }
@@ -811,7 +866,16 @@ function expiredOutput(data) {
   return { ...failed, renderCompleted: false, ...(!needsRecovery(data) && { retryBy: "sha256" }) };
 }
 
-function reviewOutput({ vault, name, data, paths, result }, { expired, ...release }) {
+function reviewRelease(review) {
+  return {
+    ...releaseStatus(review),
+    ...(review?.pendingRecovery ? fields(review, ["pendingRecovery", "recovery", "retryable"]) : {}),
+  };
+}
+
+function reviewOutput({ vault, name, data, paths, result }, review) {
+  const { expired } = review;
+  const release = reviewRelease(review);
   const missing = paths.some(file => expired.has(file));
   if (!missing && release.lockReleased !== false) return;
   let out;
@@ -839,7 +903,7 @@ function reviewOutput({ vault, name, data, paths, result }, { expired, ...releas
 // just failed. Never forward a path that could not be confirmed.
 function failReview(result, review) {
   const saved = JSON.parse(result.content[0].text);
-  const release = fields(review, ["lockReleased", "lockRecovery", "retryable"]);
+  const release = reviewRelease(review);
   const failure = expiredOutput({ ...saved, ...release });
   if (saved.items) {
     failure.items = saved.items.map(item => fields(item, ["i", "ok", "shortId", "sha256", "code", ...COMMIT_FIELDS]));
@@ -850,16 +914,18 @@ function failReview(result, review) {
 
 // Use the final, bounded receipt as the source of truth. A successful render
 // can still fail delivery; logging it before review would report false success.
-function logModelResult({ vault, name, started, result, diagnostics }, transportFailed) {
+function logModelResult({ vault, name, started, result, diagnostics, totalBytes }, transportFailed) {
   if (!vault) return;
   try {
     const data = JSON.parse(result.content[0].text);
     if (result.isError) data.ok = false;
     if (data.items?.some(item => item.code === "OUTPUT_EXPIRED")) data.code = "OUTPUT_EXPIRED";
     const error = transportFailed ? { code: "TRANSPORT_FAILED" } : undefined;
-    const failedDelivery = transportFailed || data.code === "OUTPUT_EXPIRED" || data.code === "TRANSPORT_FAILED";
-    recordResult(vault, name.slice(5), started, data, error,
-      failedDelivery ? { ...diagnostics, cached: undefined } : diagnostics);
+    const failedDelivery = transportFailed || result.isError || data.partial ||
+      data.code === "OUTPUT_EXPIRED" || data.code === "TRANSPORT_FAILED";
+    recordResult(vault, name.slice(5), started, data, error, {
+      ...diagnostics, totalBytes, ...(failedDelivery && { cached: undefined }),
+    });
   } catch { /* diagnostics must never affect the model receipt */ }
 }
 
@@ -1142,6 +1208,7 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
     // Keep only the small projection alongside the receipt: bounded manifests
     // may omit tile/preview cache flags, and final review can mutate the rows.
     const diagnostics = { source: "mcp" };
+    const totalBytes = params.name === "iris_inspect" ? inspectTotalBytes(context.data) : undefined;
     if (!failure && params.name !== "iris_index") {
       Object.assign(diagnostics, resultDiagnostics(params.name.slice(5), context.data));
       try { out = renderResult(params.name, context.vault, out); }
@@ -1158,7 +1225,7 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
     const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
     batch?.record(context, params, result);
     if (params.name !== "iris_index") {
-      const event = { name: params.name, started, result, vault: context.vault, diagnostics };
+      const event = { name: params.name, started, result, vault: context.vault, diagnostics, totalBytes };
       if (batch) batch.events.push(event);
       else logModelResult(event);
     }
@@ -1227,12 +1294,17 @@ async function* lines(input) {
   if (rest) yield rest;
 }
 
-export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir, governanceHandlers, evidenceTracker } = {}) {
-  const handler = createMcpHandler({ queueRead, vaultDir, governanceHandlers, evidenceTracker, async deliverWait(response, signal) {
+export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir,
+  configOptions = {}, governanceHandlers, evidenceTracker } = {}) {
+  if (vaultDir) configOptions = { ...configOptions, vaultDir };
+  const handler = createMcpHandler({ queueRead, configOptions, governanceHandlers, evidenceTracker, async deliverWait(response, signal) {
     await send(response, signal);
     return null; // already sent; keep this call in the normal eight-request window
   } });
-  try { cleanupUploads(new IrisVault(vaultDir)); } catch { /* an optional directory cannot disable MCP */ }
+  try {
+    const root = configOptions.vaultDir || resolveConfig({ ...configOptions, adopt: false }).root;
+    cleanupUploads(new IrisVault(root));
+  } catch { /* an optional directory cannot disable MCP */ }
   const pending = new Set(), reads = new Set(), waiting = new Set();
   let tail = Promise.resolve(), writeFailure, releaseWrite;
   const abort = new AbortController();

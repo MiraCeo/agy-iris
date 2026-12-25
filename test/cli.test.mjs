@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { fixture as indexFixture } from "./index-fixture.mjs";
 import { runNode } from "./run-node.mjs";
 import fs from "node:fs";
@@ -266,6 +267,32 @@ function commandFixture(t, maxCrops = 120, nodeArgs = []) {
   };
   return { tmp, vaultDir, spawn, png };
 }
+
+test("CLI rebuild-index removes publication hardlinks only with an explicit --repair-links", t => {
+  for (const command of ["verify", "index", "inspect", "overview", "crop", "note", "mcp", "help"]) {
+    assert.throws(() => parseArgs([command, "--repair-links"]), /--repair-links only applies to rebuild-index/);
+  }
+  assert.throws(() => parseArgs(["rebuild-index", "--repair-links=true"]), /Unexpected value/);
+  assert.throws(() => parseArgs(["rebuild-index", "--repair-links", "--repair-links"]), /Duplicate/);
+
+  const { vaultDir, spawn, png } = commandFixture(t);
+  const vault = new IrisVault(vaultDir);
+  const { sha256, blobPath } = vault.ingestFile(png("linked", 16));
+  const alias = path.join(path.dirname(blobPath), `.${sha256}.${randomUUID()}.tmp`);
+  fs.linkSync(blobPath, alias);
+  const refused = spawn("rebuild-index");
+  assert.equal(refused.status, 1);
+  assert.equal(refused.err.code, "HARDLINK_REPAIR_REQUIRED");
+  assert.match(refused.err.error, /rebuild-index --repair-links/);
+  assert.equal(fs.statSync(alias).nlink, 2);
+
+  const repaired = spawn("rebuild-index", "--repair-links");
+  assert.equal(repaired.status, 0);
+  assert.deepEqual([repaired.out.repairedBlobLinks, repaired.out.repairedNoteLinks], [1, 0]);
+  assert.equal(fs.existsSync(alias), false);
+  assert.equal(fs.statSync(blobPath).nlink, 1);
+  assert.equal(spawn("verify").out.ok, true);
+});
 
 test("CLI index uses MCP AND ranking before limiting, without changing totals or row shape", t => {
   const { spawn, vaultDir, png } = commandFixture(t);

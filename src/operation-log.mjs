@@ -22,7 +22,7 @@ const strategies = new Set(["single", "fold", "pages", "crop"]);
 const codes = new Set([
   "ENOENT", "EACCES", "EPERM", "EBUSY", "ENOSPC", "EINVAL", "EIO", "FAILED", "INVALID_PARAMS",
   "LOCK_RECOVERY_REQUIRED", "OUTPUT_EXPIRED", "INSPECT_FAILED", "RENDER_FAILED", "PARTIAL", "PENDING_RECOVERY",
-  "NOTE_COMMIT_FAILED", "CACHE_BUSY", "PAGE_LIMIT_EXCEEDED", "OVERVIEW_FAILED",
+  "HARDLINK_REPAIR_REQUIRED", "NOTE_COMMIT_FAILED", "CACHE_BUSY", "PAGE_LIMIT_EXCEEDED", "OVERVIEW_FAILED",
   "VAULT_NOT_FOUND", "VERIFY_BUSY", "IMAGE_NOT_FOUND", "REVEAL_FAILED", "VERIFY_FAILED",
   "UPLOAD_SIZE", "INVALID_UPLOAD_SOURCE", "INVALID_SHA256", "UPLOAD_NOT_FOUND", "UPLOAD_BUSY",
   "INVALID_UPLOAD_ID", "UNSAFE_UPLOAD_FILE", "INVALID_UPLOAD_SESSION", "UPLOAD_METADATA_LIMIT",
@@ -162,6 +162,19 @@ export function recordOperation(vault, event, {
   }
 }
 
+// Count original images per resolved slot, not unique blobs or previews.
+// A failed preview doesn't undo the archive. Never publish a partial sum.
+export function inspectTotalBytes(rows) {
+  if (!Array.isArray(rows)) return;
+  let total = 0;
+  for (const row of rows) {
+    if (!row || row.error || row.ok === false || row.noteCommitted === false) continue;
+    if (!count(row.bytes) || !count(total + row.bytes)) return;
+    total += row.bytes;
+  }
+  return total;
+}
+
 export function recordResult(vault, event, started, result, error, opts = false) {
   if (!events.has(event) || error?.details?.lockReleased === false || result?.lockReleased === false) return;
   if ((event === "metadata.patch" || event === "alias.set") && !error && result?.changed === false) return; // Zero-write no-op.
@@ -172,9 +185,16 @@ export function recordResult(vault, event, started, result, error, opts = false)
   const failed = batch?.items?.find(item => item.error || item.code);
   const ok = !error && !result?.failed && !result?.partial && result?.ok !== false &&
     result?.indexUpdated !== false && !result?.pendingRecovery;
-  const bytes = event === "cache.clear" && result?.action === "clearCache"
-    ? (result.crops?.bytesCleared ?? 0) + (result.thumbs?.bytesCleared ?? 0)
-    : result?.bytes ?? batch?.totalBytes ?? batch?.items?.reduce((n, item) => n + (item.bytes ?? 0), 0);
+  let bytes;
+  if (event === "inspect") {
+    // An explicitly absent MCP total is untrusted, not a reason to sum the
+    // bounded receipt. CLI supplies a complete, unabridged report instead.
+    bytes = Object.hasOwn(opts, "totalBytes") ? opts.totalBytes : inspectTotalBytes(result?.items);
+  } else if (event === "cache.clear" && result?.action === "clearCache") {
+    bytes = (result.crops?.bytesCleared ?? 0) + (result.thumbs?.bytesCleared ?? 0);
+  } else {
+    bytes = result?.bytes ?? batch?.totalBytes ?? batch?.items?.reduce((n, item) => n + (item.bytes ?? 0), 0);
+  }
   const code = error?.details?.code ?? error?.code ?? result?.code ?? failed?.code ??
     (result?.pendingRecovery ? "PENDING_RECOVERY" : result?.partial ? "PARTIAL" : "FAILED");
   recordOperation(vault, event, { started, ok, bytes, code, defer, ref, source, cached, strategy });

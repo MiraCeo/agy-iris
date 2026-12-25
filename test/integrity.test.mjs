@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +22,186 @@ function setup(t, maxCrops = 20) {
 const boxes = [{ x: 1, y: 1, w: 5, h: 7 }];
 const sidecar = file => file + ".sha256";
 const checksum = file => createHash("sha256").update(path.basename(file)).update("\0").update(fs.readFileSync(file)).digest("hex");
+
+test("publication repair rejects unrelated names, external and multiple links before removing even a valid alias", t => {
+  const { vault, tmp, sha256, blobPath, notePath } = setup(t);
+  const shard = path.dirname(blobPath);
+  const alias = path.join(shard, "." + sha256 + "." + randomUUID() + ".tmp");
+  const orphan = path.join(vault.blobsDir, "." + randomUUID() + ".tmp");
+  fs.copyFileSync(blobPath, orphan);
+  const warning = vault.verify();
+  assert.equal(warning.ok, true);
+  assert.ok(warning.warnings.some(w => w.includes(orphan)));
+  assert.equal(vault.rebuildIndex({ repairLinks: true }).repairedBlobLinks, 0);
+  assert.ok(fs.existsSync(orphan));
+  const before = fs.readFileSync(vault.indexPath);
+  for (const [target, name] of [
+    [blobPath, path.join(tmp, "outside")],
+    [blobPath, path.join(shard, ".leftover.tmp")],
+    [blobPath, path.join(shard, "." + "0".repeat(64) + "." + randomUUID() + ".tmp")],
+    [blobPath, path.join(shard, "." + sha256 + ".00000000-0000-1000-8000-000000000000.tmp")],
+    [blobPath, path.join(shard, "." + randomUUID() + ".tmp")],
+    [blobPath, path.join(vault.blobsDir, "." + sha256 + "." + randomUUID() + ".tmp")],
+    [notePath, path.join(vault.blobsDir, "." + randomUUID() + ".tmp")],
+    [notePath, path.join(path.dirname(notePath), "." + sha256 + ".json.0.abcdef123456.tmp")],
+    [notePath, path.join(path.dirname(notePath), "." + sha256 + ".json.12.abcdef12345g.tmp")],
+  ]) {
+    fs.linkSync(target, name);
+    assert.equal(vault.verifyReadOnly().code, "UNSAFE_VAULT_ENTRY", name);
+    fs.linkSync(blobPath, alias); // nlink=3, or an unrelated but otherwise repairable blob
+    const unsafe = vault.verify();
+    assert.equal(unsafe.ok, false);
+    assert.equal(unsafe.code, "UNSAFE_VAULT_ENTRY");
+    assert.throws(() => vault.rebuildIndex({ repairLinks: true }), { code: "UNSAFE_VAULT_ENTRY" });
+    assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+    for (const file of [name, alias, orphan]) assert.ok(fs.existsSync(file));
+    fs.unlinkSync(name);
+    fs.unlinkSync(alias);
+  }
+});
+
+test("a stream alias requires reliable file IDs, the entire digest and an agreeing authoritative note", t => {
+  const { vault, blobPath, notePath } = setup(t);
+  const temp = path.join(vault.blobsDir, "." + randomUUID() + ".tmp");
+  fs.linkSync(blobPath, temp);
+  const index = fs.readFileSync(vault.indexPath);
+  const bad = () => {
+    assert.equal(vault.verify().code, "UNSAFE_VAULT_ENTRY");
+    assert.throws(() => vault.rebuildIndex({ repairLinks: true }), { code: "UNSAFE_VAULT_ENTRY" });
+    assert.equal(fs.statSync(temp).nlink, 2);
+    assert.deepEqual(fs.readFileSync(vault.indexPath), index);
+  };
+  const lstat = fs.lstatSync;
+  const zero = t.mock.method(fs, "lstatSync", (file, options) => {
+    const stat = lstat(file, options);
+    if (options?.bigint && (file === temp || file === blobPath)) stat.ino = 0n;
+    return stat;
+  });
+  bad();
+  zero.mock.restore();
+  const bytes = fs.readFileSync(blobPath);
+  const damaged = Buffer.from(bytes);
+  damaged[damaged.length - 1] ^= 1;
+  fs.writeFileSync(temp, damaged);
+  bad();
+  fs.writeFileSync(blobPath, bytes);
+  const raw = fs.readFileSync(notePath);
+  const note = JSON.parse(raw);
+  note.image.width++;
+  fs.writeFileSync(notePath, JSON.stringify(note));
+  bad();
+  fs.writeFileSync(notePath, raw);
+  assert.equal(vault.verify().code, "HARDLINK_REPAIR_REQUIRED");
+});
+
+test("a changed temp, swapped shard or lost lock after audit prevents unlink", t => {
+  for (const change of ["temp", "shard", "lock"]) {
+    const { vault, sha256, blobPath } = setup(t);
+    const dir = path.dirname(blobPath);
+    const temp = path.join(dir, "." + sha256 + "." + randomUUID() + ".tmp");
+    fs.linkSync(blobPath, temp);
+    const before = fs.readFileSync(vault.indexPath);
+    const audit = vault.audit.bind(vault);
+    t.mock.method(vault, "audit", (...args) => {
+      const plan = audit(...args);
+      if (change === "temp") {
+        fs.unlinkSync(temp);
+        fs.writeFileSync(temp, "not the alias");
+      } else if (change === "shard") {
+        fs.renameSync(dir, dir + ".saved");
+        fs.mkdirSync(dir);
+        for (const file of [blobPath, temp]) fs.renameSync(path.join(dir + ".saved", path.basename(file)), file);
+      } else {
+        fs.mkdirSync(path.join(vault.lockPath, "contender"));
+      }
+      return plan;
+    });
+    assert.throws(() => vault.rebuildIndex({ repairLinks: true }));
+    assert.ok(fs.existsSync(temp));
+    if (change === "temp") assert.equal(fs.readFileSync(temp, "utf8"), "not the alias");
+    assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+  }
+});
+
+test("verify diagnoses links without an index, rejects junctions and never writes the scene", t => {
+  const { vault, blobPath, tmp } = setup(t);
+  const staged = path.join(vault.blobsDir, "." + randomUUID() + ".tmp");
+  fs.linkSync(blobPath, staged);
+  fs.unlinkSync(vault.indexPath);
+  const writes = ["mkdirSync", "writeFileSync", "unlinkSync", "renameSync", "rmdirSync"].map(key => t.mock.method(fs, key));
+  const report = vault.verify();
+  assert.deepEqual(report, vault.verifyReadOnly());
+  assert.equal(report.code, "HARDLINK_REPAIR_REQUIRED");
+  assert.match(report.errors.join(" "), /missing/);
+  for (const write of writes) {
+    assert.equal(write.mock.callCount(), 0);
+    write.mock.restore();
+  }
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(outside);
+  const junction = path.join(vault.blobsDir, "." + randomUUID() + ".tmp");
+  fs.symlinkSync(outside, junction, "junction");
+  assert.equal(vault.verify().code, "UNSAFE_VAULT_ENTRY");
+  assert.throws(() => vault.rebuildIndex({ repairLinks: true }), { code: "UNSAFE_VAULT_ENTRY" });
+  assert.ok(fs.lstatSync(junction).isSymbolicLink());
+  assert.equal(fs.statSync(staged).nlink, 2);
+  assert.equal(fs.existsSync(vault.indexPath), false);
+});
+
+test("repair verifies the surviving inode and link count after the temp directory barrier", t => {
+  const { vault, tmp, blobPath } = setup(t);
+  const staged = path.join(vault.blobsDir, "." + randomUUID() + ".tmp");
+  fs.linkSync(blobPath, staged);
+  const before = fs.readFileSync(vault.indexPath);
+  const sync = vault.syncDir.bind(vault);
+  const extra = path.join(tmp, "new-alias");
+  t.mock.method(vault, "syncDir", dir => {
+    sync(dir);
+    if (dir === vault.blobsDir && !fs.existsSync(staged)) fs.linkSync(blobPath, extra);
+  });
+  assert.throws(() => vault.rebuildIndex({ repairLinks: true }), { code: "UNSAFE_VAULT_ENTRY" });
+  assert.equal(fs.statSync(extra).nlink, 2);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+});
+
+test("VAULT_BUSY preserves render diagnostics; committed paths are only retried by SHA", t => {
+  const { vault, file, sha256 } = setup(t);
+  const peer = new IrisVault(vault.root);
+  vault.lockTimeoutMs = 0;
+  peer.withLock(() => {
+    assert.throws(() => cropRef(vault, sha256, { boxes }), err =>
+      err.code === "VAULT_BUSY" && err.details.code === "VAULT_BUSY" && err.details.retryable === true &&
+      err.details.archiveCommitted === false && /Timed out/.test(err.message));
+    const [row] = vault.inspect([file]);
+    assert.equal(row.code, "VAULT_BUSY");
+    assert.equal(row.retryable, true);
+  });
+  const lock = vault.withLock.bind(vault);
+  let committed = false;
+  const race = t.mock.method(vault, "withLock", (...args) => {
+    if (committed) {
+      committed = false;
+      return peer.withLock(() => lock(...args));
+    }
+    const result = lock(...args);
+    committed = result.archiveCommitted;
+    return result;
+  });
+  assert.throws(() => overviewRef(vault, file, { ruler: true }), err =>
+    err.details.code === "VAULT_BUSY" && err.details.archiveCommitted && err.details.retryable === false &&
+    err.details.retryBy === "sha256" && err.details.sha256 === sha256);
+  const [ingested, archived] = vault.inspect([file, sha256], { overview: true });
+  race.mock.restore();
+  assert.equal(ingested.archiveCommitted, true);
+  assert.equal(ingested.retryable, false);
+  assert.equal(archived.retryable, true);
+  for (const row of [ingested, archived]) {
+    assert.equal(row.code, "VAULT_BUSY");
+    assert.equal(row.retryBy, "sha256");
+  }
+  assert.equal(overviewRef(vault, sha256, { ruler: true }).ruler, true);
+  assert.equal(vault.readNote(sha256).note.seenCount, 3);
+});
 
 test("all v4 channels validate companion, identity, dimensions and content without inflating a hit", t => {
   const { vault, sha256 } = setup(t);

@@ -67,7 +67,7 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
     }
     const a = params.arguments;
     switch (params.name) {
-      case "iris_app_open": return ok({ conversationId: "A", version: "0.4.3", appProtocol: 1,
+      case "iris_app_open": return ok({ conversationId: "A", version: "0.4.4", appProtocol: 1,
         capabilities: { settings: true }, vaultEpoch: 3, settingsRevision: 1 }, {
         "agy-iris/governance": { aliases: 1, metadata: 1, delete: Number(audit.canDelete), cacheClear: 1 },
         "agy-iris/delete-gen": audit.gen,
@@ -295,7 +295,7 @@ async function check(width, height, aux, locale) {
     await f.locator("#images .tile").first().waitFor();
     assert.equal(await tile(sha256).count(), 0);
     const audit = await page.evaluate(() => window.audit);
-    assert.equal(audit.version, "0.4.3");
+    assert.equal(audit.version, "0.4.4");
     assert.equal(audit.gen, 2);
     assert.deepEqual(audit.requests.map(r => r.action), [
       "previewDelete", "previewDelete", "previewDelete", "confirmDelete",

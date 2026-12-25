@@ -11,7 +11,7 @@ import { dom, find, image, mountApp, project, root, thread } from "./app-fixture
 import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
 for (const release of upgradeCases) {
-  test(`${release.version} vault → 0.4.3 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+  test(`${release.version} vault → 0.4.4 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
     t => upgradeVault(t, release));
 }
 

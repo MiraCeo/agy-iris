@@ -23,10 +23,11 @@ Usage:
   agy-iris note <ref> --meta [--ai-title "..."] [--user-title "..."] [--summary "..."] [--tag <t>] [--project <p>]
   agy-iris index [--client <c>] [--project <p>] [--tag <t>] [--status none|overview|verified-1:1] [--conversation-id <cid>] [--query <q>] [--sort-by lastSeenAt|fileMtime] [--limit 30] [--vault <dir>]
   agy-iris verify [--vault <dir>]
-  agy-iris rebuild-index [--vault <dir>]
+  agy-iris rebuild-index [--repair-links] [--vault <dir>]
   agy-iris mcp [--vault <dir>]
 
-Options also accept --name=value. Use -- to end options.
+Options with values also accept --name=value. Use -- to end options.
+Stop all writers before using --repair-links to remove verified publication temp hardlinks.
 Crop overlap always defaults to 60 px (120 suggested for long strips).
 Grid extends each internal edge by overlap, sharing 2×overlap.
 CLI notes have no MCP delivery history: when 1:1 evidence is required, cropEvidence is "unverified".
@@ -79,6 +80,7 @@ const definitions = {
   "--ai-title": ["aiTitle", "note"], "--summary": ["summary", "note"],
   "--status": ["status", "index"], "--sort-by": ["sortBy", "index"],
   "--limit": ["limit", "index", integer], "--query": ["query", "index"],
+  "--repair-links": ["repairLinks", "rebuild-index", true],
 };
 
 function integer(raw, name) {
@@ -219,7 +221,7 @@ function runCommand(vault, command, rest, flags) {
   } else if (command === "index") {
     result = vault.queryIndex({ ...flags, tag: flags.tags?.[0], noteStatus: flags.status });
   } else if (command === "verify") result = vault.verify();
-  else if (command === "rebuild-index") result = vault.rebuildIndex();
+  else if (command === "rebuild-index") result = vault.rebuildIndex({ repairLinks: flags.repairLinks });
 
   return result;
 }

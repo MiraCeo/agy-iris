@@ -462,13 +462,3 @@ test("linked companions are never followed by reads, writes, selection or verifi
   assert.deepEqual(fs.readdirSync(outside), ["external.json"]);
   assert.equal(read(target), doc([{ conversationId: thread, label: manual }]));
 });
-
-test("shipped HTML is reproducible from source, remains self-contained and stays below the warning budget", async t => {
-  const { home, env } = fixture(t);
-  const html = read(new URL("../assets/app.html", import.meta.url));
-  const size = Buffer.byteLength(html);
-  assert.ok(size < 480 * 1024);
-  assert.doesNotMatch(html, /(?:https?|wss?|ftp):\/\/|localStorage|indexedDB|sourceMappingURL/i);
-  const check = () => runNode(home, ["scripts/build-app.mjs", "--check"], undefined, env);
-  for (let i = 0; i < 2; i++) assert.equal((await check()).trim(), "Verified assets/app.html (" + size + " bytes)");
-});

@@ -6,11 +6,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { uploadFile } from "../app/upload.mjs";
 import {
   beginUpload, cancelUpload, cleanupUploads, commitUpload, uploadStats, writeChunk,
 } from "../src/app-upload.mjs";
+import { cropRef, overviewRef } from "../src/imaging.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 import { runNode } from "./run-node.mjs";
 
@@ -701,24 +703,31 @@ test("P1-01: a failed commit lease release cannot replace the original fault or 
 });
 
 for (const phase of ["blob", "note"]) {
-  test("P1-01: abrupt exit after " + phase + " retires upload reservation without stealing the vault lock", async t => {
+  test("P1-01: abrupt exit after " + phase + " link retires the upload and permits explicit offline repair", t => {
     const vault = fixture(t);
     const uploadId = begin(vault);
     writeChunk(vault, chunk(uploadId));
-    const script = [
-      'import { IrisVault } from "' + new URL("../src/vault.mjs", import.meta.url).href + '";',
-      'import { commitUpload } from "' + new URL("../src/app-upload.mjs", import.meta.url).href + '";',
-      'const [root, uploadId, phase] = process.argv.slice(1);',
-      'const vault = new IrisVault(root);',
-      'vault[phase === "blob" ? "saveNoteDoc" : "saveIndex"] = () => process.exit(0);',
-      'commitUpload(vault, { uploadId }, "A");',
-      'throw new Error("fault was not reached");',
-    ].join("\n");
-    await runNode(path.dirname(vault.root), ["--input-type=module", "-e", script, vault.root, uploadId, phase]);
+    const writer = fileURLToPath(new URL("./fixtures/crash-writer.mjs", import.meta.url));
+    const child = spawnSync(process.execPath, [writer, vault.root, uploadId, phase, "upload"], {
+      stdio: "inherit", windowsHide: true, timeout: 15_000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 86);
     const owner = fs.readdirSync(vault.lockPath);
     const pending = vault.pendingFiles();
     assert.equal(owner.length, 1);
     assert.equal(pending.length, 1);
+    const draft = JSON.parse(fs.readFileSync(pending[0]));
+    const sha = sha256Buffer(image);
+    assert.equal(draft.sha256, sha);
+    assert.deepEqual(draft.note.uploadCommits, { [draft.operationId]: 1 });
+    const note = vault.absPath(vault.noteRelPath(sha));
+    let raw = phase === "note" ? fs.readFileSync(note) : null;
+    const temps = fs.readdirSync(vault.blobsDir).filter(name => name.endsWith(".tmp"));
+    assert.equal(temps.length, 1);
+    assert.match(temps[0], /^\.[a-f0-9-]{36}\.tmp$/);
+    const staged = path.join(vault.blobsDir, temps[0]);
+    assert.equal(fs.lstatSync(staged).nlink, 2);
     const stats = cleanupUploads(vault);
     assert.equal(stats.activeUploads, 0);
     assert.equal(stats.reservedBytes, 0);
@@ -737,7 +746,38 @@ for (const phase of ["blob", "note"]) {
     // Simulate operator recovery only after the real child has exited.
     fs.rmdirSync(path.join(vault.lockPath, owner[0]));
     fs.rmdirSync(vault.lockPath);
-    assert.equal(vault.loadIndex().items[receipt.sha256].seenCount, 1);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(vault.loadIndex().items[sha].seenCount, 1);
+      raw ??= fs.readFileSync(note);
+      assert.deepEqual(fs.readFileSync(note), raw);
+      assert.deepEqual(vault.loadNoteDoc(sha), draft.note);
+    }
+    const diagnostic = vault.verify();
+    assert.equal(diagnostic.ok, false);
+    assert.equal(diagnostic.code, "HARDLINK_REPAIR_REQUIRED");
+    assert.equal(diagnostic.repairableBlobLinks, 1);
+    assert.equal(diagnostic.repairableNoteLinks, Number(phase === "note"));
+    assert.throws(() => vault.rebuildIndex(), /--repair-links/);
+    assert.equal(fs.lstatSync(staged).nlink, 2);
+    const sync = t.mock.method(vault, "syncDir");
+    const repaired = vault.rebuildIndex({ repairLinks: true });
+    assert.ok(sync.mock.calls.some(call => call.arguments[0] === vault.blobsDir));
+    assert.equal(repaired.repairedBlobLinks, 1);
+    assert.equal(repaired.repairedNoteLinks, Number(phase === "note"));
+    assert.equal(fs.existsSync(staged), false);
     assert.equal(vault.verify().ok, true);
+    assert.equal(overviewRef(vault, sha, { ruler: true }).ruler, true);
+    const crop = cropRef(vault, sha, { boxes: [{ x: 0, y: 0, w: 2, h: 2 }] });
+    assert.equal(crop.crops[0].size, "2x2");
+    const target = vault.readDeleteTarget(sha);
+    assert.equal(target.state, "111");
+    assert.equal(target.noteRev, sha256Buffer(raw));
+    const again = vault.rebuildIndex({ repairLinks: true });
+    assert.equal(again.repairedBlobLinks, 0);
+    assert.equal(again.repairedNoteLinks, 0);
+    assert.equal(commitUpload(vault, { uploadId }, "A").seenCount, 1);
+    assert.equal(sha256Buffer(fs.readFileSync(receipt.blobPath)), sha);
+    assert.deepEqual(fs.readFileSync(note), raw);
+    assert.deepEqual(vault.loadNoteWithRevision(sha), { note: draft.note, noteRev: target.noteRev });
   });
 }

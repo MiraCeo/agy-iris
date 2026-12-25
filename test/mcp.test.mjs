@@ -339,6 +339,55 @@ test("MCP lifecycle rejects premature, malformed, batched or repeated initializa
   assert.equal(old.handlePayload({ ...init, params: { ...initParams, protocolVersion: version } }).result.protocolVersion, version);
 });
 
+test("H6: advertised model schemas are closed recursively; unknown keys fail before filesystem access", t => {
+  function closed(schema) {
+    if (schema.type === "object") {
+      assert.equal(schema.additionalProperties, false);
+      for (const child of Object.values(schema.properties)) closed(child);
+    }
+    if (schema.type === "array") closed(schema.items);
+  }
+  const listing = ui => {
+    const { handlePayload: run } = createMcpHandler();
+    const capabilities = ui ? { extensions: {
+      "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+    } } : {};
+    const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
+    assert.equal(init.result.serverInfo.version, "0.4.4");
+    run({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
+    assert.equal(tools.length, ui ? 20 : 5);
+    assert.deepEqual(tools.slice(0, 5), TOOLS);
+    for (const tool of tools.slice(0, 5)) closed(tool.inputSchema);
+    return run;
+  };
+  listing(true);
+  const run = listing(false);
+  const access = ["lstatSync", "statSync", "existsSync", "openSync", "readFileSync", "mkdirSync"]
+    .map(name => t.mock.method(fs, name));
+  const requests = t.mock.method(IrisVault, "forRequest");
+  const ref = "abcd1234", box = { x: 1, y: 2, w: 3, h: 4, extra: true };
+  const row = { level: "verified-1:1", content: "checked" };
+  for (const [name, args] of [
+    ["iris_inspect", { paths: [ref], extra: true }],
+    ["iris_overview", { ref, extra: true }],
+    ["iris_crop", { ref, grid: { cols: 1, rows: 1 }, extra: true }],
+    ["iris_note", { ref, extra: true }],
+    ["iris_index", { extra: true }],
+    ["iris_crop", { ref, boxes: [box] }],
+    ["iris_crop", { ref, grid: { cols: 1, rows: 1, extra: true } }],
+    ["iris_note", { ref, ...row, region: box }],
+    ["iris_note", { ref, observations: [{ ...row, extra: true }] }],
+    ["iris_note", { ref, observations: [{ ...row, region: box }] }],
+  ]) {
+    const { error } = run({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } });
+    assert.equal(error.code, -32602, name);
+    assert.match(error.message, /Unknown parameter: extra/);
+  }
+  for (const fn of [...access, requests]) assert.equal(fn.mock.callCount(), 0, fn.name);
+});
+
 test("8000B cap holds for long paths, deep data, omitted final observation and tool errors", t => {
   const { tmp, vaultDir } = fixture(t);
   const huge = "图🙂\n".repeat(4000);
@@ -544,6 +593,77 @@ test("inspect: every slot survives 1..20 items, long metadata, partial and total
   assert.equal(all.failed, 20);
   assert.equal(all.items.length, 20);
   assert.ok(all.items.every((item, i) => item.i === i && !item.ok && item.code && item.error));
+});
+
+test("H3: 15/19/20 plain SHA slots keep every routing decision and actionable path without fake previews", t => {
+  const { vaultDir, png, tmp, inspect, call } = fixture(t);
+  const gif = path.join(tmp, "unsupported.gif");
+  fs.writeFileSync(gif, Buffer.from("47494638396100104000000000", "hex"));
+  const [verified, direct, unsupported] = inspect([png("note", 11, 12), png("direct", 13, 14), gif]);
+  call("iris_note", { ref: verified.sha256, level: "verified-1:1", content: "verified",
+    tags: ["图🙂\u0001".repeat(500)] });
+  const originals = [{ ...verified, noteStatus: "verified-1:1" }, direct, unsupported];
+  for (const count of [15, 19, 20]) {
+    const rows = Array.from({ length: count }, (_, i) => originals[i % 3]);
+    rows[count - 1] = unsupported; // both routing flags are false in the final slot
+    const report = call("iris_inspect", { paths: rows.map(row => row.sha256) });
+    assert.deepEqual([report.truncated, report.count, report.succeeded, report.failed], [true, count, count, 0]);
+    assert.equal(report.items.length, count);
+    for (const [i, item] of report.items.entries()) {
+      const original = rows[i];
+      assert.deepEqual([item.i, item.ok, item.shortId, item.deduplicated], [i, true, original.shortId, true]);
+      for (const key of ["sha256", "noteStatus", "fitsLosslessReadFile", "pixelOpsSupported"]) {
+        assert.equal(item[key], original[key], key + " at " + i);
+      }
+      for (const key of ["pixelExact", "pagesPixelExact", "maxNoteLevel", "overviewLayout", "overviewPath"]) {
+        assert.ok(!(key in item), key);
+      }
+      for (const key of ["blobPath", "notePath"]) {
+        if (item[key] || (key === "notePath" ? original.noteStatus === "verified-1:1" : original.fitsLosslessReadFile)) {
+          assert.equal(report.relativeToVault ? path.join(vaultDir, item[key]) : item[key], original[key]);
+        }
+      }
+    }
+    assert.equal(report.items.at(-1).fitsLosslessReadFile, false);
+    assert.equal(report.items.at(-1).pixelOpsSupported, false);
+  }
+});
+
+test("H3: escaped failures cannot crowd out later commit facts, false routing flags or the retry SHA", t => {
+  const { vaultDir, call } = fixture(t);
+  const huge = '\u0001\n"\\中文🙂'.repeat(600);
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    sha256: i.toString(16).padStart(12, "0").padEnd(64, "a"), bytes: 123,
+    blobPublished: true, archiveCommitted: true, noteCommitted: true, indexUpdated: false, deduplicated: false,
+    code: "PENDING_RECOVERY", recoveryRequired: true,
+    pendingRecovery: true, recovery: "rebuild-index", retryable: false, indexError: huge,
+    noteStatus: "overview", fitsLosslessReadFile: false, pixelOpsSupported: false,
+    pixelOpsReason: huge, tags: [huge], recommendation: huge,
+  }));
+  rows[0] = { error: huge, input: huge, code: "ENOENT" };
+  rows[1] = { error: "\0".repeat(240), input: huge, code: "NOTE_COMMIT_FAILED",
+    noteCommitted: false, blobPublished: true, pendingRecovery: true, retryable: false };
+  const last = rows.at(-1);
+  Object.assign(last, { code: "RENDER_FAILED", renderCompleted: false, overviewError: huge,
+    retryBy: "sha256", retryAfterMs: 0, recoveryRequired: true, lockReleased: false,
+    lockRecovery: "offline-lock-recovery", lockError: huge, pendingError: huge });
+  t.mock.method(IrisVault.prototype, "inspect", () => rows);
+  const report = call("iris_inspect", { vaultDir, paths: Array(20).fill("x") });
+  assert.deepEqual([report.truncated, report.partial, report.failed, report.overviewFailed], [true, true, 2, 1]);
+  assert.equal(report.items.length, 20);
+  for (const [i, item] of report.items.entries()) {
+    assert.equal(item.i, i);
+    assert.equal(item.ok, i > 1);
+    if (!item.ok) assert.ok(item.error.trim());
+    for (const key of ["code", "blobPublished", "archiveCommitted", "noteCommitted", "indexUpdated", "deduplicated",
+      "pendingRecovery", "recovery", "retryable", "noteStatus", "fitsLosslessReadFile", "pixelOpsSupported",
+      "renderCompleted", "retryBy", "retryAfterMs", "recoveryRequired", "lockReleased", "lockRecovery"]) {
+      assert.equal(item[key], rows[i][key], key + " at " + i);
+    }
+  }
+  assert.ok(report.items.slice(2, -1).some(item => !item.sha256), "must be too tight for all full digests");
+  assert.ok(report.items.at(-1).overviewError.trim());
+  assert.equal(report.items.at(-1).sha256, last.sha256);
 });
 
 test("inspect: recovery details outrank large tags and diagnostics in the final slot", t => {
@@ -970,6 +1090,7 @@ for (const phase of ["decode", "resolve path"]) {
       return remove(dir);
     });
     const loads = t.mock.method(IrisVault.prototype, "loadIndex");
+    const reads = t.mock.method(IrisVault.prototype, "loadIndexReadOnly");
     const [failed, blocked, other] = run([
       request("iris_note", { action: "read", ref: b.sha256 }),
       request("iris_index", { fields: [] }),
@@ -991,32 +1112,50 @@ for (const phase of ["decode", "resolve path"]) {
     assert.equal(body(blocked).code, "LOCK_RECOVERY_REQUIRED");
     assert.equal(other.result.isError, false);
     assert.equal(body(other).matched, 0);
-    assert.equal(loads.mock.callCount(), 2); // first read + unrelated vault only
+    assert.equal(loads.mock.callCount(), 1); // only iris_note may recover
+    assert.equal(reads.mock.callCount(), 1); // only the unrelated vault
+    assert.equal(reads.mock.calls[0].this.root, path.join(tmp, "other"));
   });
 }
 
-test("iris_index stats keeps recovery fields even when client names exceed 8000B", t => {
+test("H6: iris_index stats rejects real pending recovery without locking, mutating or logging", t => {
   const { vaultDir, png } = fixture(t);
   const vault = new IrisVault(vaultDir);
-  const { sha256 } = vault.ingestFile(png("index", 12, 17), { client: "😃".repeat(3000) });
-  fs.writeFileSync(path.join(vault.pendingDir, sha256 + ".json"), JSON.stringify({
-    schemaVersion: 1, kind: "reindex", operationId: "recovery", sha256,
+  const { sha256 } = vault.ingestFile(png("index", 12, 17));
+  const pending = path.join(vault.pendingDir, sha256 + ".json");
+  const intent = JSON.stringify({ schemaVersion: 1, kind: "reindex", operationId: "recovery", sha256 });
+  fs.writeFileSync(pending, intent);
+  const before = fs.readFileSync(vault.indexPath);
+  const locks = t.mock.method(IrisVault.prototype, "withLock");
+  const { run, request, body } = session(vaultDir);
+  const response = run(request("iris_index", { stats: true }));
+  assert.equal(response.result.isError, true);
+  const { error, ...status } = body(response);
+  assert.ok(error);
+  assert.deepEqual(status, { code: "PENDING_RECOVERY", pendingRecovery: true, recovery: "rebuild-index", retryable: false });
+  assert.equal(locks.mock.callCount(), 0);
+  assert.equal(fs.readFileSync(pending, "utf8"), intent);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+  assert.equal(fs.existsSync(vault.logsDir), false);
+});
+
+test("H6: iris_index stats packs oversized byClient separately from pending recovery", t => {
+  const { vaultDir, png } = fixture(t);
+  const vault = new IrisVault(vaultDir);
+  const { bytes } = vault.ingestFile(png("index", 12, 17), { client: "😃".repeat(3000) });
+  const read = t.mock.fn(options => vault.loadIndexRaw(options));
+  t.mock.method(IrisVault, "forRequest", () => ({
+    root: vault.root, assertIndexReadable() {}, loadIndexReadOnly: read, indexStats: vault.indexStats.bind(vault),
   }));
-  const rmdir = fs.rmdirSync;
-  const fault = t.mock.method(fs, "rmdirSync", dir => {
-    if (dir === vault.lockPath) throw new Error("release after reindex");
-    rmdir(dir);
-  });
   const result = boundedJson(executeTool("iris_index", { vaultDir, stats: true }).text);
-  fault.mock.restore();
+  assert.deepEqual(read.mock.calls.map(call => call.arguments), [[{ forQuery: true }]]);
   assert.equal(result.truncated, true);
   assert.equal(result.omittedClients, 1);
   assert.equal(result.totalItems, 1);
+  assert.equal(result.totalBlobBytes, bytes);
+  assert.deepEqual(result.byClient, {});
   assert.equal(result.items, undefined);
-  assert.equal(result.lockError, "release after reindex");
-  assert.equal(result.lockReleased, false);
-  assert.equal(result.lockRecovery, "offline-lock-recovery");
-  assert.equal(result.retryable, false);
+  assert.equal(result.lockReleased, undefined);
 });
 
 // Advance wall time only. Lock timeouts still use the real monotonic clock.
@@ -1207,7 +1346,60 @@ test("F1-03: B and C share one short delivery wait while a real writer waits for
     assert.equal(result.code, "OUTPUT_EXPIRED");
     assert.equal(result.archiveCommitted, true);
     assert.equal(result.noteCommitted, true);
+    assert.notEqual(result.retryable, true);
     assert.equal(result.outputPath, undefined);
   }
   assert.ok(fs.existsSync(body(replies[2]).outputPath));
+});
+
+test("H6: delivery VAULT_BUSY timeout never leaks retryable:true into committed receipts or healthy direct-blob rows", t => {
+  const { tmp, png } = fixture(t);
+  const vault = new IrisVault(path.join(tmp, "v1"));
+  const big = png("big-derived", 2400, 1200);
+  const small = png("small-direct", 320, 240);
+  const { run, request, body } = session(vault.root);
+  const origInspect = IrisVault.prototype.inspect;
+  t.mock.method(IrisVault.prototype, "inspect", function (paths, opts, join) {
+    const rows = origInspect.call(this, paths, opts, join);
+    if (Array.isArray(rows) && rows.length === 2) {
+      rows[1].overviewPath = rows[1].blobPath;
+      rows[1].overviewStrategy = "direct-blob";
+    }
+    return rows;
+  });
+  const refresh = IrisVault.refreshOutputGroups;
+  t.mock.method(IrisVault, "refreshOutputGroups", groups => {
+    for (const group of groups.values()) fs.mkdirSync(group.vault.lockPath);
+    try { return refresh(groups); }
+    finally {
+      for (const group of groups.values()) fs.rmSync(group.vault.lockPath, { recursive: true, force: true });
+    }
+  });
+  const reply = run([request("iris_inspect", { paths: [big, small], overview: true })])[0];
+  const res = body(reply);
+  assert.equal(res.items.length, 2);
+  const [derived, direct] = res.items;
+  assert.equal(derived.code, "OUTPUT_EXPIRED");
+  assert.equal(derived.archiveCommitted, true);
+  assert.notEqual(derived.retryable, true);
+  assert.equal(derived.retryBy, "sha256");
+  assert.equal(derived.overviewPath, undefined);
+  assert.equal(direct.ok, true);
+  assert.equal(direct.code, undefined);
+  assert.equal(direct.retryable, undefined);
+  assert.ok(direct.overviewPath && fs.existsSync(direct.overviewPath));
+
+  // Verify pendingRecovery:true + retryable:false is preserved under delivery lock timeout.
+  const vault2 = new IrisVault(path.join(tmp, "v2"));
+  const pendingBig = png("pending-derived", 2400, 1200);
+  t.mock.method(IrisVault.prototype, "removeIntent", () => {
+    throw Object.assign(new Error("remove failed"), { code: "EACCES" });
+  });
+  const pendingReply = run([request("iris_overview", { ref: pendingBig, vaultDir: vault2.root })])[0];
+  const pendingBody = body(pendingReply);
+  assert.equal(pendingBody.code, "OUTPUT_EXPIRED");
+  assert.equal(pendingBody.archiveCommitted, true);
+  assert.equal(pendingBody.pendingRecovery, true);
+  assert.equal(pendingBody.retryable, false);
+  assert.equal(pendingBody.retryBy, undefined);
 });

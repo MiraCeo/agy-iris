@@ -777,10 +777,13 @@ function withRenderStatus(item, status, render) {
     return render();
   } catch (err) {
     err.details = {
-      code: "RENDER_FAILED", sha256: item.sha256, archiveCommitted: false, renderCompleted: false,
+      code: err.code === "VAULT_BUSY" ? err.code : "RENDER_FAILED",
+      sha256: item.sha256, archiveCommitted: false, renderCompleted: false,
       ...(item.indexUpdated !== false && item.lockReleased !== false && { retryBy: "sha256" }),
       ...status, ...err.details,
     };
+    // The render may be retried by SHA, never by repeating a committed ingest.
+    if (err.details.code === "VAULT_BUSY" && err.details.archiveCommitted) err.details.retryable = false;
     throw err;
   }
 }

@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.4.3
+# agy-iris v0.4.4
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -50,13 +50,20 @@ node scripts/install.mjs
 
 Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from the side pane or full-page view. The installer targets `~/.gemini/config/plugins/agy-iris` (pass `--target <dir>` to stage separately). See the [User Guide](docs/guide.md) for settings, CLI usage, and recovery commands.
 
+## What changed in v0.4.4
+
+- **Vault recovery:** On `HARDLINK_REPAIR_REQUIRED`, stop writers and back up the vault before explicitly repairing links with `rebuild-index --repair-links`. Normal reads never repair them.
+- **Batch inspection:** `iris_inspect` reuses an index snapshot for read-only SHA lookups in the same batch. Within 8,000 UTF-8 bytes it prioritizes commit status and routing information over long descriptions. The operation log counts image `bytes` before truncation.
+- **Read-only search:** `iris_index` is lock-free and makes zero disk writes, even on first use. If a pending write or delete intent is present (`PENDING_RECOVERY` / `DELETE_PENDING`), wait for an active writer to finish or run offline recovery; lock-acquiring write/render operations return `VAULT_BUSY` on lock timeout. Tool schemas reject unknown arguments (`additionalProperties: false`).
+- **Interrupted upgrades:** Replacing an existing directory journals both renames in a parent-directory `.tx.json`. After an interruption, the installer diagnoses the files on disk without replaying the transaction, even if the target is missing. See [offline recovery](docs/guide.md#interrupted-deployment).
+
 ## At a glance
 
 - **Immutable Vault v1:** Stores original bytes once in `blobs/` by SHA-256, keeps authoritative provenance and pixel-coordinated notes in `notes/`, and builds a rebuildable `index.json` with separate `thumbs/` and `crops/` cache budgets.
 - **Workspace navigation:** Open Settings or Health & Log from a zoomed image. Back restores your selection, pan, zoom and unsaved edits. Returning to the gallery preserves the page and scroll position. Use the refresh button beside the address bar to reload just the current view.
 - **Search:** The App and `iris_index` split queries on whitespace, require **all** terms (AND), and rank hits by relevance tier. Try `invoice April` instead of searching twice.
 - **Trace an image:** In Details, open a source or review conversation’s IRIS folder, or copy its exact ID. **Unlinked local images** appears only if no source or observation links the image to a conversation. **Copy short ID** copies the first 12 SHA-256 characters (`shortId`); **Copy ref=** copies `ref=` plus the full hash.
-- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Managed installs through v0.4.2 can upgrade without converting Vault v1.
+- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Managed installs through v0.4.3 can upgrade without converting Vault v1.
 - **Tiered deletion:** **Quick delete** on an image card and **Delete record** in the viewer open the same preview. Confirm once for an ordinary record. Observations, a review level, a custom title, or multiple conversations or projects trigger a second confirmation. Deletion affects **every conversation in this vault**, not the external source file. [Deletion and recovery](docs/guide.md#vault-controls-and-deletion).
 - **IRIS Vault UI (Side Pane & Full Page):** Drop, paste (`Ctrl+V`), or pick images up to 100 MiB; queue up to 8 whole images or Shift-drag regions per conversation; browse by Folders or Overview album groups (date, project, size); inspect originals with pan/zoom/EXIF controls.
 - **Settings:** The full page groups Vault, Cache & Storage and Interface & Display in a sidebar. The side pane stacks the same groups. The three preferences remain vault directory, language and hover delay; switching vaults never moves files.
@@ -71,21 +78,23 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 
 **Windows is verified on real Antigravity Desktop hardware.** GitHub Actions CI runs the full test suite, simulated `--target` deployment, and byte-exact `assets/app.html` deterministic build verification across **Windows, macOS, and Linux**; real-world macOS and Linux Desktop testing is welcome via [Issues](https://github.com/MiraCeo/agy-iris/issues) and [PRs](https://github.com/MiraCeo/agy-iris/pulls).
 
-## Guardrails & Non-Goals (v0.4.3)
+## Guardrails & Non-Goals (v0.4.4)
 
 ### Architectural guardrails
-- **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` (`< 480 KiB` in CI) with zero external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
+- **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` with no external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
+- **Bundle budget:** The build reports byte attribution and the largest JS/CSS inputs. CI requires a byte-exact match and `< 480 KiB`; local builds warn at 480 KiB and fail above 512 KiB.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.4.3
+### Explicit non-goals in v0.4.4
 - No model or CLI delete command. Clearing a queue or a cache never deletes a record.
 - No queue drag-to-reorder or click vs. double-click gesture separation.
 - No access to private host APIs or replacement of native composer controls.
 
 ## Roadmap
 
-- **`v0.4.3` (current):** Multi-term search and relevance ranking within the 8,000-byte `iris_index` budget, plus IRIS folder navigation and image references in Details.
+- **`v0.4.4` (current):** Explicit hard-link repair, batch inspection improvements, zero-write search, deployment crash diagnostics and bundle attribution. No UI changes.
+- **`v0.4.3`:** Multi-term search and relevance ranking within the 8,000-byte `iris_index` budget, plus IRIS folder navigation and image references in Details.
 - **`v0.4.2`:** Tiered confirmation, gallery Quick delete, responsive toolbars, fixed-width cards and unobtrusive queue retries.
 - **Later:** Queue history, Model View, drag reordering, distinct click and double-click actions, compact strips and onboarding.
 - **`v0.5.0` (Fast capture & ecosystem):** Zero-daemon `agy-iris clip` CLI, inline verification cards, cross-client reuse, and SEP-1865 `image` block support when available in host.

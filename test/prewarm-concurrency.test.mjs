@@ -1085,6 +1085,7 @@ test("R5-P2-02: duplicate iris_index one-time cursor during vault async unlock r
   fs.writeFileSync(f2, PNG.sync.write(png));
   f.vault.ingestFile(f2);
   const firstPage = f.run(rpc("index", { limit: 1 }));
+  assert.equal(firstPage.result.isError, false, firstPage.result.content[0].text);
   const cursor = JSON.parse(firstPage.result.content[0].text).nextCursor;
   assert.ok(cursor);
   const { entered } = gate(t);
@@ -1103,11 +1104,15 @@ test("R5-P2-02: duplicate iris_index one-time cursor during vault async unlock r
   });
   held.resume();
   await unlocking.promise;
-  const p1 = f.run(rpc("index", { cursor }));
-  const p2 = f.run(rpc("index", { cursor }));
-  const [r1, r2] = await Promise.all([p1, p2]);
+  // Neither a fresh query nor a frozen continuation needs the writer's
+  // pending unlock. A deferred continuation would race cursor consumption.
+  const fresh = f.run(rpc("index", { stats: true }));
+  const r1 = f.run(rpc("index", { cursor }));
+  const r2 = f.run(rpc("index", { cursor }));
   await f.idle();
   mock.mock.restore();
+  for (const reply of [fresh, r1, r2]) assert.equal(reply instanceof Promise, false);
+  assert.equal(fresh.result.isError, false, fresh.result.content[0].text);
   assert.equal(r1.result.isError, false);
   assert.equal(r2.result.isError, true);
   assert.match(r2.result.content[0].text, /CURSOR_EXPIRED/);

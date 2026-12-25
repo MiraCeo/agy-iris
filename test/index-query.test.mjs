@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
+import { bumpGenerationLocked } from "../src/governance.mjs";
 import { IrisVault, InvalidParamsError } from "../src/vault.mjs";
 import { classifyMetadata, matchesMetadata, queryTokens, snippet } from "../src/index-query.mjs";
 import { MAX_INLINE_BYTES, createMcpHandler, executeTool, serializeIndexPage, truncateUtf8Safe } from "../src/mcp-server.mjs";
@@ -58,7 +59,7 @@ test("cursor-only pages retain order and metadata across real ingestion and a la
   ingest({ ...ctx, vault: other }, 7, { aiTitle: "original 7" });
   other.updateMeta(expected[5].sha256, { aiTitle: "moved to the front" });
   assert.notEqual(ctx.query().items[0].ref, first.items[0].ref);
-  const reads = t.mock.method(IrisVault.prototype, "loadIndex");
+  const reads = t.mock.method(IrisVault.prototype, "loadIndexRaw");
   const second = ctx.query({ cursor: first.nextCursor, toolSummary: "next", limit: 2 });
   const third = ctx.query({ cursor: second.nextCursor });
   const last = ctx.query({ cursor: third.nextCursor, vaultDir: ctx.vault.root });
@@ -68,6 +69,57 @@ test("cursor-only pages retain order and metadata across real ingestion and a la
   assert.equal(last.matched, 6);
   assert.equal(last.nextCursor, null);
   assert.throws(() => ctx.query({ cursor: first.nextCursor }), expired);
+});
+
+test("H6: read-only vault contract brackets serialization and only commits a successful cursor once", t => {
+  const { vault, query, queries } = fixture(t, rows(4));
+  const raw = t.mock.method(vault, "loadIndexRaw");
+  // Deliberately no loadIndex, lock, or recovery methods on the request vault.
+  const check = t.mock.fn();
+  const reader = {
+    root: vault.root, physicalKey: vault.physicalKey, assertIndexReadable: check,
+    loadIndexReadOnly(options) {
+      assert.deepEqual(options, { forQuery: true });
+      this.assertIndexReadable();
+      return vault.loadIndexRaw(options);
+    },
+    indexStats: vault.indexStats.bind(vault),
+    absPath: vault.absPath.bind(vault),
+  };
+  t.mock.method(IrisVault, "forRequest", () => reader);
+  assert.equal(query({ stats: true }).totalItems, 4);
+  const { nextCursor: cursor } = query({ fields: ["blobPath"], limit: 1 });
+  assert.equal(raw.mock.callCount(), 2);
+  const commit = t.mock.method(queries, "commit");
+  const resume = () => query({ cursor });
+
+  // Preserve the reader's error; an intent can also appear after the scan.
+  for (const [code, offset] of [
+    ["DELETE_PENDING", 0], ["DELETE_RECOVERY_REQUIRED", 0], ["UNSAFE_VAULT_ENTRY", 0],
+    ["PENDING_RECOVERY", 0], ["PENDING_RECOVERY", 1],
+  ]) {
+    check.mock.mockImplementationOnce(() => {
+      throw Object.assign(new Error(code), { code });
+    }, check.mock.callCount() + offset);
+    assert.throws(resume, { code });
+  }
+  t.mock.method(reader, "absPath").mock.mockImplementationOnce(() => {
+    throw Object.assign(new Error("read failed"), { code: "EIO" });
+  });
+  assert.throws(resume, { code: "EIO" });
+  const prepare = queries.prepare.bind(queries);
+  t.mock.method(queries, "prepare").mock.mockImplementationOnce(args => ({
+    ...prepare(args), recovery: undefined, nextCursor: "z".repeat(MAX_INLINE_BYTES),
+  }));
+  assert.throws(resume, { code: "INDEX_PAGE_TOO_LARGE" });
+  assert.equal(commit.mock.callCount(), 0);
+  const second = resume();
+  assert.equal(second.items[0].ref, ref(2));
+  assert.throws(resume, expired);
+  vault.withLock(() => bumpGenerationLocked(vault.root, "deleteGen"));
+  assert.throws(() => query({ cursor: second.nextCursor }), expired);
+  assert.equal(commit.mock.callCount(), 1);
+  assert.equal(raw.mock.callCount(), 2);
 });
 
 test("cursor enforces its vault and exclusive options; RPC reports lost state without a restart from zero", t => {
@@ -241,27 +293,43 @@ test("a bad note path does not discard a metadata hit or leak an unusable path",
   assert.equal(ctx.query({ ...deep, conversationId: "C" }).matched, 1);
 });
 
-test("real pending recovery with failed unlock reserves all diagnostics before packing full Chinese rows", t => {
+test("H6: real pending intent blocks new and frozen pages without writes, locks or cursor consumption", t => {
   const ctx = fixture(t, Array.from({ length: 31 }, () => ({ aiTitle: "题".repeat(16), summary: "摘".repeat(48) })));
   const { vault, query } = ctx;
   const { sha256 } = ingest(ctx, 1, { aiTitle: "题".repeat(16), summary: "摘".repeat(48) });
-  const pending = path.join(vault.pendingDir, sha256 + ".json");
-  fs.writeFileSync(pending, JSON.stringify({ schemaVersion: 1, operationId: "recovery", kind: "reindex", sha256 }));
-  const rmdir = fs.rmdirSync;
-  const fault = t.mock.method(fs, "rmdirSync", dir => {
-    if (dir === vault.lockPath) throw new Error("解锁失败\n".repeat(40));
-    rmdir(dir);
-  });
   const first = query();
-  fault.mock.restore();
-  assert.ok(first.items.length > 0 && first.items.length < 30);
-  assert.equal(first.lockReleased, false);
-  assert.equal(first.lockRecovery, "offline-lock-recovery");
-  assert.equal(first.retryable, false);
-  assert.match(first.lockError, /解锁失败/);
-  assert.ok(!fs.existsSync(pending));
-  assert.equal(first.truncated, undefined);
-  // An invalid cross-vault continuation must not mark the other vault offline.
+  assert.equal(first.items.length, 30);
+  const pending = path.join(vault.pendingDir, sha256 + ".json");
+  const intent = JSON.stringify({ schemaVersion: 1, operationId: "recovery", kind: "reindex", sha256 });
+  fs.writeFileSync(pending, intent);
+  const before = fs.readFileSync(vault.indexPath);
+  const locks = t.mock.method(IrisVault.prototype, "withLock");
+  const reads = t.mock.method(IrisVault.prototype, "loadIndexRaw");
+  const writes = ["mkdirSync", "rmdirSync", "writeFileSync", "renameSync", "unlinkSync"]
+    .map(name => t.mock.method(fs, name));
+  const details = { code: "PENDING_RECOVERY", pendingRecovery: true, recovery: "rebuild-index", retryable: false };
+  for (const args of [{}, { cursor: first.nextCursor }]) {
+    assert.throws(() => query(args), { code: details.code, details });
+  }
+  assert.equal(locks.mock.callCount(), 0);
+  assert.equal(reads.mock.callCount(), 0);
+  for (const fn of writes) {
+    assert.equal(fn.mock.callCount(), 0, fn.name);
+    fn.mock.restore();
+  }
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+  assert.equal(fs.readFileSync(pending, "utf8"), intent);
+  assert.ok(!fs.existsSync(vault.lockPath));
+  fs.unlinkSync(pending); // an external writer finished its work
+  const last = query({ cursor: first.nextCursor });
+  assert.equal(last.nextCursor, null);
+  assert.equal(new Set([...first.items, ...last.items].map(i => i.ref)).size, 32);
+  assert.throws(() => query({ cursor: first.nextCursor }), expired);
+});
+
+test("an invalid cross-vault continuation never marks the other vault offline or creates it", t => {
+  const ctx = fixture(t, rows(2));
+  const first = ctx.query({ limit: 1 });
   const other = path.join(ctx.dir, "other");
   const [invalid, ok] = rpc(ctx.queries)([
     request(2, { vaultDir: other, cursor: first.nextCursor }), request(3, { vaultDir: other }),
@@ -270,10 +338,8 @@ test("real pending recovery with failed unlock reserves all diagnostics before p
   assert.equal(invalid.error.data, undefined);
   assert.equal(ok.result.isError, false);
   assert.equal(JSON.parse(ok.result.content[0].text).matched, 0);
-  const last = query({ cursor: first.nextCursor });
-  assert.equal(last.lockReleased, false);
-  assert.equal(last.nextCursor, null);
-  assert.equal(new Set([...first.items, ...last.items].map(i => i.ref)).size, 32);
+  assert.equal(fs.existsSync(other), false);
+  assert.equal(ctx.query({ cursor: first.nextCursor }).items[0].ref, ref(2));
 });
 
 test("P1-05: an explicit blank filter is never a request for the whole vault", t => {
@@ -439,15 +505,23 @@ test("P1-04: malformed UTF-8 and non-scalar document fields are local to the dam
   assert.equal(page.items[0].ref, ref(4));
 });
 
+// Exercise the serializer's recovery envelope in isolation. Read-only queries
+// never acquire a lock and therefore cannot produce an unlock warning.
+function diagnosticPage(t, records, args, recovery) {
+  const { vault, items, queries } = fixture(t, records);
+  const state = { ...queries.prepare(args), recovery };
+  queries.freeze(state, vault, { items }, item => Buffer.from(JSON.stringify(item)), MAX_INLINE_BYTES);
+  return { state, vault, queries };
+}
+
 test("P2-04: direct page serialization bounds escaped lock errors on empty and nonempty frames", t => {
-  const ctx = fixture(t, [{ summary: "中".repeat(2700) }, {}]);
-  const initial = ctx.query({ fields: ["summary"], limit: 1 });
-  const state = ctx.queries.prepare({ cursor: initial.nextCursor });
   const recovery = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
     lockError: "error:\udc00\ufffd" + "\0\n🙂".repeat(9000) };
+  const { state, vault } = diagnosticPage(t, [{ summary: "中".repeat(2700) }, {}],
+    { fields: ["summary"], limit: 1 }, recovery);
   for (const rows of [[], state.rows]) {
-    const page = { ...state, rows, recovery, scanned: 0, matched: 0 };
-    const text = serializeIndexPage(page, ctx.vault, ctx.queries.scan);
+    const page = { ...state, rows };
+    const text = serializeIndexPage(page, vault);
     assert.ok(Buffer.byteLength(text) <= MAX_INLINE_BYTES);
     const result = JSON.parse(text);
     assert.equal(result.lockReleased, false);
@@ -456,10 +530,36 @@ test("P2-04: direct page serialization bounds escaped lock errors on empty and n
     assert.ok(result.lockError.startsWith("error:") && result.lockError.isWellFormed());
     assert.ok(!text.includes("\ufffd"));
     assert.equal(result.nextCursor, rows.length ? page.nextCursor : null);
-    if (rows.length) assert.equal(result.items[0].ref, ref(1));
+    if (rows.length) {
+      assert.equal(result.items[0].ref, ref(1));
+      assert.equal(result.items[0].truncated, true);
+      assert.ok(result.items[0].summary.endsWith("…"));
+    }
   }
-  const invalid = { ...state, recovery, scanned: 0, matched: 0, nextCursor: "z".repeat(MAX_INLINE_BYTES) };
-  assert.throws(() => serializeIndexPage(invalid, ctx.vault), { code: "INDEX_PAGE_TOO_LARGE" });
+  const invalid = { ...state, nextCursor: "z".repeat(MAX_INLINE_BYTES) };
+  assert.throws(() => serializeIndexPage(invalid, vault), { code: "INDEX_PAGE_TOO_LARGE" });
+});
+
+test("P2-04: direct diagnostic frames reserve lock warnings before packing full Chinese rows", t => {
+  const records = Array.from({ length: 32 }, () => ({ aiTitle: "题".repeat(16), summary: "摘".repeat(48) }));
+  const recovery = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+    lockError: "解锁失败\n".repeat(40).trimEnd() };
+  const { state, vault, queries } = diagnosticPage(t, records, {}, recovery);
+  const serialize = page => {
+    const text = serializeIndexPage(page, vault);
+    assert.ok(Buffer.byteLength(text) <= MAX_INLINE_BYTES);
+    const { items, matched, nextCursor, ...status } = JSON.parse(text);
+    assert.deepEqual(status, recovery);
+    assert.equal(matched, records.length);
+    queries.commit(page);
+    return { items, nextCursor };
+  };
+  const first = serialize(state);
+  assert.ok(first.items.length > 0 && first.items.length < 30);
+  const last = serialize(queries.prepare({ cursor: first.nextCursor }));
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...first.items, ...last.items], records.map(({ aiTitle, summary }, i) =>
+    ({ ref: ref(i + 1), date: seen.slice(0, 10), title: aiTitle, preview: summary })));
 });
 
 test("query whitespace separates terms, not literal spaces; excerpts retain source whitespace", t => {

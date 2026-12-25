@@ -41,6 +41,11 @@ function snapshot(dir) {
   }));
 }
 
+function transactionPath(target) {
+  const key = process.platform === "win32" ? target.toLowerCase() : target;
+  return path.join(path.dirname(target), ".agy-iris-deploy-" + digest(key) + ".tx.json");
+}
+
 test("install CLI validates arguments and vault environment before deploying to --target", t => {
   const tmp = temp(t);
   const target = path.join(tmp, "临时 插件");
@@ -126,6 +131,39 @@ test("install stages only runtime files and replaces an earlier deployment", asy
   assert.ok(help.includes(plugin.version));
 });
 
+test("only replacement journals both directory moves; staging is removed before the cleanup record", t => {
+  const tmp = temp(t);
+  const target = path.join(tmp, "plugin");
+  const tx = transactionPath(target);
+  const events = [];
+  const { renameSync, linkSync, unlinkSync } = fs;
+  t.mock.method(fs, "linkSync", (from, to) => {
+    linkSync(from, to);
+    if (to === tx) events.push("exclusive:" + readJSON(tx).phase);
+  });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (from === target || to === target) events.push(path.basename(from) + "→" + path.basename(to));
+    renameSync(from, to);
+    if (to === tx) events.push(readJSON(tx).phase);
+  });
+  t.mock.method(fs, "unlinkSync", file => {
+    if (file === tx) {
+      const record = readJSON(file);
+      assert.equal(record.phase, "cleanup");
+      assert.equal(fs.existsSync(path.join(tmp, ".agy-iris-staging-" + record.transactionId)), false);
+      events.push("unlink");
+    }
+    unlinkSync(file);
+  });
+  assert.equal(deployRuntime(root, target).mode, "atomic");
+  assert.deepEqual(events, ["next→plugin"]);
+  events.length = 0;
+  assert.equal(deployRuntime(root, target).cleanupCompleted, true);
+  assert.deepEqual(events, ["exclusive:prepared", "plugin→previous", "previous-moved", "next→plugin",
+    "published", "cleanup", "unlink"]);
+  assert.deepEqual(fs.readdirSync(tmp), ["plugin"]);
+});
+
 for (const failure of ["backup", "manifest", "copy", "delete"]) {
   test(`in-place install rolls back a ${failure} failure and cleans up after retry`, t => {
     const tmp = fs.realpathSync(temp(t));
@@ -144,9 +182,10 @@ for (const failure of ["backup", "manifest", "copy", "delete"]) {
     const before = snapshot(target);
     const { renameSync, cpSync, rmSync } = fs;
     t.mock.method(fs, "renameSync", (src, dest) => {
-      if (src === target) throw Object.assign(new Error("directory busy"), {
-        code: failure === "delete" ? "EPERM" : "EBUSY",
-      });
+      if (src === target) {
+        assert.equal(readJSON(transactionPath(target)).phase, "prepared");
+        throw Object.assign(new Error("directory busy"), { code: failure === "delete" ? "EPERM" : "EBUSY" });
+      }
       renameSync(src, dest);
       if (failure === "manifest" && dest === path.join(target, manifest)) failOnce();
       if (failure === "copy" && dest === path.join(target, "src", "cli.mjs")) failOnce();
@@ -161,6 +200,7 @@ for (const failure of ["backup", "manifest", "copy", "delete"]) {
       throw Object.assign(new Error("injected failure"), { code: "EIO" });
     }
     t.mock.method(fs, "cpSync", (src, dest, opts) => {
+      if (src === target) assert.equal(fs.existsSync(transactionPath(target)), false, "retire atomic tx before fallback");
       if (failure === "backup" && src === target) failOnce();
       cpSync(src, dest, opts);
     });
@@ -176,6 +216,53 @@ for (const failure of ["backup", "manifest", "copy", "delete"]) {
     assert.deepEqual(fs.readdirSync(tmp), ["plugin"]);
     assert.equal(fs.existsSync(stale), false);
     assert.deepEqual(fs.readFileSync(path.join(target, "plugin.json")), fs.readFileSync(path.join(root, "plugin.json")));
+  });
+}
+
+for (const fault of ["create journal", "retire journal", "changed journal", "changed directory"]) {
+  test(`EPERM/EBUSY cannot trigger in-place fallback with ${fault}`, t => {
+    const tmp = temp(t);
+    const target = path.join(tmp, "plugin");
+    const tx = transactionPath(target);
+    deployRuntime(root, target);
+    previousRelease(target, { "src/old.mjs": "must remain" });
+    const before = snapshot(target);
+    const { renameSync, linkSync, unlinkSync, cpSync } = fs;
+    const fail = code => { throw Object.assign(new Error(fault), { code }); };
+    let attemptedMove = false, attemptedFallback = false;
+    t.mock.method(fs, "linkSync", (from, to) => {
+      if (to === tx && fault === "create journal") fail("EPERM");
+      linkSync(from, to);
+    });
+    t.mock.method(fs, "unlinkSync", file => {
+      if (file === tx && fault === "retire journal") fail("EPERM");
+      unlinkSync(file);
+    });
+    t.mock.method(fs, "cpSync", (src, dest, opts) => {
+      if (src === target) attemptedFallback = true;
+      cpSync(src, dest, opts);
+    });
+    t.mock.method(fs, "renameSync", (from, to) => {
+      if (from !== target) return renameSync(from, to);
+      attemptedMove = true;
+      if (fault === "changed journal") fs.appendFileSync(tx, "\n"); // identical JSON, different raw bytes
+      if (fault === "changed directory") {
+        const original = path.join(tmp, "original");
+        renameSync(target, original);
+        cpSync(original, target, { recursive: true }); // identical tree, different inode
+      }
+      fail("EBUSY");
+    });
+    assert.throws(() => deployRuntime(root, target));
+    assert.equal(attemptedMove, fault !== "create journal");
+    assert.equal(attemptedFallback, false);
+    assert.deepEqual(snapshot(target), before);
+    if (attemptedMove) {
+      const record = readJSON(tx);
+      assert.equal(record.phase, "prepared");
+      assert.ok(fs.existsSync(path.join(tmp, ".agy-iris-staging-" + record.transactionId, "next", manifest)));
+      if (fault === "changed journal") assert.ok(fs.readFileSync(tx, "utf8").endsWith("\n"));
+    }
   });
 }
 
@@ -279,7 +366,7 @@ test("manifest exactly covers staged runtime; missing files heal, local changes 
     });
   }
   const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
-  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.4.3", files });
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.4.4", files });
   assert.equal(files["src/prewarm.mjs"], digest(fs.readFileSync(path.join(root, "src", "prewarm.mjs"))));
   assert.ok(files["node_modules/pngjs/lib/png.js"]);
   fs.unlinkSync(path.join(target, "src", "cli.mjs"));
@@ -367,7 +454,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     pkg.scripts.test = "node --test test/*.test.mjs";
     writeJSON(pkgFile, pkg);
     const server = path.join(base, "src", "mcp-server.mjs");
-    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.4.3"', 'version: "0.1.2"'));
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.4.4"', 'version: "0.1.2"'));
   }
   // Actual hidden lock from an offline npm ci of 7e41dea, not the current
   // development node_modules or the root package-lock.json.
@@ -395,7 +482,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     assert.equal(fs.existsSync(path.join(target, hidden)), false);
     assert.deepEqual(fs.readFileSync(path.join(result.backupPath, hidden)), fs.readFileSync(path.join(base, hidden)));
     assert.deepEqual(snapshot(result.backupPath), before);
-    assert.equal(readJSON(path.join(target, manifest)).version, "0.4.3");
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.4.4");
     assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
     assert.equal(deployRuntime(root, target).backupPath, undefined);
     assert.deepEqual(snapshot(result.backupPath), before);
@@ -403,7 +490,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
 });
 
 for (const { rev, version, load } of upgradeCases) {
-  test(`${rev.slice(0, 7)} v${version} → v0.4.3: both publish paths roll back byte-for-byte and retry with a complete manifest`,
+  test(`${rev.slice(0, 7)} v${version} → v0.4.4: both publish paths roll back byte-for-byte and retry with a complete manifest`,
     t => rollbackUpgrade(t, version, load));
 }
 
@@ -435,7 +522,7 @@ async function rollbackUpgrade(t, version, load) {
     mock.mock.restore();
     assert.equal(result.mode, mode);
     assert.equal(result.published, true);
-    assert.equal(result.version, "0.4.3");
+    assert.equal(result.version, "0.4.4");
     const control = readJSON(path.join(target, manifest));
     assert.equal(control.version, result.version);
     assert.notEqual(control.files["assets/app.html"], before.assets["app.html"]);
@@ -466,7 +553,7 @@ test("only complete v0.1.2 deployments migrate, retaining a verified backup outs
   assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
   assert.deepEqual(snapshot(backupPath), before);
   assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.3");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.4");
   assert.equal(deployRuntime(root, target).backupPath, undefined);
   assert.deepEqual(snapshot(backupPath), before);
 });
@@ -490,7 +577,7 @@ test("migration stops on backup integrity failure, then supports a busy Windows 
   const result = deployRuntime(root, target);
   assert.equal(result.mode, "in-place");
   assert.deepEqual(snapshot(result.backupPath), before);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.3");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.4");
 });
 
 test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {
@@ -558,7 +645,9 @@ test("atomic move and publish faults restore the old directory or preserve its e
         throw new Error("injected rename failure");
       }
       renameSync(src, dest);
-      if (phase === "move" && src === target) throw new Error("injected rename failure");
+      if (phase === "move" && src === target) {
+        throw Object.assign(new Error("injected rename failure after move"), { code: "EBUSY" });
+      }
     });
     assert.throws(() => deployRuntime(root, target), err => {
       assert.match(err.message, /injected rename failure/);
@@ -566,6 +655,14 @@ test("atomic move and publish faults restore the old directory or preserve its e
       return true;
     });
     mocked.mock.restore();
+    if (phase === "rollback") {
+      const record = readJSON(transactionPath(target));
+      // Restoration rewinds the journal first: a crash on either side of
+      // previous -> target must still be diagnosable as partial or unchanged.
+      assert.equal(record.phase, "prepared");
+      assert.equal(fs.existsSync(target), false);
+      assert.throws(() => deployRuntime(root, target), { phase: "partial" });
+    } else assert.deepEqual(fs.readdirSync(tmp), ["plugin"]);
   }
 });
 

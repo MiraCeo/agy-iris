@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.3 — User Guide, CLI & Recovery
+# agy-iris v0.4.4 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
@@ -88,7 +88,7 @@ The CLI, MCP server, and App share `~/.agy-iris/config.json`. Set `AGY_IRIS_CONF
 4. On Windows only, a one-time check for the legacy vault.
 5. `~/.agy-iris-vault` on all platforms.
 
-Temporary overrides are never persisted. On first unoverridden run, Windows records its legacy or home-vault choice even if language preferences already exist. The installer never adopts archives; damaged legacy vaults or unavailable configured vaults are reported instead of silently replaced.
+Temporary overrides are never persisted. On first use without an override, Windows records its legacy or home-vault choice even if language preferences already exist. A read-only `iris_index` call can resolve the path but does not save that choice. The installer never adopts archives; damaged legacy vaults or unavailable configured vaults are reported instead of silently replaced.
 
 ## Model tools and CLI
 
@@ -100,7 +100,11 @@ Temporary overrides are never persisted. On first unoverridden run, Windows reco
 | `iris_crop` | Read 1:1 native-resolution regions (boxes or grid, max 32 tiles) in unrotated original pixel coordinates. |
 | `iris_note` | Read a note or batch-append 1–32 observations with evidence level (`overview` / `verified-1:1`) and coordinates. |
 
-For example, `iris_index({query:"invoice April"})` searches metadata. Add `includeObservations:true` to search notes too. Each result page fits in 8,000 UTF-8 bytes. The returned `ref` is a vault-unique SHA prefix and may be longer than the viewer’s 12-character short ID.
+The model tools reject unknown arguments (`additionalProperties: false`). Omit unused fields. For example, `iris_index({query:"invoice April"})` searches metadata. Add `includeObservations:true` to search notes too. Each result page fits in 8,000 UTF-8 bytes. The returned `ref` is a vault-unique SHA prefix and may be longer than the viewer’s 12-character short ID.
+
+**Read-only search.** `iris_index` is lock-free and makes zero disk writes for searches, statistics and cursor requests. It does not initialize a vault, persist settings, create a lock, repair pending writes or append a log. If a pending write or delete intent exists, it returns `PENDING_RECOVERY` or `DELETE_PENDING` (wait if a writer is currently active, or use the [offline recovery steps](#recovery-and-troubleshooting) if a previous write was interrupted; searching again will not repair it). Lock-acquiring write, render or rebuild operations return `VAULT_BUSY` on lock timeout.
+
+**Batch inspection.** Pass multiple SHA references to one `iris_inspect` to reuse an index snapshot for read-only lookups. Paths and metadata updates still follow the normal commit rules. Match results by zero-based `i`, even on partial failure. When `truncated:true`, the 8,000-byte response prioritizes per-item status, recovery instructions and routing information (which file to read and what precision it supports) over verbose diagnostics and metadata. Follow `relativeToVault:true` from the vault root. If details are missing, inspect just the relevant SHA rather than resubmitting a committed path. The log counts image `bytes` before response truncation, not the length of the JSON.
 
 ```sh
 node src/cli.mjs inspect ./table.png --project report
@@ -120,7 +124,8 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
-- `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`< 480 KiB` in CI, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
+- `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
+- Both build and `node scripts/build-app.mjs --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Local builds warn at **480 KiB** (491,520 bytes) and fail **above 512 KiB** (524,288 bytes). CI uses the zero-write `--check`: a byte mismatch or size **≥ 480 KiB** fails.
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
 For optional offline browser checks, point `IRIS_PLAYWRIGHT` at an existing Playwright package and `IRIS_CHROMIUM` at the Edge executable. Run `node test/browser/delete-governance.mjs` and `node test/browser/edge-gallery.mjs`. The gallery comparison also needs the local `v0.2.4` tag. Both scripts use isolated browser contexts and mock hosts, not an installed plugin or a live vault.
@@ -131,5 +136,22 @@ For optional offline browser checks, point `IRIS_PLAYWRIGHT` at an existing Play
 - **Settings conflict or invalid config:** reopen Settings after a concurrent edit. Back up malformed or newer-schema config files before repairing them. Reconnect disconnected storage or pick the intended vault in Settings.
 - **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish. `UPLOAD_RECEIPT_STALE` means the old receipt no longer proves that record exists. It cannot reattach a later import.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
+- **Unexpected hard links:** on `HARDLINK_REPAIR_REQUIRED`, stop all processes using the vault, back it up and inspect the affected paths. Neither verification nor a normal index rebuild repairs links. After confirming the files are trustworthy, run `node src/cli.mjs rebuild-index --repair-links` and then `node src/cli.mjs verify` against the same vault. Link repair cannot recover corrupted bytes; restore a verified copy if content checks fail.
 - **Interrupted deletion:** `DELETE_PENDING` blocks normal reads. Stop all writers, back up the vault, resolve stranded locks offline, then run `node src/cli.mjs verify` → `node src/cli.mjs rebuild-index` → `node src/cli.mjs verify`. Verification is read-only. Rebuild preserves an intact pair or finishes cleanup after the original was removed. If `deleteCommitted:true`, **do not repeat the delete**, even with `pendingRecovery:true`. On `DELETE_RECOVERY_REQUIRED`, preserve the scene and reconcile it with a backup; do not discard the index or intent.
-- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.2`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.
+
+### Interrupted deployment
+
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.3`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
+
+A first install to a missing directory uses one rename. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
+
+If stdout reports `published:true` but cleanup or lock release failed, **do not publish again**. Keep the receipt and the remaining files. After a hard exit, first confirm that all installers have stopped. Preserve the evidence, then move any stale deployment lock aside offline. Run the installer with the **same target**. An existing transaction triggers diagnosis only, even when the target is absent. The installer exits with a nonzero status and reports the diagnostic `phase` as JSON on stderr:
+
+| Diagnosis | Offline action |
+| --- | --- |
+| `unchanged` | The old installation is intact. Verify and set aside the transaction and staging directory before retrying. |
+| `partial` | The old directory was moved, or an in-place sync stopped partway. Restore only from the verified `backupPath` and check the result before cleanup. |
+| `committed` | The new files match the plan. Finish cleanup only; do not roll back. |
+| `conflict` / `invalid` | The files changed unexpectedly or the evidence is insufficient. Preserve everything for manual inspection. |
+
+The installer compares directory identities and content digests, not just the last recorded step. A `stagingPath` alone is not proof of a usable backup. See [deployment and migration](../SPEC.md#5-部署与迁移).

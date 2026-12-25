@@ -1297,7 +1297,7 @@ async function checkWorkspace(width, height) {
         roi: get(".viewer-status").textContent, outline: get(".viewer-outline").style.cssText,
         draft: get(".metadata-userTitle").value, scroll: get(".viewer-info").scrollTop };
     });
-    assert.equal(await page.evaluate(() => window.version), "0.4.3");
+    assert.equal(await page.evaluate(() => window.version), "0.4.4");
     assert.ok(await f.isHidden("#boot"));
     assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
     let before, settingsCalls;

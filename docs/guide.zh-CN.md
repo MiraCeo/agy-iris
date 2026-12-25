@@ -1,6 +1,6 @@
 [English](guide.md) · 简体中文 · [返回 README](../README.zh-CN.md)
 
-# agy-iris v0.4.3 — 使用、CLI 与排障手册
+# agy-iris v0.4.4 — 使用、CLI 与排障手册
 
 本文档承接 **IRIS Vault** 完整交互细节、设置与资料库解析顺序、MCP/CLI 工具用法、恢复流程与部署迁移说明。完整协议契约见 [SPEC.md](../SPEC.md)。
 
@@ -20,9 +20,11 @@ CLI、MCP 与 App 共用 `~/.agy-iris/config.json`；用 `AGY_IRIS_CONFIG` 指�
 4. 仅 Windows：首次运行检查旧版资料库。
 5. 各平台默认 `~/.agy-iris-vault`。
 
-临时覆盖不写入偏好。Windows 在未覆盖且尚未存过路径时记录一次旧库或默认库的选择，已有语言偏好也不影响这一步。安装期间不接管旧库；发现受损旧库或已配置的库不可用时会报错，不会悄悄切到新库。
+临时覆盖不写入偏好。Windows 在未覆盖且尚未存过路径时记录一次旧库或默认库的选择，已有语言偏好也不影响这一步。只读的 `iris_index` 可解析路径，但不保存首次选择。安装期间不接管旧库；发现受损旧库或已配置的库不可用时会报错，不会悄悄切到新库。
 
 ## 模型可见的五个工具
+
+工具参数声明 `additionalProperties: false`，未知字段会被拒绝；不用的可选参数直接省略。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -105,7 +107,9 @@ CLI、MCP 与 App 共用 `~/.agy-iris/config.json`；用 `AGY_IRIS_CONFIG` 指�
 
 **检验工作台**：两种入口均默认平移。滚轮以指针为中心缩放，拖动平移或按住 Shift 临时框选。支持适应窗口、100%、原始矩阵与按 EXIF 摆正。蓝框对应概览、绿框对应 1:1 核验，框和观察记录可双向定位。「1:1 局部」按原件像素读取，超过 1800×1800 时显示选区中心。画布缩放不改变观察坐标，也不会自动提升核验精度。两种图库均可「打开原图位置」，详情中可复制原图路径；辅栏还可用「打开原图」交给宿主文件视图。详见 [SPEC §4.1](../SPEC.md#41-mcp-apps)。
 
-`app/` 由开发依赖打包为单个自包含的 `assets/app.html`（CI 要求 `< 480 KiB`，无远程资源、source map、localStorage 或 IndexedDB）。修改后重新运行 `npm run build:app`；仅在本地调试时可显式设置 `IRIS_APP_HTML` 覆盖 HTML 路径。部署按生产依赖白名单复制，不需要 SDK 或构建器。缩略图使用独立 `thumbs/`，默认 500 项、128 MiB（`AGY_IRIS_MAX_THUMBS`、`AGY_IRIS_MAX_THUMB_BYTES`），不占模型的 `crops/` 配额。
+`app/` 由开发依赖打包为单个自包含的 `assets/app.html`，只有一段内联脚本和一段内联样式，无远程资源、CDN、CSS `@import`、source map、`localStorage` 或 `IndexedDB`。仅在本地调试时可显式设置 `IRIS_APP_HTML` 覆盖 HTML 路径。部署按生产依赖白名单复制，不需要 SDK 或构建器。缩略图使用独立 `thumbs/`，默认 500 项、128 MiB（`AGY_IRIS_MAX_THUMBS`、`AGY_IRIS_MAX_THUMB_BYTES`），不占模型的 `crops/` 配额。
+
+修改后运行 `npm run build:app`：达到 **480 KiB**（491,520 字节）警告，**超过 512 KiB**（524,288 字节）失败。CI 运行零写入的 `node scripts/build-app.mjs --check`，逐字节不一致或体积 **≥ 480 KiB** 均失败。两者都按应用、共享代码、第三方依赖、CSS、打包开销、HTML 外壳与内联转换差额报告字节数，并列出最大的 5 个 JS、3 个 CSS 输入模块。
 
 ## 资料库管理与删除
 
@@ -142,6 +146,8 @@ CLI、MCP 与 App 共用 `~/.agy-iris/config.json`；用 `AGY_IRIS_CONFIG` 指�
 ## 找回之前聊过的图（MCP）
 
 先用 `iris_index` 查完整元数据和时间；记得图中某句话但目录没命中时，再搜观察正文。只对选中的 `ref` 调用 `iris_note({ref,action:"read"})` 或 `iris_inspect({paths:[ref]})`。
+
+`iris_index` 的首查、统计与续页均无锁且严格零写入：不初始化资料库、不保存配置、不创建锁、不恢复待提交写入、不追加日志。若存在未决写入或删除意图，返回 `PENDING_RECOVERY` 或 `DELETE_PENDING`（有写入进程进行中时请等待完成；若上次写入已中断，按[校验与恢复](#校验与恢复)离线处理，反复搜索不会修复资料库）。需要获取写锁的写入、渲染或重建操作在锁超时时返回 `VAULT_BUSY`。
 
 ```js
 // 只查 12 月 23 日（UTC）且同时命中两个词。时间字段可改为 sortBy:"fileMtime"。
@@ -187,7 +193,9 @@ node src/cli.mjs verify
 
 单图 `iris_inspect` 对符合条件的大图返回 `overviewPath` 和 `overviewLayout`，已核实的优先读 `notePath`。`fitsReadFileSize` 只看长边是否 ≤2000 px；`fitsLosslessReadFile` 还要求是实测过的 PNG、JPEG 或 WebP。小 BMP/GIF 不自动视为 1:1 证据。`pixelOpsSupported:false` 时查看 `pixelOpsReason`，例如 `PNG_INTERLACED` 仅归档，不本地解码。
 
-`inspect` 接受 1–20 项，结果按原序保留 `i`（从 0 开始）、`ok`、`shortId`。先看 `succeeded/failed/overviewFailed/partial`，再看各项提交状态；`truncated:true` 表示省略细节，不会丢失失败项。MCP 仅在全部归档或引用失败时置 `isError:true`；CLI 部分失败也返回非零退出码并保留完整 JSON。多图默认只返回元数据。`overview:false` 跳过导航，`overview:true` 强制生成导航图（最多 3 项）；CLI 对应 `--no-overview` / `--overview`。默认预算由 `AGY_IRIS_OVERVIEW_MAX_SIDE` 调整（256–2000 px）。
+`inspect` 接受 1–20 项，同批只读 SHA 引用复用索引快照，路径入库与元数据更新仍逐项提交。多图默认只返回元数据。`overview:false` 跳过导航，`overview:true` 强制生成导航图（最多 3 项）；CLI 对应 `--no-overview` / `--overview`。默认预算由 `AGY_IRIS_OVERVIEW_MAX_SIDE` 调整（256–2000 px）。
+
+先看 `succeeded/failed/overviewFailed/partial`，再按原序核对每项的 `i`（从 0 开始）、`ok`、`shortId`。MCP 回包最多 8,000 UTF-8 字节；`truncated:true` 时仍保留失败项，提交、恢复状态和决定下一步读图路径与精度的字段优先于冗长诊断与元数据。`relativeToVault:true` 表示路径相对库根。缺细节时单查对应 SHA，不重复提交已入库路径。操作日志的 `bytes` 按裁减前的图片字节数统计，不是回包大小。仅全部归档或引用失败时 MCP 才置 `isError:true`；CLI 部分失败也返回非零退出码并保留完整 JSON。
 
 **通读长图**：用 `iris_inspect({paths:[path],overview:false})` 取得引用，然后 `iris_overview({ref,layout:"pages"})`。按页码拼接 `cropsDir` 与 `filePrefix + suffix` 并读取；若 `relativeToVault:true`，从资料库根目录解析相对路径。每页用 `readRegion` 理解上下文，只归纳 `coreRegion`，避免重叠处重复计入。若 `pagesPixelExact:false` 或分页结果为 `pixelExact:false`，需回原图精切核实小字。超出 32 页或缓存配额会返回 `PAGE_LIMIT_EXCEEDED`，改用折叠导航与局部精切。
 
@@ -219,6 +227,7 @@ CLI 支持 `--选项=值`，例如 `--box=-10,0,80,40`。`note --read` 或 MCP `
 
 * **出现版本提示或看不到设置**：重启 Antigravity 加载匹配的 MCP 服务。旧服务仍可提供图库、查看器和上传；不支持设置时隐藏入口。
 * **配置冲突或损坏**：并发修改后重新打开设置；损坏或更高版本配置须先备份再修复。目录不可用时重新连接存储设备，或在设置中选择正确资料库。
+* **意外硬链接**：遇 `HARDLINK_REPAIR_REQUIRED`，停止所有访问进程、备份资料库并核对涉及的路径。普通校验和索引重建不自动修复硬链接。确认文件可信后，显式执行 `node src/cli.mjs rebuild-index --repair-links`，再对同一库运行 `node src/cli.mjs verify`。修复链接不能还原损坏内容，内容校验失败须从可信备份恢复。
 
 `notes/` 是权威记录，`index.json` 是检索投影。先停止其他写入并备份资料库；以下命令对同一个库运行：
 
@@ -242,19 +251,19 @@ node src/cli.mjs verify
 
 安装依赖后先执行 `agy plugin validate --strict`。准备部署时运行 `node scripts/install.mjs`，默认目标为 `~/.gemini/config/plugins/agy-iris`；可用 `--target "../staging/agy-iris"` 指向独立目录。
 
-* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2 均可直接升级，无需迁移资料库。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
+* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3 均可直接升级，无需迁移资料库。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
 * **旧版迁移**：仅结构完整且无清单的 v0.1.2 可迁移。先在插件扫描目录的同级 `.agy-iris-backups/v0.1.2-…/` 完整备份并逐项校验；成功后保留并输出 `backupPath`。无清单原位升级仅允许清理已核验的历史 npm 隐藏锁 `node_modules/.package-lock.json`，其他旧独有文件仍阻止迁移。
-* **常规替换**：在目标同一父目录暂存并检查新版本。先重命名移开旧目录，再以同卷原子重命名发布新目录；发布失败则移回旧目录。这是两次重命名，并非一次目录交换。
-* **Windows 占用回退**：移开旧目录遇到 `EBUSY` / `EPERM` 时，先完整备份，再原位同步，只删除旧清单确认且未改动的受管文件，最后提交清单。失败则还原旧文件、移除本次新增项并报错；回滚失败保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
+* **常规替换**：首次安装到不存在的目标只需一次重命名。已有目录（包括空目录）则先把旧目录移到暂存区的 `previous`，再把 `next` 移到目标。这是两次重命名，并非一次目录交换。发布前出错时，只有旧目录核验通过且目标为空缺才尝试回滚。发布后不再回滚。
+* **Windows 占用回退**：仅当第一次移开旧目录报 `EBUSY` / `EPERM`、原目录仍完整且未移动、`previous` 不存在，并已安全移除本次准备阶段的事务文件时，才可先完整备份，再原位同步。只删除旧清单确认且未改动的受管文件，最后提交清单。失败则还原旧文件、移除本次新增项并报错；回滚失败保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
 
 **部署中断时**，先区分发布与清理。若 CLI 非零退出但标准输出 JSON 为 `published:true`，说明已发布；按 `cleanupCompleted`、`lockReleased` 和返回路径离线处理，不要再次发布。`backupPath` 指向保留的备份，`stagingPath` 本身不保证含完整备份。
 
-原位写入前会在目标父目录保存 `.agy-iris-deploy-<物理目标哈希>.tx.json`。硬中断后先确认所有安装进程已停止，保留现场并离线移走残留的部署锁，再以同一目标运行安装器。检测到事务时只诊断，不改写目标；从标准错误 JSON 查看 `phase` 和已核验的 `backupPath`：
+双重命名和原位写入前都会在目标父目录保存 `.agy-iris-deploy-<物理目标哈希>.tx.json`。硬中断后先确认所有安装进程已停止，保留现场并离线移走残留的部署锁，再以同一目标运行安装器。检测到事务时，即使目标目录消失，也只诊断，不当作首次安装。双重命名会核对目录身份和内容摘要，不能只看最后记录的步骤。从标准错误 JSON 查看诊断 `phase` 和已核验的 `backupPath`（如有）：
 
 | `phase` | 处理方法 |
 | --- | --- |
 | `unchanged` | 目标未变。核对后离线移走残留事务和暂存目录，再重试。 |
-| `partial` | 已部分替换。先离线用核验通过的备份还原，核对后再处理残留事务。 |
+| `partial` | 旧目录已移走但新目录未发布，或原位同步未完成。先离线用核验通过的备份还原，核对后再处理残留事务。 |
 | `committed` | 清单和文件已提交。仅完成清理，不重复发布。 |
 | `conflict` / `invalid` | 检出额外变更或证据不足。保留现场，人工核对，不自动覆盖。 |
 
