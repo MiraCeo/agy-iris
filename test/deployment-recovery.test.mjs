@@ -23,7 +23,7 @@ function snapshot(dir) {
 }
 
 function setup(t, legacy = false) {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "iris-deploy-tx-")));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-deploy-tx-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const parent = path.join(tmp, "plugins");
   const target = path.join(parent, "agy-iris");

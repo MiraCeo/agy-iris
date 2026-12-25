@@ -27,7 +27,7 @@ function previousRelease(target, changes) {
 }
 
 function temp(t) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-install-"));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-install-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   return tmp;
 }
