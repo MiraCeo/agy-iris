@@ -46,7 +46,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
 });
 
 function fixture(t) {
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "iris-app-deploy-")));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-app-deploy-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }));
   return { tmp, target: path.join(tmp, "plugin"), vault: path.join(tmp, "vault") };
 }
