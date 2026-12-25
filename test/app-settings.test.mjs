@@ -1,0 +1,446 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { PNG } from "pngjs";
+import { updateConfig } from "../src/config.mjs";
+import { createMcpHandler } from "../src/mcp-server.mjs";
+import { readOperations } from "../src/operation-log.mjs";
+import { IrisVault } from "../src/vault.mjs";
+import { runNode } from "./run-node.mjs";
+
+const upload = { originalName: "draft.png", bytes: 8, via: "app-picker" };
+const list = { scope: "all" };
+const folders = { ...list, view: "folders" };
+const change = (vaultDir, expectedRevision = 1) =>
+  ({ action: "update", vaultDir, expectedRevision, createIfMissing: true });
+
+function connect(configOptions, queueRead) {
+  const run = createMcpHandler({ configOptions, queueRead }).handlePayload;
+  let seq = 0;
+  run({ jsonrpc: "2.0", id: ++seq, method: "initialize", params: {
+    clientInfo: { name: "settings", version: "1" }, protocolVersion: "2025-11-25",
+    capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+  } });
+  run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const rpc = (name, args, id = ++seq) => run({
+    jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args },
+  });
+  const app = (name, ...args) => rpc("iris_app_" + name, ...args);
+  const call = async (...args) => {
+    const frame = await app(...args);
+    assert.equal(frame.error, undefined);
+    const { data, ok, error } = frame.result.structuredContent;
+    assert.equal(ok, true, JSON.stringify(error));
+    return data;
+  };
+  const expect = async (name, args, code) => {
+    const frame = await app(name, args);
+    assert.deepEqual(frame.result.content, []);
+    assert.equal(frame.result.isError, true);
+    assert.equal(frame.result.structuredContent.error.code, code);
+  };
+  return { rpc, app, call, expect };
+}
+
+function fixture(t) {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-switch-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, "prefs", "config.json");
+  const a = path.join(home, "A"), b = path.join(home, "B");
+  fs.mkdirSync(path.dirname(file));
+  fs.mkdirSync(a);
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, revision: 1, vaultDir: a, locale: "auto", hoverDwellMs: 400 }));
+  const opts = { env: { AGY_IRIS_CONFIG: file }, legacyDir: path.join(home, "legacy"), home };
+  const ingest = (n, dir = a) => {
+    const file = path.join(home, n + ".png");
+    fs.writeFileSync(file, PNG.sync.write(new PNG({ width: n, height: n })));
+    return new IrisVault(dir).ingestFile(file, { project: "Album" });
+  };
+  const child = async body => {
+    const module = pathToFileURL(path.resolve("src/app-router.mjs")).href;
+    const source = "import { executeAppTool } from " + JSON.stringify(module) +
+      "; const call = (name,args) => executeAppTool('iris_app_' + name,args,{configOptions:" +
+      JSON.stringify(opts) + "}).then(r=>r.structuredContent); " + body;
+    const env = { ...process.env, HOME: home, USERPROFILE: home, ...opts.env, AGY_IRIS_VAULT: a };
+    return JSON.parse(await runNode(home, ["--input-type=module", "-e", source], undefined, env));
+  };
+  return { home, file, a, b, opts, ingest, child, ...connect(opts) };
+}
+
+test("Settings is action-strict, app-only and does not put paths into open", async t => {
+  const { app, call, expect, a, b } = fixture(t);
+  const open = await call("open", {});
+  assert.equal(open.capabilities.settings, true);
+  assert.equal(open.settingsRevision, 1);
+  assert.equal(open.vaultEpoch, 1);
+  assert.ok(!Object.hasOwn(open, "vaultDir"));
+  assert.ok(Buffer.byteLength(JSON.stringify({ ok: true, data: open })) <= 512);
+  const settings = await call("settings", { action: "get", vaultEpoch: 1 });
+  assert.equal(settings.vaultDir, a);
+  assert.equal(settings.vaultSource, "config");
+  assert.equal(settings.vaultOverridden, false);
+  for (const args of [
+    {}, null, { action: "set" }, { action: "get", vaultDir: a }, { action: "get", locale: "en" },
+    { action: "get", vaultEpoch: 0 }, { action: "get", extra: false }, { action: "preview" },
+    { action: "preview", vaultDir: b, createIfMissing: true }, { action: "preview", vaultDir: " " },
+    { action: "update", locale: "en" }, { action: "update", expectedRevision: 1 },
+    ...[{ hoverDwellMs: "0" }, { hoverDwellMs: 1 }, { locale: "fr" }, { locale: "zh", createIfMissing: true },
+      { locale: null }, { locale: "zh", expectedRevision: -1 }, { vaultDir: b, createIfMissing: 1 }]
+      .map(patch => ({ action: "update", expectedRevision: 1, ...patch })),
+  ]) assert.equal((await app("settings", args)).error?.code, -32602, JSON.stringify(args));
+  await expect("settings", change(b, 0), "CONFIG_CONFLICT");
+  assert.equal(fs.existsSync(b), false);
+  const updated = await call("settings", { action: "update", expectedRevision: 1, hoverDwellMs: 0, locale: "en" },
+    '"'.repeat(300000));
+  assert.deepEqual(updated, { ...settings, locale: "en", hoverDwellMs: 0, revision: 2 });
+  assert.deepEqual(await call("open", {}), { ...open, settingsRevision: 2 });
+});
+
+test("preview never creates, and update revalidates content and hard-link capability", async t => {
+  const { opts, home, a, b, ingest, call, expect } = fixture(t);
+  const preview = vaultDir => ({ action: "preview", vaultDir });
+  const first = connect({ ...opts, env: { AGY_IRIS_CONFIG: path.join(home, "first", "config.json") } });
+  assert.deepEqual(await first.call("settings", preview(b)), { vaultDir: b, kind: "missing", needsCreate: true });
+  assert.equal(fs.existsSync(path.join(home, "first")), false);
+  await expect("settings", { ...change(b), createIfMissing: false }, "VAULT_INVALID");
+  assert.equal(fs.existsSync(b), false);
+  assert.equal((await call("settings", preview(a))).kind, "empty");
+  ingest(5);
+  assert.equal((await call("settings", preview(a))).kind, "existing");
+  fs.mkdirSync(b);
+  assert.equal((await call("settings", preview(b))).kind, "empty");
+  const other = path.join(b, "other");
+  fs.writeFileSync(other, "untouched");
+  await expect("settings", change(b), "VAULT_INVALID");
+  fs.unlinkSync(other);
+  const link = t.mock.method(fs, "linkSync", () => { throw new Error("no hard links"); });
+  await expect("settings", change(b), "VAULT_UNWRITABLE");
+  assert.equal(link.mock.callCount(), 1);
+  assert.deepEqual(fs.readdirSync(b), []);
+  assert.equal((await call("open", {})).settingsRevision, 1);
+});
+
+test("A → B → A retires readers, snapshots and node IDs even with identical conversation and root", async t => {
+  const { opts, call, a, b, ingest, expect, app } = fixture(t);
+  const peer = connect(opts);
+  const { sha256 } = ingest(3);
+  const page = await call("list", folders);
+  const nodeId = page.items[0].nodeId;
+  const inFlight = app("list", { ...folders, refresh: true, vaultEpoch: 1 });
+  const image = peer.app("image", { sha256, tier: "original", vaultEpoch: 1 });
+  const switched = await call("settings", change(b), '"'.repeat(300000));
+  assert.equal(switched.vaultEpoch, 2);
+  assert.equal(switched.reloadRequired, true);
+  for (const frame of await Promise.all([inFlight, image])) {
+    assert.equal(frame.result.structuredContent.error.code, "VAULT_CHANGED");
+  }
+  assert.equal((await peer.call("open", {})).vaultEpoch, 2);
+  assert.equal((await peer.call("list", list)).total, 0);
+  await peer.expect("ingest_begin", { ...upload, vaultEpoch: 1 }, "VAULT_CHANGED");
+  assert.deepEqual(fs.readdirSync(b), []);
+  assert.equal((await peer.call("settings", change(a, 2))).vaultEpoch, 3);
+  await expect("list", { ...list, vaultEpoch: 1 }, "VAULT_CHANGED");
+  await expect("list", { ...folders, snapshotId: page.snapshotId }, "SNAPSHOT_EXPIRED");
+  assert.equal((await app("list", { ...list, nodeId })).error.code, -32602);
+  const back = await call("list", { ...folders, vaultEpoch: 3 });
+  assert.notEqual(back.items[0].nodeId, nodeId);
+  assert.equal(back.items[0].covers[0].sha256, sha256);
+});
+
+test("queue admission captures both list and image before a slot: never read the new default", async t => {
+  const { opts, a, b, ingest, call } = fixture(t);
+  const { sha256 } = ingest(4);
+  const jobs = [];
+  const peer = connect(opts, run => jobs.push(run));
+  const queue = () => {
+    assert.equal(peer.app("list", list), null);
+    assert.equal(peer.app("image", { sha256, tier: "original" }), null);
+  };
+  const deliver = async () => (await jobs.shift()(v => v)).result.structuredContent;
+  queue();
+  // Change the path source while both reads wait, without notifying the
+  // router. Looking up a vault at execution would now read B.
+  opts.env.AGY_IRIS_VAULT = b;
+  assert.equal((await deliver()).data.items[0].sha256, sha256);
+  assert.equal((await deliver()).data.sha256, sha256);
+  delete opts.env.AGY_IRIS_VAULT;
+  queue();
+  await call("settings", change(b));
+  assert.equal((await deliver()).error.code, "VAULT_CHANGED");
+  assert.equal((await deliver()).error.code, "VAULT_CHANGED");
+  assert.deepEqual(fs.readdirSync(b), []);
+  assert.ok(fs.existsSync(a));
+});
+
+test("a peer process can neither bypass active upload admission nor hide a round trip", async t => {
+  const { a, b, opts, child, call, expect } = fixture(t);
+  const { data: session } = await child("console.log(JSON.stringify(await call('ingest_begin'," +
+    JSON.stringify(upload) + ")));");
+  await expect("settings", change(b), "VAULT_BUSY");
+  assert.equal(fs.existsSync(b), false);
+  await call("ingest_cancel", { uploadId: session.uploadId, vaultEpoch: 1 });
+  const lock = path.join(a, ".uploads", ".upload.lock");
+  fs.mkdirSync(lock);
+  await expect("settings", change(b), "VAULT_BUSY");
+  fs.rmdirSync(lock);
+  const busy = path.join(opts.env.AGY_IRIS_CONFIG + ".lock");
+  fs.mkdirSync(busy);
+  await connect({ ...opts, lockTimeoutMs: 0 }).expect("ingest_begin", upload, "CONFIG_CONFLICT");
+  fs.rmdirSync(busy);
+  const result = await child("await call('settings'," + JSON.stringify(change(b)) +
+    ");console.log(JSON.stringify(await call('settings'," + JSON.stringify(change(a, 2)) + ")));");
+  assert.equal(result.data.vaultEpoch, 3);
+  await expect("ingest_cancel", { uploadId: session.uploadId, vaultEpoch: 1 }, "VAULT_CHANGED");
+  assert.equal((await call("open", {})).vaultEpoch, 3);
+});
+
+test("verification blocks switching before its first yield; preference-only edits do not change the epoch", async t => {
+  const { b, call, expect, ingest } = fixture(t);
+  ingest(4);
+  const audit = call("health", { mode: "verify" });
+  await expect("settings", change(b), "VAULT_BUSY");
+  const next = await call("settings", { action: "update", expectedRevision: 1, locale: "zh", hoverDwellMs: 800 });
+  assert.equal(next.vaultEpoch, 1);
+  assert.equal(next.reloadRequired, false);
+  assert.equal((await audit).ok, true);
+  assert.equal((await call("settings", change(b, 2))).vaultEpoch, 2);
+});
+
+test("Settings repairs an unavailable configured path but preserves malformed configuration", async t => {
+  const { a, b, file, call, expect } = fixture(t);
+  fs.rmdirSync(a);
+  fs.writeFileSync(a, "not an archive");
+  await expect("list", list, "VAULT_INVALID");
+  assert.equal((await call("open", {})).capabilities.settings, true);
+  assert.equal((await call("settings", { action: "get" })).vaultError, "VAULT_INVALID");
+  const result = await call("settings", change(b));
+  assert.equal(result.vaultDir, b);
+  assert.equal(result.reloadRequired, true);
+  assert.equal(fs.readFileSync(a, "utf8"), "not an archive");
+  assert.equal((await call("list", list)).total, 0);
+  fs.writeFileSync(file, "{");
+  await expect("settings", { action: "get" }, "CONFIG_INVALID");
+  await expect("settings", change(a, 2), "CONFIG_INVALID");
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+});
+
+test("env/explicit overrides cannot be switched or saved as preferences", async t => {
+  const { opts, file, a, b, home } = fixture(t);
+  opts.env.AGY_IRIS_VAULT = b;
+  const explicit = path.join(home, "explicit");
+  for (const [source, vaultDir] of [["env", b], ["explicit", explicit]]) {
+    const { call, expect } = connect(source === "env" ? opts : { ...opts, vaultDir });
+    const current = await call("settings", { action: "get" });
+    assert.equal(current.vaultOverridden, true);
+    assert.equal(current.vaultSource, source);
+    assert.equal(current.vaultDir, vaultDir);
+    await expect("settings", change(a, current.revision), "VAULT_OVERRIDDEN");
+    await call("settings", { action: "update", expectedRevision: current.revision, hoverDwellMs: 200 });
+    assert.equal(JSON.parse(fs.readFileSync(file)).vaultDir, a);
+  }
+});
+
+test("model cursor and non-batched operation log remain bound to the archive used for the request", async t => {
+  const { opts, a, b, rpc, call, ingest } = fixture(t);
+  const first = ingest(3), second = ingest(4);
+  const index = args => JSON.parse(rpc("iris_index", args).result.content[0].text);
+  const page = index({ limit: 1, fields: ["sha256"] });
+  assert.ok(page.nextCursor);
+  const original = IrisVault.prototype.readNote;
+  t.mock.method(IrisVault.prototype, "readNote", function(...args) {
+    opts.env.AGY_IRIS_VAULT = b;
+    return original.apply(this, args);
+  });
+  assert.equal(rpc("iris_note", { action: "read", ref: first.sha256 }).result.isError, false);
+  delete opts.env.AGY_IRIS_VAULT;
+  assert.equal(readOperations(new IrisVault(a)).items[0].event, "note");
+  assert.equal(fs.existsSync(b), false);
+  await call("settings", change(b));
+  assert.equal(index({}).matched, 0);
+  assert.equal(rpc("iris_index", { cursor: page.nextCursor, vaultDir: b }).error.code, -32602);
+  const last = index({ cursor: page.nextCursor });
+  assert.deepEqual([page.items[0].sha256, last.items[0].sha256].sort(), [first.sha256, second.sha256].sort());
+});
+
+test("P1-02: cross-process A -> B -> A retires already queued older-epoch list reads", async t => {
+  const { opts, a, b, ingest } = fixture(t);
+  ingest(4);
+  const jobs = [];
+  const peer = connect(opts, run => jobs.push(run));
+  assert.equal(peer.app("list", list), null);
+  // Simulate another MCP process completing A(1) -> B(2) -> A(3) directly on disk.
+  const first = updateConfig({ expectedRevision: 1, vaultDir: b, createIfMissing: true }, opts);
+  assert.equal(first.vaultEpoch, 2);
+  const second = updateConfig({ expectedRevision: 2, vaultDir: a }, opts);
+  assert.equal(second.vaultEpoch, 3);
+  const out = (await jobs.shift()(v => v)).result.structuredContent;
+  assert.equal(out.ok, false);
+  assert.equal(out.error.code, "VAULT_CHANGED");
+  const fresh = await peer.call("open", {});
+  assert.equal(fresh.vaultEpoch, 3);
+});
+
+test("P1-03: cross-process verify lease registered before yield blocks concurrent vault switch", async t => {
+  const { opts, a, b, ingest } = fixture(t);
+  ingest(2);
+  const routerA = connect(opts);
+  const routerB = connect(opts);
+  const audit = routerA.call("health", { mode: "verify" });
+  // Immediately before verify yields to acquire .vault.lock, another instance switches.
+  await routerB.expect("settings", change(b), "VAULT_BUSY");
+  const report = await audit;
+  assert.equal(report.ok, true);
+  const switched = await routerB.call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+  assert.equal(switched.reloadRequired, true);
+});
+
+test("P1-04 & P1-05: ingest_begin preserves uploadId on config unlock EIO; unreadable session blocks switch", async t => {
+  const { opts, a, b, file, call, expect } = fixture(t);
+  const rmdir = fs.rmdirSync;
+  const mockRmdir = t.mock.method(fs, "rmdirSync", p => {
+    if (p === file + ".lock") throw Object.assign(new Error("unlock EIO"), { code: "EIO" });
+    return rmdir(p);
+  });
+  const started = await call("ingest_begin", upload);
+  assert.ok(started.uploadId);
+  assert.equal(started.lockReleased, false);
+  assert.equal(started.lockRecovery, "offline-lock-recovery");
+  mockRmdir.mock.restore();
+  rmdir(file + ".lock");
+
+  const sessionPath = path.join(a, ".uploads", started.uploadId, "session.json");
+  const readFile = fs.readFileSync;
+  const mockRead = t.mock.method(fs, "readFileSync", (p, ...rest) => {
+    if (p === sessionPath) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return readFile(p, ...rest);
+  });
+  await expect("settings", change(b), "VAULT_BUSY");
+  mockRead.mock.restore();
+  await call("ingest_cancel", { uploadId: started.uploadId });
+  const switched = await call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+});
+
+test("P2-01 & P2-07: corrupt .uploads recovers via Settings; explicit consumption.vaultDir ignores broken default", async t => {
+  const { opts, a, b, call } = fixture(t);
+  fs.writeFileSync(path.join(a, ".uploads"), "corrupt file");
+  const info = await call("settings", { action: "get" });
+  assert.equal(info.vaultError, "VAULT_INVALID");
+  const watermarks = await call("consumption", { vaultDir: b, items: [] });
+  assert.deepEqual(watermarks.consumed, []);
+  const switched = await call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+  assert.equal(switched.reloadRequired, true);
+});
+
+test("P1-R01: production default configOptions honors process.env.AGY_IRIS_CONFIG for cross-process epoch checks", async t => {
+  const { opts, a, b, file, ingest } = fixture(t);
+  ingest(3);
+  const prevConfig = process.env.AGY_IRIS_CONFIG;
+  const prevVault = process.env.AGY_IRIS_VAULT;
+  process.env.AGY_IRIS_CONFIG = file;
+  delete process.env.AGY_IRIS_VAULT;
+  t.after(() => {
+    if (prevConfig === undefined) delete process.env.AGY_IRIS_CONFIG; else process.env.AGY_IRIS_CONFIG = prevConfig;
+    if (prevVault === undefined) delete process.env.AGY_IRIS_VAULT; else process.env.AGY_IRIS_VAULT = prevVault;
+  });
+  const jobs = [];
+  const prod = connect(undefined, run => jobs.push(run));
+  assert.equal(prod.app("list", list), null);
+  updateConfig({ expectedRevision: 1, vaultDir: b, createIfMissing: true }, opts);
+  updateConfig({ expectedRevision: 2, vaultDir: a }, opts);
+  const queued = (await jobs.shift()(v => v)).result.structuredContent;
+  assert.equal(queued.ok, false);
+  assert.equal(queued.error.code, "VAULT_CHANGED");
+  const fresh = await prod.call("open", {});
+  assert.equal(fresh.vaultEpoch, 3);
+  assert.equal(prod.app("list", { ...list, vaultEpoch: 3 }), null);
+  const okList = (await jobs.shift()(v => v)).result.structuredContent;
+  assert.equal(okList.ok, true);
+  assert.equal(okList.data.items.length, 1);
+});
+
+test("P1-R02, P2-R01 & P2-N01: corrupt image returns INVALID_IMAGE, malformed sessions do not block switch, and verify lease EIO recovers", async t => {
+  const { opts, a, b, file, call, expect, ingest } = fixture(t);
+  ingest(2);
+  const badBytes = Buffer.from("not-a-real-png");
+  const began = await call("ingest_begin", { originalName: "sample.png", bytes: badBytes.length, via: "app-picker" });
+  const { createHash } = await import("node:crypto");
+  const chunkSha256 = createHash("sha256").update(badBytes).digest("hex");
+  await call("ingest_chunk", { uploadId: began.uploadId, offset: 0, chunkSha256, base64: badBytes.toString("base64") });
+  await expect("ingest_commit", { uploadId: began.uploadId }, "INVALID_IMAGE");
+  await call("ingest_cancel", { uploadId: began.uploadId });
+
+  // Deterministic malformed session JSON must not be classified as unreadableUploads.
+  const badDir = path.join(a, ".uploads", "11111111-1111-4111-8111-111111111111");
+  fs.mkdirSync(badDir, { recursive: true });
+  for (const content of ["{}", "null", JSON.stringify({ uploadId: "11111111-1111-4111-8111-111111111111", bytes: 1, originalName: "a.png", via: "app-picker", sha256: "bad" })]) {
+    fs.writeFileSync(path.join(badDir, "session.json"), content);
+    const { uploadStats } = await import("../src/app-upload.mjs");
+    const stats = uploadStats(new IrisVault(a));
+    assert.equal(stats.invalidUploads, 1);
+    assert.equal(stats.unreadableUploads, 0);
+  }
+  fs.rmSync(badDir, { recursive: true, force: true });
+
+  // Verify lease unlink failure discloses leaseReleased:false and cleans up on subsequent switch.
+  const unlink = fs.unlinkSync;
+  let injected = false;
+  const mockUnlink = t.mock.method(fs, "unlinkSync", p => {
+    if (!injected && String(p).startsWith(file + ".verify")) {
+      injected = true;
+      throw Object.assign(new Error("lease unlink EIO"), { code: "EIO" });
+    }
+    return unlink(p);
+  });
+  const report = await call("health", { mode: "verify" });
+  assert.equal(report.ok, true);
+  assert.equal(report.leaseReleased, false);
+  mockUnlink.mock.restore();
+  const switched = await call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+  assert.equal(switched.reloadRequired, true);
+});
+
+test("P1-F02 & P2-F03: transient staging write failure stays recoverable (not INVALID_IMAGE) and directory session.json never blocks vault switch", async t => {
+  const { a, b, call, expect } = fixture(t);
+  const { createHash } = await import("node:crypto");
+  const { uploadStats } = await import("../src/app-upload.mjs");
+
+  // 1. Valid PNG + single writeSync returning 0 during staging must NOT map to INVALID_IMAGE or drop the upload session.
+  const validPng = PNG.sync.write(new PNG({ width: 1, height: 1 }));
+  const digest = createHash("sha256").update(validPng).digest("hex");
+  const began = await call("ingest_begin", { originalName: "ok.png", bytes: validPng.length, via: "app-picker", expectedSha256: digest });
+  await call("ingest_chunk", { uploadId: began.uploadId, offset: 0, chunkSha256: digest, base64: validPng.toString("base64") });
+  const realWriteSync = fs.writeSync;
+  let faulted = false;
+  const mockWrite = t.mock.method(fs, "writeSync", (...args) => {
+    if (!faulted && Buffer.isBuffer(args[1]) && args[1].length === validPng.length) {
+      faulted = true;
+      return 0;
+    }
+    return realWriteSync(...args);
+  });
+  await expect("ingest_commit", { uploadId: began.uploadId, expectedSha256: digest }, "APP_OPERATION_FAILED");
+  mockWrite.mock.restore();
+  assert.equal(faulted, true);
+  assert.equal(uploadStats(new IrisVault(a)).activeUploads, 1);
+  const recovered = await call("ingest_commit", { uploadId: began.uploadId, expectedSha256: digest });
+  assert.equal(recovered.noteCommitted, true);
+  assert.equal(recovered.sha256, digest);
+
+  // 2. Replacing session.json with an empty directory is deterministic corruption and must NOT block switching away.
+  const corruptDir = path.join(a, ".uploads", "22222222-2222-4222-8222-222222222222", "session.json");
+  fs.mkdirSync(corruptDir, { recursive: true });
+  const stats = uploadStats(new IrisVault(a));
+  assert.equal(stats.activeUploads, 0);
+  assert.equal(stats.invalidUploads, 1);
+  assert.equal(stats.unreadableUploads, 0);
+  const switched = await call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+  assert.equal(switched.reloadRequired, true);
+});

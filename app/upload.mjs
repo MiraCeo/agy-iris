@@ -1,3 +1,5 @@
+import { t } from "./i18n.mjs";
+
 const CHUNK = 512 * 1024;
 const MAX_BYTES = 100 * 1024 * 1024;
 
@@ -16,7 +18,7 @@ const K = [
 const rotr = (x, n) => (x >>> n) | (x << (32 - n));
 
 export function chunkDigest(bytes) {
-  if (bytes.length > CHUNK) throw new RangeError("分片过大");
+  if (bytes.length > CHUNK) throw new RangeError(t("分片过大"));
   const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
   padded.set(bytes);
   padded[bytes.length] = 0x80;
@@ -62,24 +64,38 @@ function encode(bytes) {
   return btoa(binary);
 }
 
-export function fileProblem(file) {
-  if (!file.size) return "无法上传空文件";
-  if (file.size > MAX_BYTES) return "超过 100 MiB，请改用本地路径归档";
+export function fileProblem(file, translate = t) {
+  if (!file.size) return translate("无法上传空文件");
+  if (file.size > MAX_BYTES) return translate("超过 100 MiB，请改用本地路径归档");
   if (!/^image\/(png|jpeg|webp|bmp|gif)$/i.test(file.type) && !/\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name)) {
-    return "仅支持 PNG、JPEG、WebP、BMP 与 GIF";
+    return translate("仅支持 PNG、JPEG、WebP、BMP 与 GIF");
   }
   return "";
 }
 
-export async function uploadFile(file, via, { call, signal, progress = () => {}, subtle = globalThis.crypto?.subtle }) {
+export const TERMINAL_COMMIT_ERRORS = new Set([
+  "UPLOAD_EXPIRED", "UPLOAD_NOT_FOUND", "SHA256_MISMATCH", "CHUNK_SHA256_MISMATCH",
+  "UPLOAD_INCOMPLETE", "UPLOAD_TRUNCATED", "INVALID_IMAGE", "IMAGE_UNSUPPORTED",
+  "INVALID_UPLOAD_SESSION", "UNSAFE_UPLOAD_FILE", "VAULT_CHANGED",
+]);
+export const CANCELABLE_COMMIT_ERRORS = new Set([
+  "SHA256_MISMATCH", "CHUNK_SHA256_MISMATCH", "UPLOAD_INCOMPLETE",
+  "UPLOAD_TRUNCATED", "INVALID_IMAGE", "IMAGE_UNSUPPORTED",
+]);
+
+export async function uploadFile(file, via, { call, signal, progress = () => {}, translate = t, subtle = globalThis.crypto?.subtle }) {
   const problem = fileProblem(file);
   if (problem) throw new Error(problem);
   signal.throwIfAborted();
   const { lastModified } = file;
-  const { uploadId } = await call("ingest_begin", {
+  const began = await call("ingest_begin", {
     originalName: file.name, bytes: file.size, via,
     ...(Number.isSafeInteger(lastModified) && lastModified >= 0 && lastModified <= 4102444799999 && { lastModified }),
   });
+  if (began?.lockReleased === false || began?.lockRecovery === "offline-lock-recovery") {
+    throw Object.assign(new Error("CONFIG_LOCK_RECOVERY"), { code: "CONFIG_LOCK_RECOVERY", details: began });
+  }
+  const { uploadId } = began;
   let cancellation, commitArgs;
   const cancel = () => {
     cancellation ??= Promise.resolve().then(() => call("ingest_cancel", { uploadId })).catch(() => {});
@@ -87,7 +103,7 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
   signal.addEventListener("abort", cancel, { once: true });
   try {
     signal.throwIfAborted();
-    progress("正在校验原件", 0);
+    progress(translate("正在校验原件"), 0);
     // No whole-file copy in the fallback path; commit independently hashes the CAS snapshot.
     let expectedSha256;
     if (subtle) {
@@ -97,17 +113,17 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
     const total = Math.ceil(file.size / CHUNK);
     for (let offset = 0; offset < file.size; offset += CHUNK) {
       signal.throwIfAborted();
-      progress("正在上传 " + (offset / CHUNK + 1) + "/" + total, offset / file.size);
+      progress(translate("正在上传 {0}/{1}", offset / CHUNK + 1, total), offset / file.size);
       const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
       const chunkSha256 = await digest(subtle, bytes) ?? chunkDigest(bytes);
       signal.throwIfAborted();
       const ack = await call("ingest_chunk", { uploadId, offset, chunkSha256, base64: encode(bytes) });
-      if (ack.nextOffset !== offset + bytes.length) throw new Error("分片回执不匹配");
+      if (ack.nextOffset !== offset + bytes.length) throw new Error(t("分片回执不匹配"));
     }
     signal.throwIfAborted();
     // Once commit starts, cancellation could misreport an already published original.
     signal.removeEventListener("abort", cancel);
-    progress("正在入库", 1, false);
+    progress(translate("正在入库"), 1, false);
     commitArgs = { uploadId, ...(expectedSha256 && { expectedSha256 }) };
     return await call("ingest_commit", commitArgs);
   } catch (err) {
@@ -115,13 +131,24 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
     // not discard evidence that the server needs to reconstruct its ACK.
     const info = err.details;
     const code = info?.code ?? err.code;
-    if (commitArgs && (code === "UPLOAD_RECEIPT_FAILED" || code === "VAULT_BUSY")) {
-      // Keep the original request only in memory. Never cancel the session
-      // needed for receipt recovery or retain the File for a full transfer.
-      throw Object.assign(new Error(code), { code, details: info, commitArgs });
+    const committedOrPending = Boolean(info?.blobPublished || info?.noteCommitted ||
+      info?.pendingRecovery || info?.lockReleased === false);
+    const terminalNonCommitted = !committedOrPending && typeof code === "string" && TERMINAL_COMMIT_ERRORS.has(code);
+    if (commitArgs) {
+      if (!terminalNonCommitted) {
+        // Keep the original request only in memory. Never cancel the session
+        // needed for receipt recovery or retain the File for a full transfer.
+        throw Object.assign(new Error(code || err.message || "COMMIT_UNCONFIRMED"), {
+          code: code || "COMMIT_UNCONFIRMED", details: info, commitArgs,
+        });
+      }
+      if (!signal.aborted && CANCELABLE_COMMIT_ERRORS.has(code) && info?.retryable !== false) {
+        cancel();
+        await cancellation;
+      }
+      throw err;
     }
-    if (!info?.blobPublished && !info?.noteCommitted && !info?.pendingRecovery &&
-        info?.lockReleased !== false && info?.retryable !== false) {
+    if (!committedOrPending && info?.retryable !== false) {
       cancel();
       await cancellation;
     }

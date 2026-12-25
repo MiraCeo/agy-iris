@@ -1,26 +1,27 @@
+import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "./coords.mjs";
 import { icon } from "./ui.mjs";
 
 const node = (tag, cls, text) => {
   const el = document.createElement(tag);
   if (cls) el.className = "viewer-" + cls;
-  if (text != null) el.textContent = text;
+  if (text != null) setText(el, text);
   return el;
 };
 const div = (cls, text) => node("div", cls, text);
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(value, hi));
-const date = stamp => stamp ? new Date(stamp).toLocaleString("zh-CN", { hour12: false }) : "—";
-const level = status => status === "verified-1:1" ? "1:1 已核验" : status === "overview" ? "概览" : "暂无观察";
-const coords = box => box && box !== "full" ? "(" + box.x + ", " + box.y + ") · " + box.w + " × " + box.h : "整图";
+const date = stamp => stamp ? new Date(stamp).toLocaleString(languageTag(), { hour12: false }) : "—";
+const level = status => t(status === "verified-1:1" ? "1:1 已核验" : status === "overview" ? "概览" : "暂无观察");
+const coords = box => box && box !== "full" ? "(" + box.x + ", " + box.y + ") · " + box.w + " × " + box.h : t("整图");
 
 function button(label, glyph, action, compact = false) {
   const el = node("button");
   el.type = "button";
-  el.title = label;
-  el.setAttribute("aria-label", label);
+  bind(el, "title", msg(label));
+  bind(el, "aria-label", msg(label));
   el.className = compact ? "btn icon-only" : "btn";
   if (glyph) el.append(icon(glyph, 16));
-  if (!compact) el.append(node("span", null, label));
+  if (!compact) el.append(node("span", null, msg(label)));
   el.onclick = action;
   return el;
 }
@@ -52,10 +53,10 @@ function inspectPixels(ctx, detail, box) {
   const w = Math.min(1800, box.w), h = Math.min(1800, box.h);
   const region = { x: box.x + Math.floor((box.w - w) / 2), y: box.y + Math.floor((box.h - h) / 2), w, h };
   const limited = w < box.w || h < box.h;
-  const title = limited ? "1:1 · 选区中心" : "1:1 · 原始矩阵";
-  dialog.setAttribute("aria-label", title);
+  const title = msg(limited ? "1:1 · 选区中心" : "1:1 · 原始矩阵");
+  bind(dialog, "aria-label", title);
   header.append(node("strong", null, title), node("span", "sub", coords(region)), button("关闭局部", "x", () => dialog.close(), true));
-  const area = div("pixels", "正在读取原图像素…");
+  const area = div("pixels", msg("正在读取原图像素…"));
   dialog.append(header, area);
   root.append(dialog);
   const dispose = () => {
@@ -68,19 +69,19 @@ function inspectPixels(ctx, detail, box) {
   dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
   dialog.showModal();
   picture(ctx, { sha256: detail.sha256, tier: "region", region }, local.signal).then(({ img }) => {
-    img.alt = "未旋转原图局部 " + coords(region);
+    bind(img, "alt", msg("未旋转原图局部 {0}", coords(region)));
     area.replaceChildren(img);
   }).catch(() => {
-    if (!local.signal.aborted) area.textContent = "局部读取失败，请关闭后重试。";
+    if (!local.signal.aborted) setText(area, msg("局部读取失败，请关闭后重试。"));
   });
 }
 
 function metadata(detail) {
   const { image } = detail;
   const summary = div("section");
-  const label = node("h3", null, "图像信息");
-  label.append(node("small", "sub", "只读"));
-  summary.append(label, node("p", "summary", detail.summary || "暂无摘要"));
+  const label = node("h3", null, msg("图像信息"));
+  label.append(node("small", "sub", msg("只读")));
+  summary.append(label, node("p", "summary", detail.summary || msg("暂无摘要")));
   if (detail.tags?.length) {
     const tags = div("tags");
     for (const text of detail.tags) tags.append(node("span", "tag", text));
@@ -90,26 +91,26 @@ function metadata(detail) {
   const exif = image.exifOrientation || 1;
   const fields = [
     ["原始尺寸", image.width + " × " + image.height + " px"],
-    ["格式 / 位深", image.format.toUpperCase() + " · " + (image.bitDepth ? image.bitDepth + " bit" : "未知位深")],
-    ["原件大小", image.bytes.toLocaleString("zh-CN") + " B"],
-    ["EXIF 方向", exif + (exif === 1 ? " · 无旋转" : " · 含方向标记")],
-    ["观察精度", level(detail.noteStatus)], ["SHA-256", detail.sha256],
+    ["格式 / 位深", () => image.format.toUpperCase() + " · " + (image.bitDepth ? image.bitDepth + " bit" : t("未知位深"))],
+    ["原件大小", () => image.bytes.toLocaleString(languageTag()) + " B"],
+    ["EXIF 方向", () => exif + t(exif === 1 ? " · 无旋转" : " · 含方向标记")],
+    ["观察精度", () => level(detail.noteStatus)], ["SHA-256", detail.sha256],
   ];
-  for (const [key, value] of fields) specs.append(node("dt", null, key), node("dd", null, value));
+  for (const [key, value] of fields) specs.append(node("dt", null, msg(key)), node("dd", null, value));
   summary.append(specs);
-  if (detail.truncated) summary.append(div("sub", "元数据较长，仅展示部分内容。"));
+  if (detail.truncated) summary.append(div("sub", msg("元数据较长，仅展示部分内容。")));
   return summary;
 }
 
 function provenance(detail) {
   const group = node("details", "section");
   group.open = true;
-  group.append(node("summary", null, "来源投递记录 · " + detail.sources.length));
-  if (!detail.sources.length) group.append(div("sub", "暂无投递记录"));
+  group.append(node("summary", null, msg("来源投递记录 · {0}", detail.sources.length)));
+  if (!detail.sources.length) group.append(div("sub", msg("暂无投递记录")));
   for (const source of detail.sources) {
     const row = div("source");
     row.append(node("strong", null, [source.client, source.via].filter(Boolean).join(" · ")),
-      div("sub", date(source.recordedAt)), div("sub", "投递会话 · " + (source.conversationId || "未绑定")));
+      div("sub", () => date(source.recordedAt)), div("sub", msg("投递会话 · {0}", source.conversationId || msg("未绑定"))));
     if (source.originalName || source.path) row.append(div("name", source.originalName || source.path));
     group.append(row);
   }
@@ -131,7 +132,7 @@ function workspace(ctx, detail, target, initialRegion) {
   const native = !backend && (detail.nativePreviewEligible || detail.browserPreviewEligible);
   const pane = div("pane"), aside = node("aside", "info");
   const toolbar = div("toolbar"), stage = div("stage"), footer = div("footer");
-  const state = div("hint", "正在加载预览…");
+  const state = div("hint", msg("正在加载预览…"));
   const overlays = div("marks"), outline = div("outline");
   const observations = div("section"), cards = div("cards");
   const entries = [];
@@ -158,8 +159,10 @@ function workspace(ctx, detail, target, initialRegion) {
   const orientation = button("原始矩阵", null, () => {
     const raw = transform.exifOrientation === 1;
     transform.exifOrientation = raw ? bitmap.exif : 1;
-    orientation.title = orientation.textContent = raw ? "原始矩阵" : "按 EXIF 摆正";
-    orientation.setAttribute("aria-label", orientation.title);
+    const label = msg(raw ? "原始矩阵" : "按 EXIF 摆正");
+    setText(orientation, label);
+    bind(orientation, "title", label);
+    bind(orientation, "aria-label", label);
     fit();
   });
   orientation.hidden = true;
@@ -167,8 +170,8 @@ function workspace(ctx, detail, target, initialRegion) {
   if (backend) toolbar.append(select);
   toolbar.append(marks, orientation);
   stage.tabIndex = 0;
-  stage.setAttribute("aria-label", backend ? "图像检验画布，滚轮缩放，拖动平移或框选，按 Shift 临时框选" :
-    "图像预览，滚轮缩放，拖动平移");
+  bind(stage, "aria-label", msg(backend ? "图像检验画布，滚轮缩放，拖动平移或框选，按 Shift 临时框选" :
+    "图像预览，滚轮缩放，拖动平移"));
   stage.append(state, overlays, outline);
   outline.hidden = true;
   const reading = div("reading");
@@ -201,7 +204,7 @@ function workspace(ctx, detail, target, initialRegion) {
   }
   refreshSelection();
   pane.append(toolbar, stage, footer);
-  const obsTitle = node("h3", null, "对话核验记录");
+  const obsTitle = node("h3", null, msg("对话核验记录"));
   const count = node("small", "sub");
   obsTitle.append(count);
   const more = button("更多观察记录", "chevron-down", action(async () => {
@@ -249,8 +252,8 @@ function workspace(ctx, detail, target, initialRegion) {
       clear.hidden = !roi;
       refreshSelection();
       reading.textContent = Math.round(zoom * scale.p / scale.q * 1000) / 10 + "%";
-      status.textContent = roi ? "选区 " + coords(roi) : selected ? "观察 " + coords(selected.row.region) :
-        (native ? "原件预览" : scale.p === scale.q ? "原始分辨率" : "缩放预览") + (mode === "pan" ? " · 拖动平移" : " · 拖动框选");
+      setText(status, () => roi ? t("选区 {0}", coords(roi)) : selected ? t("观察 {0}", coords(selected.row.region)) :
+        t(native ? "原件预览" : scale.p === scale.q ? "原始分辨率" : "缩放预览") + t(mode === "pan" ? " · 拖动平移" : " · 拖动框选"));
     });
   }
 
@@ -326,13 +329,13 @@ function workspace(ctx, detail, target, initialRegion) {
       const mark = node("button", "mark");
       const entry = { row, card, mark, region };
       entries.push(entry);
-      const label = number + " · " + level(row.level);
+      const label = () => number + " · " + level(row.level);
       const line = div("card-title");
-      line.append(node("strong", null, label), node("span", null, coords(row.region)));
+      line.append(node("strong", null, label), node("span", null, () => coords(row.region)));
       card.append(line, div("text", row.text + (row.truncated ? "…" : "")),
-        div("sub", "核验会话 · " + (row.conversationId || "未绑定")), div("sub", date(row.recordedAt)));
-      mark.setAttribute("aria-label", label + " " + coords(row.region));
-      mark.title = label + " · " + coords(row.region);
+        div("sub", msg("核验会话 · {0}", row.conversationId || msg("未绑定"))), div("sub", () => date(row.recordedAt)));
+      bind(mark, "aria-label", () => label() + " " + coords(row.region));
+      bind(mark, "title", () => label() + " · " + coords(row.region));
       mark.append(node("span", null, number));
       for (const el of [card, mark]) {
         el.type = "button";
@@ -347,7 +350,7 @@ function workspace(ctx, detail, target, initialRegion) {
     const sorted = entries.slice().sort((a, b) => b.region.w * b.region.h - a.region.w * a.region.h);
     overlays.replaceChildren(...sorted.map(entry => entry.mark));
     count.textContent = entries.length + " / " + detail.obsTotal;
-    if (!entries.length) cards.append(div("sub", "暂无观察记录"));
+    if (!entries.length) cards.append(div("sub", msg("暂无观察记录")));
     more.hidden = next == null;
     marks.hidden = !entries.length;
     draw();
@@ -424,7 +427,7 @@ function workspace(ctx, detail, target, initialRegion) {
   if (!backend && !native) {
     toolbar.hidden = true;
     footer.hidden = !aux;
-    state.textContent = "此原件超出预览范围，可打开原图位置或复制路径。";
+    setText(state, msg("此原件超出预览范围，可打开原图位置或复制路径。"));
     return refreshSelection;
   }
 
@@ -433,7 +436,7 @@ function workspace(ctx, detail, target, initialRegion) {
     const { renderedSize, scale, exifOrientation = 1 } = meta;
     bitmap = { img, exif: exifOrientation };
     transform = { originalSize: image, renderedSize, scale, exifOrientation };
-    img.alt = detail.userTitle || detail.aiTitle || "图片预览";
+    bind(img, "alt", detail.userTitle || detail.aiTitle || msg("图片预览"));
     img.width = renderedSize.width;
     img.height = renderedSize.height;
     stage.prepend(img);
@@ -447,7 +450,7 @@ function workspace(ctx, detail, target, initialRegion) {
       focusRegion(roi, Math.max(32, scale.q / scale.p));
     } else fit();
   }).catch(() => {
-    if (!signal.aborted) state.textContent = "图片预览失败，可返回后重试或打开原图位置。";
+    if (!signal.aborted) setText(state, msg("图片预览失败，可返回后重试或打开原图位置。"));
   });
   return refreshSelection;
 }
@@ -472,14 +475,14 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
       control.dataset.busy = "true";
       control.disabled = true;
       try { await fn(); }
-      catch (error) { if (!signal.aborted) notify(error.message || "操作失败，请重试"); }
+      catch (error) { if (!signal.aborted) notify(error.code ? errorLabel(error.code) : error.message || t("操作失败，请重试")); }
       finally {
         delete control.dataset.busy;
         if (!signal.aborted) control.disabled = disabled();
       }
     };
     const header = div("header"), content = div("body");
-    const heading = node("h2", null, "正在打开图片…");
+    const heading = node("h2", null, msg("正在打开图片…"));
     const back = button("返回图库", "arrow-left", close, true);
     header.append(back, heading);
     root.hidden = false;
@@ -488,20 +491,21 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
     try {
       const detail = await call("detail", { sha256 }, signal);
       if (signal.aborted) return;
-      heading.textContent = detail.userTitle || detail.aiTitle || detail.originalNames?.[0] || detail.sha256.slice(0, 12);
+      setText(heading, detail.userTitle || detail.aiTitle || detail.originalNames?.[0] || detail.sha256.slice(0, 12));
       heading.title = heading.textContent;
       if (aux) header.append(button("打开原图", "external-link", action(() => fileView(detail)), true));
       header.append(button("打开原图位置", "folder", action(async () => {
-        try { await call("reveal", { sha256 }, signal); }
-        catch { throw new Error("打开原图位置失败，请重试"); }
-        if (!signal.aborted) notify("已请求打开原图位置");
+        let result;
+        try { result = await call("reveal", { sha256 }, signal); }
+        catch (err) { throw new Error(errorLabel(err.code, "无法打开原图位置，请在详情中复制原图路径。")); }
+        if (!signal.aborted) notify(t(result?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
       updateSelection = workspace({ root, signal, call, loadImage, aux, attach, selection, action }, detail, content, region);
-    } catch {
+    } catch (err) {
       if (signal.aborted) return;
-      heading.textContent = "无法读取图片详情";
-      content.append(div("hint", "请确认原件和笔记可用。"), button("重新加载", null, () => open(sha256, region)));
+      setText(heading, msg("无法读取图片详情"));
+      content.append(div("hint", () => errorLabel(err.code, "请确认原件和笔记可用。")), button("重新加载", null, () => open(sha256, region)));
     }
   }
   return { open, close, refreshSelection() { updateSelection?.(); } };

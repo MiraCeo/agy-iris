@@ -1,3 +1,5 @@
+import { t } from "./i18n.mjs";
+
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
 export function createCaller(app) {
@@ -98,14 +100,14 @@ const acknowledgement = {
 };
 
 export async function openFileView(app, { blobUri }) {
-  if (!blobUri?.startsWith("file:///")) throw new Error("原图地址无效");
+  if (!blobUri?.startsWith("file:///")) throw new Error(t("原图地址无效"));
   try {
     const result = await app.request({
       method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri: blobUri },
     }, acknowledgement, { timeout: 10000 });
     if (result.isError) throw new Error("fileView failed");
   } catch (err) {
-    throw new Error(err.code === -32601 ? "宿主不支持文件视图，请使用「打开原图位置」" : "打开原图失败，请使用「打开原图位置」");
+    throw new Error(t(err.code === -32601 ? "宿主不支持文件视图，请使用「打开原图位置」" : "打开原图失败，请使用「打开原图位置」"));
   }
 }
 
@@ -123,11 +125,11 @@ export async function readImage(call, request, signal) {
         !Number.isSafeInteger(meta.totalBytes) || meta.totalBytes > limits[request.tier] ||
         meta.totalBytes !== first.totalBytes || meta.mimeType !== first.mimeType ||
         !/^image\/(png|jpeg|webp|gif|bmp)$/.test(meta.mimeType) ||
-        typeof base64 !== "string" || base64.length > 699052) throw new Error("图像分片信息无效");
+        typeof base64 !== "string" || base64.length > 699052) throw new Error(t("图像分片信息无效"));
     const raw = atob(base64);
     if (!raw.length || raw.length > MiB / 2 || meta.bytes !== raw.length || meta.nextOffset !== offset + raw.length ||
         meta.nextOffset > meta.totalBytes || meta.eof !== (meta.nextOffset === meta.totalBytes)) {
-      throw new Error("图像分片不完整");
+      throw new Error(t("图像分片不完整"));
     }
     const part = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) part[i] = raw.charCodeAt(i);

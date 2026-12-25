@@ -1,3 +1,4 @@
+import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
@@ -28,7 +29,7 @@ export class UrlCache {
   }
   put(key, blob, onRelease) {
     this.drop(key);
-    if (blob.size > this.limit) throw new Error("图片超出缓存预算");
+    if (blob.size > this.limit) throw new Error(t("图片超出缓存预算"));
     while (this.bytes + blob.size > this.limit) this.drop(this.#entries.keys().next().value, true);
     const url = URL.createObjectURL(blob);
     this.#entries.set(key, { url, size: blob.size, onRelease });
@@ -188,36 +189,55 @@ export function createThumbnails(loadImage, { maxConcurrent = 4 } = {}) {
 
 // Local calendar dates, not UTC and not fixed 24-hour windows. Only the
 // label is relative: the key must still match a prior page after midnight.
-const day = d => d.getFullYear() + "年" + (d.getMonth() + 1) + "月" + d.getDate() + "日";
+const day = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()].join("-");
 export function albumGroup({ groupKey, groupLabel, sortMs }, groupBy, now = Date.now()) {
   if (groupBy === "none") return { key: null, label: null };
-  if (groupBy === "project" && groupLabel === "未标记项目" && groupKey !== "unassigned") {
-    return { key: groupKey, label: "未标记项目（项目名）" };
+  if (groupBy === "project") {
+    const unassigned = t("未标记项目");
+    if (groupKey === "unassigned") return { key: groupKey, label: unassigned };
+    return { key: groupKey, label: groupLabel === unassigned ? t("{0}（项目名）", groupLabel) : groupLabel };
   }
-  if (groupBy !== "date") return { key: groupKey, label: groupLabel };
+  if (groupBy === "size") {
+    const label = { small: "小图", medium: "中图", large: "大图" }[groupKey];
+    return { key: groupKey, label: label ? t(label) : groupLabel };
+  }
   const date = new Date(sortMs);
-  if (!Number.isFinite(sortMs) || !Number.isFinite(date.getTime())) return { key: "undated", label: "未记录日期" };
+  if (!Number.isFinite(sortMs) || !Number.isFinite(date.getTime())) return { key: "undated", label: t("未记录日期") };
   const key = day(date), today = new Date(now);
-  if (key === day(today)) return { key, label: "今天" };
+  if (key === day(today)) return { key, label: t("今天") };
   today.setDate(today.getDate() - 1);
-  return { key, label: key === day(today) ? "昨天" : key };
+  return { key, label: key === day(today) ? t("昨天") : date.toLocaleDateString(languageTag(), { dateStyle: "long" }) };
 }
 
-const date = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short" });
-const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
-const stamp = (value, fmt = date) => {
+// Names without a descriptor come from the archive and are never translated.
+export function folderName({ name, nameKey, nameMs }) {
+  if (nameKey === "library") return t("图片资料库");
+  if (nameKey === "unlinked") return t("未关联对话的本地图片");
+  if (nameKey === "untitled") return t("未命名对话");
+  if (nameKey === "dated" && Number.isFinite(nameMs)) {
+    return t("{0}的对话", new Date(nameMs).toLocaleDateString(languageTag(), { month: "long", day: "numeric" }));
+  }
+  return name;
+}
+
+const formats = new Map();
+function stamp(value, time = false) {
   const ms = Date.parse(value);
-  return Number.isFinite(ms) ? fmt.format(ms) : "—";
-};
+  if (!Number.isFinite(ms)) return "—";
+  const key = languageTag() + time;
+  if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(languageTag(),
+    { dateStyle: "short", ...(time && { timeStyle: "short" }) }));
+  return formats.get(key).format(ms);
+}
 const labels = { firstSeenAt: "入库", lastSeenAt: "更新", fileMtime: "修改" };
 function metric(item, field) {
-  if (field === "conversationActivity") return stamp(item[field], time);
+  if (field === "conversationActivity") return stamp(item[field], true);
   if (field === "pixels") return (item.width * item.height / 1e6).toFixed(2) + " MP";
   if (field === "bytes") {
     const b = item.bytes;
     return b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(2) + " KB" : b + " B";
   }
-  if (labels[field]) return labels[field] + " · " + stamp(item[field]);
+  if (labels[field]) return t(labels[field]) + " · " + stamp(item[field]);
   return item.originalNames?.[0] || formatBytes(item.bytes);
 }
 
@@ -268,19 +288,19 @@ export function folderCard(item, { enter }) {
   if (!cells.length) mosaic.append(icon("folder", 28));
   frame.append(mosaic);
   const info = el("span", "tile-meta");
-  const label = el("bdi", "tile-title", item.name);
-  label.title = item.name;
-  const stats = el("span", "tile-info", item.count + " 张 · " + stamp(item.activity));
-  stats.title = "最近活跃 · " + stamp(item.activity, time);
+  const label = el("bdi", "tile-title", () => folderName(item));
+  bind(label, "title", () => folderName(item));
+  const stats = el("span", "tile-info", msg("{0} 张 · {1}", item.count, () => stamp(item.activity)));
+  bind(stats, "title", msg("最近活跃 · {0}", () => stamp(item.activity, true)));
   info.append(label, stats);
   if (item.conversationId) {
     const id = el("bdi", "folder-id", item.shortId);
-    const thread = el("span", "folder-thread", "会话 ID：");
+    const thread = el("span", "folder-thread", msg("会话 ID："));
     thread.append(el("bdi", "", item.conversationId));
     id.title = thread.title = item.conversationId;
     info.append(id, thread);
   }
-  if (item.current) info.append(el("span", "folder-current", "当前对话"));
+  if (item.current) info.append(el("span", "folder-current", msg("当前对话")));
   main.append(frame, info);
   tile.append(main);
   return { tile, cells };
@@ -311,9 +331,10 @@ export function imageCard(item, {
     number.hidden = !fullIndex;
     number.textContent = fullIndex ? String(fullIndex) : "";
     regions.hidden = !regionCount;
-    regions.textContent = regionCount ? regionCount + (album ? "区" : " 个区域") : "";
+    const count = regionCount ? msg(album ? "{0}区" : "{0} 个区域", regionCount) : () => "";
+    setText(regions, count);
     regions.dataset.count = regionCount;
-    main.setAttribute("aria-label", [action, name, titles[noteStatus], regions.textContent].filter(Boolean).join(" · "));
+    bind(main, "aria-label", () => [t(action), name, t(titles[noteStatus]), count()].filter(Boolean).join(" · "));
     if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
     else main.removeAttribute("aria-pressed");
   }
@@ -321,15 +342,15 @@ export function imageCard(item, {
   main.onclick = async () => {
     if (!aux || !selection(sha256).canAttach) return open(sha256);
     try { await toggleFull(item, preview); }
-    catch { notify("添加失败，请重试"); }
+    catch { notify(t("添加失败，请重试")); }
   };
   main.append(frame);
   if (!album) {
     const info = el("span", "tile-meta");
     const extra = el("span", "tile-extra", width + "×" + height);
     extra.dataset.format = format.toUpperCase();
-    info.append(el("bdi", "tile-title", name), el("span", "tile-info", metric(item, sortBy)), extra);
-    const badge = el("span", "tile-badge", titles[noteStatus]);
+    info.append(el("bdi", "tile-title", name), el("span", "tile-info", () => metric(item, sortBy)), extra);
+    const badge = el("span", "tile-badge", msg(titles[noteStatus]));
     badge.dataset.level = noteStatus;
     if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
     info.append(badge);
@@ -340,27 +361,27 @@ export function imageCard(item, {
   function shortcut(glyph, label, run) {
     const control = el("button", "btn icon-only");
     control.type = "button";
-    if (!album) control.title = label;
-    control.setAttribute("aria-label", label);
+    if (!album) bind(control, "title", msg(label));
+    bind(control, "aria-label", msg(label));
     control.append(icon(glyph, album ? 14 : 16));
     control.onclick = async () => {
       control.disabled = true;
       try { await run(); }
-      catch { notify(label + "失败，请在详情中重试"); }
+      catch (err) { notify(err.code || glyph === "folder" ? errorLabel(err.code || "REVEAL_FAILED") : t("{0}失败，请在详情中重试", t(label))); }
       finally { control.disabled = false; }
     };
     actions.append(control);
   }
   if (aux) shortcut("maximize", "查看详情", () => open(sha256));
   shortcut("folder", "打开原图位置", async () => {
-    await call("reveal", { sha256 });
-    notify("已请求打开原图位置");
+    const response = await call("reveal", { sha256 });
+    notify(t(response?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
   });
   tile.append(main, actions);
   function placeholder(text) {
     const note = el("span", "tile-placeholder");
     if (album) note.textContent = format.toUpperCase();
-    else note.append(icon("image", 24), el("b", "", format.toUpperCase()), text);
+    else note.append(icon("image", 24), el("b", "", format.toUpperCase()), el("span", "", text));
     cover.replaceChildren(note);
   }
   const card = {
@@ -376,13 +397,13 @@ export function imageCard(item, {
       if (format === "gif") animate();
       else if (evicted) placeholder(formatBytes(item.bytes));
     },
-    failed() { placeholder("无法预览"); },
+    failed() { placeholder(msg("无法预览")); },
   };
   function animate() {
     card.tier = null;
     if (tile.querySelector(".tile-load")) return;
-    const play = el("button", "tile-load btn", album ? "GIF" : "加载动画");
-    if (album) play.setAttribute("aria-label", "播放 GIF");
+    const play = el("button", "tile-load btn", album ? "GIF" : msg("加载动画"));
+    if (album) bind(play, "aria-label", msg("播放 GIF"));
     play.prepend(icon("play", 13));
     play.onclick = () => {
       play.remove();

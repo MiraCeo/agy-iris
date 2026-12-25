@@ -2,18 +2,22 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { deploymentPaths } from "../src/config.mjs";
 import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 
 const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "assets", "src", "node_modules"];
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
-const modules = [...legacyModules, "app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"];
+const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const appTools = [
   "iris_app_consumption",
   "iris_app_detail", "iris_app_health", "iris_app_image", "iris_app_ingest_begin", "iris_app_ingest_cancel",
   "iris_app_ingest_chunk", "iris_app_ingest_commit", "iris_app_list", "iris_app_logs", "iris_app_open", "iris_app_reveal",
+  "iris_app_settings",
 ];
 const excluded = new Set([".git", "test", "docs", "scripts", "node_modules", ".bin"]);
 const manifest = ".agy-iris-manifest.json";
@@ -39,19 +43,23 @@ function canonical(requested) {
   return path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, requested));
 }
 
-function destination(source, requested, vaultDir) {
+function destination(source, requested, options) {
   if (lstat(requested)?.isSymbolicLink()) throw new Error("Refusing a symlink or junction target");
   const target = canonical(requested);
   if (contains(source, target) || contains(target, source) || path.dirname(target) === target) {
     throw new Error("Target must be a dedicated plugin directory outside the source tree");
   }
-  if (vaultDir) {
-    const vault = path.resolve(vaultDir);
-    const physical = canonical(vault);
-    if (contains(requested, vault) || contains(target, physical) || contains(physical, target)) {
-      throw new Error("Refusing to install over AGY_IRIS_VAULT");
+  // Read preferences, but never probe/adopt a legacy archive or create config
+  // during deployment. Protect the saved path even under a temporary override.
+  const { root, configuredRoot, configPath, legacyRoot } = deploymentPaths(options);
+  function protect(dir, label, physical = canonical(dir)) {
+    if (contains(requested, dir) || contains(dir, requested) || contains(target, physical) || contains(physical, target)) {
+      throw new Error("Refusing to install over " + label);
     }
   }
+  protect(path.dirname(configPath), "AGY_IRIS_CONFIG directory");
+  for (const dir of new Set([root, configuredRoot])) if (dir) protect(dir, "AGY_IRIS_VAULT or configured vault");
+  if (legacyRoot) protect(legacyRoot, "legacy vault", legacyRoot);
   return target;
 }
 
@@ -309,6 +317,7 @@ function smokeTest(next, tmp, version) {
         env: {
           SystemRoot: process.env.SystemRoot, HOME: tmp, USERPROFILE: tmp, TMP: tmp, TEMP: tmp,
           AGY_IRIS_VAULT: path.join(tmp, "smoke-vault"),
+          AGY_IRIS_CONFIG: path.join(tmp, "smoke-config", "config.json"),
         },
       });
       if (result.error) throw result.error;
@@ -406,6 +415,8 @@ function checkHandshake(run, next, version, ui) {
   const data = open?.structuredContent?.data;
   check(open?.structuredContent?.ok === true && !open.isError && JSON.stringify(open.content) === "[]" &&
     Buffer.byteLength(JSON.stringify(open.structuredContent)) <= 512 && data?.version === version && data.appProtocol === 1 &&
+    data.capabilities?.settings === true && Number.isSafeInteger(data.vaultEpoch) && data.vaultEpoch > 0 &&
+    Number.isSafeInteger(data.settingsRevision) && data.settingsRevision >= 0 && !Object.hasOwn(data, "vaultDir") &&
     data.conversationId === null && Array.isArray(data.surfaceHints) &&
     ["aux_pane", "global"].every(surface => data.surfaceHints.includes(surface)), "iris_app_open");
 }
@@ -793,7 +804,7 @@ function publishInPlace(tmp, target, old, staged, result, assertOwner, transacti
   return result;
 }
 
-function publish(tmp, target, assertOwner, transactionPath) {
+function publish(tmp, target, assertOwner, transactionPath, verifyDestination) {
   const next = path.join(tmp, "next");
   const previous = path.join(tmp, "previous");
   const staged = snapshot(next);
@@ -807,6 +818,7 @@ function publish(tmp, target, assertOwner, transactionPath) {
   staged.files.set(manifest, sha(content));
   verifyCopy(staged, next);
   assertOwner();
+  verifyDestination();
   const result = { published: true, target, targetDir: target, version, mode: "atomic", cleanupCompleted: true };
   if (old) {
     result.previousDigest = treeDigest(old);
@@ -834,11 +846,11 @@ function publish(tmp, target, assertOwner, transactionPath) {
   return result;
 }
 
-// Explicit paths only. CLI defaults and environment handling belong to the entrypoint.
-export function deployRuntime(sourceDir, targetDir, vaultDir) {
+export function deployRuntime(sourceDir, targetDir, vaultDir, env = process.env) {
   if (!targetDir?.trim()) throw new Error("A target directory is required");
   const source = fs.realpathSync(sourceDir);
-  const target = destination(source, path.resolve(targetDir), vaultDir);
+  const requested = path.resolve(targetDir);
+  const target = destination(source, requested, { vaultDir, env });
   const parent = path.dirname(target);
   fs.mkdirSync(parent, { recursive: true });
   return withDeployLock(target, (assertOwner, transactionPath) => {
@@ -848,7 +860,12 @@ export function deployRuntime(sourceDir, targetDir, vaultDir) {
       const next = path.join(tmp, "next");
       fs.mkdirSync(next);
       stageRuntime(source, next);
-      result = publish(tmp, target, assertOwner, transactionPath);
+      result = publish(tmp, target, assertOwner, transactionPath, () => {
+        // Staging includes subprocesses. Recheck the live preferences and
+        // target aliases at publication, not just at the original preflight.
+        const current = destination(source, requested, { vaultDir, env });
+        if (physicalKey(current) !== physicalKey(target)) throw new Error("Deployment target changed during staging");
+      });
     } catch (err) {
       failure = err;
     }
@@ -875,4 +892,26 @@ export function deployRuntime(sourceDir, targetDir, vaultDir) {
     delete result.previousDigest;
     return result;
   });
+}
+
+// Keep argument handling and receipts independently testable on isolated targets.
+export function runDeployment(args, env = process.env, output = console) {
+  try {
+    if (args.length && (args.length !== 2 || args[0] !== "--target" || !args[1].trim() || args[1].startsWith("--"))) {
+      throw new Error("Usage: node scripts/install.mjs [--target <dir>]");
+    }
+    const source = fileURLToPath(new URL("../", import.meta.url));
+    const requested = args[1] ?? path.join(os.homedir(), ".gemini", "config", "plugins", "agy-iris");
+    const result = deployRuntime(source, requested, undefined, env);
+    if (!result.cleanupCompleted || !result.lockReleased) {
+      output.log(JSON.stringify(result));
+      return 1;
+    }
+    output.log(`Installed agy-iris (${result.mode}) at ${result.target}`);
+    if (result.backupPath) output.log(`Retained v0.1.2 migration backupPath: ${result.backupPath}`);
+    return 0;
+  } catch (err) {
+    output.error(err.details ? JSON.stringify({ error: err.message, ...err.details }) : `agy-iris install: ${err.message}`);
+    return 1;
+  }
 }

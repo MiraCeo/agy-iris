@@ -21,9 +21,19 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.2.5");
+    assert.equal(descriptor.version, "0.3.0");
   }
   assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
+  const homepage = "https://github.com/MiraCeo/agy-iris";
+  for (const descriptor of [pkg, json(root, "plugin.json")]) {
+    assert.equal(descriptor.repository, homepage);
+    assert.equal(descriptor.homepage, homepage);
+    assert.equal(descriptor.license, "MIT");
+  }
+  assert.equal(pkg.bugs, homepage + "/issues");
+  assert.match(read(root, "LICENSE"), /^MIT License\s+Copyright \(c\) 2026 MiraCeo/);
+  assert.match(read(root, "README.md"), /\(README\.zh-CN\.md\)/);
+  assert.match(read(root, "README.zh-CN.md"), /\(README\.md\)/);
   assert.deepEqual(pkg.dependencies, { "jpeg-js": "0.4.4", pngjs: "^7.0.0" });
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
   assert.deepEqual(lock.packages[""].devDependencies, pkg.devDependencies);
@@ -47,8 +57,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
   assert.equal(scripts.length, 1);
   const bytes = Buffer.byteLength(html);
-  assert.ok(bytes <= 384 * 1024, `App exceeds hard limit: ${bytes} bytes`);
-  assert.ok(bytes <= 356 * 1024, `App exceeds v0.2.5 target: ${bytes} bytes`);
+  assert.ok(bytes <= 512 * 1024, `App exceeds hard limit: ${bytes} bytes`);
   assert.doesNotMatch(html, /(?:https?|wss?|ftp):\/\/|<script[^>]+src=|<link\b|sourceMappingURL|@import\b|localStorage|indexedDB/i);
   assert.match(html, /Content-Security-Policy" content="default-src 'none';[^"]*img-src blob:/);
   assert.doesNotMatch(html, /药丸|capture-pick/);
@@ -57,10 +66,11 @@ test("self-contained app opens Folders at the current conversation in aux and th
   assert.match(logo, /viewBox="0 0 24 24"[^>]+fill="none" stroke="#525866" stroke-width="1\.6"/);
   assert.match(html, /class="iris"[^>]+fill="none" stroke="currentColor" stroke-width="1\.6"/);
   assert.doesNotMatch(html.split("<script>")[0], /url\s*\(|\b(?:href|src|download)\s*=/i);
-  for (const [surface, capabilities, scope] of [
+  for (const [surface, capabilities, scope, settings = false] of [
     ["global", { message: {} }, "all"], // messaging alone cannot mount a pill
     ["aux_pane", { updateModelContext: {} }, "conversation"],
-    ["global", {}, "all"],
+    ["global", {}, "all", true],
+    ["aux_pane", { updateModelContext: {} }, "conversation", true],
   ]) {
     const aux = surface === "aux_pane";
     const calls = [];
@@ -73,9 +83,17 @@ test("self-contained app opens Folders at the current conversation in aux and th
         if (id === undefined) return;
         const result = method === "ui/initialize" ? {
           protocolVersion: params.protocolVersion, hostInfo: { name: "test", version: "1" },
-          hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: {},
+          hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: { locale: "en-US" },
         } : params.name === "iris_app_open" ? {
-          content: [], structuredContent: { ok: true, data: { conversationId: "A" } },
+          content: [], structuredContent: { ok: true, data: {
+            conversationId: "A", version: settings ? "0.3.0" : "0.2.5",
+            ...(settings && { vaultEpoch: 3, settingsRevision: 4, capabilities: { settings: true } }),
+          } },
+        } : params.name === "iris_app_settings" ? {
+          content: [], structuredContent: { ok: true, data: {
+            revision: 4, vaultEpoch: 3, locale: "zh", hoverDwellMs: 0,
+            vaultDir: "/fixture/vault", vaultSource: "config", vaultOverridden: false, reloadRequired: false,
+          } },
         } : {
           content: [], structuredContent: { ok: true, data: {
             total: 1, conversationScoped: scope === "conversation", nextOffset: null,
@@ -101,16 +119,28 @@ test("self-contained app opens Folders at the current conversation in aux and th
     runInNewContext(scripts[0][1], {
       window: { parent, addEventListener(name, fn) { if (name === "message") listener = fn; }, removeEventListener() {} },
       document, IntersectionObserver: Observer, MutationObserver: Observer, ResizeObserver: Observer, requestAnimationFrame() {},
-      URL, AbortController, TextEncoder, TextDecoder, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
+      URL, AbortController, AbortSignal, TextEncoder, TextDecoder, setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
     }, { contextCodeGeneration: { strings: false, wasm: false } });
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized", "tools/call", "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.2.5");
+    assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized",
+      "tools/call", ...(settings ? ["tools/call"] : []), "tools/call"]);
+    assert.equal(calls[0].params.appInfo.version, "0.3.0");
     assert.equal(calls[2].params.name, "iris_app_open");
+    assert.equal(nodes["settings-toggle"].hidden, !settings);
+    assert.equal(nodes["update-notice"].hidden, settings);
+    assert.equal(document.documentElement.lang, settings ? "zh-CN" : "en");
+    if (settings) {
+      assert.equal(calls[3].params.name, "iris_app_settings");
+      assert.deepEqual(calls[3].params.arguments, { action: "get", vaultEpoch: 3 });
+      assert.equal(nodes["hover-dwell"].value, "0");
+    } else {
+      nodes["dismiss-update"].onclick();
+      assert.equal(nodes["update-notice"].hidden, true);
+    }
     assert.equal(calls.at(-1).params.name, "iris_app_list");
     assert.deepEqual(calls.at(-1).params.arguments, {
       scope, view: aux ? "images" : "folders", sortBy: aux ? "lastSeenAt" : "activity",
-      order: "desc", offset: 0, limit: aux ? 48 : 24,
+      order: "desc", offset: 0, limit: aux ? 48 : 24, ...(settings && { vaultEpoch: 3 }),
     });
     assert.equal(document.body.dataset.surface, surface);
     assert.equal(nodes.conversation, undefined);
@@ -132,7 +162,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.2.5");
+  assert.equal(lock.version, "0.3.0");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -153,7 +183,7 @@ test("production staging copies only explicitly listed packages, modules and the
   const { files } = json(target, manifest);
   assert.equal(files["assets/app.html"], htmlSha);
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
-  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption", "config"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -173,6 +203,8 @@ test("dual handshake rejects broken ordinary and App replies before publication"
     ["if (r.id === 4 && r.result) r.result.contents[0].text += '!'", /resources\/read/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_open').inputSchema = {}", /app entrypoints/],
     ["if (r.id === 5 && r.result) r.result.structuredContent.extra = 'x'.repeat(512)", /iris_app_open/],
+    ["if (r.id === 5 && r.result) delete r.result.structuredContent.data.capabilities", /iris_app_open/],
+    ["if (r.id === 5 && r.result) r.result.structuredContent.data.vaultDir = 'leak'", /iris_app_open/],
   ]) {
     fs.writeFileSync(path.join(source, "src/mcp-entry.mjs"), `
       const write = process.stdout.write.bind(process.stdout);
@@ -225,7 +257,7 @@ async function historicalInstaller(t, tmp, vault, rev, extraFiles = []) {
   }
   // npm's installed-tree lock was included by the old recursive copier.
   const hiddenLock = "node_modules/.package-lock.json";
-  if (rev.startsWith("965450d")) {
+  if (rev.startsWith("7e41dea")) {
     fs.copyFileSync(new URL("./fixtures/npm-0.1.2-installed.json", import.meta.url), path.join(source, hiddenLock));
   } else {
     const installed = json(source, "package-lock.json");
@@ -236,9 +268,9 @@ async function historicalInstaller(t, tmp, vault, rev, extraFiles = []) {
   return { source, hiddenLock, old };
 }
 
-test("P2-12: real 965450d copier, busy root, permanent backup, narrow npm lock exception and rollback", async t => {
+test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock exception and rollback", async t => {
   const { tmp, vault } = fixture(t);
-  const legacy = await historicalInstaller(t, tmp, vault, "965450d971f0a8eb2d5b42ae45f4653391cca150");
+  const legacy = await historicalInstaller(t, tmp, vault, "7e41dea2018bda4e0ccb672fdbe76ac23f1ec9a7");
   if (!legacy) return;
   const { source, hiddenLock, old } = legacy;
   const target = path.join(tmp, "plugins", "legacy");
@@ -272,19 +304,20 @@ test("P2-12: real 965450d copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.2.5");
+  assert.equal(json(target, manifest).version, "0.3.0");
 });
 
 const appRuntime = ["assets/app.html", "src/app-router.mjs", "src/app-upload.mjs", "src/app-images.mjs",
   "src/image-worker.mjs", "src/operation-log.mjs"];
 const catalogRuntime = [...appRuntime, "src/index-query.mjs", "src/consumption.mjs", "src/app-catalog.mjs"];
 for (const [version, rev, extras] of [
-  ["0.1.3", "85f91f4bae54ea1a142b0f4305a574304e2f35c0", []],
-  ["0.2.0", "cbe95da8d41f069d328f2049f63be9c2f69bcedd", appRuntime],
-  ["0.2.1", "1fa3c7f706a022ad0e7888dd6df24e2731cf53eb", [...appRuntime, "src/index-query.mjs"]],
-  ["0.2.2", "b0fb8bbe29e2d139d2afaa25ec7c24ab7ad26f9e", [...appRuntime, "src/index-query.mjs", "src/consumption.mjs"]],
-  ["0.2.3", "f42e5e751cff2729932f55ed8d3634d5c1755d63", catalogRuntime],
-  ["0.2.4", "5733ebfc442970786348dda230ecdf8aa56d373e", catalogRuntime],
+  ["0.1.3", "1a9d9dc70cf0ddc34628ba05502309028675a194", []],
+  ["0.2.0", "ef8de66c1bb7fad31113d5ee9d5bdd5737c5f055", appRuntime],
+  ["0.2.1", "a56de7480619cef54b9825b328a4420d961c3b83", [...appRuntime, "src/index-query.mjs"]],
+  ["0.2.2", "c97ec44fa9b372cc85d5148f743d988a2ca5809e", [...appRuntime, "src/index-query.mjs", "src/consumption.mjs"]],
+  ["0.2.3", "f35172d423127afefb18ffbbd23ae667d5468784", catalogRuntime],
+  ["0.2.4", "cc846f338289a2ba421356c4ee764408da9b6831", catalogRuntime],
+  ["0.2.5", "25c1c50988de15d5cd5aaa64a4487d2481bd4636", catalogRuntime],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -301,6 +334,7 @@ for (const [version, rev, extras] of [
       assert.equal(Boolean(previous.files["src/index-query.mjs"]), extras.includes("src/index-query.mjs"));
       assert.equal(Boolean(previous.files["src/consumption.mjs"]), extras.includes("src/consumption.mjs"));
       assert.equal(Boolean(previous.files["src/app-catalog.mjs"]), extras.includes("src/app-catalog.mjs"));
+      assert.equal(previous.files["src/config.mjs"], undefined);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
         if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
@@ -309,10 +343,12 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.2.5");
+      assert.equal(result.version, "0.3.0");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files, version: installed } = json(target, manifest);
       assert.equal(installed, result.version);
+      assert.ok(files["src/config.mjs"]);
+      assert.equal(read(target, "src/config.mjs"), read(root, "src/config.mjs"));
       assert.ok(files["src/app-catalog.mjs"]);
       assert.equal(read(target, "src/app-catalog.mjs"), read(root, "src/app-catalog.mjs"));
       assert.ok(files["src/consumption.mjs"]);

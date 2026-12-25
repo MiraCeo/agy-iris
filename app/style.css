@@ -60,6 +60,33 @@ h1 { font-size: 19px; letter-spacing: -.55px; white-space: nowrap; }
 #status { color: var(--muted); border-left: 1px solid var(--line); padding-left: 16px; font-size: 13px; }
 .head-actions { margin-left: auto; gap: 8px; }
 #health-toggle svg { color: var(--green); }
+#settings-toggle, #settings-close, #dismiss-update { font-size:19px; line-height:1; }
+#update-notice { background:var(--tint); color:var(--accent); display:flex; align-items:center; gap:12px; padding-block:6px; font-size:13px; }
+#dismiss-update { flex:none; margin-left:auto; }
+#settings {
+  width:min(440px,100%); height:100%; max-height:100%; max-width:100%; margin:0 0 0 auto;
+  border:0; border-left:1px solid var(--line); color:var(--fg); background:var(--panel);
+  padding:20px; box-shadow:var(--shadow); overscroll-behavior:contain;
+}
+#settings::backdrop { background:#0004; }
+#settings header, #settings > label, .settings-path > div {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+}
+#settings label, #settings header { font-weight:600; }
+#settings > label, .settings-path { border-top:1px solid var(--line); margin-top:20px; padding-top:18px; }
+#settings p { font-size:13px; color:var(--muted); margin:8px 0; }
+#settings p:empty { display:none; }
+#settings :is(#settings-status,#vault-blocked) { color:var(--red); }
+#settings #vault-result { color:var(--accent); white-space:pre-wrap; }
+.settings-path > div { margin:7px 0; }
+#settings select, #vault-dir { border:1px solid var(--line); background:var(--bg); border-radius:8px; padding:7px; }
+#settings select { width:46%; }
+#vault-dir { flex:1; }
+#create-option { display:block; margin:12px 0; }
+#vault-switch { margin-top:8px; }
+@media(max-width:380px) {
+  #health-toggle { font-size:0; gap:0; }
+}
 main.wrap { padding-block: 22px; }
 #viewer { scroll-margin-top: 76px; }
 body:has(#viewer:not([hidden])) :is(#gallery, #capture) { display: none; }

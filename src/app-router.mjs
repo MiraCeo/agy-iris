@@ -5,13 +5,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { albumGroups, appIndex, folderSorts, imageSorts, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
+import { albumGroups, appIndex, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
+import {
+  acquireVerifyLease, previewVault, readVaultEpoch, releaseVerifyLease, resolveConfig, updateConfig, withConfigLock,
+} from "./config.mjs";
 import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { droppedEvents, readOperations, recordResult } from "./operation-log.mjs";
-import { checkNode, InvalidParamsError, sha256Buffer } from "./shared.mjs";
+import { checkNode, InvalidParamsError, physicalKey, sha256Buffer } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
 export const UI_EXTENSION = "io.modelcontextprotocol/ui";
@@ -48,11 +51,17 @@ const selection = object({ x: offset, y: offset, w: integer(1), h: integer(1) },
 function tool(name, description, inputSchema, readOnlyHint = true) {
   const ui = { visibility: ["app"] };
   if (name === "open") ui.resourceUri = APP_RESOURCE.uri;
+  else inputSchema.properties.vaultEpoch = integer(1);
   return { name: "iris_app_" + name, description, inputSchema, annotations: { readOnlyHint }, _meta: { ui } };
 }
 
 export const APP_TOOLS = [
   tool("open", "Open IRIS Vault.", object({})),
+  tool("settings", "Read preferences, preview a vault directory or update settings.", object({
+    action: choice("get", "preview", "update"), expectedRevision: offset,
+    vaultDir: { ...string, pattern: "\\S" }, createIfMissing: { type: "boolean" },
+    locale: choice("auto", "zh", "en"), hoverDwellMs: { type: "integer", enum: [0, 200, 400, 800] },
+  }, ["action"]), false),
   tool("consumption", "Check delivered image and selection reads in this conversation.", object({
     vaultDir: { ...string, pattern: "\\S" },
     items: { type: "array", minItems: 0, maxItems: 8, items: object({
@@ -86,7 +95,7 @@ export const APP_TOOLS = [
   }, ["uploadId", "offset", "chunkSha256", "base64"]), false),
   tool("ingest_commit", "Verify and publish an upload.", object({ uploadId, expectedSha256: sha256 }, ["uploadId"]), false),
   tool("ingest_cancel", "Cancel an incomplete upload.", object({ uploadId }, ["uploadId"]), false),
-  tool("reveal", "Select a vault original in Explorer.", object({ sha256 }, ["sha256"]), false),
+  tool("reveal", "Reveal a vault original in the system file manager.", object({ sha256 }, ["sha256"]), false),
   tool("health", "Read aggregate health or explicitly verify the archive.", object({ mode: choice("summary", "verify") })),
   tool("logs", "Read newest operations first. Continue with nextCursor.", object({
     cursor: { type: "string", pattern: "^[a-f0-9-]{36}:[a-f0-9-]{36}$" },
@@ -111,7 +120,8 @@ function validate(value, schema, field) {
   } else if (schema.type === "boolean") {
     if (typeof value !== "boolean") invalid();
   } else if (schema.type === "integer") {
-    if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum) invalid();
+    if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum ||
+        (schema.enum && !schema.enum.includes(value))) invalid();
   } else if (schema.type === "string") {
     if (typeof value !== "string" || value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity) ||
         (schema.enum && !schema.enum.includes(value)) || (schema.pattern && !new RegExp(schema.pattern).test(value))) invalid();
@@ -131,6 +141,8 @@ function errorResult(code, details = {}) {
 
 function appFailure(name, err) {
   const status = uploadRecoveryFields(err.details ?? {});
+  if (err.details?.recoveryRequired === true) status.recoveryRequired = true;
+  if (err.details?.dirSyncFailed === true) status.dirSyncFailed = true;
   if (err instanceof InvalidParamsError && !Object.keys(status).length) throw err;
   if (name === "iris_app_list" && ["SNAPSHOT_EXPIRED", "CATALOG_CHANGED"].includes(err.code)) return errorResult(err.code);
   const code = status.code ?? uploadRecoveryFields(err).code ?? "APP_OPERATION_FAILED";
@@ -159,7 +171,7 @@ export function serializeAppResult(name, data, id = null, meta) {
   }
   // An id chosen by the client must never hide a completed side effect
   // (in particular the only uploadId that permits a receipt retry).
-  if (name.startsWith("iris_app_ingest_") || name === "iris_app_reveal") return result;
+  if (name.startsWith("iris_app_ingest_") || name === "iris_app_reveal" || name === "iris_app_settings") return result;
   const cap = name === "iris_app_image" ? 768 * 1024 : pageBudget;
   return wireBytes(id, result) <= cap ? result : errorResult("RESULT_TOO_LARGE");
 }
@@ -213,11 +225,11 @@ function boundMetadata(data, id) {
   }
 }
 
-async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id) {
+async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signal) {
   const { item, blobPath } = locate(vault, sha256);
   const { observations, uploadCommits, ...note } = vault.loadNoteDoc(sha256, { forApp: true });
   if (!matchesAppHeader(note, item)) throw new Error("Inconsistent archive");
-  if (needsImageProbe(note.image)) Object.assign(note.image, await probeAppImage(vault, item));
+  if (needsImageProbe(note.image)) Object.assign(note.image, await probeAppImage(vault, item, signal));
   const data = {
     ...note, noteStatus: item.noteStatus, blobPath, blobUri: pathToFileURL(blobPath).href,
     pixelOpsSupported: pixelOpsSupported(note.image), nativePreviewEligible: nativePreviewEligible(note.image),
@@ -235,12 +247,16 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id) {
   return data;
 }
 
-// A resident Explorer must not retain a completed request through its listeners.
-function ignoreLateExplorerError() {}
+// A resident launcher must not retain a completed request through its listeners.
+function ignoreLateLauncherError() {}
 
-function reveal(vault, { sha256 }) {
+function reveal(vault, { sha256 }, { platform = process.platform, spawn = childProcess.spawn, timeoutMs = 3000 } = {}) {
   const { blobPath } = locate(vault, sha256);
   if (checkNode(blobPath)?.nlink !== 1) throw Object.assign(new Error(), { code: "REVEAL_FAILED" });
+  const windows = platform === "win32", mac = platform === "darwin";
+  const mode = windows || mac ? "select" : "folder";
+  const [file, params] = windows ? ["explorer.exe", ["/select," + blobPath]] :
+    mac ? ["/usr/bin/open", ["-R", blobPath]] : ["xdg-open", [path.dirname(blobPath)]];
   return new Promise((resolve, reject) => {
     let child, timer, settled = false;
     function finish(ok) {
@@ -251,26 +267,29 @@ function reveal(vault, { sha256 }) {
         child.off("spawn", onSpawn);
         child.off("exit", onExit);
         child.off("error", onError);
-        child.on("error", ignoreLateExplorerError);
+        child.on("error", ignoreLateLauncherError);
       }
-      if (ok) resolve({ sha256, revealed: true });
+      if (ok) resolve({ sha256, revealed: true, mode });
       else reject(Object.assign(new Error(), { code: "REVEAL_FAILED" }));
     }
     function onError() { finish(false); }
-    function onExit(code, signal) { finish(!signal && (code === 0 || code === 1)); }
+    function onExit(code, signal) { finish(!signal && (code === 0 || (windows && code === 1))); }
     function onSpawn() {
       // Explorer may hand off to an existing shell or keep the new window
-      // alive. Dispatch is the only observable success, not selection itself.
+      // alive. On POSIX a successful spawn alone says nothing about display
+      // availability: require a zero exit, even for persistent launchers.
+      clearTimeout(timer);
       timer = setTimeout(() => {
-        finish(true);
+        finish(windows);
         child.unref();
-      }, 350);
+      }, windows ? 350 : timeoutMs);
     }
     try {
-      child = childProcess.spawn("explorer.exe", ["/select," + blobPath], { shell: false, stdio: "ignore" });
+      child = spawn(file, params, { shell: false, stdio: "ignore" });
     } catch {
       return finish(false);
     }
+    timer = setTimeout(() => { finish(false); child.unref(); }, timeoutMs);
     child.once("error", onError);
     child.once("exit", onExit);
     child.once("spawn", onSpawn);
@@ -317,10 +336,15 @@ function summary(vault) {
 }
 
 const verifying = new Set();
-async function verify(vault) {
+async function verify(vault, state, config, configOptions) {
   if (verifying.has(vault.physicalKey) || checkNode(vault.directory(vault.lockPath), "dir")) {
     throw Object.assign(new Error(), { code: "VERIFY_BUSY" });
   }
+  const lease = acquireVerifyLease(vault.physicalKey, {
+    ...configOptions,
+    ...(config && !config.overridden && { expectedEpoch: state.diskEpoch }),
+  });
+  let released = { leaseReleased: true };
   verifying.add(vault.physicalKey);
   try {
     await yieldTurn();
@@ -328,11 +352,19 @@ async function verify(vault) {
     // never calls loadIndex(), which would automatically recover a pending intent.
     vault.lockTimeoutMs = 0;
     const result = vault.verify();
+    released = releaseVerifyLease(lease);
     const { errors, warnings, temporaryFiles, ...stats } = result;
-    return { ...stats, errors: errors.slice(0, 100), warnings: warnings.slice(0, 100),
-      errorCount: errors.length, warningCount: warnings.length, temporaryFileCount: temporaryFiles.length };
+    return {
+      ...stats, errors: errors.slice(0, 100), warnings: warnings.slice(0, 100),
+      errorCount: errors.length, warningCount: warnings.length, temporaryFileCount: temporaryFiles.length,
+      ...(lease?.lockReleased === false && {
+        lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+      }),
+      ...(released.leaseReleased === false && { leaseReleased: false }),
+    };
   } finally {
     verifying.delete(vault.physicalKey);
+    if (released.leaseReleased !== false) releaseVerifyLease(lease);
   }
 }
 
@@ -340,56 +372,207 @@ const operations = new Map([
   ["iris_app_ingest_commit", "ingest.commit"], ["iris_app_ingest_cancel", "ingest.cancel"], ["iris_app_reveal", "reveal"],
 ]);
 
-function run(vault, name, args, conversationId, id, signal) {
+function run(vault, name, args, conversationId, id, signal, launcher, state, config, configOptions) {
   switch (name) {
     case "iris_app_list": return listCatalog(vault, args, conversationId, signal,
       (data, ...params) => pageRows(data, "items", ...params, id));
-    case "iris_app_detail": return detail(vault, args, id);
+    case "iris_app_detail": return detail(vault, args, id, signal);
     case "iris_app_image": return getAppImage(vault, args, signal);
     case "iris_app_ingest_begin": return beginUpload(vault, args, conversationId);
     case "iris_app_ingest_chunk": return writeChunk(vault, args);
     case "iris_app_ingest_commit": return commitUpload(vault, args, conversationId);
     case "iris_app_ingest_cancel": return cancelUpload(vault, args);
-    case "iris_app_reveal": return reveal(vault, args);
-    case "iris_app_health": return args.mode === "verify" ? verify(vault) : summary(vault);
+    case "iris_app_reveal": return reveal(vault, args, launcher);
+    case "iris_app_health": return args.mode === "verify" ? verify(vault, state, config, configOptions) : summary(vault);
     case "iris_app_logs": return readOperations(vault, args);
     default: throw new InvalidParamsError("Unknown App tool");
   }
 }
 
-export async function executeAppTool(name, args = {}, { meta, id, antigravity, version = "0.2.5", signal } = {}) {
+function validateRequest(name, args) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
+  if (name === "iris_app_settings") {
+    const { action, vaultEpoch, ...values } = args;
+    const hasDir = Object.hasOwn(values, "vaultDir");
+    const valid = action === "get" ? !Object.keys(values).length :
+      action === "preview" ? hasDir && Object.keys(values).length === 1 :
+      values.expectedRevision !== undefined && (hasDir || values.locale !== undefined || values.hoverDwellMs !== undefined) &&
+        (hasDir || values.createIfMissing === undefined);
+    if (!valid) throw new InvalidParamsError("Invalid settings action parameters");
+  }
   if (name === "iris_app_logs" && args.cursor && args.offset !== undefined) {
     throw new InvalidParamsError("Use cursor or offset, not both");
   }
   if (name === "iris_app_image" && (args.tier === "region") !== !!args.region) {
     throw new InvalidParamsError("region is required only for the region tier");
   }
+}
+
+const fault = code => Object.assign(new Error(code), { code });
+
+// Sessions sharing a preference file share cancellation, not an IrisVault.
+// Explicit and environment overrides are independent of preference switches.
+// The durable epoch also catches A -> B -> A in another stdio process.
+const generations = new Map();
+function observe(config) {
+  const { configPath, physicalKey: key, overridden, vaultEpoch } = config;
+  const scope = JSON.stringify([physicalKey(configPath), overridden ? key : null]);
+  let state = generations.get(scope);
+  if (state && (state.key !== key || (!overridden && state.diskEpoch !== vaultEpoch))) {
+    state.retired = true;
+    invalidateCatalog(state.key);
+    for (const controller of state.readers) controller.abort(fault("VAULT_CHANGED"));
+  }
+  if (!state || state.retired) {
+    const epoch = Math.max(overridden ? 1 : vaultEpoch, state ? state.epoch + 1 : 1);
+    state = { key, epoch, diskEpoch: vaultEpoch, readers: new Set(), retired: false };
+    generations.set(scope, state);
+  }
+  return state;
+}
+
+function bind(args, options) {
+  const config = resolveConfig(options);
+  const state = observe(config);
+  if (args.vaultEpoch !== undefined && args.vaultEpoch !== state.epoch) throw fault("VAULT_CHANGED");
+  return { config, state };
+}
+
+function isStale(state, config, configOptions) {
+  if (state.retired) return true;
+  if (config?.overridden) return false;
+  let disk;
+  try { disk = readVaultEpoch(config.configPath, configOptions); } catch { return true; }
+  if (disk.epoch !== state.diskEpoch) {
+    state.retired = true;
+    invalidateCatalog(state.key);
+    for (const controller of state.readers) controller.abort(fault("VAULT_CHANGED"));
+    return true;
+  }
+  return false;
+}
+
+function beforeSwitch(current) {
+  if (verifying.has(current.physicalKey)) throw fault("VAULT_BUSY");
+  let rootStat;
+  try { rootStat = fs.lstatSync(current.root, { throwIfNoEntry: false }); }
+  catch { throw fault("VAULT_BUSY"); }
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+  const vault = new IrisVault(current.root);
+  let lockStat;
+  try { lockStat = fs.lstatSync(vault.lockPath, { throwIfNoEntry: false }); }
+  catch { throw fault("VAULT_BUSY"); }
+  if (lockStat && lockStat.isDirectory() && !lockStat.isSymbolicLink()) throw fault("VAULT_BUSY");
+  let uploadsStat;
+  try { uploadsStat = fs.lstatSync(vault.uploadsDir, { throwIfNoEntry: false }); }
+  catch { throw fault("VAULT_BUSY"); }
+  if (!uploadsStat) return;
+  // A deterministically corrupt managed node (e.g. .uploads replaced by a regular file)
+  // cannot host active uploads and must remain recoverable via Settings.
+  if (uploadsStat.isSymbolicLink() || !uploadsStat.isDirectory()) return;
+  let uploadLockStat;
+  try { uploadLockStat = fs.lstatSync(path.join(vault.uploadsDir, ".upload.lock"), { throwIfNoEntry: false }); }
+  catch { throw fault("VAULT_BUSY"); }
+  if (uploadLockStat && uploadLockStat.isDirectory() && !uploadLockStat.isSymbolicLink()) throw fault("VAULT_BUSY");
+  let stats;
+  try { stats = uploadStats(vault); } catch { throw fault("VAULT_BUSY"); }
+  if (stats.activeUploads || stats.unreadableUploads) throw fault("VAULT_BUSY");
+}
+
+function settings(args, options) {
+  const { action, vaultEpoch, ...patch } = args;
+  const { config, state } = bind(args, { ...options, recover: true, adopt: action === "get" });
+  if (action === "preview") return previewVault(args.vaultDir, options);
+  const result = action === "get" ? config : updateConfig(patch, {
+    ...options, beforeSwitch,
+    beforeUpdate(current) { if (observe(current) !== state) throw fault("VAULT_CHANGED"); },
+  });
+  return {
+    revision: result.revision, vaultEpoch: observe(result).epoch,
+    vaultDir: result.root, vaultSource: result.source, vaultOverridden: result.overridden,
+    locale: result.locale, hoverDwellMs: result.hoverDwellMs, reloadRequired: !!result.reloadRequired,
+    ...(result.vaultError && { vaultError: result.vaultError.code ?? "VAULT_INVALID" }),
+    ...(result.lockReleased === false && {
+      lockReleased: false, lockRecovery: result.lockRecovery ?? "offline-lock-recovery", retryable: false,
+    }),
+    ...(result.dirSyncFailed && { dirSyncFailed: true }),
+  };
+}
+
+// Capture the identity before the stdio queue. Delay *only* the work, including
+// reporting any binding failure (a cancelled job may never get a slot).
+export function acceptAppRead(name, args = {}, options) {
+  try {
+    validateRequest(name, args);
+    return bind(args, options);
+  } catch (error) { return { error }; }
+}
+
+export async function executeAppTool(name, args = {}, {
+  meta, id, antigravity, version = "0.3.0", signal, binding, configOptions, launcher,
+} = {}) {
+  if (!binding) validateRequest(name, args);
   const raw = meta?.[conversationField];
   const conversationId = conversationKey(raw);
-  if (name === "iris_app_open") {
-    return serializeAppResult(name, { version, appProtocol: 1,
-      surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId }, id);
-  }
   const event = name === "iris_app_health" && args.mode === "verify" ? "verify" : operations.get(name);
   const started = performance.now();
-  let vault, data, failure;
+  let vault, data, failure, reader, state;
+  const cancel = () => reader.abort(signal.reason);
   try {
+    if (name === "iris_app_open") {
+      const current = bind(args, { ...configOptions, recover: true });
+      return serializeAppResult(name, { version, appProtocol: 1,
+        surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId,
+        vaultEpoch: current.state.epoch, settingsRevision: current.config.revision,
+        capabilities: { settings: true } }, id);
+    }
+    if (name === "iris_app_settings") return serializeAppResult(name, settings(args, configOptions), id);
     if (name === "iris_app_consumption") {
+      if (binding?.error) throw binding.error;
+      const effectiveOpts = args.vaultDir !== undefined ? { ...configOptions, vaultDir: args.vaultDir } : configOptions;
+      binding ??= bind(args, effectiveOpts);
+      state = binding.state;
+      if (isStale(state, binding.config, effectiveOpts)) throw fault("VAULT_CHANGED");
       // Bind the reply to its actual host context, not the context the UI
       // saw before an asynchronous call. Do not expose the vault path.
-      const key = conversationId ? new IrisVault(args.vaultDir).physicalKey : null;
+      const key = conversationId ? new IrisVault(args.vaultDir ?? binding.config.root).physicalKey : null;
       return serializeAppResult(name, consumption.query(key, conversationId, args.items), id,
         { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
     }
-    vault = new IrisVault();
-    data = await run(vault, name, args, conversationId, id, signal);
+    if (binding?.error) throw binding.error;
+    binding ??= bind(args, configOptions);
+    state = binding.state;
+    if (isStale(state, binding.config, configOptions)) throw fault("VAULT_CHANGED");
+    vault = new IrisVault(binding.config.root);
+    if (vault.physicalKey !== state.key) throw fault("VAULT_CHANGED");
+    vault.vaultEpoch = state.epoch;
+    if (["iris_app_list", "iris_app_image", "iris_app_detail"].includes(name)) {
+      signal?.throwIfAborted();
+      reader = new AbortController();
+      state.readers.add(reader);
+      signal?.addEventListener("abort", cancel, { once: true });
+    }
+    const execute = () => run(vault, name, args, conversationId, id, reader?.signal ?? signal, launcher, state, binding.config, configOptions);
+    if (name === "iris_app_ingest_begin") {
+      // Lock order: config -> admission. The durable session then blocks a
+      // switch until cancellation, expiration or a completed commit receipt.
+      data = withConfigLock(current => {
+        if (observe(current) !== state) throw fault("VAULT_CHANGED");
+        return execute();
+      }, configOptions);
+    } else data = await execute();
+    if (reader && isStale(state, binding.config, configOptions)) throw fault("VAULT_CHANGED");
     return serializeAppResult(name, data, id);
   } catch (err) {
     failure = err;
+    if (reader && (state.retired || isStale(state, binding?.config, configOptions))) return errorResult("VAULT_CHANGED");
     return appFailure(name, err);
   } finally {
+    if (reader) {
+      signal?.removeEventListener("abort", cancel);
+      state.readers.delete(reader);
+    }
     if (event && vault) recordResult(vault, event, started, data, failure, event === "verify");
   }
 }

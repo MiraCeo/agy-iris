@@ -1,0 +1,64 @@
+English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
+
+# agy-iris v0.3.0 — User Guide, CLI & Recovery
+
+This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
+
+## Using IRIS Vault
+
+- **Side pane (`updateModelContext` available):** drop, paste (`Ctrl+V`), or pick images (up to 100 MiB each, streamed in 512 KiB chunks with SHA-256 verification). Click a card to add/remove the whole image; open **Details** and Shift-drag (or use Box Select) to queue a 1:1 region. Up to 8 whole images or regions can be queued per conversation; clearing the queue never deletes originals. After the model reads a queued item in the same conversation, the side pane silently clears delivered items without rewriting the composer input.
+- **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Logs** to inspect storage, warnings, and recent operations; full verification runs only on request.
+- **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
+
+## Settings and vault path resolution
+
+Open **⚙ Settings** for three preferences:
+
+1. **Vault directory:** enter an absolute path and preview it. Choose an existing Vault v1 directory, an empty directory, or explicitly confirm creating a missing one. Use a local filesystem supporting hard links. Finish uploads, resolve pending receipts, and send or clear drafts before switching. Switching reloads the gallery and **never moves or copies archived files**.
+2. **Language:** follow host (`zh*` → Chinese, otherwise English), 简体中文, or English. Switching language preserves drafts.
+3. **Hover preview delay:** Off, 200, 400 (default), or 800 ms.
+
+The CLI, MCP server, and App share `~/.agy-iris/config.json`. Set `AGY_IRIS_CONFIG` to an absolute file path to isolate configuration. Vault resolution order (highest priority first):
+
+1. Explicit `--vault` CLI flag or model tool `vaultDir`.
+2. `AGY_IRIS_VAULT` environment variable (vault selection becomes read-only in Settings).
+3. Saved `vaultDir` in the config file.
+4. On Windows only, a one-time check for a valid legacy `D:\agy-iris-vault`.
+5. `~/.agy-iris-vault` on all platforms.
+
+Temporary overrides are never persisted. On first unoverridden run, Windows records its legacy or home-vault choice even if language preferences already exist. The installer never adopts archives; damaged legacy vaults or unavailable configured vaults are reported instead of silently replaced.
+
+## Model tools and CLI
+
+| Model-visible tool | Purpose |
+| --- | --- |
+| `iris_inspect` | Archive local paths (1–20 items) or inspect references. Reuse a verified note before reading pixels. |
+| `iris_index` | Find past images by metadata, `[since, until)` time range, or observation text. Continue with `nextCursor` until `null`. |
+| `iris_overview` | Build a `single` overview, a multi-column `fold` navigation canvas, or ordered `pages` for long images. |
+| `iris_crop` | Read 1:1 native-resolution regions (boxes or grid, max 32 tiles) in unrotated original pixel coordinates. |
+| `iris_note` | Read a note or batch-append 1–32 observations with evidence level (`overview` / `verified-1:1`) and coordinates. |
+
+```sh
+node src/cli.mjs inspect ./table.png --project report
+node src/cli.mjs index --project report
+node src/cli.mjs overview SHORT_ID --layout fold --overlap 120
+node src/cli.mjs crop SHORT_ID --box 0,0,640,360
+node src/cli.mjs verify
+```
+
+Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel-exact derivatives qualify for `verified-1:1`. JPEG and non-interlaced 8-bit PNG support local pixel operations within decode budgets (≤64 MP, ≤100 MiB); other supported originals can still be archived.
+
+## Local architecture & build
+
+- Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
+- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 13 App-only tools (18 total) and `ui://iris/app.html`.
+- `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`≤512 KiB`, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
+- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`).
+
+## Recovery and troubleshooting
+
+- **Version notice or missing Settings:** restart Antigravity Desktop to load the matching MCP server. Older servers still serve the gallery, viewer, and uploads; unsupported Settings stay hidden.
+- **Settings conflict or invalid config:** reopen Settings after a concurrent edit. Back up malformed or newer-schema config files before repairing them. Reconnect disconnected storage or pick the intended vault in Settings.
+- **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish.
+- **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
+- **Upgrade & interrupted deployment:** managed installs (including `v0.1.3`–`v0.2.5`) upgrade in place; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.

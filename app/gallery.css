@@ -143,6 +143,7 @@
 [data-layout=list] .tile-number { top: -2px; left: -2px; width: 16px; height: 16px; font-size: 10px; }
 [data-layout=list] .tile-regions { bottom: -2px; right: -2px; font-size: 0; padding: 0 3px; }
 [data-layout=list] .tile-regions::after { content: attr(data-count) "区"; font-size: 10px; }
+:lang(en) [data-layout=list] .tile-regions::after { content: attr(data-count) "R"; }
 [data-layout=list] .tile-actions { padding-right: 3px; }
 [data-layout=list] .tile-actions .btn { border-color: transparent; background: transparent; }
 [data-layout=list] .tile:not(:hover,:focus-within) .tile-actions { opacity: .62; }

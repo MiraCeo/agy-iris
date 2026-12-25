@@ -34,7 +34,7 @@ function setup(t, legacy = false) {
   if (legacy) {
     fs.unlinkSync(control);
     fs.unlinkSync(path.join(target, "assets", "app.html"));
-    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"]) {
+    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption", "config"]) {
       fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
     }
     for (const name of ["plugin.json", "package.json"]) {
@@ -62,7 +62,8 @@ function run({ tmp, target }, at) {
   try {
     const proc = spawnSync(process.execPath, [worker, target, at], {
       stdio: ["ignore", fd, fd], cwd: tmp, windowsHide: true, timeout: 30_000,
-      env: { ...process.env, HOME: tmp, USERPROFILE: tmp, AGY_IRIS_VAULT: path.join(tmp, "vault") },
+      env: { ...process.env, HOME: tmp, USERPROFILE: tmp, AGY_IRIS_VAULT: path.join(tmp, "vault"),
+        AGY_IRIS_CONFIG: path.join(tmp, "config", "config.json") },
     });
     assert.ifError(proc.error);
     assert.equal(proc.status, at === "finalization" ? 1 : 86, fs.readFileSync(log, "utf8"));
@@ -153,7 +154,7 @@ test("CLI: migration success survives simultaneous staging cleanup and deploy un
   assert.equal(receipt.published, true);
   assert.equal(receipt.mode, "in-place");
   assert.equal(receipt.targetDir, state.target);
-  assert.equal(receipt.version, "0.2.5");
+  assert.equal(receipt.version, "0.3.0");
   assert.equal(receipt.cleanupCompleted, false);
   assert.equal(receipt.lockReleased, false);
   assert.equal(receipt.retryable, false);

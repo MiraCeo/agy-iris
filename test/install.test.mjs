@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { deployRuntime } from "../scripts/deployment.mjs";
+import { deployRuntime, runDeployment } from "../scripts/deployment.mjs";
 import { runNode } from "./run-node.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -43,31 +43,70 @@ function snapshot(dir) {
 test("install CLI validates arguments and vault environment before deploying to --target", t => {
   const tmp = temp(t);
   const target = path.join(tmp, "临时 插件");
-  const script = path.join(root, "scripts", "install.mjs");
-  const log = path.join(tmp, "output.txt");
+  const config = path.join(tmp, "config", "config.json");
+  let log;
   function invoke(vault, ...extra) {
-    const fd = fs.openSync(log, "w");
-    try {
-      const result = spawnSync(process.execPath, [script, "--target", target, ...extra], {
-        cwd: tmp, windowsHide: true, stdio: ["ignore", fd, fd],
-        env: { ...process.env, HOME: tmp, USERPROFILE: tmp, AGY_IRIS_VAULT: vault },
-      });
-      assert.ifError(result.error);
-      return result.status;
-    } finally {
-      fs.closeSync(fd);
-    }
+    log = "";
+    const write = line => { log += line; };
+    return runDeployment(["--target", target, ...extra],
+      { AGY_IRIS_VAULT: vault, AGY_IRIS_CONFIG: config }, { log: write, error: write });
   }
   const vault = path.join(tmp, "vault");
   assert.equal(invoke(vault, "--unknown"), 1);
-  assert.match(fs.readFileSync(log, "utf8"), /Usage:/);
+  assert.match(log, /Usage:/);
   assert.equal(invoke(path.join(target, "archive")), 1);
-  assert.match(fs.readFileSync(log, "utf8"), /AGY_IRIS_VAULT/);
+  assert.match(log, /AGY_IRIS_VAULT/);
   assert.equal(fs.existsSync(target), false);
-  assert.equal(invoke(vault), 0, fs.readFileSync(log, "utf8"));
-  assert.match(fs.readFileSync(log, "utf8"), /Installed agy-iris/);
+  assert.equal(invoke(vault), 0, log);
+  assert.match(log, /Installed agy-iris/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(target, "plugin.json"), "utf8")).name, "agy-iris");
   assert.equal(fs.existsSync(vault), false);
+  assert.equal(fs.existsSync(path.dirname(config)), false);
+});
+
+test("deploy refuses config and persisted vault overlap before creating parents, even under an override", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const prefs = path.join(tmp, "prefs");
+  const config = path.join(prefs, "config.json");
+  const archive = path.join(tmp, "archive", "nested");
+  const env = { AGY_IRIS_CONFIG: config };
+  fs.mkdirSync(prefs);
+  const saved = { schemaVersion: 1, revision: 9, vaultDir: archive, locale: "zh", hoverDwellMs: 0 };
+  writeJSON(config, saved);
+  const alias = path.join(tmp, "alias");
+  fs.symlinkSync(prefs, alias, "junction");
+  for (const target of [prefs, path.join(prefs, "child"), path.join(alias, "child")]) {
+    assert.throws(() => deployRuntime(root, target, undefined, env), /AGY_IRIS_CONFIG/);
+  }
+  for (const override of [undefined, path.join(tmp, "override")]) {
+    for (const target of [path.dirname(archive), archive, path.join(archive, "plugin")]) {
+      assert.throws(() => deployRuntime(root, target, override, env), /vault/i);
+    }
+  }
+  assert.deepEqual(readJSON(config), saved);
+  assert.deepEqual(fs.readdirSync(prefs), ["config.json"]);
+  assert.equal(fs.existsSync(path.dirname(archive)), false);
+  fs.writeFileSync(config, "{");
+  assert.throws(() => deployRuntime(root, path.join(tmp, "target"), undefined, env), { code: "CONFIG_INVALID" });
+  assert.equal(fs.readFileSync(config, "utf8"), "{");
+});
+
+test("an empty deployment target selected as a vault while staging is never replaced", t => {
+  const tmp = fs.realpathSync(temp(t));
+  const target = path.join(tmp, "plugin");
+  const config = path.join(tmp, "prefs", "config.json");
+  fs.mkdirSync(path.dirname(config));
+  fs.mkdirSync(target);
+  const prefs = { schemaVersion: 1, revision: 1, vaultDir: path.join(tmp, "vault"), locale: "en", hoverDwellMs: 400 };
+  writeJSON(config, prefs);
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (from, to, flags) => {
+    if (path.basename(from) === "config.mjs") writeJSON(config, { ...prefs, revision: 2, vaultDir: target });
+    copy(from, to, flags);
+  });
+  assert.throws(() => deployRuntime(root, target, undefined, { AGY_IRIS_CONFIG: config }), /vault/i);
+  assert.deepEqual(fs.readdirSync(target), []);
+  assert.equal(readJSON(config).vaultDir, target);
 });
 
 test("install stages only runtime files and replaces an earlier deployment", async (t) => {
@@ -239,7 +278,7 @@ test("manifest exactly covers staged runtime; missing files heal, local changes 
     });
   }
   const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
-  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.2.5", files });
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.3.0", files });
   assert.ok(files["node_modules/pngjs/lib/png.js"]);
   fs.unlinkSync(path.join(target, "src", "cli.mjs"));
   deployRuntime(root, target);
@@ -284,7 +323,7 @@ function legacyTarget(tmp) {
   deployRuntime(root, target);
   fs.unlinkSync(path.join(target, manifest));
   fs.unlinkSync(path.join(target, "assets", "app.html"));
-  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption", "config"]) {
     fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
   }
   for (const rel of ["package.json", "plugin.json"]) {
@@ -294,10 +333,10 @@ function legacyTarget(tmp) {
   return target;
 }
 
-test("965450d v0.1.2: both upgrade modes retain the entire original runtime and its caret declaration", t => {
+test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and its caret declaration", t => {
   const tmp = fs.realpathSync(temp(t));
   const base = legacyTarget(tmp); // includes the same two installed dependencies as v0.1.2
-  const rev = "965450d971f0a8eb2d5b42ae45f4653391cca150";
+  const rev = "7e41dea2018bda4e0ccb672fdbe76ac23f1ec9a7";
   const git = (args, stdio) => spawnSync("git", args, {
     cwd: root, stdio, windowsHide: true, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
   });
@@ -317,16 +356,16 @@ test("965450d v0.1.2: both upgrade modes retain the entire original runtime and 
     }
   } else {
     // Exported source trees and shallow clones still exercise the legacy declaration.
-    t.diagnostic("965450d unavailable; exercising the v0.1.2 runtime layout with reconstructed metadata");
+    t.diagnostic("7e41dea unavailable; exercising the v0.1.2 runtime layout with reconstructed metadata");
     const pkgFile = path.join(base, "package.json");
     const pkg = readJSON(pkgFile);
     pkg.dependencies["jpeg-js"] = "^0.4.4";
     pkg.scripts.test = "node --test test/*.test.mjs";
     writeJSON(pkgFile, pkg);
     const server = path.join(base, "src", "mcp-server.mjs");
-    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.2.5"', 'version: "0.1.2"'));
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.3.0"', 'version: "0.1.2"'));
   }
-  // Actual hidden lock from an offline npm ci of 965450d, not the current
+  // Actual hidden lock from an offline npm ci of 7e41dea, not the current
   // development node_modules or the root package-lock.json.
   const hidden = "node_modules/.package-lock.json";
   fs.copyFileSync(new URL("./fixtures/npm-0.1.2-installed.json", import.meta.url), path.join(base, hidden));
@@ -352,7 +391,7 @@ test("965450d v0.1.2: both upgrade modes retain the entire original runtime and 
     assert.equal(fs.existsSync(path.join(target, hidden)), false);
     assert.deepEqual(fs.readFileSync(path.join(result.backupPath, hidden)), fs.readFileSync(path.join(base, hidden)));
     assert.deepEqual(snapshot(result.backupPath), before);
-    assert.equal(readJSON(path.join(target, manifest)).version, "0.2.5");
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.3.0");
     assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
     assert.equal(deployRuntime(root, target).backupPath, undefined);
     assert.deepEqual(snapshot(result.backupPath), before);
@@ -377,7 +416,7 @@ test("only complete v0.1.2 deployments migrate, retaining a verified backup outs
   assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
   assert.deepEqual(snapshot(backupPath), before);
   assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.2.5");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.3.0");
   assert.equal(deployRuntime(root, target).backupPath, undefined);
   assert.deepEqual(snapshot(backupPath), before);
 });
@@ -401,7 +440,7 @@ test("migration stops on backup integrity failure, then supports a busy Windows 
   const result = deployRuntime(root, target);
   assert.equal(result.mode, "in-place");
   assert.deepEqual(snapshot(result.backupPath), before);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.2.5");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.3.0");
 });
 
 test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {
@@ -499,6 +538,7 @@ test("staging validates config, dependency resolution, files, CLI and real MCP r
     ["mcp_config.json", "{", SyntaxError],
     ["src/headers.mjs", null, /Missing runtime/],
     ["src/cli.mjs", null, /Missing runtime/],
+    ["src/config.mjs", null, /Missing runtime/],
     ["src/mcp-entry.mjs", null, /Missing runtime/],
     ["src/shared.mjs", "", /Empty runtime/],
     ["rules/AGENTS.md", null, /Missing runtime/],

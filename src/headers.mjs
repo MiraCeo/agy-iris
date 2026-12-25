@@ -555,7 +555,7 @@ function parseJpeg(buf, fileBytes, readAt) {
  */
 export function parseImageHeader(buf, fileBytes = buf?.length, readAt) {
   if (!Buffer.isBuffer(buf) || buf.length < 13 || !Number.isSafeInteger(fileBytes) || fileBytes < buf.length) {
-    throw new Error("Input buffer is too small to be a valid image");
+    throw Object.assign(new Error("Input buffer is too small to be a valid image"), { code: "INVALID_IMAGE" });
   }
   const parsed =
     parsePng(buf) ||
@@ -564,7 +564,10 @@ export function parseImageHeader(buf, fileBytes = buf?.length, readAt) {
     parseGif(buf) ||
     parseBmp(buf, fileBytes);
   if (!parsed) {
-    throw new Error("Unsupported, corrupt, or truncated image header (supported: PNG, JPEG, WebP, GIF, BMP)");
+    throw Object.assign(
+      new Error("Unsupported, corrupt, or truncated image header (supported: PNG, JPEG, WebP, GIF, BMP)"),
+      { code: "INVALID_IMAGE" },
+    );
   }
   return parsed;
 }

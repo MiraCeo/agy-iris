@@ -405,7 +405,13 @@ test("representative titles and stable covers, short-id collisions, local fallba
     const sorted = await list({ ...folders, sortBy, order: "asc", refresh: true });
     assert.deepEqual(sorted.items.find(i => i.conversationId === a).covers, first.covers);
   }
-  assert.equal(page.items.find(i => i.conversationId === b).name, "3月15日的对话");
+  const dated = page.items.find(i => i.conversationId === b);
+  assert.equal(dated.nameKey, "dated");
+  assert.equal(dated.nameMs, Date.parse("2026-03-15T12:00:00Z"));
+  const local = new Date(dated.nameMs);
+  assert.equal(dated.name, "Conversation " + (local.getMonth() + 1) + "/" + local.getDate());
+  assert.equal(page.breadcrumbs[0].nameKey, "library");
+  assert.equal(first.nameKey, undefined);
   assert.equal(page.items.find(i => i.conversationId === c).name, "夏夜.png");
   assert.equal(page.items.find(i => i.conversationId === "fourth").name, "分析标题");
   assert.equal((await list({ ...folders, query: "345678" })).total, 2);
@@ -518,8 +524,8 @@ test("size uses decimal inclusive thresholds, global byte ordering and SHA ties 
     for (const offset of [3, 6]) rows.push(...(await list({ ...args, offset, snapshotId: page.snapshotId })).items);
     assert.deepEqual(rows.map(i => i.sha256), [...expected].map(i => keys[i]));
     for (const i of rows) {
-      assert.deepEqual([i.groupKey, i.groupLabel, i.sortMs], i.bytes < 500000 ? ["small", "小图", null] :
-        i.bytes < 2000000 ? ["medium", "中图", null] : ["large", "大图", null]);
+      assert.deepEqual([i.groupKey, i.groupLabel, i.sortMs], i.bytes < 500000 ? ["small", "Small", null] :
+        i.bytes < 2000000 ? ["medium", "Medium", null] : ["large", "Large", null]);
     }
   }
 });
@@ -535,7 +541,7 @@ test("project display rows are independent, naturally sorted, terse and distinct
   assert.equal(page.total, 9);
   assert.deepEqual(shas(page), [..."361202045"].map(i => keys[i]));
   assert.deepEqual(page.items.map(i => i.groupLabel),
-    ["未标记项目", "项目02", "项目2", "项目2", "项目2", "项目10", "项目10", "未标记项目", "未标记项目"]);
+    ["未标记项目", "项目02", "项目2", "项目2", "项目2", "项目10", "项目10", "Unassigned", "Unassigned"]);
   const grouped = page.items.map(i => i.groupKey);
   assert.notEqual(grouped[0], grouped[7]);
   assert.equal(grouped[7], grouped[8]);
@@ -884,4 +890,24 @@ test("hot thumbs reuse the raw projection, re-read a replaced index and verify e
   bytes[bytes.length - 1] ^= 1;
   fs.writeFileSync(blobPath, bytes);
   await assert.rejects(get(), { code: "IMAGE_CORRUPT" });
+});
+
+test("P2-05: generated folder names match both Chinese and English displayed names without changing sort order", async t => {
+  const march15 = "2026-03-15T10:00:00.000Z";
+  const { list, note } = setup(t, [
+    { originalNames: ["IMG_0001.png"], lastSeenAt: march15 },
+    { originalNames: ["IMG_0002.png"], lastSeenAt: march15 },
+  ]);
+  note(0, [{ conversationId: "conv-dated", recordedAt: march15 }]);
+  note(1, []);
+  for (const query of ["未关联对话的本地图片", "Unlinked local images"]) {
+    const res = await list({ ...folders, query });
+    assert.equal(res.items.length, 1);
+    assert.equal(res.items[0].kind, "unlinked");
+  }
+  for (const query of ["3月15日的对话", "Conversation on March 15", "Conversation 3/15"]) {
+    const res = await list({ ...folders, query });
+    assert.equal(res.items.length, 1);
+    assert.equal(res.items[0].conversationId, "conv-dated");
+  }
 });

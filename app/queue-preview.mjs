@@ -1,3 +1,4 @@
+import { t } from "./i18n.mjs";
 import { imageMatrix, origRectToDisplayRect } from "./coords.mjs";
 
 // Round outwards, then expand small spans without moving either edge past
@@ -61,7 +62,7 @@ export function previewCanvas(img, transform, region, maxWidth, maxHeight) {
 function snapshot(img, transform, region) {
   const { canvas, located } = previewCanvas(img, transform, region);
   return new Promise((resolve, reject) => canvas.toBlob(blob => blob
-    ? resolve({ blob, located }) : reject(new Error("无法生成缩略图"))));
+    ? resolve({ blob, located }) : reject(new Error(t("无法生成缩略图")))));
 }
 
 async function decode(blob, transform, region, signal) {
@@ -91,7 +92,7 @@ export async function queuePreview(item, source, loadImage, signal) {
   } catch {
     signal.throwIfAborted(); // stale viewer or unsupported File: try a bounded server image
   }
-  if (pixelOpsSupported === false && !browserPreviewEligible) throw new Error("无法预览");
+  if (pixelOpsSupported === false && !browserPreviewEligible) throw new Error(t("无法预览"));
   let result;
   try {
     result = await loadImage({ sha256, tier: browserPreviewEligible ? "original" : "thumb" }, signal);

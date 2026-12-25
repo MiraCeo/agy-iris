@@ -45,7 +45,7 @@ function mockExplorer(t) {
 }
 
 function session(...args) {
-  const run = createMcpHandler().handlePayload;
+  const run = createMcpHandler({ launcher: { platform: "win32" } }).handlePayload;
   const handshake = run(init(...args)).result;
   assert.equal(run(ready), null);
   const call = async (...a) => {
@@ -98,7 +98,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
       assert.equal(handshake.protocolVersion, version);
       assert.equal(!!handshake.capabilities.resources, enabled);
       assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
-      assert.equal(tools.length, enabled ? 17 : 5);
+      assert.equal(tools.length, enabled ? 18 : 5);
       const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
       if (modern) assert.equal(batch.error.code, -32600);
       else {
@@ -113,24 +113,24 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   }
 });
 
-test("P0-01: locked MCP core schema accepts the complete 17-tool wire result and rejects a bare open schema", () => {
+test("P0-01: locked MCP core schema accepts the complete 18-tool wire result and rejects a bare open schema", () => {
   for (const extensions of [standard, both]) {
     const { run } = session(extensions);
     const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
-    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 17);
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 18);
     raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
     assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
   }
 });
 
-test("the App list schema adds only optional groupBy, with no model or extra App tool", async t => {
+test("the App list schema keeps groupBy and the epoch guard optional, without changing model tools", async t => {
   const { run, tools, ingest, call } = setup(t);
   const grouped = tools.filter(tool => Object.hasOwn(tool.inputSchema.properties, "groupBy"));
   assert.deepEqual(grouped.map(tool => tool.name), ["iris_app_list"]);
   const { properties, required, additionalProperties } = grouped[0].inputSchema;
   assert.deepEqual(Object.keys(properties).sort(), [
     "scope", "project", "client", "tag", "noteStatus", "query", "view", "nodeId", "order",
-    "searchIn", "snapshotId", "refresh", "sortBy", "offset", "limit", "groupBy",
+    "searchIn", "snapshotId", "refresh", "sortBy", "offset", "limit", "groupBy", "vaultEpoch",
   ].sort());
   assert.deepEqual(required, []);
   assert.equal(additionalProperties, false);
@@ -153,8 +153,10 @@ test("the App list schema adds only optional groupBy, with no model or extra App
 test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
   const { run, call, tmp, tools } = setup(t);
   const apps = tools.filter(tool => tool._meta);
-  assert.equal(apps.length, 12);
-  assert.equal(new Set(apps.map(tool => tool.name)).size, 12);
+  assert.equal(apps.length, 13);
+  assert.equal(new Set(apps.map(tool => tool.name)).size, 13);
+  assert.equal(apps[0].name, "iris_app_open");
+  assert.ok(apps.some(t => t.name === "iris_app_settings"));
   assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit/.test(t.name)));
   for (const t of apps) assert.deepEqual(t._meta.ui.visibility, ["app"]);
   const open = apps.find(t => t.name === "iris_app_open");
@@ -166,7 +168,8 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.2.5", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.3.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
   assert.equal(descriptor.uri, uri);
@@ -597,7 +600,7 @@ test("P1-F02: committed note plus failed vault unlock and receipt write forbids 
   assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "committing");
 });
 
-test("P2-R01: all eleven non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
+test("P2-R01: all twelve non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
   const { run } = setup(t);
   const seen = new Set();
   const idPrefix = '长"\\'.repeat(1600);
@@ -625,7 +628,8 @@ test("P2-R01: all eleven non-entry App tools round-trip long escaped ids without
   await invoke("reveal", { sha256 });
   await invoke("health", {});
   await invoke("logs", {});
-  assert.equal(seen.size, 11);
+  await invoke("settings", { action: "get" });
+  assert.equal(seen.size, 12);
 });
 
 test("P2-R05: 100 image requests do not block ping/open or cancellation; queued jobs never reach the worker", async t => {

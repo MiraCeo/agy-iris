@@ -36,7 +36,7 @@ const inline = js.replaceAll("https://*.example.com", "*.example.com")
   .replace(/https?:\/\/(?=json-schema\.org\/draft(?:\/2019-09|\/2020-12|-07|-04)\/schema#?"|www\.w3\.org\/2000\/svg"|\[\$\{\w+\}\])/g,
     uri => uri.replaceAll("/", "\\/"));
 const html = template.replace("/* IRIS_CSS */", () => css).replace("/* IRIS_APP */", () => inline);
-if (Buffer.byteLength(html) > 384 * 1024 || /(?:https?|wss?|ftp):\/\/|sourceMappingURL|localStorage|indexedDB|<link\b|<(?:script|img|iframe)\b[^>]*\bsrc\s*=/i.test(html)) {
+if (Buffer.byteLength(html) > 512 * 1024 || /(?:https?|wss?|ftp):\/\/|sourceMappingURL|localStorage|indexedDB|<link\b|<(?:script|img|iframe)\b[^>]*\bsrc\s*=/i.test(html)) {
   throw new Error("IRIS App exceeds its size, inline-only or storage budget");
 }
 atomicWriteFile(fileURLToPath(new URL("assets/app.html", root)), html);

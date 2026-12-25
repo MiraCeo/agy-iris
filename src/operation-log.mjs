@@ -187,13 +187,15 @@ export function readOperations(vault, { cursor, offset = 0, limit = 100 } = {}) 
 
 export function diagnoseLogs(vault, warnings) {
   const dir = vault.directory(vault.logsDir);
-  if (!checkNode(dir, "dir")) return;
+  if (!checkNode(dir, "dir")) return 0;
   const names = fs.readdirSync(dir);
   if (names.includes(LOCK)) {
     vault.directory(path.join(dir, LOCK));
     warnings.push("logs: writer lock present");
   }
   if (names.some(n => ![LOCK, CURRENT, PREVIOUS].includes(n))) warnings.push("logs: unexpected entry");
-  const invalid = scan(vault, () => {});
+  let valid = 0;
+  const invalid = scan(vault, () => { valid++; });
   if (invalid) warnings.push("logs: " + invalid + " malformed or incomplete events");
+  return valid;
 }

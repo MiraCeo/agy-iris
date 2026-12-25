@@ -1,4 +1,4 @@
-// Exercise the actual CLI, killing the installer without running any cleanup
+// Exercise the deployment handler, killing it without running any cleanup
 // handler. File-backed stdio and all paths are supplied by the isolated test.
 import fs from "node:fs";
 import path from "node:path";
@@ -30,5 +30,5 @@ if (at === "finalization") {
     rmdirSync(file, opts);
   };
 }
-process.argv = [process.execPath, "install.mjs", "--target", target];
-await import("../../scripts/install.mjs");
+const { runDeployment } = await import("../../scripts/deployment.mjs");
+process.exitCode = runDeployment(["--target", target]);

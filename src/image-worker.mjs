@@ -33,7 +33,7 @@ parentPort.on("message", job => {
       return;
     }
     const version = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].map(String);
-    const key = JSON.stringify([file, version, expected, tier, plan]);
+    const key = JSON.stringify([root, job.vaultEpoch, file, version, expected, tier, plan]);
     const png = offset && continuation?.key === key ? continuation.png : render(job);
     if (offset > png.length) {
       parentPort.postMessage({ error: "INVALID_PARAMS" });

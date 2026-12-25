@@ -1,7 +1,8 @@
+import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
 import { icon, el, formatBytes } from "./ui.mjs";
 import { MAX_PILLS, PillSet } from "./pills.mjs";
 import { createQueue } from "./queue.mjs";
-import { fileProblem, uploadFile } from "./upload.mjs";
+import { CANCELABLE_COMMIT_ERRORS, fileProblem, TERMINAL_COMMIT_ERRORS, uploadFile } from "./upload.mjs";
 
 const labels = {
   attached: "已添加到输入框",
@@ -57,12 +58,12 @@ export function monitorConsumption(pills, visible, clock = globalThis) {
 }
 
 export function createCapture({ root, call, loadImage, open, updateModelContext, syncConversation, pendingHost,
-  refresh, notify, onSelection = () => {} }) {
+  sendQueue, refresh, notify, onSelection = () => {} }) {
   const listeners = new AbortController();
   const active = new Set();
   const checks = new Map();
   const pills = new PillSet({
-    updateModelContext, syncConversation, pendingHost, onChange: render,
+    updateModelContext, syncConversation, pendingHost, sendQueue, onChange: render,
     readConsumption: args => call("consumption", args, listeners.signal),
   });
   const visible = () => !document.hidden && !root.hidden;
@@ -77,36 +78,37 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   input.accept = "image/png,image/jpeg,image/gif,image/bmp,image/webp";
   const drop = el("button", "capture-drop");
   drop.type = "button";
-  drop.setAttribute("aria-label", "选择图片，支持多选");
+  bind(drop, "aria-label", msg("选择图片，支持多选"));
   const glyph = icon("upload", 35);
   glyph.setAttribute("stroke-width", 1.45);
   const invitation = el("span", "capture-invitation");
-  const hint = "也可以直接粘贴截图 Ctrl+V · 无损保存 · 单张 ≤ 100 MiB";
+  const hint = msg("也可以直接粘贴截图 Ctrl+V · 无损保存 · 单张 ≤ 100 MiB");
   const subtitle = el("span", "", hint);
   subtitle.setAttribute("role", "status");
-  invitation.append(glyph, el("strong", "", "点击或拖入图片到这里"), subtitle);
-  drop.append(invitation, el("span", "capture-more", "＋ 继续添加图片 · 拖入或 Ctrl+V"));
+  invitation.append(glyph, el("strong", "", msg("点击或拖入图片到这里")), subtitle);
+  drop.append(invitation, el("span", "capture-more", msg("＋ 继续添加图片 · 拖入或 Ctrl+V")));
   const jobs = el("div", "capture-jobs");
   jobs.setAttribute("role", "status");
 
   const tray = el("div", "capture-tray");
   const heading = el("div", "capture-heading");
-  const title = el("strong", "", "待发送图片");
+  const title = el("strong", "", msg("待发送图片"));
   const count = el("span", "capture-count");
   const state = el("span", "capture-state");
   state.setAttribute("role", "status");
   const retry = el("button", "capture-action capture-retry");
   retry.onclick = () => pills.retry();
-  const clear = el("button", "capture-action", "清空");
-  clear.title = "清空队列";
+  const clear = el("button", "capture-action", msg("清空"));
+  bind(clear, "title", msg("清空队列"));
   clear.onclick = () => pills.clear();
   const note = el("button", "capture-info", "ⓘ");
-  note.title = "携带图片发送后若宿主弹出草稿恢复提示属正常现象，消息已送达。";
-  note.setAttribute("aria-label", note.title);
+  const prompt = msg("携带图片发送后若宿主弹出草稿恢复提示属正常现象，消息已送达。");
+  bind(note, "title", prompt);
+  bind(note, "aria-label", prompt);
   note.onclick = () => notify(note.title);
   const film = el("div", "capture-film");
   const queue = createQueue({ root: film, open, loadImage, remove: key => pills.remove(key) });
-  const expand = el("button", "capture-action", "展开全部");
+  const expand = el("button", "capture-action", msg("展开全部"));
   expand.setAttribute("aria-haspopup", "dialog");
   expand.onclick = queue.expand;
   heading.append(title, count, note, state, retry, expand, clear);
@@ -122,20 +124,20 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     root.dataset.queued = String(!empty);
     tray.hidden = empty && !busy && !!pills.conversationId && !retryable;
     // Use the existing subtitle line rather than growing an empty tray.
-    subtitle.textContent = tray.hidden && pills.status === "syncing" ? "正在清空…" : hint;
+    setText(subtitle, tray.hidden && pills.status === "syncing" ? msg("正在清空…") : hint);
     title.hidden = count.hidden = note.hidden = expand.hidden = film.hidden = empty;
     count.textContent = empty ? "" : items.length + "/" + MAX_PILLS;
     clear.disabled = clear.hidden = empty && (!busy || !pills.conversationId);
     state.dataset.status = pills.status;
-    state.textContent = {
+    setText(state, msg({
       attached: labels.attached,
       idle: pills.conversationId ? (busy ? "清空可阻止上传后自动添加" : "") : "当前无对话，投递后仅入库。",
       pending: "已切回此对话",
       syncing: empty ? "正在清空…" : "正在添加…",
       failed: empty ? "清空失败，请重试" : labels.failed,
-    }[pills.status];
+    }[pills.status]));
     retry.hidden = !retryable;
-    retry.textContent = empty ? "重试清空" : pills.status === "pending" ? "重新添加" : "重试";
+    setText(retry, msg(empty ? "重试清空" : pills.status === "pending" ? "重新添加" : "重试"));
     queue.render(items);
     monitor.schedule();
     onSelection();
@@ -143,13 +145,13 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
 
   async function attach(detail, region = null, preview, ticket = pills.ticket(), receipt) {
     const result = await pills.add(detail, region, ticket, receipt, preview);
-    if (!receipt && labels[result]) notify(labels[result]);
+    if (!receipt && labels[result]) notify(t(labels[result]));
     return result;
   }
 
   async function toggleFull(item, preview) {
     const result = await pills.toggleFull(item, preview);
-    if (labels[result]) notify(labels[result]);
+    if (labels[result]) notify(t(labels[result]));
     return result;
   }
 
@@ -157,23 +159,23 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     const row = el("div", "capture-job");
     const name = el("span", "capture-filename", file.name);
     name.title = file.name + " · " + formatBytes(file.size);
-    const status = el("span", "capture-message", "等待上传");
-    const action = el("button", "capture-action", "取消");
+    const status = el("span", "capture-message", msg("等待上传"));
+    const action = el("button", "capture-action", msg("取消"));
     const meter = el("progress");
     meter.max = 1;
     row.append(name, status, action, meter);
     jobs.append(row);
     function progress(text, fraction, cancellable = true) {
-      status.textContent = text;
+      setText(status, text);
       meter.value = fraction;
       action.hidden = !cancellable;
     }
     function finish(text, error = false, retry = null, label = "重试添加") {
       row.dataset.error = String(error);
-      status.textContent = text;
+      setText(status, text);
       meter.hidden = true;
       action.hidden = false;
-      action.textContent = retry ? label : "关闭";
+      setText(action, msg(retry ? label : "关闭"));
       action.onclick = () => {
         if (!retry) return row.remove();
         if (action.hidden || disposed) return;
@@ -187,26 +189,26 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // A receipt is final: attaching it may retry detail/context, never transfer.
   async function attachReceipt(receipt, ticket, ui, originalName, file) {
     const blocked = pills.blocked(ticket, receipt);
-    if (blocked) return ui.finish(blocked === "missing" ? "已入库 · 当前无对话" : labels[blocked]);
-    ui.progress("已入库 · 正在添加", 1, false);
+    if (blocked) return ui.finish(msg(blocked === "missing" ? "已入库 · 当前无对话" : labels[blocked]));
+    ui.progress(msg("已入库 · 正在添加"), 1, false);
     const wait = pills.watchRemoval(receipt.sha256);
     try {
       const detail = await call("detail", { sha256: receipt.sha256, obsLimit: 1 });
       if (disposed) return;
       if (wait.removed) return ui.row.remove();
-      if (detail.sha256 !== receipt.sha256) throw new Error("图片回执不匹配");
+      if (detail.sha256 !== receipt.sha256) throw new Error(t("图片回执不匹配"));
       const result = await attach({ ...detail, originalName }, null, file && { file }, ticket, receipt);
       if (["attached", "failed", "duplicate", "superseded"].includes(result)) {
         // ACK and retry status now belong to the tray, not the upload.
         ui.row.remove();
-        if (result === "duplicate") notify("已入库 · " + labels.duplicate);
-        if (result === "attached") notify(labels.attached);
+        if (result === "duplicate") notify(t("已入库 · {0}", msg(labels.duplicate)));
+        if (result === "attached") notify(t(labels.attached));
       } else {
-        ui.finish(labels[result]);
+        ui.finish(msg(labels[result]));
       }
     } catch {
       if (wait.removed) return ui.row.remove();
-      ui.finish("已入库 · 未能读取图片信息", true, () => attachReceipt(receipt, ticket, ui, originalName));
+      ui.finish(msg("已入库 · 未能读取图片信息"), true, () => attachReceipt(receipt, ticket, ui, originalName));
     } finally {
       wait.release();
     }
@@ -220,7 +222,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (!offline && checkable) return false;
     const state = info?.noteCommitted ? "已入库" : "提交状态待核对";
     const instruction = offline ? "请先停止所有写入并执行离线锁恢复" : "资料库需恢复";
-    ui.finish(state + " · " + instruction + "，请勿重复投递", true);
+    ui.finish(msg("{0} · {1}，请勿重复投递", msg(state), msg(instruction)), true);
     if (checks.delete(ui)) render();
     return true;
   }
@@ -229,20 +231,29 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // enqueue ticket across checks so switching or clearing still blocks attach.
   function offerCheck(commitArgs, ticket, ui, originalName, error) {
     checks.set(ui, ticket);
+    render();
     const message = error.code === "VAULT_BUSY" ? "资料库忙，请稍后核对" :
       error.details?.noteCommitted ? "已入库 · 回执待核对" : "提交状态待核对，请勿重复投递";
-    ui.finish(message, true, async () => {
-      ui.progress("正在核对入库状态", 1, false);
+    ui.finish(msg(message), true, async () => {
+      ui.progress(msg("正在核对入库状态"), 1, false);
       let receipt;
       try {
         receipt = await call("ingest_commit", commitArgs);
       } catch (err) {
         if (disposed || needsRecovery(ui, err.details)) return;
-        if (!["UPLOAD_EXPIRED", "UPLOAD_NOT_FOUND", "SHA256_MISMATCH"].includes(err.code)) {
+        const info = err.details;
+        const code = info?.code ?? err.code;
+        const committedOrPending = Boolean(info?.blobPublished || info?.noteCommitted ||
+          info?.pendingRecovery || info?.lockReleased === false);
+        const terminalNonCommitted = !committedOrPending && typeof code === "string" && TERMINAL_COMMIT_ERRORS.has(code);
+        if (!terminalNonCommitted) {
           return offerCheck(commitArgs, ticket, ui, originalName, err);
         }
+        if (CANCELABLE_COMMIT_ERRORS.has(code) && info?.retryable !== false) {
+          await call("ingest_cancel", { uploadId: commitArgs.uploadId }).catch(() => {});
+        }
         checks.delete(ui);
-        ui.finish("无法核对回执，请检查图库，勿重复投递", true);
+        ui.finish(() => errorLabel(code, "无法核对回执，请检查图库，勿重复投递"), true);
         render();
         return;
       }
@@ -259,27 +270,38 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     let receipt;
     try {
       signal.throwIfAborted();
-      ui.progress("准备上传", 0);
+      ui.progress(msg("准备上传"), 0);
       // Files are sent one at a time in the user's order. Do not start the
       // next file of an earlier batch against a different conversation.
       const current = await syncConversation();
-      if (current !== ticket.conversationId) return ui.finish("对话已切换 · 尚未上传");
-      receipt = await uploadFile(file, via, { call, signal, progress: ui.progress });
+      if (current !== ticket.conversationId) return ui.finish(msg("对话已切换 · 尚未上传"));
+      receipt = await uploadFile(file, via, { call, signal, progress: ui.progress, translate: msg });
     } catch (err) {
-      if (signal.aborted) return ui.row.remove();
+      if (disposed) return;
       const info = err.details;
-      if (needsRecovery(ui, info)) return;
-      if (err.commitArgs) return offerCheck(err.commitArgs, ticket, ui, file.name, err);
-      if (info?.noteCommitted || info?.blobPublished || info?.pendingRecovery) {
-        return ui.finish((info.noteCommitted ? "已入库" : "提交状态待核对") + " · 需恢复，请勿重复投递", true);
+      const ensureRow = () => { if ("parentNode" in ui.row && !ui.row.parentNode) jobs.append(ui.row); };
+      const preCommitLock = !err.commitArgs && !info?.noteCommitted && !info?.blobPublished && !info?.pendingRecovery &&
+        (err.code === "CONFIG_LOCK_RECOVERY" || info?.lockReleased === false || info?.lockRecovery === "offline-lock-recovery");
+      if (preCommitLock) {
+        ensureRow();
+        return ui.finish(() => err.code === "CONFIG_LOCK_RECOVERY"
+          ? errorLabel("CONFIG_LOCK_RECOVERY")
+          : errorLabel(err.code, "入库未确认，请检查图库和文件格式") + " · " + errorLabel("CONFIG_LOCK_RECOVERY"), true);
       }
-      const reason = {
-        UPLOAD_QUOTA: "上传配额已满，请稍后再试",
-        UPLOAD_EXPIRED: "上传已过期，请重新投递",
-        SHA256_MISMATCH: "原件校验失败",
-        CHUNK_SHA256_MISMATCH: "分片校验失败",
-      }[err.code] || "入库未确认，请检查图库和文件格式";
-      return ui.finish(reason, true);
+      if (needsRecovery(ui, info)) {
+        ensureRow();
+        return;
+      }
+      if (err.commitArgs) {
+        ensureRow();
+        return offerCheck(err.commitArgs, ticket, ui, file.name, err);
+      }
+      if (signal.aborted) return ui.row.remove();
+      if (info?.noteCommitted || info?.blobPublished || info?.pendingRecovery) {
+        ensureRow();
+        return ui.finish(msg("{0} · 需恢复，请勿重复投递", msg(info.noteCommitted ? "已入库" : "提交状态待核对")), true);
+      }
+      return ui.finish(() => errorLabel(err.code, "入库未确认，请检查图库和文件格式"), true);
     }
     await complete(receipt, ticket, ui, file.name, file);
   }
@@ -289,11 +311,11 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     // A denied commit may be the first evidence of a silent host switch.
     // Rebind the tray even when we won't be sending a context update.
     if (!receipt.attachAllowed || receipt.beginConversationId !== ticket.conversationId) {
-      await syncConversation().catch(() => notify("请刷新以确认当前对话"));
+      await syncConversation().catch(() => notify(t("请刷新以确认当前对话")));
     }
-    Promise.resolve().then(refresh).catch(() => notify("已入库 · 图库刷新失败"));
+    Promise.resolve().then(refresh).catch(() => notify(t("已入库 · 图库刷新失败")));
     if (receipt.pendingRecovery || receipt.indexUpdated === false) {
-      return ui.finish("已入库 · 资料库需恢复，未添加到输入框", true);
+      return ui.finish(msg("已入库 · 资料库需恢复，未添加到输入框"), true);
     }
     await attachReceipt(receipt, ticket, ui, originalName, file);
   }
@@ -301,22 +323,23 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const waiting = new Set();
   const pending = el("div", "capture-job");
   const summary = el("span", "capture-message");
-  const cancelAll = el("button", "capture-action", "取消等待");
+  const cancelAll = el("button", "capture-action", msg("取消等待"));
   pending.append(summary, cancelAll);
   cancelAll.onclick = () => {
     for (const ui of waiting) ui.action.onclick();
   };
   function summarize() {
     if (!waiting.size) return pending.remove();
-    summary.textContent = "另有 " + waiting.size + " 张等待上传";
+    setText(summary, msg("另有 {0} 张等待上传", waiting.size));
     jobs.append(pending);
   }
 
   function enqueue(files, via) {
+    if (disposed || document.querySelector?.("dialog[open]")) return;
     const ticket = pills.ticket();
     for (const file of files) {
       const ui = rowFor(file);
-      const issue = fileProblem(file);
+      const issue = fileProblem(file, msg);
       if (issue) {
         ui.finish(issue, true);
         continue;
@@ -337,7 +360,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
         ui.row.hidden = false;
         return transfer(file, via, ticket, ui, controller);
       })
-        .catch(() => ui.finish("请检查投递状态", true))
+        .catch(() => { if (!disposed) ui.finish(msg("请检查投递状态"), true); })
         .finally(() => {
           active.delete(controller);
           if (!disposed) render();
@@ -386,6 +409,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   render();
   return {
     attach, toggleFull, close: queue.close,
+    get busy() { return !!(active.size || checks.size || pills.busy); },
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
@@ -405,7 +429,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       monitor.stop();
       queue.destroy();
       listeners.abort();
-      pills.setConversation(null);
+      pills.retire();
       checks.clear();
       waiting.clear();
       for (const controller of active) controller.abort();

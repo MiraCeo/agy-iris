@@ -1,3 +1,6 @@
+import { errorLabel, msg, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
+import { createSettings, versionNotice } from "./settings.mjs";
+import { dismissPreview } from "./hover-preview.mjs";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { applyTheme, createCaller, openFileView, readImage } from "./bridge.mjs";
 import { createCapture } from "./capture.mjs";
@@ -8,250 +11,339 @@ import { el, icon } from "./ui.mjs";
 
 const app = new App({ name: "IRIS Vault", version: IRIS_APP_VERSION }, {}, { autoResize: false, webMcpBridge: false });
 const get = name => document.getElementById(name);
-const call = createCaller(app);
-const loadImage = (args, signal) => readImage(call, args, signal);
-const view = get("viewer"), refresh = get("refresh");
-let toastTimer, capture, gallery, viewer, health, active, disposed = false;
-// This value is owned exclusively by iris_app_open. Explorer nodes never
-// participate in queue selection, delivery preflight or consumption checks.
-let hostConversationId, hostEpoch = 0, issued = 0, observed = 0, syncTail;
-let resetThrough = 0, lastHostCheck = 0, pendingHostChecks = 0;
-let hostUnconfirmed = false, pendingOpens = 0;
+const invoke = createCaller(app);
+const showVersionNotice = versionNotice(IRIS_APP_VERSION);
+// Serialize host context updates across vault-switch reloads so an in-flight
+// update from a retired vault can never settle after and overwrite a newer vault.
+const hostSendQueue = { tail: Promise.resolve() };
+let locale, session;
 
-function notify(text) {
-  const toast = get("toast");
-  toast.textContent = text;
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
-}
-
-async function copyPath(path) {
-  try {
-    await navigator.clipboard.writeText(path);
-    notify("原图路径已复制");
-  } catch {
-    // Clipboard permission may be unavailable inside sandboxed host frames.
-    const prompt = el("dialog", "copy-dialog");
-    const label = el("label", "", "请按 Ctrl+C 复制原图路径");
-    const input = el("textarea");
-    input.readOnly = true;
-    input.value = path;
-    label.append(input);
-    const close = el("button", "btn", "关闭");
-    close.onclick = () => prompt.close();
-    prompt.onclose = () => prompt.remove();
-    prompt.append(label, close);
-    document.body.append(prompt);
-    prompt.showModal();
-    input.select();
-  }
-}
-
-function observeHost(serial, data, { external, queued, forList }) {
-  if (disposed || serial <= resetThrough) return;
-  const id = data?.conversationId;
-  // Explicit null means a confirmed host without a conversation. A missing
-  // or malformed identity is not a successful sample.
-  if (id !== null && !(typeof id === "string" && id.trim())) {
-    if (external) {
-      // A newer successful sample may already cover this late failure.
-      // Otherwise invalidate without reopening the last known draft.
-      if (serial > observed) hostUnconfirmed = true;
-      rebindHost(serial);
-    }
-    if (data !== undefined) throw new Error("无效的对话身份");
-    return;
-  }
-  const current = id?.trim() ?? null;
-  const uncertain = external && queued && serial < lastHostCheck;
-  if (serial < observed) {
-    // Late B is evidence of a switch, never a destination. An earlier
-    // conservative reset may have preceded B's own draft and cursors.
-    if (uncertain || current !== hostConversationId) rebindHost(serial);
-    return;
-  }
-  if (hostUnconfirmed && serial !== issued) return;
-  const recovering = hostUnconfirmed;
-  hostUnconfirmed = false;
-  observed = serial;
-  // An interrupted consumption check may have detached the tray even
-  // when the newly confirmed identity is the last known one.
-  if (!recovering && !uncertain && current === hostConversationId && (!capture || capture.conversationId === current)) return;
-  const first = hostConversationId === undefined;
-  hostConversationId = current;
-  // The failure already cleared both tabs. Let the navigation that retried
-  // open finish its first page rather than resetting it back to CURRENT.
-  if (first || (recovering && forList)) capture?.setConversation(current);
-  else rebindHost(serial);
-}
-
-function rebindHost(serial) {
-  // Cover only samples up to the one that caused this reset. Neither the
-  // latest issued request nor a later same-ID ACK proves a reset occurred.
-  resetThrough = serial;
-  hostEpoch++;
-  // Rebinding the same ID must still retire outstanding pill/receipt tickets.
-  if (hostUnconfirmed || capture?.conversationId === hostConversationId) capture?.setConversation(null);
-  if (!hostUnconfirmed) capture?.setConversation(hostConversationId);
-  // Invalidate the return target before close queues its mutation.
-  if (active) {
-    active = null;
-    viewer.close();
-    capture?.setHidden(false);
-  }
-  gallery?.hostChanged();
-}
-
-function confirmBrowseHost() {
-  // A later navigation may retry once. The reset caused by a failed open
-  // runs while that open is pending; never recursively retry on failure.
-  return hostUnconfirmed && !pendingOpens ? syncConversation("list") : confirmedHost();
-}
-
-async function confirmedHost() {
-  let pending, result;
-  do {
-    pending = syncTail;
-    result = await pending;
-  } while (pending !== syncTail);
-  if (result.status === "rejected") throw result.reason;
-  if (hostUnconfirmed || hostConversationId === undefined) throw new Error("尚未确认当前对话");
-  return hostConversationId;
-}
-
-function syncConversation(source) {
-  if (disposed) return Promise.resolve(null);
-  // Every open contributes to confirmation. Only external notifications
-  // fence draft edits and count as overlapping host changes; a send's own
-  // preflight must not create a second host event.
-  const serial = ++issued;
-  const external = source === "external";
-  if (external) {
-    lastHostCheck = serial;
-    pendingHostChecks++;
-  }
-  pendingOpens++;
-  const read = call("open", {}, undefined, (data, queued) => {
-    observeHost(serial, data, { external, queued, forList: source === "list" });
-  }).finally(() => {
-    pendingOpens--;
-    if (external) pendingHostChecks--;
-  });
-  syncTail = Promise.allSettled([syncTail, read]).then(([, latest]) => latest);
-  return confirmedHost();
+function connectionFailed(error) {
+  setText(get("status"), msg("连接失败"));
+  const retry = el("button", "btn", msg("重新连接"));
+  retry.onclick = () => location.reload();
+  get("boot").hidden = false;
+  get("boot").replaceChildren(el("strong", "", msg("无法连接 IRIS Vault")),
+    el("span", "", () => errorLabel(error?.code, "请在支持 MCP Apps 的宿主中重新打开。")), retry);
 }
 
 async function start() {
+  translateTemplate(document.body);
+  app.onhostcontextchanged = ctx => {
+    applyTheme(ctx);
+    if (Object.hasOwn(ctx, "locale")) {
+      locale = ctx.locale;
+      session?.hostChanged();
+    }
+    session?.checkHost();
+  };
+  app.ontoolresult = () => session?.checkHost();
+  await app.connect();
+  const host = app.getHostContext();
+  applyTheme(host);
+  locale = host?.locale;
+  setLocale(resolveLocale("auto", locale));
+  const aux = Boolean(app.getHostCapabilities()?.updateModelContext);
+  document.body.dataset.surface = aux ? "aux_pane" : "global";
+  for (const n of document.querySelectorAll("[data-icon]")) n.prepend(icon(n.dataset.icon, 17));
+  window.addEventListener("pagehide", event => { if (!event.persisted) session?.dispose(); });
+  mount(aux);
+}
+
+// A vault, unlike a conversation, owns every draft, cursor and URL. Reuse
+// only the SDK connection and the static shell. An old closure cannot call
+// the new session's bridge or deliver an old ticket to its composer.
+function mount(aux, postNotice = null) {
+  const scope = new AbortController();
+  let vaultEpoch, observer, initialSettings;
+  function reload(notice = null) {
+    if (disposed) return;
+    dispose();
+    mount(aux, notice);
+  }
+  async function call(name, args, signal, observe) {
+    scope.signal.throwIfAborted();
+    const guarded = name !== "open" && vaultEpoch !== undefined;
+    const bound = guarded ? { ...args, vaultEpoch } : args;
+    const abort = signal ? AbortSignal.any([scope.signal, signal]) : scope.signal;
+    try {
+      const data = await invoke(name, bound, abort, observe);
+      abort.throwIfAborted();
+      return data;
+    } catch (err) {
+      if (guarded && err.code === "VAULT_CHANGED") reload();
+      throw err;
+    }
+  }
+  const loadImage = (args, signal) => readImage(call, args, signal);
+  const view = get("viewer"), refresh = get("refresh");
+  let toastTimer, capture, gallery, viewer, health, active, disposed = false;
+  // This value is owned exclusively by iris_app_open. Explorer nodes never
+  // participate in queue selection, delivery preflight or consumption checks.
+  let hostConversationId, hostEpoch = 0, issued = 0, observed = 0, syncTail;
+  let resetThrough = 0, lastHostCheck = 0, pendingHostChecks = 0;
+  let hostUnconfirmed = false, pendingOpens = 0;
+
+  function notify(text) {
+    const toast = get("toast");
+    if (disposed) return;
+    setText(toast, text);
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
+  }
+
+  async function copyPath(path) {
+    if (disposed) return;
+    try {
+      await navigator.clipboard.writeText(path);
+      notify(msg("原图路径已复制"));
+    } catch {
+      if (disposed) return;
+      // Clipboard permission may be unavailable inside sandboxed host frames.
+      const prompt = el("dialog", "copy-dialog");
+      const label = el("label", "", msg("请按 Ctrl+C 复制原图路径"));
+      const input = el("textarea");
+      input.readOnly = true;
+      input.value = path;
+      label.append(input);
+      const close = el("button", "btn", msg("关闭"));
+      close.onclick = () => prompt.close();
+      prompt.onclose = () => prompt.remove();
+      prompt.append(label, close);
+      document.body.append(prompt);
+      prompt.showModal();
+      input.select();
+    }
+  }
+
+  function observeHost(serial, data, { external, queued, forList }) {
+    if (disposed || serial <= resetThrough) return;
+    const id = data?.conversationId;
+    // Explicit null means a confirmed host without a conversation. A missing
+    // or malformed identity is not a successful sample.
+    if (id !== null && !(typeof id === "string" && id.trim())) {
+      if (external) {
+        // A newer successful sample may already cover this late failure.
+        // Otherwise invalidate without reopening the last known draft.
+        if (serial > observed) hostUnconfirmed = true;
+        rebindHost(serial);
+      }
+      if (data !== undefined) throw new Error(t("无效的对话身份"));
+      return;
+    }
+    const current = id?.trim() ?? null;
+    const uncertain = external && queued && serial < lastHostCheck;
+    if (serial < observed) {
+      // Late B is evidence of a switch, never a destination. An earlier
+      // conservative reset may have preceded B's own draft and cursors.
+      if (uncertain || current !== hostConversationId) rebindHost(serial);
+      return;
+    }
+    if (hostUnconfirmed && serial !== issued) return;
+    const recovering = hostUnconfirmed;
+    hostUnconfirmed = false;
+    observed = serial;
+    showVersionNotice(data);
+    const epoch = data.capabilities?.settings === true ? data.vaultEpoch : undefined;
+    if (hostConversationId !== undefined && vaultEpoch !== epoch) return reload();
+    vaultEpoch = epoch;
+    const loading = settings.observe(data);
+    if (hostConversationId === undefined) initialSettings = loading;
+    // An interrupted consumption check may have detached the tray even
+    // when the newly confirmed identity is the last known one.
+    if (!recovering && !uncertain && current === hostConversationId && (!capture || capture.conversationId === current)) return;
+    const first = hostConversationId === undefined;
+    hostConversationId = current;
+    // The failure already cleared both tabs. Let the navigation that retried
+    // open finish its first page rather than resetting it back to CURRENT.
+    if (first || (recovering && forList)) capture?.setConversation(current);
+    else rebindHost(serial);
+  }
+
+  function rebindHost(serial) {
+    // Cover only samples up to the one that caused this reset. Neither the
+    // latest issued request nor a later same-ID ACK proves a reset occurred.
+    resetThrough = serial;
+    hostEpoch++;
+    // Rebinding the same ID must still retire outstanding pill/receipt tickets.
+    if (hostUnconfirmed || capture?.conversationId === hostConversationId) capture?.setConversation(null);
+    if (!hostUnconfirmed) capture?.setConversation(hostConversationId);
+    // Invalidate the return target before close queues its mutation.
+    if (active) {
+      active = null;
+      viewer.close();
+      capture?.setHidden(false);
+    }
+    gallery?.hostChanged();
+  }
+
+  function confirmBrowseHost() {
+    // A later navigation may retry once. The reset caused by a failed open
+    // runs while that open is pending; never recursively retry on failure.
+    return hostUnconfirmed && !pendingOpens ? syncConversation("list") : confirmedHost();
+  }
+
+  async function confirmedHost() {
+    let pending, result;
+    do {
+      pending = syncTail;
+      result = await pending;
+    } while (pending !== syncTail);
+    if (result.status === "rejected") throw result.reason;
+    if (hostUnconfirmed || hostConversationId === undefined) throw new Error(t("尚未确认当前对话"));
+    return hostConversationId;
+  }
+
+  function syncConversation(source) {
+    if (disposed) return Promise.resolve(null);
+    // Every open contributes to confirmation. Only external notifications
+    // fence draft edits and count as overlapping host changes; a send's own
+    // preflight must not create a second host event.
+    const serial = ++issued;
+    const external = source === "external";
+    if (external) {
+      lastHostCheck = serial;
+      pendingHostChecks++;
+    }
+    pendingOpens++;
+    const read = call("open", {}, undefined, (data, queued) => {
+      observeHost(serial, data, { external, queued, forList: source === "list" });
+    }).finally(() => {
+      pendingOpens--;
+      if (external) pendingHostChecks--;
+    });
+    syncTail = Promise.allSettled([syncTail, read]).then(([, latest]) => latest);
+    return confirmedHost();
+  }
+  const settings = createSettings({ call, blocked: () => !!capture?.busy, reload, hostLocale: () => locale, notify });
   const checkHost = event => {
     if (!syncTail || disposed) return;
     if (event?.type === "visibilitychange" && document.hidden) return capture?.checkConsumption();
     // Observe host switches even in the background (A → B → A). The monitor
     // itself never polls a hidden panel, even on an explicit host event.
-    syncConversation("external").then(capture?.checkConsumption).catch(() => notify("无法确认当前对话，请刷新重试"));
+    syncConversation("external").then(capture?.checkConsumption).catch(() => notify(msg("无法确认当前对话，请刷新重试")));
   };
-  app.onhostcontextchanged = ctx => {
-    applyTheme(ctx);
-    checkHost();
-  };
-  app.ontoolresult = () => checkHost();
-  await app.connect();
-  applyTheme(app.getHostContext());
-  const aux = Boolean(app.getHostCapabilities()?.updateModelContext);
-  document.body.dataset.surface = aux ? "aux_pane" : "global";
-  for (const n of document.querySelectorAll("[data-icon]")) n.prepend(icon(n.dataset.icon, 17));
 
-  if (aux) {
-    capture = createCapture({
-      root: get("capture"), call, loadImage, open, updateModelContext: params => app.updateModelContext(params),
-      syncConversation, pendingHost: () => hostUnconfirmed || (pendingHostChecks ? confirmedHost() : null),
-      refresh: () => gallery.refresh(), notify,
-      onSelection() {
-        gallery?.refreshSelection();
-        viewer?.refreshSelection();
-      },
-    });
-  } else {
-    const toggle = get("health-toggle");
-    toggle.hidden = false;
-    health = createHealth({ root: get("health"), toggle, call, notify });
-  }
-  // Register before the explorer so a visibility resume also fences old cursors.
-  document.addEventListener("visibilitychange", checkHost);
-  window.addEventListener("focus", checkHost);
-  await syncConversation();
-  capture?.setHidden(false);
-
-  viewer = createViewer({
-    root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
-    fileView: detail => openFileView(app, detail),
-    attach: capture?.attach,
-  });
-
-  async function open(sha256, region = null) {
-    if (hostUnconfirmed) return notify("无法确认当前对话，请刷新重试");
-    get("toast").hidden = true;
-    const entry = active = { sha256, region, focus: document.activeElement, position: gallery.saveScroll() };
-    capture?.setHidden(true);
-    gallery.setHidden(true);
-    await viewer.open(sha256, region);
-    if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
-  }
-  gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost: confirmBrowseHost,
-    hostUnconfirmed: () => hostUnconfirmed,
-    hasConversation: () => !hostUnconfirmed && !!hostConversationId,
-    selection: capture?.selection, toggleFull: capture?.toggleFull });
-  const observer = new MutationObserver(() => {
-    if (!view.hidden || !active) return;
-    const previous = active;
-    active = null;
-    capture?.setHidden(false);
-    gallery.setHidden(false, previous);
-  });
-  observer.observe(view, { attributes: true, attributeFilter: ["hidden"] });
-
-  document.addEventListener("keydown", event => {
+  function keydown(event) {
     if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && !view.hidden) viewer.close();
-  });
-  refresh.onclick = async () => {
-    const entry = active, epoch = hostEpoch, revision = gallery.revision;
-    const stale = () => disposed || active !== entry || epoch !== hostEpoch || revision !== gallery.revision;
-    refresh.disabled = true;
-    try {
-      await syncConversation();
-      if (stale()) return;
-      if (capture) {
-        await capture.checkConsumption();
-        if (stale()) return;
-      }
-      if (entry && !view.hidden) await viewer.open(entry.sha256, entry.region);
-      if (!stale()) await gallery.refresh(true);
-    } catch { notify("刷新失败，请稍后重试"); }
-    finally { refresh.disabled = false; }
-  };
-  window.addEventListener("pagehide", event => {
-    if (event.persisted) return;
+  }
+  function dispose() {
+    if (disposed) return;
     disposed = true;
+    hostEpoch++;
     document.removeEventListener("visibilitychange", checkHost);
     window.removeEventListener("focus", checkHost);
+    document.removeEventListener("keydown", keydown);
     clearTimeout(toastTimer);
-    observer.disconnect();
+    get("toast").hidden = true;
+    refresh.disabled = true;
+    const healthToggle = get("health-toggle");
+    if (healthToggle) healthToggle.disabled = true;
+    observer?.disconnect();
+    active = null;
+    scope.abort();
+    dismissPreview();
+    viewer?.close();
     capture?.destroy();
     health?.destroy();
-    gallery.destroy();
-    viewer.close();
-  });
-  get("boot").hidden = true;
-  get("status").textContent = aux ? "对话辅栏" : "本地资料库";
-  refresh.disabled = false;
-  await gallery.refresh();
-}
+    gallery?.destroy();
+    settings.destroy();
+    for (const dialog of document.querySelectorAll(".copy-dialog")) dialog.remove();
+    get("capture").hidden = get("gallery").hidden = true;
+    get("boot").hidden = false;
+    for (const id of ["query", "project", "client", "tag", "noteStatus"]) get(id).value = "";
+    get("filters").hidden = true;
+    get("filter-toggle").setAttribute("aria-expanded", "false");
+    get("gallery-scroll").scrollTop = 0;
+    window.scrollTo?.(0, 0);
+  }
 
-start().catch(() => {
-  get("status").textContent = "连接失败";
-  const retry = el("button", "btn", "重新连接");
-  retry.onclick = () => location.reload();
-  get("boot").replaceChildren(el("strong", "", "无法连接 IRIS Vault"),
-    el("span", "", "请在支持 MCP Apps 的宿主中重新打开。"), retry);
-});
+  session = { dispose, checkHost, hostChanged: settings.hostChanged };
+  ready().catch(error => { if (!disposed) connectionFailed(error); });
+  async function ready() {
+    if (aux) {
+      capture = createCapture({
+        root: get("capture"), call, loadImage, open, sendQueue: hostSendQueue,
+        updateModelContext: params => {
+          if (disposed || scope.signal.aborted) throw Object.assign(new Error("VAULT_CHANGED"), { code: "VAULT_CHANGED" });
+          return app.updateModelContext(params);
+        },
+        syncConversation, pendingHost: () => hostUnconfirmed || (pendingHostChecks ? confirmedHost() : null),
+        refresh: () => !disposed && gallery?.refresh(), notify,
+        onSelection() {
+          settings.refresh();
+          gallery?.refreshSelection();
+          viewer?.refreshSelection();
+        },
+      });
+    } else {
+      const toggle = get("health-toggle");
+      toggle.hidden = false;
+      toggle.disabled = true;
+      health = createHealth({ root: get("health"), toggle, call, notify });
+    }
+    // Register before the explorer so a visibility resume also fences old cursors.
+    document.addEventListener("visibilitychange", checkHost);
+    window.addEventListener("focus", checkHost);
+    await syncConversation();
+    if (initialSettings) await initialSettings;
+    if (disposed) return;
+    capture?.setHidden(false);
+
+    viewer = createViewer({
+      root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
+      fileView: detail => openFileView(app, detail),
+      attach: capture?.attach,
+    });
+
+    async function open(sha256, region = null) {
+      if (disposed) return;
+      if (hostUnconfirmed) return notify(msg("无法确认当前对话，请刷新重试"));
+      get("toast").hidden = true;
+      const entry = active = { sha256, region, focus: document.activeElement, position: gallery.saveScroll() };
+      capture?.setHidden(true);
+      gallery.setHidden(true);
+      await viewer.open(sha256, region);
+      if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
+    }
+    gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost: confirmBrowseHost,
+      hostUnconfirmed: () => hostUnconfirmed,
+      hasConversation: () => !hostUnconfirmed && !!hostConversationId,
+      selection: capture?.selection, toggleFull: capture?.toggleFull });
+    observer = new MutationObserver(() => {
+      if (!view.hidden || !active) return;
+      const previous = active;
+      active = null;
+      capture?.setHidden(false);
+      gallery.setHidden(false, previous);
+    });
+    observer.observe(view, { attributes: true, attributeFilter: ["hidden"] });
+
+    document.addEventListener("keydown", keydown);
+    refresh.onclick = async () => {
+      const entry = active, epoch = hostEpoch, revision = gallery.revision;
+      const stale = () => disposed || active !== entry || epoch !== hostEpoch || revision !== gallery.revision;
+      refresh.disabled = true;
+      try {
+        await syncConversation();
+        if (stale()) return;
+        if (capture) {
+          await capture.checkConsumption();
+          if (stale()) return;
+        }
+        if (entry && !view.hidden) await viewer.open(entry.sha256, entry.region);
+        if (!stale()) await gallery.refresh(true);
+      } catch { notify(msg("刷新失败，请稍后重试")); }
+      finally { if (!disposed) refresh.disabled = false; }
+    };
+    get("boot").hidden = true;
+    setText(get("status"), msg(aux ? "对话辅栏" : "本地资料库"));
+    refresh.disabled = false;
+    if (!aux) get("health-toggle").disabled = false;
+    if (postNotice) notify(postNotice);
+    await gallery.refresh();
+  }
+}
+start().catch(connectionFailed);

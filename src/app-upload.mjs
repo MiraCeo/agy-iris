@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { atomicWriteFile, checkNode, sha256Buffer, sleepSync } from "./shared.mjs";
+import { atomicWriteFile, checkNode, InvalidVaultEntryError, sha256Buffer, sleepSync } from "./shared.mjs";
 
 const MiB = 1024 * 1024;
 const MIN_CHUNK = 64 * 1024;
@@ -129,6 +129,7 @@ function load(vault, id) {
   if (!stat) fail("UPLOAD_NOT_FOUND");
   if (stat.size > MiB) fail("INVALID_UPLOAD_SESSION");
   const session = JSON.parse(fs.readFileSync(paths.session, "utf8"));
+  if (!session || typeof session !== "object" || Array.isArray(session)) fail("INVALID_UPLOAD_SESSION");
   validateBegin(session);
   validateDigest(session.sha256);
   if (session.uploadId !== id || !["active", "committing", "completed"].includes(session.state) ||
@@ -179,8 +180,16 @@ function discard(paths, session) {
   removeEmpty(paths.dir);
 }
 
+const DETERMINISTIC_UPLOAD_ERRORS = new Set([
+  "UPLOAD_NOT_FOUND", "INVALID_UPLOAD_SESSION", "INVALID_UPLOAD_ID", "INVALID_UPLOAD_SOURCE",
+  "INVALID_SHA256", "INVALID_LAST_MODIFIED", "UPLOAD_SIZE", "UNSAFE_UPLOAD_FILE", "UPLOAD_COMMITTING",
+]);
+
 function scan(vault, clean) {
-  const stats = { activeUploads: 0, reservedBytes: 0, expiredUploads: 0, committingUploads: 0, invalidUploads: 0 };
+  const stats = {
+    activeUploads: 0, reservedBytes: 0, expiredUploads: 0, completedUploads: 0,
+    committingUploads: 0, invalidUploads: 0, unreadableUploads: 0,
+  };
   if (!checkNode(vault.directory(vault.uploadsDir), "dir")) return stats;
   const now = Date.now();
   for (const id of fs.readdirSync(vault.uploadsDir)) {
@@ -239,6 +248,7 @@ function scan(vault, clean) {
         try { removeIdleLease(paths, session); } catch { /* retry cleanup before discard */ }
       }
       if (session.state === "completed") {
+        stats.completedUploads++;
         // A crash or transient unlink error after recording the receipt may
         // leave the old .part. Reclaim it before admitting more reservations.
         if (checkNode(paths.payload)) {
@@ -252,9 +262,14 @@ function scan(vault, clean) {
         const payload = checkNode(paths.payload);
         if (!payload || payload.size < session.received) stats.invalidUploads++;
       }
-    } catch {
+    } catch (err) {
       // Fail closed for new reservations, without touching unknown data.
+      // Distinguish unreadable I/O/permission failures from malformed JSON so
+      // a vault switch never treats an unreadable active session as idle.
       stats.invalidUploads++;
+      const deterministic = err instanceof SyntaxError || err instanceof InvalidVaultEntryError ||
+        DETERMINISTIC_UPLOAD_ERRORS.has(err?.code);
+      if (!deterministic) stats.unreadableUploads++;
     }
   }
   return stats;
@@ -578,7 +593,14 @@ export function commitUpload(vault, { uploadId, expectedSha256 }, conversationId
     if (session.state === "completed") return delivery(session, conversationId);
 
     // Only a new immutable staging copy, never payload.part, can become CAS.
-    snapshot = vault.probeLocalFile(paths.payload, { stage: true, forceStream: true, onStreamChunk: checkAcks(session) });
+    try {
+      snapshot = vault.probeLocalFile(paths.payload, { stage: true, forceStream: true, onStreamChunk: checkAcks(session) });
+    } catch (err) {
+      // Only explicit image-header rejection fails deterministically before CAS handoff;
+      // transient read/staging I/O errors stay recoverable under the same uploadId.
+      if (err?.code === "INVALID_IMAGE") fail("INVALID_IMAGE");
+      throw err;
+    }
     const expected = session.expectedSha256 ?? expectedSha256;
     if (snapshot.bytes !== session.bytes || (expected && snapshot.sha256 !== expected)) fail("SHA256_MISMATCH");
     snapshot.absInput = null;

@@ -1,5 +1,6 @@
 import { formatBytes as bytes, icon, el } from "./ui.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
+import { bind, errorLabel, languageTag, msg, setText, t, translateTemplate } from "./i18n.mjs";
 
 const operations = {
   inspect: "检查图片", overview: "生成概览", crop: "像素裁切", note: "读写笔记",
@@ -15,10 +16,11 @@ const notices = {
   UPLOADS_NEED_ATTENTION: "存在过期或异常上传",
 };
 
-const number = value => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "—";
-const clock = new Intl.DateTimeFormat("zh-CN", {
+const number = value => Number.isFinite(value) ? value.toLocaleString(languageTag()) : "—";
+const clocks = new Map(["en", "zh-CN"].map(tag => [tag, new Intl.DateTimeFormat(tag, {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-});
+})]));
+const clock = date => () => clocks.get(languageTag()).format(date);
 
 // Filters apply to loaded pages only. Continue from the server cursor, not the
 // number of visible events (a page can contain no matches).
@@ -34,18 +36,19 @@ export function requestLogPage(call, cursor) {
 }
 
 export function auditStatus(report) {
-  const { ok, errorCount = 0, warningCount = 0, lockReleased } = report;
-  if (lockReleased === false) return { title: "资料库锁释放失败 · 需离线恢复", tone: "error" };
-  if (!ok || errorCount) return { title: "校验未通过", tone: "error" };
-  if (warningCount) return { title: "原件校验通过 · 有诊断提醒", tone: "notice" };
-  return { title: "全库校验通过", tone: "ok" };
+  const { ok, errorCount = 0, warningCount = 0, lockReleased, leaseReleased } = report;
+  if (lockReleased === false) return { title: t("资料库锁释放失败 · 需离线恢复"), tone: "error" };
+  if (!ok || errorCount) return { title: t("校验未通过"), tone: "error" };
+  if (leaseReleased === false) return { title: t("原件校验通过 · 校验租约释放失败"), tone: "notice" };
+  if (warningCount) return { title: t("原件校验通过 · 有诊断提醒"), tone: "notice" };
+  return { title: t("全库校验通过"), tone: "ok" };
 }
 
 function metric(label, value, exactBytes) {
   const item = el("div");
   const data = el("dd", "", value);
   if (Number.isFinite(exactBytes)) data.title = number(exactBytes) + " B";
-  item.append(el("dt", "", label), data);
+  item.append(el("dt", "", msg(label)), data);
   return item;
 }
 
@@ -76,9 +79,9 @@ function renderSummary(root, data) {
   );
   const alert = el("div", "health-notices");
   alert.dataset.tone = warnings.length ? "notice" : "ok";
-  if (!warnings.length) alert.textContent = "无待处理告警";
+  if (!warnings.length) setText(alert, msg("无待处理告警"));
   for (const code of warnings) {
-    const warning = el("span", "", notices[code] ?? code);
+    const warning = el("span", "", notices[code] ? msg(notices[code]) : code);
     warning.title = code;
     alert.append(warning);
   }
@@ -88,17 +91,20 @@ function renderSummary(root, data) {
 function renderAudit(root, report) {
   const status = auditStatus(report);
   const { checkedBlobs, checkedNotes, totalBytes, errorCount, warningCount, temporaryFileCount } = report;
-  const header = el("strong", "", status.title);
+  const header = el("strong", "", () => auditStatus(report).title);
   header.dataset.tone = status.tone;
-  root.replaceChildren(header, el("p", "", "上次校验 " + clock.format(new Date())),
-    el("p", "", "原件 " + number(checkedBlobs) + " · 笔记 " + number(checkedNotes) + " · " + bytes(totalBytes)),
-    el("p", "", "错误 " + number(errorCount) + " · 提醒 " + number(warningCount) + " · 临时文件 " + number(temporaryFileCount)));
+  root.replaceChildren(header, el("p", "", msg("上次校验 {0}", clock(new Date()))),
+    el("p", "", msg("原件 {0} · 笔记 {1} · {2}", number(checkedBlobs), number(checkedNotes), bytes(totalBytes))),
+    el("p", "", msg("错误 {0} · 提醒 {1} · 临时文件 {2}", number(errorCount), number(warningCount), number(temporaryFileCount))));
   if (report.lockError) root.append(el("p", "", report.lockError));
-  for (const [name, rows, total] of [["错误", report.errors, errorCount], ["提醒", report.warnings, warningCount]]) {
+  if (report.leaseReleased === false) {
+    root.append(el("p", "", msg("校验租约释放失败，其他进程可能暂时将资料库视为繁忙，下次操作恢复后将自动清理。")));
+  }
+  for (const [name, rows, total] of [["错误详情", report.errors, errorCount], ["提醒详情", report.warnings, warningCount]]) {
     if (!rows?.length) continue;
     const group = el("details");
     group.open = true;
-    group.append(el("summary", "", name + "详情" + (rows.length < total ? "（前 " + rows.length + " 条）" : "")));
+    group.append(el("summary", "", () => t(name) + (rows.length < total ? t("（前 {0} 条）", rows.length) : "")));
     const list = el("ul");
     for (const row of rows) list.append(el("li", "", row));
     group.append(list);
@@ -108,16 +114,21 @@ function renderAudit(root, report) {
 
 function logRow(item) {
   const row = el("tr");
-  const time = el("time", "", clock.format(new Date(item.recordedAt)));
+  const date = new Date(item.recordedAt);
+  const time = el("time", "", clock(date));
   time.dateTime = item.recordedAt;
-  time.title = new Date(item.recordedAt).toLocaleString();
-  const event = el("td", "", operations[item.event] ?? item.event);
+  bind(time, "title", () => date.toLocaleString(languageTag()));
+  const event = el("td", "", operations[item.event] ? msg(operations[item.event]) : item.event);
   event.title = item.event;
-  const status = el("span", "health-result", item.ok ? "成功" : "失败");
+  const status = el("span", "health-result", msg(item.ok ? "成功" : "失败"));
   status.dataset.tone = item.ok ? "ok" : "error";
   const outcome = el("td");
   outcome.append(status);
-  if (item.code) outcome.append(el("small", "", item.code));
+  if (item.code) {
+    const code = el("small", "", item.code);
+    bind(code, "title", () => errorLabel(item.code, item.code));
+    outcome.append(code);
+  }
   row.insertCell().append(time);
   row.append(event, outcome, el("td", "", number(item.durationMs) + " ms"), el("td", "", bytes(item.bytes)));
   return row;
@@ -161,6 +172,7 @@ function mount({ root, call, close }) {
         <button type="button" class="btn health-more" hidden>加载更多</button>
       </section>
     </div>`;
+  translateTemplate(dialog);
   const get = selector => dialog.querySelector(selector);
   const stats = get(".health-stats"), report = get(".health-report"), scroll = get(".health-scroll");
   const verify = get(".health-verify"), refresh = get(".health-refresh"), more = get(".health-more");
@@ -175,14 +187,18 @@ function mount({ root, call, close }) {
   dialog.onclick = e => {
     if (e.target === dialog && e.clientY < dialog.getBoundingClientRect().top) close();
   };
-  for (const [id, label] of Object.entries(operations)) event.add(new Option(label, id));
+  for (const [id, label] of Object.entries(operations)) {
+    const option = new Option("", id);
+    setText(option, msg(label));
+    event.add(option);
+  }
 
   let entries = [], next = null, total = 0, invalid = 0;
   function renderLogs(append = false) {
     const matches = filterOperations(entries, event.value, outcome.value);
     const filtering = event.value || outcome.value;
-    get(".health-counter").textContent = (filtering ? "匹配 " + matches.length + " 条 · " : "") +
-      "已加载 " + entries.length + " / " + total + " 条" + (invalid ? " · 已跳过 " + invalid + " 条异常记录" : "");
+    setText(get(".health-counter"), () => (filtering ? t("匹配 {0} 条 · ", matches.length) : "") +
+      t("已加载 {0} / {1} 条", entries.length, total) + (invalid ? t(" · 已跳过 {0} 条异常记录", invalid) : ""));
     if (!append) {
       table.replaceChildren();
       scroll.scrollTop = 0;
@@ -190,24 +206,24 @@ function mount({ root, call, close }) {
     const fragment = document.createDocumentFragment();
     for (const item of matches.slice(table.rows.length)) fragment.append(logRow(item));
     table.append(fragment);
-    get(".health-empty").textContent = matches.length ? "" :
-      entries.length ? "已加载的记录中没有匹配项" : "暂无操作记录";
+    setText(get(".health-empty"), matches.length ? "" :
+      msg(entries.length ? "已加载的记录中没有匹配项" : "暂无操作记录"));
     more.hidden = next == null;
   }
   event.onchange = outcome.onchange = () => renderLogs();
 
   async function summary() {
-    stats.textContent = "正在读取统计…";
+    setText(stats, msg("正在读取统计…"));
     try {
       renderSummary(stats, await call("health", { mode: "summary" }));
-    } catch {
-      stats.textContent = "无法获取统计，请刷新重试。";
+    } catch (err) {
+      setText(stats, () => errorLabel(err.code, "无法获取统计，请刷新重试。"));
     }
   }
   async function logs(append) {
     logError.textContent = "";
     if (!append) {
-      get(".health-counter").textContent = "正在读取最近 100 条记录…";
+      setText(get(".health-counter"), msg("正在读取最近 100 条记录…"));
       get(".health-empty").textContent = "";
       table.replaceChildren();
       next = null;
@@ -225,20 +241,20 @@ function mount({ root, call, close }) {
     } catch (err) {
       if (err.code === "LOG_CURSOR_EXPIRED") {
         more.hidden = true;
-        logError.textContent = "日志快照已过期，请刷新后重新浏览。";
+        setText(logError, msg("日志快照已过期，请刷新后重新浏览。"));
         return;
       }
       if (!append) get(".health-counter").textContent = "";
-      logError.textContent = append ? "加载失败，请重试。" : "无法读取日志，请刷新重试。";
+      setText(logError, () => errorLabel(err.code, append ? "加载失败，请重试。" : "无法读取日志，请刷新重试。"));
     }
   }
   async function audit() {
-    report.textContent = "正在核对全部原件，请稍候…";
+    setText(report, msg("正在核对全部原件，请稍候…"));
     report.scrollIntoView({ block: "nearest" });
     try {
       renderAudit(report, await call("health", { mode: "verify" }));
     } catch (err) {
-      report.textContent = err?.code === "VERIFY_BUSY" ? "资料库正在使用中，请稍后再试。" : "校验未完成，请稍后重试。";
+      setText(report, () => errorLabel(err.code, "校验未完成，请稍后重试。"));
     }
     if (dialog.open) report.scrollIntoView({ block: "nearest" });
   }
@@ -275,6 +291,7 @@ export function createHealth({ root, toggle, call }) {
     toggle.setAttribute("aria-expanded", "false");
   }
   function open() {
+    if (toggle.disabled) return;
     if (panel?.dialog.open) return close();
     dismissPreview();
     panel ??= mount({ root, call, close });

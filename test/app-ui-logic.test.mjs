@@ -7,6 +7,8 @@ import { makePill, pillLabel, PillSet } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
 import { createCapture, monitorConsumption } from "../app/capture.mjs";
 import { createViewer } from "../app/viewer.mjs";
+import { msg, setLocale, setText } from "../app/i18n.mjs";
+import { createSettings } from "../app/settings.mjs";
 import { setImmediate as tick } from "node:timers/promises";
 
 function transform(width, height, p = 1, q = 1, exifOrientation = 1, zoom = 1, x = 0, y = 0) {
@@ -1062,7 +1064,9 @@ test("capture: empty queue hides the count, not missing-session guidance or the 
   assert.equal(root.dataset.queued, "false");
   assert.ok(!tray.hidden && count.hidden && !retry.hidden);
   assert.equal(state.textContent, "清空失败，请重试");
+  assert.equal(capture.busy, true, "a failed clear still blocks a vault switch");
   assert.equal(await retry.onclick(), "idle");
+  assert.equal(capture.busy, false);
   assert.equal(tray.hidden, true);
   assert.deepEqual(sent, [1, 0, 0]);
 });
@@ -1293,6 +1297,7 @@ test("P2-R02: receipt recovery UI keeps the exact commit through repeated failur
     const row = jobs.children[0];
     const [, message, action] = row.children;
     for (let i = 0; i < 3; i++) {
+      assert.equal(capture.busy, true, "a receipt check blocks switching even after a host switch");
       assert.equal(action.textContent, "核对入库状态");
       assert.equal(action.hidden, false);
       if (i === 2 && scenario === "switch") {
@@ -1305,6 +1310,7 @@ test("P2-R02: receipt recovery UI keeps the exact commit through repeated failur
         await clear.onclick();
       }
       const check = action.onclick();
+      assert.equal(capture.busy, true, "even when a clear made the original ticket ineligible");
       action.onclick(); // no double dispatch while waiting for a reply
       await check;
     }
@@ -1361,4 +1367,505 @@ test("upload: a rejected full-file allocation falls back to bounded slices and s
     },
   });
   assert.deepEqual(seen, ["ingest_begin", "ingest_chunk", "ingest_commit"]);
+});
+
+test("P1-01: shared session sendQueue serializes host context updates across vault-switch PillSet mounts", async () => {
+  const sendQueue = { tail: Promise.resolve() };
+  const events = [], ackA = deferred(), ackB = deferred();
+  const pillsA = new PillSet({
+    sendQueue, syncConversation: async () => "A",
+    async updateModelContext({ content }) {
+      events.push("start:a");
+      await ackA.promise;
+      events.push("finish:a");
+      return { content };
+    },
+  });
+  const pillsB = new PillSet({
+    sendQueue, syncConversation: async () => "A",
+    async updateModelContext({ content }) {
+      events.push("start:b");
+      await ackB.promise;
+      events.push("finish:b");
+      return { content };
+    },
+  });
+  pillsA.setConversation("A");
+  pillsB.setConversation("A");
+  const sendA = pillsA.add(sourcePill);
+  await tick();
+  assert.deepEqual(events, ["start:a"]);
+  pillsA.retire();
+  const sendB = pillsB.add(secondPill);
+  await tick();
+  // B must wait behind A's in-flight update rather than overtaking it.
+  assert.deepEqual(events, ["start:a"]);
+  ackB.resolve();
+  await tick();
+  assert.deepEqual(events, ["start:a"]);
+  ackA.resolve();
+  await Promise.all([sendA, sendB]);
+  assert.deepEqual(events, ["start:a", "finish:a", "start:b", "finish:b"]);
+});
+
+test("P1-06: commit transport timeout without details never cancels and keeps busy receipt-check affordance", async t => {
+  const element = captureFixture(t);
+  const root = element(), calls = [], sent = [];
+  let attempts = 0, firstDone;
+  const waited = new Promise(resolve => { firstDone = resolve; });
+  const capture = createCapture({
+    root, notify() {}, refresh() {}, syncConversation: async () => "A",
+    updateModelContext: ({ content }) => sent.push(content),
+    async call(name) {
+      calls.push(name);
+      if (name === "ingest_begin") return { uploadId: "lost-ack-id" };
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "detail") return sourcePill;
+      if (name === "consumption") return { conversationId: "A", vaultKey: "V", epoch: "E", seq: 1, consumed: [] };
+      if (name === "ingest_commit") {
+        attempts++;
+        if (attempts === 1) {
+          firstDone();
+          throw new Error("transport timeout");
+        }
+        return { sha256: sourcePill.sha256, attachAllowed: true, beginConversationId: "A" };
+      }
+      throw new Error("unexpected " + name);
+    },
+  });
+  capture.setConversation("A");
+  const [input, , jobs] = root.children;
+  input.files = [new File(["raw"], "sample.png")];
+  input.onchange();
+  await waited;
+  await tick();
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit"]);
+  assert.equal(capture.busy, true);
+  const action = jobs.children[0].children[2];
+  assert.equal(action.textContent, "核对入库状态");
+  await action.onclick();
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit", "ingest_commit", "detail", "consumption"]);
+  assert.equal(sent.length, 1);
+  capture.destroy();
+});
+
+test("P2-03: empty-queue pendingHost click marks busy, clear ACK releases busy before render, and busy blocks preview", async t => {
+  const hostWait = deferred();
+  const observedBusy = [];
+  const pills = new PillSet({
+    pendingHost: () => hostWait.promise,
+    syncConversation: async () => "A",
+    updateModelContext: async () => ({}),
+    onChange: () => observedBusy.push(pills.busy),
+  });
+  pills.setConversation("A");
+  observedBusy.length = 0;
+  const adding = pills.add(sourcePill);
+  assert.equal(pills.busy, true);
+  assert.equal(observedBusy.at(-1), true);
+  hostWait.resolve("A");
+  await adding;
+  observedBusy.length = 0;
+  await pills.clear();
+  assert.equal(pills.busy, false);
+  assert.equal(observedBusy.at(-1), false, "busy must already be false on the final clear render");
+
+  const ids = new Map();
+  const makeNode = id => {
+    const node = {
+      id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
+      firstChild: null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    ids.set(id, node);
+    return node;
+  };
+  for (const id of [
+    "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
+    "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
+    "vault-override", "vault-blocked", "create-option",
+  ]) makeNode(id);
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    documentElement: { lang: "zh-CN" },
+    body: { children: [], childNodes: [] },
+    getElementById: id => ids.get(id),
+  };
+  t.after(() => { globalThis.document = prevDoc; });
+  const calls = [];
+  let isBusy = true;
+  const settings = createSettings({
+    call: async (name, args) => {
+      calls.push([name, args]);
+      return { revision: 1, vaultEpoch: 1, vaultDir: "/a", vaultSource: "config", vaultOverridden: false, locale: "zh", hoverDwellMs: 400 };
+    },
+    blocked: () => isBusy,
+    reload() {},
+    hostLocale: () => "zh-CN",
+    notify() {},
+  });
+  await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
+  ids.get("settings").open = true;
+  ids.get("vault-dir").value = "/b";
+  settings.refresh();
+  assert.equal(ids.get("vault-preview").disabled, true);
+  await ids.get("vault-preview").onclick();
+  assert.deepEqual(calls, [["settings", { action: "get" }]]);
+  isBusy = false;
+  settings.refresh();
+  assert.equal(ids.get("vault-preview").disabled, false);
+  settings.destroy();
+});
+
+test("P2-06: setText clears stale parent empty binding so switching language preserves region text", t => {
+  t.after(() => setLocale("zh"));
+  setLocale("zh");
+  const textNode = { nodeType: 3, textContent: "", data: "", childNodes: [] };
+  const badge = {
+    nodeType: 1, childNodes: [], firstChild: null,
+    get textContent() { return this.firstChild ? this.firstChild.textContent : ""; },
+    set textContent(v) {
+      if (v === "") {
+        this.firstChild = null;
+        this.childNodes = [];
+      } else {
+        textNode.textContent = textNode.data = String(v);
+        this.firstChild = textNode;
+        this.childNodes = [textNode];
+      }
+    },
+  };
+  const doc = { documentElement: { lang: "zh-CN" }, body: { nodeType: 1, childNodes: [badge] } };
+  setText(badge, "");
+  setText(badge, msg("{0}区", 1));
+  assert.equal(badge.textContent, "1区");
+  setLocale("en", doc);
+  assert.equal(badge.textContent, "1R");
+});
+
+test("P1-R02 & P2-N02: terminal commit errors cancel on initial or retry check; aborted commit never cancels; begin offline lock stops transfer", async t => {
+  // 1. Initial timeout -> retry check gets SHA256_MISMATCH -> cancels and clears busy.
+  const element = captureFixture(t);
+  const root = element(), calls = [];
+  let attempts = 0, firstDone;
+  const waited = new Promise(resolve => { firstDone = resolve; });
+  const capture = createCapture({
+    root, notify() {}, refresh() {}, syncConversation: async () => "A",
+    updateModelContext: () => ({}),
+    async call(name) {
+      calls.push(name);
+      if (name === "ingest_begin") return { uploadId: "retry-mismatch" };
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "ingest_cancel") return { cancelled: true };
+      if (name === "ingest_commit") {
+        attempts++;
+        if (attempts === 1) {
+          firstDone();
+          throw new Error("timeout");
+        }
+        throw Object.assign(new Error("SHA256_MISMATCH"), { code: "SHA256_MISMATCH" });
+      }
+      throw new Error("unexpected " + name);
+    },
+  });
+  capture.setConversation("A");
+  const [input, , jobs] = root.children;
+  input.files = [new File(["raw"], "sample.png")];
+  input.onchange();
+  await waited;
+  await tick();
+  assert.equal(capture.busy, true);
+  await jobs.children[0].children[2].onclick();
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit", "ingest_commit", "ingest_cancel"]);
+  assert.equal(capture.busy, false);
+  capture.destroy();
+
+  // 2. Deterministic INVALID_IMAGE / CHUNK_SHA256_MISMATCH / UPLOAD_INCOMPLETE cancel immediately.
+  for (const code of ["INVALID_IMAGE", "CHUNK_SHA256_MISMATCH", "UPLOAD_INCOMPLETE"]) {
+    const seq = [];
+    await assert.rejects(uploadFile(new File(["raw"], "bad.png", { type: "image/png" }), "app-picker", {
+      signal: new AbortController().signal,
+      async call(name) {
+        seq.push(name);
+        if (name === "ingest_begin") return { uploadId: "u-" + code };
+        if (name === "ingest_chunk") return { nextOffset: 3 };
+        if (name === "ingest_commit") throw Object.assign(new Error(code), { code });
+        if (name === "ingest_cancel") return { cancelled: true };
+      },
+    }), { code });
+    assert.deepEqual(seq, ["ingest_begin", "ingest_chunk", "ingest_commit", "ingest_cancel"]);
+  }
+
+  // 3. Aborted signal after commit dispatch must never send ingest_cancel and must preserve commitArgs.
+  const aborted = new AbortController(), abortSeq = [];
+  let abortErr;
+  await assert.rejects(uploadFile(new File(["raw"], "a.png", { type: "image/png" }), "app-picker", {
+    signal: aborted.signal,
+    async call(name) {
+      abortSeq.push(name);
+      if (name === "ingest_begin") return { uploadId: "u-abort" };
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "ingest_commit") {
+        aborted.abort();
+        throw new Error("transport aborted");
+      }
+      throw new Error("must not call " + name);
+    },
+  }), err => {
+    abortErr = err;
+    return true;
+  });
+  assert.deepEqual(abortSeq, ["ingest_begin", "ingest_chunk", "ingest_commit"]);
+  assert.equal(abortErr?.commitArgs?.uploadId, "u-abort");
+  assert.match(abortErr?.commitArgs?.expectedSha256 ?? "", /^[0-9a-f]{64}$/);
+
+  // 4. ingest_begin with lockReleased:false stops immediately without sending chunk/commit/cancel.
+  const beginSeq = [];
+  await assert.rejects(uploadFile(new File(["raw"], "a.png", { type: "image/png" }), "app-picker", {
+    signal: new AbortController().signal,
+    async call(name) {
+      beginSeq.push(name);
+      if (name === "ingest_begin") return { uploadId: "u-lock", lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
+      throw new Error("must not call " + name);
+    },
+  }), { code: "CONFIG_LOCK_RECOVERY" });
+  assert.deepEqual(beginSeq, ["ingest_begin"]);
+});
+
+test("P2-R03 & P2-N02: concurrent failed pendingHost restores idle; settings forwards lock recovery diagnostic across reload", async t => {
+  const wait = deferred(), renders = [];
+  const pills = new PillSet({
+    pendingHost: () => wait.promise,
+    syncConversation: async () => "A",
+    updateModelContext: async () => ({}),
+    onChange: () => renders.push(pills.busy),
+  });
+  pills.setConversation("A");
+  renders.length = 0;
+  const first = pills.add(sourcePill), second = pills.add(secondPill);
+  wait.reject(new Error("host offline"));
+  assert.deepEqual(await Promise.all([first, second]), ["failed", "failed"]);
+  assert.equal(pills.busy, false);
+  assert.equal(renders.at(-1), false);
+
+  const ids = new Map();
+  const makeNode = id => {
+    const node = {
+      id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
+      firstChild: null, showModal() { this.open = true; }, close() { this.open = false; },
+    };
+    ids.set(id, node);
+    return node;
+  };
+  for (const id of [
+    "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
+    "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
+    "vault-override", "vault-blocked", "create-option",
+  ]) makeNode(id);
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    documentElement: { lang: "zh-CN" }, body: { children: [], childNodes: [] }, getElementById: id => ids.get(id),
+  };
+  t.after(() => { globalThis.document = prevDoc; });
+  let reloadArg = null;
+  const settings = createSettings({
+    call: async (_name, args) => {
+      if (args.action === "get") {
+        return { revision: 1, vaultEpoch: 1, vaultDir: "/a", vaultSource: "config", vaultOverridden: false, locale: "zh", hoverDwellMs: 400 };
+      }
+      if (args.action === "preview") return { vaultDir: "/b", kind: "empty", needsCreate: false };
+      return {
+        revision: 2, vaultEpoch: 2, vaultDir: "/b", vaultSource: "config", vaultOverridden: false,
+        locale: "zh", hoverDwellMs: 400, reloadRequired: true, lockReleased: false, lockRecovery: "offline-lock-recovery",
+      };
+    },
+    blocked: () => false,
+    reload: notice => { reloadArg = notice; },
+    hostLocale: () => "zh-CN",
+    notify() {},
+  });
+  await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
+  ids.get("settings").open = true;
+  ids.get("vault-dir").value = "/b";
+  await ids.get("vault-preview").onclick();
+  await ids.get("vault-switch").onclick();
+  assert.equal(typeof reloadArg, "function");
+  assert.match(reloadArg(), /配置锁释放失败/);
+  settings.destroy();
+});
+
+test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Capture only; pre-commit config lock & settings failure show exact diagnostics; failed manual retry notifies idle", async t => {
+  // 1. P1-F01 (active Capture vs destroyed Capture on post-commit abort + transport error).
+  for (const destroyMidCommit of [false, true]) {
+    const element = captureFixture(t);
+    const root = element(), commitCalls = [];
+    let capture, firstCommit = deferred();
+    capture = createCapture({
+      root, notify() {}, refresh() {}, syncConversation: async () => "A",
+      updateModelContext: () => ({}),
+      async call(name, args) {
+        if (name === "ingest_begin") return { uploadId: "u-post-abort" };
+        if (name === "ingest_chunk") return { nextOffset: 3 };
+        if (name === "ingest_commit") {
+          commitCalls.push(args);
+          if (commitCalls.length === 1) {
+            firstCommit.resolve();
+            if (destroyMidCommit) capture.destroy();
+            else jobs.children[0].children[2].onclick(); // simulate cancel click racing commit
+            throw new Error("transport lost");
+          }
+          return {
+            sha256: "a".repeat(64), bytes: 3, blobPath: "/v/a.png", deduplicated: false, seenCount: 1,
+            beginConversationId: "A", attachAllowed: true, noteCommitted: true,
+          };
+        }
+        if (name === "detail") return { ...sourcePill, sha256: "a".repeat(64) };
+        throw new Error("unexpected " + name);
+      },
+    });
+    capture.setConversation("A");
+    t.after(() => capture.destroy());
+    const [input, , jobs] = root.children;
+    input.files = [new File(["raw"], "a.png", { type: "image/png" })];
+    input.onchange();
+    await firstCommit.promise;
+    await tick();
+    if (destroyMidCommit) {
+      assert.equal(capture.busy, false);
+      assert.notEqual(jobs.children[0].children[2].textContent, "核对入库状态");
+    } else {
+      assert.equal(capture.busy, true);
+      assert.equal(jobs.children.length, 1);
+      assert.equal(jobs.children[0].children[2].textContent, "核对入库状态");
+      await jobs.children[0].children[2].onclick();
+      assert.equal(commitCalls.length, 2);
+      assert.deepEqual(commitCalls[1], commitCalls[0]);
+      assert.equal(commitCalls[1].uploadId, "u-post-abort");
+      assert.match(commitCalls[1].expectedSha256 ?? "", /^[0-9a-f]{64}$/);
+      assert.equal(capture.selection("a".repeat(64)).fullIndex, 1);
+      capture.destroy();
+    }
+  }
+
+  // 2. P2-F01 (Capture pre-commit config lock shows CONFIG_LOCK_RECOVERY, NOT "Commit unconfirmed").
+  {
+    const element = captureFixture(t);
+    const root = element();
+    const began = deferred();
+    const capture = createCapture({
+      root, notify() {}, refresh() {}, syncConversation: async () => "A",
+      updateModelContext: () => ({}),
+      async call(name) {
+        if (name === "ingest_begin") {
+          began.resolve();
+          return { uploadId: "u-lock", lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
+        }
+        throw new Error("unexpected " + name);
+      },
+    });
+    capture.setConversation("A");
+    const [input, , jobs] = root.children;
+    input.files = [new File(["raw"], "a.png", { type: "image/png" })];
+    input.onchange();
+    await began.promise;
+    await tick();
+    const statusText = jobs.children[0].children[1].textContent;
+    assert.match(statusText, /配置锁释放失败/);
+    assert.doesNotMatch(statusText, /提交状态待核对|Commit unconfirmed/);
+    capture.destroy();
+  }
+
+  // 3. P2-F01 (Settings failure preserves both primary CONFIG_CONFLICT and config lock recovery guidance).
+  {
+    const ids = new Map();
+    const makeNode = id => {
+      const node = {
+        id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
+        firstChild: null, showModal() { this.open = true; }, close() { this.open = false; },
+      };
+      ids.set(id, node);
+      return node;
+    };
+    for (const id of [
+      "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
+      "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
+      "vault-override", "vault-blocked", "create-option",
+    ]) makeNode(id);
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      documentElement: { lang: "zh-CN" }, body: { children: [], childNodes: [] }, getElementById: id => ids.get(id),
+    };
+    t.after(() => { globalThis.document = prevDoc; });
+    const settings = createSettings({
+      call: async (_name, args) => {
+        if (args.action === "get") {
+          return { revision: 1, vaultEpoch: 1, vaultDir: "/a", vaultSource: "config", vaultOverridden: false, locale: "zh", hoverDwellMs: 400 };
+        }
+        throw Object.assign(new Error("CONFIG_CONFLICT"), {
+          code: "CONFIG_CONFLICT",
+          details: { code: "CONFIG_CONFLICT", lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false },
+        });
+      },
+      blocked: () => false, reload() {}, hostLocale: () => "zh-CN", notify() {},
+    });
+    await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
+    ids.get("settings").open = true;
+    ids.get("locale").value = "en";
+    await ids.get("locale").onchange();
+    assert.match(ids.get("settings-status").textContent, /设置已更改/);
+    assert.match(ids.get("settings-status").textContent, /配置锁释放失败/);
+    settings.destroy();
+  }
+
+  // 4. P2-F05 (manual retry attachReceipt detail() failure notifies idle state so Settings re-enables).
+  {
+    const element = captureFixture(t);
+    const root = element();
+    let detailCalls = 0, capture;
+    const firstDetail = deferred(), secondDetail = deferred(), busyEvents = [];
+    capture = createCapture({
+      root, notify() {}, refresh() {}, syncConversation: async () => "A",
+      updateModelContext: () => ({}),
+      onSelection: () => { if (capture) busyEvents.push(capture.busy); },
+      async call(name) {
+        if (name === "ingest_begin") return { uploadId: "u-retry-detail" };
+        if (name === "ingest_chunk") return { nextOffset: 3 };
+        if (name === "ingest_commit") {
+          return {
+            sha256: "b".repeat(64), bytes: 3, blobPath: "/v/b.png", deduplicated: false, seenCount: 1,
+            beginConversationId: "A", attachAllowed: true, noteCommitted: true,
+          };
+        }
+        if (name === "detail") {
+          detailCalls++;
+          if (detailCalls === 1) {
+            firstDetail.resolve();
+            throw new Error("detail fail 1");
+          }
+          await secondDetail.promise;
+          throw new Error("detail fail 2");
+        }
+        throw new Error("unexpected " + name);
+      },
+    });
+    capture.setConversation("A");
+    const [input, , jobs] = root.children;
+    input.files = [new File(["raw"], "b.png", { type: "image/png" })];
+    input.onchange();
+    await firstDetail.promise;
+    await tick();
+    assert.equal(detailCalls, 1);
+    assert.equal(capture.busy, false);
+    busyEvents.length = 0;
+    const retryPromise = jobs.children[0].children[2].onclick();
+    assert.equal(capture.busy, true);
+    assert.equal(busyEvents.at(-1), true);
+    secondDetail.resolve();
+    await retryPromise;
+    assert.equal(detailCalls, 2);
+    assert.equal(capture.busy, false);
+    assert.equal(busyEvents.at(-1), false);
+    capture.destroy();
+  }
 });

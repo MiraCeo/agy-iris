@@ -1,3 +1,5 @@
+import { bind, setText } from "./i18n.mjs";
+
 const paths = {
   "arrow-left": "M20 12H4m7-7-7 7 7 7",
   "arrow-right": "M4 12h16m-7-7 7 7-7 7",
@@ -54,15 +56,15 @@ export function formatBytes(bytes) {
 export function el(tag, cls, text) {
   const element = document.createElement(tag);
   if (cls) element.className = cls;
-  if (text !== undefined) element.textContent = text;
+  if (text !== undefined) setText(element, text);
   return element;
 }
 
 export function button(name, label, action) {
   const btn = el("button", "btn icon-only");
   btn.type = "button";
-  btn.title = label;
-  btn.setAttribute("aria-label", label);
+  bind(btn, "title", label);
+  bind(btn, "aria-label", label);
   btn.append(icon(name));
   btn.onclick = action;
   return btn;

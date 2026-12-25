@@ -1,7 +1,14 @@
 import { el, formatBytes } from "./ui.mjs";
 import { previewCanvas } from "./queue-preview.mjs";
+import { t } from "./i18n.mjs";
 
 export const HOVER_DWELL_MS = 400;
+let delay = HOVER_DWELL_MS;
+export function setHoverDwellMs(ms) {
+  if (![0, 200, 400, 800].includes(ms) || delay === ms) return;
+  dismissPreview();
+  delay = ms;
+}
 export const HOVER_SLOP_PX = 3;
 export const PREVIEW_MAX_WIDTH = 320;
 export const PREVIEW_MAX_HEIGHT = 240;
@@ -25,7 +32,7 @@ function show(anchor, item, title, { img, transform, located }) {
   canvas.style.height = PREVIEW_MAX_HEIGHT + "px";
   const { region, width, height, bytes } = item;
   const detail = region
-    ? (located ? "原图定位 · " : "") + "(" + region.x + ", " + region.y + ") · " + region.w + " × " + region.h
+    ? (located ? t("原图定位 · ") : "") + "(" + region.x + ", " + region.y + ") · " + region.w + " × " + region.h
     : width + " × " + height + " · " + formatBytes(bytes);
   popup.append(canvas, el("bdi", "", title), el("span", "", detail));
   (anchor.closest("dialog[open]") || document.body).append(popup);
@@ -60,10 +67,11 @@ export function bindPreview(anchor, item, title, source) {
       if (active !== job) return;
       job.elapsed = true;
       ready();
-    }, HOVER_DWELL_MS);
+    }, delay);
   }
   function start(pointer) {
     dismissPreview();
+    if (delay === 0) return;
     const listeners = new AbortController();
     const options = { signal: listeners.signal, capture: true };
     for (const name of ["scroll", "wheel", "resize", "blur", "pointerdown", "pointercancel"]) {

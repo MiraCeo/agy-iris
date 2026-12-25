@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  bindPreview, dismissPreview, HOVER_DWELL_MS, HOVER_SLOP_PX, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT,
+  bindPreview, dismissPreview, HOVER_DWELL_MS, HOVER_SLOP_PX, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT, setHoverDwellMs,
 } from "../app/hover-preview.mjs";
 
 const item = { width: 640, height: 320, bytes: 6144, title: "完整标题".repeat(20) };
@@ -64,6 +64,32 @@ function fixture(t) {
   }
   return { bind, advance, draws, popups, timers };
 }
+
+test("hover preference changes dismiss old previews and Off never schedules a timer", t => {
+  const { bind, advance, popups, timers } = fixture(t);
+  t.after(() => setHoverDwellMs(400));
+  const main = bind();
+  document.focusVisible = main;
+  for (const ms of [200, 400, 800]) {
+    setHoverDwellMs(ms);
+    assert.equal(popups.length, 0);
+    main.onpointerenter(pointer());
+    advance(ms - 1);
+    assert.equal(popups.length, 0);
+    advance(1);
+    assert.equal(popups.length, 1);
+  }
+  main.onfocus();
+  assert.equal(timers.size, 1);
+  setHoverDwellMs(0);
+  assert.equal(timers.size, 0);
+  main.onpointerenter(pointer());
+  main.onpointermove(pointer(200, 100));
+  main.onfocus();
+  assert.equal(timers.size, 0, "no zero-delay timeout");
+  advance(800);
+  assert.equal(popups.length, 0);
+});
 
 test("hover: at 399 ms nothing; 400 ms takes a single bounded EXIF-correct snapshot with the full title", t => {
   assert.deepEqual([HOVER_DWELL_MS, HOVER_SLOP_PX, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT], [400, 3, 320, 240]);

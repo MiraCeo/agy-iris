@@ -1,14 +1,16 @@
 import { button, el, icon } from "./ui.mjs";
 import { queuePreview } from "./queue-preview.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
+import { bind, msg, setText } from "./i18n.mjs";
+import { pillLabel } from "./pills.mjs";
 
 // The strip and dialog share a single small URL per live instance. The
 // gallery and viewer may release their own URLs independently at any time.
 export function createQueue({ root, loadImage, remove, open }) {
   const entries = new Map();
   const rail = el("div", "queue-rail");
-  const left = button("chevron-left", "向左滚动待发送图片", () => scroll(-1));
-  const right = button("chevron-right", "向右滚动待发送图片", () => scroll(1));
+  const left = button("chevron-left", msg("向左滚动待发送图片"), () => scroll(-1));
+  const right = button("chevron-right", msg("向右滚动待发送图片"), () => scroll(1));
   left.className = "queue-arrow queue-left";
   right.className = "queue-arrow queue-right";
   left.hidden = right.hidden = true;
@@ -51,22 +53,23 @@ export function createQueue({ root, loadImage, remove, open }) {
     placeholder.append(icon("image", 22));
     const order = el("span", "queue-order");
     cover.append(placeholder, img, order);
-    if (item.region) cover.append(el("span", "queue-region", "区域 " + item.number));
+    if (item.region) cover.append(el("span", "queue-region", msg("区域 {0}", item.number)));
     main.append(cover, el("bdi", "queue-name", item.title));
     img.onload = bindPreview(main, item, item.title, () => img.complete && { img, located: entry.located });
-    const drop = button("x", "移除 " + item.label, () => remove(item.key));
+    const label = () => pillLabel(item, item.number);
+    const drop = button("x", msg("移除 {0}", label), () => remove(item.key));
     drop.className = "queue-remove";
     tile.append(main, drop);
     parent.append(tile);
     function refresh() {
       if (order.textContent !== String(entry.index)) {
         order.textContent = String(entry.index);
-        main.setAttribute("aria-label", "查看详情 · " + entry.index + " · " + item.label);
+        bind(main, "aria-label", msg("查看详情 · {0} · {1}", entry.index, label));
       }
       if (entry.url && img.hidden) img.src = entry.url;
       img.hidden = !entry.url;
       placeholder.hidden = Boolean(entry.url);
-      if (entry.failed) placeholder.textContent = "暂无预览";
+      if (entry.failed) setText(placeholder, msg("暂无预览"));
     }
     img.hidden = true;
     refresh();
@@ -78,9 +81,9 @@ export function createQueue({ root, loadImage, remove, open }) {
     dismissPreview();
     if (!dialog) {
       dialog = el("dialog", "queue-dialog");
-      dialog.setAttribute("aria-label", "待发送图片");
+      bind(dialog, "aria-label", msg("待发送图片"));
       const heading = el("div", "queue-heading");
-      heading.append(el("strong", "", "待发送图片"), button("x", "关闭", close));
+      heading.append(el("strong", "", msg("待发送图片")), button("x", msg("关闭"), close));
       grid = el("div", "queue-grid");
       dialog.append(heading, grid);
       document.body.append(dialog);

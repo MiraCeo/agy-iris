@@ -1,6 +1,9 @@
 {
   "name": "agy-iris",
-  "version": "0.2.5",
+  "version": "0.3.0",
+  "repository": "https://github.com/MiraCeo/agy-iris",
+  "homepage": "https://github.com/MiraCeo/agy-iris",
+  "bugs": "https://github.com/MiraCeo/agy-iris/issues",
   "description": "Immutable Raw Image Store for Antigravity: local SHA-256 archive, adaptive overviews, 1:1 crops and structured notes.",
   "type": "module",
   "license": "MIT",

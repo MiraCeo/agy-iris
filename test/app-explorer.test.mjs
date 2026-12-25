@@ -53,7 +53,7 @@ function dom(t, visible = () => false) {
     disconnect() {}
   }
   const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.2.5" };
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.3.0" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -955,16 +955,19 @@ test("scope-specific order survives widening, expired snapshots restart once, an
 // Exercise the actual entry point and SDK. Delay responses independently of
 // dispatch so each open samples the host at request time, not at release.
 let session = 0;
-async function mountApp(t, { aux = false, initial = "A" } = {}) {
+async function mountApp(t, { aux = false, initial = "A", server = { version: "0.2.5" } } = {}) {
   let app, host = initial;
   const updates = [], reads = [], lists = [], cancelled = [];
   const samples = [], details = [], mismatches = [], snapshots = new Map();
-  const barriers = { images: [], reveals: [] };
+  const barriers = { images: [], reveals: [], settings: [] };
   t.after(async () => {
     window.dispatchEvent(new Event("pagehide"));
     await app?.close();
   });
   const n = dom(t, () => barriers.dense);
+  document.body.append(...Object.values(n));
+  n.settings.showModal = () => { n.settings.open = true; };
+  n.settings.close = () => { n.settings.open = false; };
   const ok = data => ({ content: [], structuredContent: { ok: true, data } });
   const transport = {
     async start() {}, async close() {},
@@ -973,14 +976,16 @@ async function mountApp(t, { aux = false, initial = "A" } = {}) {
       if (id === undefined) return;
       let result;
       if (method === "ui/initialize") {
-        result = { protocolVersion: params.protocolVersion, hostContext: {},
+        result = { protocolVersion: params.protocolVersion, hostContext: { locale: "zh-CN" },
           hostInfo: { name: "mock", version: "1" }, hostCapabilities: { serverTools: {}, ...(aux && { updateModelContext: {} }) } };
       } else if (method === "ui/update-model-context") {
         updates.push({ host, params });
         result = {};
       } else if (params.name === "iris_app_open") {
         samples.push(host);
-        result = ok(barriers.incompleteOpen ? {} : { conversationId: host });
+        result = ok(barriers.incompleteOpen ? {} : { conversationId: host, version: server.version,
+          ...(server.settings && { capabilities: { settings: true }, vaultEpoch: server.settings.vaultEpoch,
+            settingsRevision: server.settings.revision }) });
         barriers.incompleteOpen = false;
         if (barriers.failOpen) {
           barriers.failOpen = false;
@@ -990,6 +995,21 @@ async function mountApp(t, { aux = false, initial = "A" } = {}) {
           barriers.holdOpen = false;
           barriers.release = () => this.onmessage({ jsonrpc: "2.0", id, result });
           return;
+        }
+      } else if (params.name === "iris_app_settings") {
+        const args = params.arguments;
+        barriers.settings.push(args);
+        if (server.error) result = { content: [], isError: true, structuredContent: { ok: false, error: { code: server.error } } };
+        else if (args.action === "preview") {
+          result = ok({ vaultDir: args.vaultDir + "-canonical", kind: "missing", needsCreate: true });
+        } else {
+          const prefs = server.settings;
+          if (args.action === "update") {
+            prefs.revision++;
+            if (args.vaultDir) prefs.vaultEpoch++;
+            for (const key of ["vaultDir", "locale", "hoverDwellMs"]) if (key in args) prefs[key] = args[key];
+          }
+          result = ok({ ...prefs, reloadRequired: !!args.vaultDir });
         }
       } else if (params.name === "iris_app_image" || params.name === "iris_app_reveal") {
         const pending = params.name === "iris_app_image" ? barriers.images : barriers.reveals;
@@ -1006,7 +1026,9 @@ async function mountApp(t, { aux = false, initial = "A" } = {}) {
           return;
         }
         const snapshotId = args.snapshotId ?? "snapshot-" + lists.length;
-        if (args.snapshotId && snapshots.get(snapshotId) !== host) {
+        if (args.vaultEpoch !== server.settings?.vaultEpoch) {
+          result = { content: [], isError: true, structuredContent: { ok: false, error: { code: "VAULT_CHANGED" } } };
+        } else if (args.snapshotId && snapshots.get(snapshotId) !== host) {
           mismatches.push(snapshotId);
           result = { content: [], isError: true, structuredContent: { ok: false, error: { code: "Snapshot context mismatch" } } };
         } else {
@@ -1038,6 +1060,7 @@ async function mountApp(t, { aux = false, initial = "A" } = {}) {
   await tick();
   return {
     n, lists, reads, updates, cancelled, samples, details, mismatches, barriers,
+    hostLocale: locale => app.onhostcontextchanged({ locale }),
     change(id, event = "context") {
       host = id;
       if (event === "focus") window.dispatchEvent(new Event("focus"));

@@ -1,3 +1,5 @@
+import { t } from "./i18n.mjs";
+
 // A host context update replaces the entire previous set. Keep the desired
 // draft separate from its delivery status. A retry never repeats an upload.
 export const MAX_PILLS = 8;
@@ -16,7 +18,7 @@ function pillTitle(item) {
 
 function compactLabel(title, number) {
   const prefix = number ? "▣ " : "🖼 ";
-  const suffix = number ? " · 区域" + number : "";
+  const suffix = number ? t(" · 区域{0}", number) : "";
   const available = 48 - [...prefix, ...suffix].length;
   const chars = Array.from(title);
   return prefix + (chars.length > available ? chars.slice(0, available - 1).join("") + "…" : title) + suffix;
@@ -30,12 +32,12 @@ export function makePill(item, region = null, number = 1) {
   const { sha256 } = item;
   const { width, height } = item.image ?? item;
   if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
-      ![width, height].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error("图片信息无效");
+      ![width, height].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error(t("图片信息无效"));
   let box = null;
   if (region !== null) {
     const { x, y, w, h } = region;
     if (![x, y, w, h].every(Number.isSafeInteger) || x < 0 || y < 0 || w <= 0 || h <= 0 ||
-        x + w > width || y + h > height) throw new Error("区域超出原图");
+        x + w > width || y + h > height) throw new Error(t("区域超出原图"));
     box = { x, y, w, h }; // canonical field order, regardless of caller
   }
   const title = pillTitle(item);
@@ -58,7 +60,7 @@ export class PillSet {
   #autoPending = new Set();
   #waitingAdds = new Map();
   #checks = new Map();
-  #tail = Promise.resolve();
+  #queue;
   #revision = 0;
   #lastSwitch = 0;
   #generation = 0;
@@ -71,12 +73,16 @@ export class PillSet {
   #pendingHost;
   #onChange;
   #status = "idle";
+  #sends = 0;
+  #pendingEdits = 0;
+  #retired = false;
 
-  constructor({ updateModelContext, syncConversation, pendingHost, readConsumption, onChange = () => {} }) {
+  constructor({ updateModelContext, syncConversation, pendingHost, readConsumption, sendQueue, onChange = () => {} }) {
     this.#update = updateModelContext;
     this.#sync = syncConversation;
     this.#pendingHost = pendingHost;
     this.#read = readConsumption;
+    this.#queue = sendQueue ?? { tail: Promise.resolve() };
     this.#onChange = onChange;
   }
 
@@ -85,6 +91,22 @@ export class PillSet {
   get status() { return this.#status; }
   get items() { return this.#draft ? Array.from(this.#draft.pills.values(), item => ({ ...item })) : []; }
   get size() { return this.#draft?.pills.size ?? 0; }
+  get busy() {
+    if (this.#pendingEdits || this.#sends || this.#waitingAdds.size) return true;
+    for (const draft of this.#drafts.values()) {
+      if (draft.pills.size || draft.removalPending) return true;
+    }
+    return false;
+  }
+
+  retire() {
+    this.#retired = true;
+    this.setConversation(null);
+    this.#checks.clear();
+    this.#drafts.clear();
+    this.#waitingAdds.clear();
+    this.#autoPending.clear();
+  }
 
   selection(sha256) {
     let fullIndex = 0, regionCount = 0, index = 0;
@@ -147,13 +169,21 @@ export class PillSet {
   // invalidates earlier waits for this key, never a poll or an unrelated edit.
   watchRemoval(sha256, regionKey) {
     const key = pillKey(sha256, regionKey);
+    const wasBusy = this.busy;
     const edits = this.#waitingAdds.get(key) ?? { waiters: 0, removals: 0 };
     const version = edits.removals;
     this.#waitingAdds.set(key, edits);
     edits.waiters++;
+    if (!this.#retired && !wasBusy) this.#onChange();
+    let released = false;
     return {
       get removed() { return edits.removals !== version; },
-      release: () => { if (--edits.waiters === 0) this.#waitingAdds.delete(key); },
+      release: () => {
+        if (released) return;
+        released = true;
+        if (--edits.waiters === 0 && this.#waitingAdds.get(key) === edits) this.#waitingAdds.delete(key);
+        if (!this.#retired && !this.busy) this.#onChange();
+      },
     };
   }
 
@@ -163,76 +193,118 @@ export class PillSet {
     const pending = this.#pendingHost?.();
     // A failed check is a hard stop, not a promise that can be awaited.
     if (pending === true) return "changed";
+    let counted = false;
     if (pending) {
-      try { await pending; } catch { return "failed"; }
+      const wasBusy = this.busy;
+      this.#pendingEdits++;
+      counted = true;
+      if (!wasBusy) this.#onChange();
     }
-    const reason = this.blocked(ticket, receipt);
-    if (reason) return reason;
-    if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
-    const { pills, nextRegion } = this.#draft;
-    const pill = makePill(item, region, nextRegion);
-    // A consumed item must not occupy the last slot or block a manual re-add.
-    // Ordinary edits are checked in #send, just before the actual dispatch.
-    if (this.#read && (pills.has(pill.key) || pills.size >= MAX_PILLS)) {
-      const wait = this.watchRemoval(pill.sha256, pill.regionKey);
-      try { await this.checkConsumption(); } catch { /* retain on uncertain delivery */ }
-      finally { wait.release(); }
-      const changed = this.blocked(ticket, receipt);
-      if (changed) return changed;
-      if (wait.removed) return "superseded";
+    try {
+      if (pending) {
+        try { await pending; } catch { return "failed"; }
+      }
+      const reason = this.blocked(ticket, receipt);
+      if (reason) return reason;
+      if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
+      const { pills, nextRegion } = this.#draft;
+      const pill = makePill(item, region, nextRegion);
+      // A consumed item must not occupy the last slot or block a manual re-add.
+      // Ordinary edits are checked in #send, just before the actual dispatch.
+      if (this.#read && (pills.has(pill.key) || pills.size >= MAX_PILLS)) {
+        const wait = this.watchRemoval(pill.sha256, pill.regionKey);
+        try { await this.checkConsumption(); } catch { /* retain on uncertain delivery */ }
+        finally { wait.release(); }
+        const changed = this.blocked(ticket, receipt);
+        if (changed) return changed;
+        if (wait.removed) return "superseded";
+      }
+      if (pills.has(pill.key)) return "duplicate";
+      if (pills.size >= MAX_PILLS) return "full";
+      if (region) {
+        // Another ROI may have been added during the capacity check.
+        pill.number = this.#draft.nextRegion++;
+        if (pill.number !== nextRegion) pill.label = compactLabel(pill.title, pill.number);
+      }
+      const entry = { ...pill, instanceId: ++this.#nextInstance,
+        attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
+      pills.set(pill.key, entry);
+      if (receipt) this.#autoPending.add(pill.key);
+      const sent = this.#send(ticket, receipt);
+      // The first synchronous render hands the source to the preview cache.
+      // Never retain a File or decoded bitmap in a conversation draft.
+      delete entry.preview;
+      return sent;
+    } finally {
+      if (counted) {
+        this.#pendingEdits--;
+        if (!this.#retired && !this.busy) this.#onChange();
+      }
     }
-    if (pills.has(pill.key)) return "duplicate";
-    if (pills.size >= MAX_PILLS) return "full";
-    if (region) {
-      // Another ROI may have been added during the capacity check.
-      pill.number = this.#draft.nextRegion++;
-      if (pill.number !== nextRegion) pill.label = compactLabel(pill.title, pill.number);
-    }
-    const entry = { ...pill, instanceId: ++this.#nextInstance,
-      attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
-    pills.set(pill.key, entry);
-    if (receipt) this.#autoPending.add(pill.key);
-    const sent = this.#send(ticket, receipt);
-    // The first synchronous render hands the source to the preview cache.
-    // Never retain a File or decoded bitmap in a conversation draft.
-    delete entry.preview;
-    return sent;
   }
 
   async remove(key) {
     const pending = this.#pendingHost?.();
     if (pending === true) return "changed";
+    let counted = false;
     if (pending) {
-      const ticket = this.ticket(), item = this.#draft?.pills.get(key);
-      try { await pending; } catch { return "failed"; }
-      if (this.blocked(ticket)) return "changed";
-      if (this.#draft?.pills.get(key) !== item) return "superseded";
+      const wasBusy = this.busy;
+      this.#pendingEdits++;
+      counted = true;
+      if (!wasBusy) this.#onChange();
     }
-    if (!this.#draft?.pills.delete(key)) return "absent";
-    const waiting = this.#waitingAdds.get(key);
-    if (waiting) waiting.removals++;
-    this.#autoPending.delete(key);
-    if (!this.size) return this.clear();
-    this.#draft.removalPending = true;
-    return this.#send();
+    try {
+      if (pending) {
+        const ticket = this.ticket(), item = this.#draft?.pills.get(key);
+        try { await pending; } catch { return "failed"; }
+        if (this.blocked(ticket)) return "changed";
+        if (this.#draft?.pills.get(key) !== item) return "superseded";
+      }
+      if (!this.#draft?.pills.delete(key)) return "absent";
+      const waiting = this.#waitingAdds.get(key);
+      if (waiting) waiting.removals++;
+      this.#autoPending.delete(key);
+      if (!this.size) return this.clear();
+      this.#draft.removalPending = true;
+      return this.#send();
+    } finally {
+      if (counted) {
+        this.#pendingEdits--;
+        if (!this.#retired && !this.busy) this.#onChange();
+      }
+    }
   }
 
   async clear() {
     const pending = this.#pendingHost?.();
     if (pending === true) return "changed";
+    let counted = false;
     if (pending) {
-      const ticket = this.ticket();
-      try { await pending; } catch { return "failed"; }
-      const reason = this.blocked(ticket);
-      if (reason) return reason;
+      const wasBusy = this.busy;
+      this.#pendingEdits++;
+      counted = true;
+      if (!wasBusy) this.#onChange();
     }
-    ++this.#generation;
-    if (!this.#draft) return "missing";
-    this.#draft.pills.clear();
-    this.#autoPending.clear();
-    this.#draft.nextRegion = 1;
-    this.#draft.removalPending = true;
-    return this.#send();
+    try {
+      if (pending) {
+        const ticket = this.ticket();
+        try { await pending; } catch { return "failed"; }
+        const reason = this.blocked(ticket);
+        if (reason) return reason;
+      }
+      ++this.#generation;
+      if (!this.#draft) return "missing";
+      this.#draft.pills.clear();
+      this.#autoPending.clear();
+      this.#draft.nextRegion = 1;
+      this.#draft.removalPending = true;
+      return this.#send();
+    } finally {
+      if (counted) {
+        this.#pendingEdits--;
+        if (!this.#retired && !this.busy) this.#onChange();
+      }
+    }
   }
 
   retry() { return this.#draft ? this.#send() : Promise.resolve("missing"); }
@@ -263,13 +335,13 @@ export class PillSet {
         const current = await this.#sync();
         if (this.#generation === generation) this.setConversation(current);
       }
-      throw new Error("对话已切换");
+      throw new Error(t("对话已切换"));
     }
     if (result?.conversationId !== ticket.conversationId || !result.vaultKey ||
         typeof result.epoch !== "string" || !result.epoch || !Number.isSafeInteger(result.seq) || result.seq < 0 ||
         !Array.isArray(result.consumed) || result.consumed.length !== items.length ||
         !result.consumed.every(n => n === null || (Number.isSafeInteger(n) && n > 0 && n <= result.seq))) {
-      throw new Error("无法确认当前对话的图片状态");
+      throw new Error(t("无法确认当前对话的图片状态"));
     }
     return result;
   }
@@ -292,7 +364,7 @@ export class PillSet {
   async #checkItems(ticket, items) {
     const { epoch, vaultKey, consumed } = await this.#watermark(ticket, items);
     if (this.blocked(ticket)) return;
-    if (items.some(item => item.vaultKey !== vaultKey)) throw new Error("当前资料库已切换");
+    if (items.some(item => item.vaultKey !== vaultKey)) throw new Error(t("当前资料库已切换"));
     this.pruneConsumed(items.map(({ key, regionKey, instanceId }, i) => ({
       ...ticket, key, regionKey, instanceId, vaultKey, epoch, consumedSeq: consumed[i],
     })));
@@ -317,13 +389,21 @@ export class PillSet {
   }
 
   #send(ticket = this.ticket(), receipt) {
+    this.#sends++;
     const revision = ++this.#revision;
     const snapshot = Array.from(this.#draft.pills.values());
     this.#publish("syncing");
-    this.#tail = this.#tail.then(async () => {
+    let decremented = false;
+    const finishSend = () => {
+      if (decremented) return;
+      decremented = true;
+      this.#sends--;
+    };
+    const run = async () => {
       // The host replaces its whole context. Only the newest unsent
       // snapshot may be delivered, even when a non-final pill was removed.
-      const stale = () => this.blocked(ticket, receipt) ?? (revision !== this.#revision ? "superseded" : null);
+      const stale = () => this.#retired ? "changed"
+        : this.blocked(ticket, receipt) ?? (revision !== this.#revision ? "superseded" : null);
       if (stale()) return stale();
       let status;
       try {
@@ -331,10 +411,11 @@ export class PillSet {
           await this.checkConsumption();
           if (stale()) return stale();
         }
-        // A queued snapshot may have been waiting for the previous host ACK.
+        // A queued snapshot may have been waiting for the previous host ACK
+        // (including an in-flight update from a retired vault generation).
         if (this.#sync) {
           const id = await this.#sync();
-          if (!this.blocked(ticket)) this.setConversation(id);
+          if (!this.#retired && !this.blocked(ticket)) this.setConversation(id);
         }
         // Cross-check the queued identity, the server's begin binding and
         // the latest host-confirmed identity immediately before sending.
@@ -344,14 +425,15 @@ export class PillSet {
         // Retrying a fully consumed draft without such an edit stays local.
         const items = snapshot.filter(item => this.#draft.pills.get(item.key) === item);
         if (!items.length && !this.#draft.removalPending) {
+          finishSend();
           this.#publish("idle");
           return "idle";
         }
-        const content = items.map(({ text, label }) => ({
-          type: "text", text, _meta: { "com.google.antigravity/ui": { label } },
+        const content = items.map(({ text, title, number }) => ({
+          type: "text", text, _meta: { "com.google.antigravity/ui": { label: compactLabel(title, number) } },
         }));
         const reply = await this.#update({ content });
-        if (!reply?.isError && !this.blocked(ticket, receipt)) {
+        if (!reply?.isError && !this.#retired && !this.blocked(ticket, receipt)) {
           if (revision === this.#revision) this.#draft.removalPending = false;
           // ACK and baseline binding are separate. A transport failure after
           // ACK leaves a retryable draft, not an unacknowledged auto-upload.
@@ -366,10 +448,10 @@ export class PillSet {
           // A newer revision can retain some instances of this very ACK.
           if (this.#read && unbound.length) {
             const baseline = await this.#watermark(ticket, [], justAckedAuto);
-            const changed = this.blocked(ticket, receipt);
+            const changed = this.#retired ? "changed" : this.blocked(ticket, receipt);
             if (changed) return changed;
             if (items.some(item => item.vaultKey && item.vaultKey !== baseline.vaultKey)) {
-              throw new Error("当前资料库已切换");
+              throw new Error(t("当前资料库已切换"));
             }
             for (const item of unbound) {
               if (this.#draft.pills.get(item.key) !== item || item.attachedSeq !== null) continue;
@@ -384,9 +466,12 @@ export class PillSet {
         status = "failed";
       }
       if (stale()) return stale();
+      finishSend();
       if (revision === this.#revision) this.#publish(status);
       return status;
-    });
-    return this.#tail;
+    };
+    const next = this.#queue.tail.then(run, run);
+    this.#queue.tail = next.catch(() => {});
+    return next.finally(finishSend);
   }
 }

@@ -20,9 +20,14 @@ const collator = new Intl.Collator("zh-CN", { numeric: true });
 const invalid = message => { throw new InvalidParamsError(message); };
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const key = () => randomBytes(18).toString("base64url");
-const root = { kind: "root", nodeId: "root", name: "图片资料库" };
+const root = { kind: "root", nodeId: "root", nameKey: "library", name: "Image library" };
 const libraries = new Map();
 const snapshots = new Map();
+
+export function invalidateCatalog(id) {
+  libraries.delete(id);
+  for (const [key, page] of snapshots) if (page.vault === id) snapshots.delete(key);
+}
 
 function library(vault) {
   const id = vault.physicalKey;
@@ -32,8 +37,7 @@ function library(vault) {
   if (libraries.size > 8) {
     // A snapshot is only usable while its issuer can still resolve its IDs.
     const oldest = libraries.keys().next().value;
-    libraries.delete(oldest);
-    for (const [key, page] of snapshots) if (page.vault === oldest) snapshots.delete(key);
+    invalidateCatalog(oldest);
   }
   return state;
 }
@@ -247,7 +251,7 @@ function breadcrumbs(state, node, best) {
     const parent = { kind: "project", project: node.project };
     path.push({ kind: parent.kind, name: label(node.project), nodeId: issue(state, parent) });
   }
-  if (node !== root) path.push({ kind: node.kind, name: nodeName(node, best), nodeId: node.nodeId });
+  if (node !== root) path.push({ kind: node.kind, ...nodeName(node, best), nodeId: node.nodeId });
   return path;
 }
 
@@ -308,15 +312,32 @@ function prefer(best, member) {
 
 // Rank on the complete membership, independent of the current search and
 // filters. If no meaningful title exists, the latest member wins the tie.
+// Generated labels use stable English fallbacks for search and sorting, not
+// the App's transient language. Never interpret a project/title as a key.
+function searchNames(descriptor) {
+  const out = [descriptor.name];
+  if (descriptor.nameKey === "unlinked") out.push("未关联对话的本地图片");
+  else if (descriptor.nameKey === "untitled") out.push("未命名对话");
+  else if (descriptor.nameKey === "dated" && Number.isFinite(descriptor.nameMs)) {
+    const date = new Date(descriptor.nameMs);
+    out.push(
+      `${date.getMonth() + 1}月${date.getDate()}日的对话`,
+      `${date.toLocaleDateString("zh-CN", { month: "long", day: "numeric" })}的对话`,
+      `Conversation on ${date.toLocaleDateString("en", { month: "long", day: "numeric" })}`,
+    );
+  }
+  return out;
+}
+
 function nodeName({ kind, project, conversationId }, best, resolveTitle) {
-  if (kind === "project") return label(project);
-  if (kind === "unlinked") return "未关联对话的本地图片";
+  if (kind === "project") return { name: label(project) };
+  if (kind === "unlinked") return { nameKey: "unlinked", name: "Unlinked local images" };
   const resolved = resolveTitle?.(conversationId)?.trim();
-  if (resolved) return label(resolved);
-  if (best?.text) return best.text;
-  if (!Number.isFinite(best?.ms)) return "未命名对话";
+  if (resolved) return { name: label(resolved) };
+  if (best?.text) return { name: best.text };
+  if (!Number.isFinite(best?.ms)) return { nameKey: "untitled", name: "Untitled conversation" };
   const date = new Date(best.ms);
-  return (date.getMonth() + 1) + "月" + date.getDate() + "日的对话";
+  return { nameKey: "dated", nameMs: best.ms, name: "Conversation " + (date.getMonth() + 1) + "/" + date.getDate() };
 }
 
 function facets(item, projects, args) {
@@ -370,15 +391,17 @@ function folders(state, catalog, node, args, host) {
     if (!members.length) continue;
     members.sort(recentFirst);
     const activity = members[0].ms === -Infinity ? null : members[0].activity;
-    const name = nodeName(row, row.best);
-    if (query && !fold(kind === "project" ? project : name).includes(query) && !fold(conversationId ?? "").includes(query)) continue;
+    const descriptor = nodeName(row, row.best);
+    const { name } = descriptor;
+    const matchName = kind === "project" ? [project] : searchNames(descriptor);
+    if (query && !matchName.some(candidateName => fold(candidateName).includes(query)) && !fold(conversationId ?? "").includes(query)) continue;
     const chosen = [row.lead.item];
     for (const { item } of members) {
       if (chosen.length === 4) break;
       if (item !== row.lead.item) chosen.push(item);
     }
     const entry = {
-      kind, name, group: kind === "unlinked" ? kind : kind + "s", activity, count: members.length,
+      kind, ...descriptor, group: kind === "unlinked" ? kind : kind + "s", activity, count: members.length,
       nodeId: issue(state, row), covers: chosen.map(cover),
       ...(conversationId && { conversationId, shortId: catalog.shortIds.get(conversationId), current: conversationId === host }),
     };
@@ -429,10 +452,10 @@ function projectRows(rows) {
     for (const name of names) {
       let bucket = buckets.get(name);
       if (!bucket) {
-        // A truncated label (including the literal "未标记项目") is not an ID.
+        // A truncated label (including the literal "Unassigned") is not an ID.
         bucket = {
           groupKey: name === null ? "unassigned" : sha256Buffer(JSON.stringify(name)),
-          groupLabel: name === null ? "未标记项目" : label(name), rows: [],
+          groupLabel: name === null ? "Unassigned" : label(name), rows: [],
         };
         buckets.set(name, bucket);
       }
@@ -450,8 +473,8 @@ function albumRow(page, row, compact = false) {
   const { item, value, hit } = row;
   let { groupKey = null, groupLabel = null } = row;
   if (page.groupBy === "size") {
-    [groupKey, groupLabel] = item.bytes >= 2_000_000 ? ["large", "大图"] :
-      item.bytes >= 500_000 ? ["medium", "中图"] : ["small", "小图"];
+    [groupKey, groupLabel] = item.bytes >= 2_000_000 ? ["large", "Large"] :
+      item.bytes >= 500_000 ? ["medium", "Medium"] : ["small", "Small"];
   }
   // Days are local to the browser, not the server. No UTC day grouping.
   const sortMs = ["firstSeenAt", "lastSeenAt", "fileMtime", "project"].includes(page.sortBy) ? value : null;

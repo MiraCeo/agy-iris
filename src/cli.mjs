@@ -5,6 +5,7 @@
  */
 
 import { cropRef, overviewRef, layoutOptions } from "./imaging.mjs";
+import { resolveConfig } from "./config.mjs";
 import { SERVER_INFO, inspectReport, isDirectExecution, needsRecovery, resolveNoteAction, startStdioServer, toolError } from "./mcp-server.mjs";
 import { IrisVault } from "./vault.mjs";
 import { recordResult } from "./operation-log.mjs";
@@ -30,7 +31,8 @@ Crop overlap always defaults to 60 px (120 suggested for long strips).
 Grid extends each internal edge by overlap, sharing 2×overlap.
 
 Environment:
-  AGY_IRIS_VAULT      Override default vault directory (default: D:\\agy-iris-vault)
+  AGY_IRIS_CONFIG     Absolute preferences file (default: ~/.agy-iris/config.json)
+  AGY_IRIS_VAULT      Override saved vault directory (default: ~/.agy-iris-vault)
   AGY_IRIS_MAX_CROPS  LRU limit for managed derived files in crops/ (default: 120)
   AGY_IRIS_OVERVIEW_MAX_SIDE  Overview budget in pixels (256..2000, default: 2000)
 `);
@@ -175,11 +177,8 @@ export function parseArgs(argv) {
 function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
   if (!command || flags.help || command === "help") return printHelp();
-  if (command === "mcp") {
-    if (flags.vault) process.env.AGY_IRIS_VAULT = flags.vault;
-    return startStdioServer();
-  }
-  const vault = new IrisVault(flags.vault);
+  if (command === "mcp") return startStdioServer({ vaultDir: flags.vault });
+  const vault = new IrisVault(resolveConfig({ vaultDir: flags.vault }).root);
   const started = performance.now();
   let result;
   try {

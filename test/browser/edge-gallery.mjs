@@ -61,12 +61,15 @@ function host({ source, aux, dark }) {
     if (method === "ui/initialize") return reply({
       protocolVersion: params.protocolVersion, hostInfo: { name: "offline", version: "1" },
       hostCapabilities: { serverTools: {}, ...(aux && { updateModelContext: {} }) },
-      hostContext: { theme: dark ? "dark" : "light" },
+      hostContext: { theme: dark ? "dark" : "light", locale: "zh-CN" },
     });
     if (method === "ui/update-model-context") return reply({});
     const a = params.arguments;
     switch (params.name) {
-      case "iris_app_open": return ok({ conversationId: window.conversation });
+      case "iris_app_open": return ok({ conversationId: window.conversation, version: "0.3.0",
+        vaultEpoch: 1, settingsRevision: 1, capabilities: { settings: true } });
+      case "iris_app_settings": return ok({ revision: 1, vaultEpoch: 1, vaultSource: "default",
+        vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" });
       case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null) });
       case "iris_app_reveal":
         window.revealed = a.sha256;

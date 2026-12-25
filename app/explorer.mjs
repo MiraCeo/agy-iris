@@ -1,4 +1,5 @@
-import { albumGroup, createThumbnails, folderCard, imageCard } from "./gallery.mjs";
+import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
+import { albumGroup, createThumbnails, folderCard, folderName, imageCard } from "./gallery.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { scrollState } from "./scroll-state.mjs";
 import { el, icon } from "./ui.mjs";
@@ -7,7 +8,8 @@ const root = { kind: "root", name: "资料库" };
 const CURRENT = { kind: "current", name: "当前对话" };
 // A server-issued conversation (even one marked current) can be a project
 // intersection. Never reinterpret its id or infer a parent for CURRENT.
-const issued = ({ nodeId, name, kind }) => ({ kind: "issued", type: kind, nodeId, name });
+const issued = ({ nodeId, name, nameKey, nameMs, kind }) => ({ kind: "issued", type: kind, nodeId, name, nameKey, nameMs });
+const nodeName = node => node.kind === "issued" ? folderName(node) : t(node.name);
 const groups = { projects: "项目", conversations: "对话", unlinked: "未关联对话" };
 const filters = ["project", "client", "tag", "noteStatus"];
 const imageFields = {
@@ -112,8 +114,8 @@ export function createGallery(options) {
     const { browseNode, world, query, groupBy } = state;
     const count = Object.keys(state.filters).length;
     toggle.classList.toggle("active", state.deep || count > 0);
-    toggle.setAttribute("aria-label", "排序与筛选 · " + count + " 项筛选" + (state.deep ? " · 同时搜索详细笔记" : ""));
-    get("filter-label").textContent = count ? "筛选 · " + count : "筛选";
+    bind(toggle, "aria-label", () => t("排序与筛选 · {0} 项筛选", count) + (state.deep ? t(" · 同时搜索详细笔记") : ""));
+    setText(get("filter-label"), count ? msg("筛选 · {0}", count) : msg("筛选"));
     pressed("folders", !album());
     pressed("overview", album());
     get("trail").hidden = get("layout").hidden = get("project-field").hidden = get("client-field").hidden = album();
@@ -126,28 +128,29 @@ export function createGallery(options) {
     get("search-scope").hidden = !query || !local();
     pressed("local", !world);
     pressed("world", world);
-    get("local").textContent = current() || browseNode?.type === "conversation"
-      ? "此对话" : browseNode?.type === "project" ? "此项目" : "此目录";
-    search.placeholder = world || album() ? "搜索全部图片" : current() ? "搜索当前对话"
-      : browseNode.kind === "root" ? "搜索文件夹、对话 ID 或图片" : "搜索“" + browseNode.name + "”";
+    setText(get("local"), msg(current() || browseNode?.type === "conversation"
+      ? "此对话" : browseNode?.type === "project" ? "此项目" : "此目录"));
+    bind(search, "placeholder", world || album() ? msg("搜索全部图片") : current() ? msg("搜索当前对话")
+      : browseNode.kind === "root" ? msg("搜索文件夹、对话 ID 或图片") : msg("搜索“{0}”", () => nodeName(browseNode)));
     deep.disabled = !state.draft;
     deep.checked = state.deep;
     get("run-search").hidden = !state.deep && state.draft === query;
-    get("run-search").textContent = state.draft === query ? "搜索" : "按 Enter 搜索";
+    setText(get("run-search"), msg(state.draft === query ? "搜索" : "按 Enter 搜索"));
     const fields = groupBy === "date" ? dateFields : view() === "folders" ? folderFields : inThread()
       ? { ...imageFields, conversationActivity: "本对话最近记录" } : imageFields;
     const activeSort = sorting();
     if (!album() && !Object.hasOwn(fields, activeSort.sortBy)) activeSort.sortBy = "lastSeenAt";
     sort.replaceChildren(...Object.entries(fields).map(([key, label]) => {
-      const option = el("option", "", label);
+      const option = el("option", "", msg(label));
       option.value = key;
       return option;
     }));
     sort.value = activeSort.sortBy;
     const asc = activeSort.order === "asc";
     order.textContent = asc ? "↑" : "↓";
-    order.title = asc ? "升序 · 切换到降序" : "降序 · 切换到升序";
-    order.setAttribute("aria-label", order.title);
+    const instruction = msg(asc ? "升序 · 切换到降序" : "降序 · 切换到升序");
+    bind(order, "title", instruction);
+    bind(order, "aria-label", instruction);
     get("back").disabled = !folders.backStack.length;
     get("forward").disabled = !folders.forwardStack.length;
     get("home").hidden = !aux || !(options.hasConversation?.() ?? linked);
@@ -157,8 +160,8 @@ export function createGallery(options) {
     const crumbs = get("crumbs");
     crumbs.replaceChildren();
     state.path.forEach((node, i) => {
-      const link = el("button", "", node.name);
-      link.title = node.name;
+      const link = el("button", "", () => nodeName(node));
+      bind(link, "title", () => nodeName(node));
       link.onclick = () => openPath(i);
       if (i) crumbs.append("›");
       if (i === state.path.length - 1) link.setAttribute("aria-current", "page");
@@ -225,9 +228,9 @@ export function createGallery(options) {
     empty.hidden = false;
     const art = el("span", "illustration");
     art.append(icon(action ? "search" : "image", 32));
-    empty.replaceChildren(art, el("strong", "", title), el("p", "", hint));
+    empty.replaceChildren(art, el("strong", "", msg(title)), el("p", "", typeof hint === "function" ? hint : msg(hint)));
     if (action) {
-      const btn = el("button", "btn", label);
+      const btn = el("button", "btn", msg(label));
       btn.onclick = action;
       empty.append(btn);
     }
@@ -245,17 +248,18 @@ export function createGallery(options) {
       // The server groups before pagination. Insert headings at boundaries
       // without reordering this page or a mixed search result.
       if (album()) {
-        const heading = albumGroup(item, state.groupBy, now);
+        const groupBy = state.groupBy;
+        const heading = albumGroup(item, groupBy, now);
         key = heading.key;
         if (key != null && key !== group) {
           const continued = group === undefined && cursor.stack.at(-1).previousGroup === key;
-          images.append(el("h3", "group", heading.label + (continued ? "（续）" : "")));
+          images.append(el("h3", "group", () => albumGroup(item, groupBy, now).label + (continued ? t("（续）") : "")));
           group = key;
         }
         cursor.lastGroup = key;
       } else if (counts && item.group && item.group !== group) {
         group = item.group;
-        images.append(el("h3", "group", groups[group] + " " + counts[group]));
+        images.append(el("h3", "group", () => t(groups[item.group]) + " " + counts[item.group]));
       }
       const card = item.nodeId ? folderCard(item, { enter })
         : imageCard(item, { ...options, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
@@ -266,12 +270,13 @@ export function createGallery(options) {
   }
   function renderMatches(data) {
     const cursor = state.pages.folders;
-    const title = el("h3", "group", "文件夹 · " + data.total);
+    const title = el("h3", "group", msg("文件夹 · {0}", data.total));
     for (const forward of [false, true]) {
       const btn = el("button", "btn icon-only");
       btn.append(icon(forward ? "chevron-right" : "chevron-left"));
-      btn.title = forward ? "下一页文件夹" : "上一页文件夹";
-      btn.setAttribute("aria-label", btn.title);
+      const label = msg(forward ? "下一页文件夹" : "上一页文件夹");
+      bind(btn, "title", label);
+      bind(btn, "aria-label", label);
       btn.disabled = forward ? cursor.next == null : cursor.stack.length === 1;
       btn.onclick = () => turn(forward, "folders");
       if (cursor.next != null || cursor.stack.length > 1) title.append(btn);
@@ -283,8 +288,8 @@ export function createGallery(options) {
   function progress(data) {
     meter.max = data.totalCandidates || 1;
     meter.value = data.scanned;
-    get("checked").textContent = "已检查 " + data.scanned + " / " + data.totalCandidates + " 张" +
-      (data.skipped ? " · 跳过 " + data.skipped : "");
+    setText(get("checked"), () => t("已检查 {0} / {1} 张", data.scanned, data.totalCandidates) +
+      (data.skipped ? t(" · 跳过 {0}", data.skipped) : ""));
   }
 
   async function read(type, force, signal) {
@@ -327,7 +332,7 @@ export function createGallery(options) {
       if (!detailed || data.items.length || cursor.next == null) return data;
       // Deep-search cursors count candidates, not hits. A bounded slice can
       // yield no rows. Only nonempty pages belong in the Back stack.
-      if (!(cursor.next > offset) || !cursor.snapshotId) throw new Error("无效的扫描进度");
+      if (!(cursor.next > offset) || !cursor.snapshotId) throw new Error(t("无效的扫描进度"));
       entry.offset = cursor.next;
     }
   }
@@ -346,31 +351,31 @@ export function createGallery(options) {
     if (state.browseNode?.kind === "issued" && data.conversationTotal && data.conversationNodeId && !state.world) {
       const all = get("all-in-thread");
       all.hidden = false;
-      all.textContent = "查看此对话全部 " + data.conversationTotal + " 张 →";
+      setText(all, msg("查看此对话全部 {0} 张 →", data.conversationTotal));
       all.onclick = () => {
-        const node = { nodeId: data.conversationNodeId, name: state.browseNode.name, kind: "conversation" };
+        const node = { ...state.browseNode, nodeId: data.conversationNodeId, kind: "conversation" };
         return go([root, issued(node)]);
       };
     }
     const unknown = get("unresolved");
     const unresolved = Math.max(0, ...[data.unresolvedCount, matches?.unresolvedCount].filter(Number.isSafeInteger));
     unknown.hidden = album() || !unresolved;
-    if (!unknown.hidden) unknown.textContent = unresolved + " 张图片的归属暂未确认，可在「总览」中查看。";
+    if (!unknown.hidden) setText(unknown, msg("{0} 张图片的归属暂未确认，可在「总览」中查看。", unresolved));
     if (matches?.items.length) {
       renderMatches(matches);
-      images.append(el("h3", "group", "图片 · " + data.total));
+      images.append(el("h3", "group", msg("图片 · {0}", data.total)));
     }
     render(data.items, type === "folders" && data.groupCounts);
     const { before } = cursor.stack.at(-1);
     const continued = state.deep && !data.scanComplete && cursor.next != null;
     const hasPrevious = cursor.stack.length > 1;
     pager.hidden = !(hasPrevious || data.nextOffset !== null);
-    get("range").textContent = pager.hidden ? "" : continued ? "已找到 " + data.total + " 张 ·" :
-      data.items.length ? (before + 1) + "–" + cursor.after + " / " + data.total : "共 " + data.total + " 张";
+    setText(get("range"), pager.hidden ? "" : continued ? msg("已找到 {0} 张 ·", data.total) :
+      data.items.length ? (before + 1) + "–" + cursor.after + " / " + data.total : msg("共 {0} 张", data.total));
     previous.disabled = !hasPrevious;
     previous.hidden = continued && !hasPrevious;
     more.disabled = cursor.next == null;
-    more.textContent = continued ? "继续检查" : "下一页";
+    setText(more, msg(continued ? "继续检查" : "下一页"));
     more.append(icon("chevron-right"));
     if (data.items.length) return;
     if (current() && !state.world && !linked) {
@@ -411,8 +416,8 @@ export function createGallery(options) {
     scan.hidden = stop.hidden = false;
     meter.hidden = true;
     const p = state.pages.images.progress;
-    get("checked").textContent = "已停止 · " + (p?.scanned ?? 0) + "/" + (p?.totalCandidates ?? "…");
-    stop.textContent = "继续检查";
+    setText(get("checked"), msg("已停止 · {0}/{1}", p?.scanned ?? 0, p?.totalCandidates ?? "…"));
+    setText(stop, msg("继续检查"));
   }
   async function load(force = false, position = { scrollTop: 0 }, focus) {
     invalidate();
@@ -429,10 +434,10 @@ export function createGallery(options) {
     images.setAttribute("aria-busy", "true");
     if (state.deep) {
       scan.hidden = stop.hidden = meter.hidden = false;
-      stop.textContent = "停止";
+      setText(stop, msg("停止"));
       if (state.pages.images.progress) progress(state.pages.images.progress);
       else {
-        get("checked").textContent = "已检查 0 / … 张";
+        setText(get("checked"), msg("已检查 {0} / {1} 张", 0, "…"));
         meter.removeAttribute("value");
       }
     }
@@ -454,13 +459,13 @@ export function createGallery(options) {
       if (signal.aborted) return;
       listing.abort();
       if (err.code === "SNAPSHOT_EXPIRED" && !force) {
-        notify?.("分页快照已过期，已返回第一页");
+        notify?.(t("分页快照已过期，已返回第一页"));
         return refresh(true);
       }
       clearCards();
       if (options.hostUnconfirmed?.()) {
         message("尚未确认当前对话", "请重新确认对话后再浏览图库。", () => refresh(true), "重新确认");
-      } else message("无法读取图库", "请检查资料库连接后重试。", () => refresh(true), "重新加载");
+      } else message("无法读取图库", () => errorLabel(err.code, "请检查资料库连接后重试。"), () => refresh(true), "重新加载");
     } finally {
       if (signal === listing?.signal) {
         listing = resume = undefined;

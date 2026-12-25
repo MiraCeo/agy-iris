@@ -15,6 +15,25 @@ import { IrisVault } from "../src/vault.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_PATH = path.join(REPO_ROOT, "src", "cli.mjs");
 
+test("CLI resolves --vault ahead of the environment without persisting either override", async t => {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-cli-settings-")));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, "prefs", "config.json");
+  const explicit = path.join(home, "explicit"), saved = path.join(home, "saved");
+  const env = { ...process.env, HOME: home, USERPROFILE: home,
+    AGY_IRIS_CONFIG: file, AGY_IRIS_VAULT: path.join(home, "env") };
+  const preference = JSON.stringify({ schemaVersion: 1, revision: 3, locale: "en", hoverDwellMs: 0, vaultDir: saved });
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, preference);
+  const ref = path.join(home, "sample.png");
+  fs.writeFileSync(ref, PNG.sync.write(new PNG({ width: 1, height: 1 })));
+  const inspect = async (...args) => JSON.parse(await runNode(home, [CLI_PATH, "inspect", ref, ...args], undefined, env));
+  assert.equal((await inspect("--vault", explicit)).vaultDir, explicit);
+  assert.equal((await inspect()).vaultDir, env.AGY_IRIS_VAULT);
+  assert.equal(fs.existsSync(saved), false);
+  assert.equal(fs.readFileSync(file, "utf8"), preference);
+});
+
 test("overview-only flags fail before dispatch, even for mcp and empty commands", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-cli-flags-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

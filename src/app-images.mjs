@@ -127,7 +127,7 @@ export async function probeAppImage(vault, item, signal) {
   const expected = { sha256, blobRelPath, format, mimeType, width, height, bytes, bitDepth, exifOrientation,
     interlace, supportedJPEG, estimatedDecoderBytes };
   const file = vault.absPath(blobRelPath);
-  const key = JSON.stringify(["probe", vault.physicalKey, expected]);
+  const key = JSON.stringify(["probe", vault.physicalKey, vault.vaultEpoch, expected]);
   return coalesce(key, signal, shared => enqueue({ root: vault.root, file, expected, probe: true }, shared));
 }
 
@@ -281,9 +281,9 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
     }
     const { width, height, format, bytes } = item;
     const expected = { sha256, width, height, format, bytes };
-    const job = { root: vault.root, file, expected, plan, tier, offset, maxBytes };
+    const job = { root: vault.root, vaultEpoch: vault.vaultEpoch, file, expected, plan, tier, offset, maxBytes };
     if (tier === "thumb") {
-      const key = JSON.stringify([tier, vault.physicalKey, expected, stat.ino, stat.mtimeMs, stat.ctimeMs]);
+      const key = JSON.stringify([tier, vault.physicalKey, vault.vaultEpoch, expected, stat.ino, stat.mtimeMs, stat.ctimeMs]);
       const png = await coalesce(key, signal, shared => thumbnail(vault, job, shared));
       if (offset > png.length) throw failure("INVALID_PARAMS");
       chunk = png.subarray(offset, offset + maxBytes);

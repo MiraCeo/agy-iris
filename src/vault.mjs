@@ -16,6 +16,7 @@ import {
 } from "./headers.mjs";
 import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
 import { uploadStats } from "./app-upload.mjs";
+import { resolveConfig } from "./config.mjs";
 import { indexCandidates, indexFilters, inConversation, skippableNoteError, timestamp } from "./index-query.mjs";
 import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
@@ -26,7 +27,7 @@ import {
 
 export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, sha256Buffer };
 
-export const DEFAULT_VAULT_DIR = "D:\\agy-iris-vault";
+export { DEFAULT_VAULT_DIR } from "./config.mjs";
 export const INDEX_SCHEMA_VERSION = 1;
 export const NOTE_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_CROPS = 120;
@@ -53,8 +54,9 @@ const CROP_GRACE_MS = 5000;
 const DELIVERY_LOCK_TIMEOUT_MS = 1000;
 
 export function resolveVaultDir(explicitDir) {
-  const dir = explicitDir || process.env.AGY_IRIS_VAULT || DEFAULT_VAULT_DIR;
-  return physicalRoot(dir);
+  // A request-bound vault (also the read-only adoption probe) must never
+  // consult mutable preferences again, even after a queue or worker delay.
+  return explicitDir ? physicalRoot(explicitDir) : resolveConfig().root;
 }
 
 export function resolveMaxCrops(explicitMax) {

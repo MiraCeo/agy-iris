@@ -12,9 +12,10 @@ import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import {
-  AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
+  AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, acceptAppRead, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
+import { resolveConfig } from "./config.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import { cropRef, intersectBox, overviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
@@ -26,7 +27,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.2.5",
+  version: "0.3.0",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -637,16 +638,18 @@ export function executeTool(name, args = {}, context = null, queries = defaultIn
     throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
   }
   const page = name === "iris_index" ? queries.prepare(a) : null;
-  const vault = new IrisVault(a.vaultDir ?? page?.root);
+  // Cursor ownership survives a default switch. Never consult the new
+  // default for a continuation, or for a tool with its own explicit root.
+  const vault = new IrisVault(a.vaultDir ?? page?.root ?? resolveConfig(context?.configOptions).root);
   if (page?.root && physicalKey(page.root) !== vault.physicalKey) {
     throw new InvalidParamsError("cursor belongs to another vault");
   }
   if (context) context.vault = vault;
-  const protectedPaths = context?.batch.protect(vault);
+  const protectedPaths = context?.batch?.protect(vault);
 
   if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
-    const opts = context ? { ...a, protectedPaths } : a;
-    const onRecoveryLockFailure = status => context?.batch.observe(vault, status);
+    const opts = context?.batch ? { ...a, protectedPaths } : a;
+    const onRecoveryLockFailure = status => context?.batch?.observe(vault, status);
     let data;
     if (name === "iris_inspect") data = vault.inspect(a.paths, opts);
     else if (name === "iris_crop") data = cropRef(vault, a.ref, opts, { client: "agy", onRecoveryLockFailure });
@@ -855,7 +858,8 @@ class OutputBatch {
   }
 }
 
-export function createMcpHandler({ queueRead, indexQueries = new IndexQueries() } = {}) {
+export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(), vaultDir,
+  configOptions = { vaultDir }, launcher } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
   let ui = false, antigravity = false;
@@ -955,16 +959,17 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries() 
       if (Object.keys(params).some(key => !["name", "arguments", "_meta"].includes(key))) {
         return rpcError(id, -32602, "Invalid App tool parameters");
       }
+      const queued = params.name === "iris_app_image" || params.name === "iris_app_list";
+      const binding = queued ? acceptAppRead(params.name, params.arguments, configOptions) : undefined;
       const execute = signal => executeAppTool(params.name, params.arguments, {
-        id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal,
+        id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal, binding, configOptions, launcher,
       }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
         ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
-      return params.name === "iris_app_image" || params.name === "iris_app_list"
-        ? readRequest(id, execute) : execute();
+      return queued ? readRequest(id, execute) : execute();
     }
     const started = performance.now();
     let out, failure;
-    const context = batch ? { batch, startedSeq: consumption.start() } : null;
+    const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
     try {
       out = executeTool(params.name, params.arguments, context, indexQueries);
     } catch (err) { failure = err; }
@@ -976,18 +981,15 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries() 
       if (failure instanceof UnknownToolError || (failure instanceof InvalidParamsError && !failure.details?.archiveCommitted)) {
         return rpcError(id, -32602, failure.message, failure.details);
       }
-      if (context) context.data = null;
+      context.data = null;
       out = { isError: true, text: serializeReceipt(toolError(failure)) };
     }
     const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
     batch?.record(context, params, result);
     if (params.name !== "iris_index") {
-      const event = { name: params.name, started, result };
-      if (batch) batch.events.push({ ...event, vault: context.vault });
-      else {
-        try { logModelResult({ ...event, vault: new IrisVault(params.arguments?.vaultDir) }); }
-        catch { /* even resolving a broken vault may fail */ }
-      }
+      const event = { name: params.name, started, result, vault: context.vault };
+      if (batch) batch.events.push(event);
+      else logModelResult(event);
     }
     return { jsonrpc: "2.0", id, result };
   }
@@ -1045,9 +1047,9 @@ async function* lines(input) {
   if (rest) yield rest;
 }
 
-export async function startStdioServer({ input = process.stdin, output = process.stdout } = {}) {
-  const handler = createMcpHandler({ queueRead });
-  try { cleanupUploads(new IrisVault()); } catch { /* an optional directory cannot disable MCP */ }
+export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir } = {}) {
+  const handler = createMcpHandler({ queueRead, vaultDir });
+  try { cleanupUploads(new IrisVault(vaultDir)); } catch { /* an optional directory cannot disable MCP */ }
   const pending = new Set(), reads = new Set(), waiting = new Set();
   let tail = Promise.resolve(), writeFailure, releaseWrite;
   const abort = new AbortController();
