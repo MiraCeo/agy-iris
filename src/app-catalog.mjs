@@ -7,7 +7,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { aliasIdentity, readAliases } from "./conversation-aliases.mjs";
 import { readGenerations } from "./governance.mjs";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
-import { fold, matchesMetadata, skippableNoteError, snippet, timestamp } from "./index-query.mjs";
+import { classifyMetadata, fold, matchObservations, queryTokens, skippableNoteError, timestamp } from "./index-query.mjs";
 import { resolvePillName } from "./pill-source.mjs";
 import { InvalidParamsError, sha256Buffer, truncateUtf8Safe } from "./shared.mjs";
 import { indexVersion, indexWrites } from "./vault.mjs";
@@ -280,6 +280,16 @@ function issue(state, { kind, project, conversationId, whole }, memberSha) {
   return nodeId;
 }
 
+// A detail can be the first request. Issue addresses without a catalog scan;
+// opening a conversation will prove membership before any alias edits.
+export function detailNodeIssuer(vault) {
+  const state = library(vault);
+  return {
+    conversation: id => issue(state, { kind: "conversation", conversationId: id, whole: true }),
+    unlinked: project => issue(state, { kind: "unlinked", project, conversationId: null }),
+  };
+}
+
 // Recheck an actual member under the write lock. A stale token alone (or
 // the host's current conversation) cannot create an orphan alias.
 export function resolveConversationNode(vault, nodeId) {
@@ -314,8 +324,11 @@ const title = item => item.userTitle.trim() || item.aiTitle.trim() || item.origi
 const compactTitle = text => truncateUtf8Safe(text, 640, "…");
 const orderKey = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const groupRank = { projects: 0, conversations: 1, unlinked: 2 };
-function sortRows(rows, sortBy, order, grouped) {
+const sizeBuckets = [["small", "Small"], ["medium", "Medium"], ["large", "Large"]];
+const sizeRank = bytes => bytes >= 2_000_000 ? 2 : bytes >= 500_000 ? 1 : 0;
+function sortRows(rows, { sortBy, order, folder, tokens, groupBy }) {
   const sign = order === "asc" ? 1 : -1;
+  const grouped = folder && !tokens.length;
   for (const row of rows) {
     const it = row.item ?? row;
     switch (sortBy) {
@@ -328,9 +341,17 @@ function sortRows(rows, sortBy, order, grouped) {
   }
   rows.sort((a, b) => {
     if (grouped && a.entry.group !== b.entry.group) return groupRank[a.entry.group] - groupRank[b.entry.group];
+    if (groupBy === "size") {
+      const bucket = sizeRank(a.value) - sizeRank(b.value);
+      if (bucket) return sign * bucket;
+    }
+    // Only the browser knows the local day. Never move a match across
+    // distinct timestamps in date albums, or across size buckets above.
+    const relevance = folder ? 0 : a.tier - b.tier;
+    if (groupBy !== "date" && relevance) return relevance;
     if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
     const diff = sortBy === "name" ? collator.compare(a.value, b.value) : orderKey(a.value, b.value);
-    return sign * diff || orderKey(a.sha256, b.sha256) || orderKey(a.identity, b.identity);
+    return sign * diff || relevance || orderKey(a.sha256, b.sha256) || orderKey(a.identity, b.identity);
   });
 }
 
@@ -409,8 +430,8 @@ function inNode(node, projects, links) {
   return node.kind === "conversation" ? links?.has(node.conversationId) : links?.size === 0;
 }
 
-function folders(state, catalog, node, args, host, resolveTitle) {
-  const buckets = new Map(), query = fold(args.query?.trim() ?? "");
+function folders(state, catalog, node, args, { host, tokens }, resolveTitle) {
+  const buckets = new Map();
   let present = !node.project;
   const add = (kind, project, conversationId, item, activity, visible, whole) => {
     const identity = JSON.stringify([kind, project, conversationId, whole]);
@@ -435,12 +456,12 @@ function folders(state, catalog, node, args, host, resolveTitle) {
       for (const p of projects) {
         if (visible && (!args.project || args.project === p)) add("project", p, null, item, item.lastSeenAt, true);
       }
-      if (projects.size && !query) continue;
+      if (projects.size && !tokens.length) continue;
     }
     const links = catalog.links.get(item.sha256);
     if (!links) continue;
     if (visible && !links.size && (node.project || !projects.size)) add("unlinked", node.project, null, item, item.lastSeenAt, true);
-    for (const [id, when] of links) add("conversation", node.project, id, item, when, visible, !node.project && query ? true : undefined);
+    for (const [id, when] of links) add("conversation", node.project, id, item, when, visible, !node.project && tokens.length ? true : undefined);
   }
   const rows = [];
   for (const row of buckets.values()) {
@@ -450,8 +471,12 @@ function folders(state, catalog, node, args, host, resolveTitle) {
     const activity = members[0].ms === -Infinity ? null : members[0].activity;
     const descriptor = nodeName(row, row.best, resolveTitle);
     const { name } = descriptor;
-    const matchName = kind === "project" ? [project] : searchNames(descriptor);
-    if (query && !matchName.some(candidateName => fold(candidateName).includes(query)) && !fold(conversationId ?? "").includes(query)) continue;
+    if (tokens.length) {
+      const names = kind === "project" ? [project] : searchNames(descriptor);
+      if (conversationId) names.push(conversationId);
+      const fields = names.map(fold);
+      if (!tokens.every(token => fields.some(field => field.includes(token)))) continue;
+    }
     const chosen = [row.lead.item];
     for (const { item } of members) {
       if (chosen.length === 4) break;
@@ -467,7 +492,7 @@ function folders(state, catalog, node, args, host, resolveTitle) {
   return { rows, present };
 }
 
-function images(catalog, node, args, conversation, query, deep) {
+function images(catalog, node, args, conversation, { tokens, deep }) {
   const rows = [];
   let intersection = 0, best;
   for (const item of Object.values(catalog.index.items)) {
@@ -477,9 +502,9 @@ function images(catalog, node, args, conversation, query, deep) {
     intersection++;
     if (node.kind === "conversation") best = prefer(best, candidate(item, links.get(conversation)));
     if (!facets(item, projects, args)) continue;
-    const metadata = !query || matchesMetadata(item, query);
-    if (!metadata && !deep) continue;
-    rows.push({ sha256: item.sha256, item, metadata, conversationActivity: conversation ? links.get(conversation) : undefined });
+    const { tier, missing } = classifyMetadata(item, tokens);
+    if (tier === 4 && !deep) continue;
+    rows.push({ sha256: item.sha256, item, tier, missing, conversationActivity: conversation ? links.get(conversation) : undefined });
   }
   return { rows, intersection, best };
 }
@@ -523,10 +548,10 @@ function terseImageRow(row, compact) {
 }
 
 // Sort unique images once; inserting in that order sorts every bucket.
-// Only the immutable index item is shared. Each occurrence owns its scan
+// Only immutable index and query data are shared. Each occurrence owns its scan
 // position, slice boundary and selection as a distinct display row.
 function projectRows(rows) {
-  sortRows(rows, "firstSeenAt", "desc");
+  sortRows(rows, { sortBy: "firstSeenAt", order: "desc" });
   const buckets = new Map();
   for (const row of rows) {
     const names = new Set(row.item.projects.filter(p => p.trim()));
@@ -554,10 +579,7 @@ function projectRows(rows) {
 function albumRow(page, row, compact = false) {
   const { item, value, hit } = row;
   let { groupKey = null, groupLabel = null } = row;
-  if (page.groupBy === "size") {
-    [groupKey, groupLabel] = item.bytes >= 2_000_000 ? ["large", "Large"] :
-      item.bytes >= 500_000 ? ["medium", "Medium"] : ["small", "Small"];
-  }
+  if (page.groupBy === "size") [groupKey, groupLabel] = sizeBuckets[sizeRank(item.bytes)];
   // Days are local to the browser, not the server. No UTC day grouping.
   const sortMs = ["firstSeenAt", "lastSeenAt", "fileMtime", "project"].includes(page.sortBy) ? value : null;
   return { ...terseImageRow(row, compact), groupKey, groupLabel, sortMs,
@@ -572,18 +594,20 @@ function options(args, host) {
   if (groupBy === "project" && order !== "asc") invalid("Project groups are ascending");
   const sorts = groupBy ? albumSorts[groupBy] : folder ? folderSorts : imageSorts;
   const sortBy = args.sortBy ?? (groupBy ? sorts[0] : folder ? "activity" : "lastSeenAt");
-  const query = fold(args.query?.trim() ?? ""), deep = args.searchIn === "all";
+  // Clearing the App search also disables deep scanning, even if the
+  // selected search mode is still "all".
+  const tokens = queryTokens(args.query), deep = args.searchIn === "all" && tokens.length > 0;
   if (!sorts.includes(sortBy)) invalid("sortBy does not apply to view");
   if (scope !== "all" && (folder || args.nodeId !== undefined)) invalid("Browsing nodes requires scope: all");
-  if (deep && (!query || folder)) invalid("Detailed search requires an image query");
+  if (folder && args.searchIn === "all") invalid("Detailed search requires an image query");
   if (args.refresh && args.snapshotId) invalid("Start refresh without a snapshot");
-  const identity = JSON.stringify([host, view, scope, nodeId, groupBy, order, sortBy, query, deep,
+  const identity = JSON.stringify([host, view, scope, nodeId, groupBy, order, sortBy, tokens, deep,
     args.project, args.client, args.tag, args.noteStatus]);
-  return { scope, nodeId, folder, groupBy, sortBy, order, query, deep, identity, host };
+  return { scope, nodeId, folder, groupBy, sortBy, order, tokens, deep, identity, host };
 }
 
 async function freeze(vault, args, opts, signal) {
-  const { scope, nodeId, folder, groupBy, sortBy, order, query, deep, host } = opts;
+  const { scope, nodeId, folder, groupBy, sortBy, deep, host } = opts;
   const state = library(vault);
   const node = nodeId === "root" ? root : state.nodes.get(nodeId);
   if (!node || (folder && !["root", "project"].includes(node.kind))) invalid("Unknown or incompatible node");
@@ -622,11 +646,11 @@ async function freeze(vault, args, opts, signal) {
   // invalidate a breadcrumb; an empty facet/search result is not proof.
   if (folder) {
     data.breadcrumbs = breadcrumbs(state, node);
-    const { rows, present } = folders(state, catalog, node, args, host, resolveTitle);
+    const { rows, present } = folders(state, catalog, node, args, opts, resolveTitle);
     page.rows = rows;
     if (!present) data.nodeMissing = true;
   } else {
-    const { rows, intersection, best } = images(catalog, node, args, conversation, query, deep);
+    const { rows, intersection, best } = images(catalog, node, args, conversation, opts);
     page.rows = rows;
     if (node !== root && !intersection) data.nodeMissing = true;
     // A previously issued folder can stay open while its old lead moves
@@ -644,7 +668,7 @@ async function freeze(vault, args, opts, signal) {
   if (groupBy === "project") {
     page.rows = projectRows(page.rows);
     if (deep) page.decisions = new Map();
-  } else sortRows(page.rows, sortBy, order, folder && !query);
+  } else sortRows(page.rows, opts);
   if (folder) {
     data.groupCounts = { projects: 0, conversations: 0, unlinked: 0 };
     for (const { entry } of page.rows) data.groupCounts[entry.group]++;
@@ -656,14 +680,13 @@ async function freeze(vault, args, opts, signal) {
 // Even a bounded string can be a V8 slice of the entire observation (notably
 // an exact 120-byte match). Copy only the final, bounded values we retain.
 const detached = s => Buffer.from(s, "utf8").toString("utf8");
-function findHit(note, page) {
-  for (let i = note.observations.length - 1; i >= 0; i--) {
-    const obs = note.observations[i];
-    if (page.conversation && obs.conversationId !== page.conversation) continue;
-    const text = snippet(obs.text, page.query);
-    if (text !== null) return { id: detached(label(obs.id)), text: detached(text),
-      ...(obs.cropEvidence && { cropEvidence: obs.cropEvidence }) };
-  }
+function findHit(note, page, row) {
+  const { match, hit } = matchObservations(note.observations, page.tokens, row.missing,
+    { conversationId: page.conversation });
+  if (!hit) return { match };
+  const { obs, text } = hit;
+  return { match, hit: { id: detached(label(obs.id)), text: detached(text),
+    ...(obs.cropEvidence && { cropEvidence: obs.cropEvidence }) } };
 }
 
 function scanRevision(vault, page) {
@@ -691,10 +714,9 @@ async function scan(vault, page, offset, limit, signal) {
         if (pending.has(row.sha256)) budget.notes++;
         else note = await readNote(vault, row.item, budget, signal, !!page.decisions);
         if (note === defer) break;
-        const hit = note && findHit(note, page);
         // Preserve completed reads across a cancelled slice without advancing
         // its frontier or counters. Charge an unreadable SHA at its first row.
-        decision = { match: !!hit || row.metadata, hit, skippedAt: note ? null : i };
+        decision = note ? findHit(note, page, row) : { match: row.tier !== 4, skippedAt: i };
         page.decisions?.set(row.sha256, decision);
         signal?.throwIfAborted();
       }

@@ -31,7 +31,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.4.2",
+  version: "0.4.3",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -149,7 +149,7 @@ export const TOOLS = [
   },
   {
     name: "iris_index",
-    description: "Find past images by metadata or [since,until) on sortBy, newest first. Use ISO timestamps or YYYY-MM-DD (UTC midnight). Follow nextCursor even on empty pages.",
+    description: 'Find past images by whitespace-separated AND terms. Rank by relevance, then sortBy newest first. Filter [since,until) with ISO timestamps or YYYY-MM-DD (UTC). Use fields:[] or fields:["title"] for compact sweeps. Follow nextCursor even on empty pages.',
     inputSchema: {
       type: "object",
       properties: {

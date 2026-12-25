@@ -566,8 +566,9 @@ test("Viewer shows the bilingual amber marker only on unverified cards, not on c
   const viewer = createViewer({ root: panel, aux: false,
     call: async () => ({ ...image, image, sources: [], observations, obsTotal: 3 }) });
   await viewer.open(image.sha256);
-  const cards = find(panel, "viewer-cards").children;
-  assert.equal(cards.length, 3);
+  const reviews = find(panel, "viewer-cards").children;
+  assert.equal(reviews.length, 3);
+  const cards = reviews.map(row => find(row, "viewer-card"));
   const badge = find(cards[0], "viewer-evidence");
   assert.equal(badge.textContent, "缺少近期 1:1 覆盖证据");
   assert.equal(cards[0].dataset.evidence, "unverified");

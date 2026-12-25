@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createViewer } from "../app/viewer.mjs";
-import { dom, find, image, mountApp } from "./app-fixture.mjs";
+import { clipboard, dom, find, image, mountApp } from "./app-fixture.mjs";
 
 const ok = data => ({ content: [], structuredContent: { ok: true, data } });
 const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, blobPath: "/fixture/picture.bmp",
@@ -11,14 +11,16 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.2", gen: 1, replyDetail: true,
+    version: "0.4.3", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);
       if (name === "iris_app_open") result._meta = {
         "agy-iris/delete-gen": server.gen, "agy-iris/governance": { metadata: 1, cacheClear: 1 },
       };
-      if (name === "iris_app_detail") return ok({ ...detail, pixelOpsSupported: !!server.replyImage });
+      if (name === "iris_app_consumption" && args.checkRecords) Object.assign(result.structuredContent.data,
+        { deleteGen: server.gen, recordIds: args.items.map(() => "c".repeat(64)) });
+      if (name === "iris_app_detail") return ok({ ...detail, ...server.detail, pixelOpsSupported: !!server.replyImage });
       if (name === "iris_app_image") return ok({ ...args, offset: 0, base64: "AA==", eof: true,
         bytes: 1, nextOffset: 1, totalBytes: 1, mimeType: "image/bmp", renderedSize: image, scale: { p: 1, q: 1 } });
       if (name === "iris_app_health") return ok({ warnings: [] });
@@ -173,11 +175,7 @@ test("refresh preflight and a rejected clipboard promise cannot reopen Viewer th
   const title = find(n.viewer, "metadata-userTitle");
   title.value = "draft";
   let reject;
-  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    clipboard: { writeText: () => new Promise((_, fail) => { reject = fail; }) },
-  } });
-  t.after(() => nav ? Object.defineProperty(globalThis, "navigator", nav) : delete globalThis.navigator);
+  clipboard(t, () => new Promise((_, fail) => { reject = fail; }));
   const copy = header.children.at(-1);
   const writing = copy.onclick({ currentTarget: copy });
   barriers.holdOpen = true;
@@ -208,6 +206,98 @@ test("refresh preflight and a rejected clipboard promise cannot reopen Viewer th
   assert.equal(document.activeElement, opener);
   assert.equal(lists.length, count);
 });
+
+test("path, conversation and both SHA anchors have distinct copy receipts and selected manual fallbacks", async t => {
+  const id = "Raw-ID-Case", writes = [];
+  const { n, viewer, updates } = await workspace(t, { detail: { sources: [{ conversationId: id }] } });
+  await viewer();
+  let denied = false;
+  clipboard(t, async value => {
+    if (denied) throw new Error("denied");
+    writes.push(value);
+  });
+  assert.equal(find(n.viewer, "viewer-specs").children.at(-1).textContent, image.sha256);
+  const actions = [
+    [find(n.viewer, "viewer-header").children.at(-1), detail.blobPath, "原图路径"],
+    [find(n.viewer, "copy-id"), id, "会话 ID"],
+    [find(n.viewer, "btn primary copy-short-id"), image.sha256.slice(0, 12), "短 ID"],
+    [find(n.viewer, "btn copy-ref"), "ref=" + image.sha256, "ref="],
+  ];
+  for (const [button, value, label] of actions) {
+    denied = false;
+    await button.onclick({ currentTarget: button });
+    assert.equal(writes.pop(), value);
+    assert.equal(n.toast.textContent, label === "原图路径" ? "原图路径已复制" : label + " 已复制");
+    denied = true;
+    await button.onclick({ currentTarget: button });
+    const dialog = document.body.children.at(-1), [prompt, close] = dialog.children;
+    assert.ok(dialog.open && dialog.className === "copy-dialog");
+    assert.equal(prompt.textContent, "请按 Ctrl+C 复制" + (label === "ref=" ? " " : "") + label);
+    const input = prompt.children[0];
+    assert.deepEqual([input.readOnly, input.value, input.selectionStart, input.selectionEnd], [true, value, 0, value.length]);
+    close.onclick();
+    assert.ok(!dialog.open);
+  }
+  assert.deepEqual(updates, []);
+});
+
+for (const [aux, conversationId, current] of [[true, "A", true], [true, "a", false], [false, "A", false]]) {
+  test(`Viewer jump aux=${aux} conversation=${conversationId} waits for the host; Back restores Overview`, async t => {
+    const nodeId = "n".repeat(24);
+    const { n, viewer, barriers, change, lists, updates, mismatches } =
+      await workspace(t, { aux, detail: { sources: [{ conversationId, nodeId }] } });
+    await viewer();
+    if (aux) {
+      assert.equal(updates.length, 1, "the aux tile attaches the image");
+      await find(n.capture, "queue-open").onclick();
+    }
+    page(n, "viewer");
+    const before = structuredClone(updates), start = lists.length;
+    barriers.holdOpen = true;
+    change("A", "focus");
+    const pending = find(n.viewer, "viewer-folder").onclick();
+    await tick();
+    page(n, "viewer");
+    assert.equal(lists.length, start);
+    barriers.release();
+    await pending;
+    page(n, "gallery");
+    assert.equal(n.folders.attributes["aria-pressed"], "true");
+    assert.equal(lists.length, start + 1);
+    const request = lists.at(-1);
+    assert.deepEqual([request.host, request.scope, request.nodeId, request.groupBy, request.offset],
+      ["A", current ? "conversation" : "all", current ? undefined : nodeId, undefined, 0]);
+    assert.equal(n.viewer.children.length, 0);
+    await n.back.onclick();
+    assert.equal(lists.at(-1).groupBy, "date");
+    assert.equal(n.overview.attributes["aria-pressed"], "true");
+    assert.deepEqual(updates, before);
+    assert.deepEqual(mismatches, []);
+    if (aux) assert.equal(find(n.capture, "queue-name").textContent, image.title);
+  });
+}
+
+for (const reason of ["page", "host", "close", "refresh"]) {
+  test("late folder confirmation cannot navigate after " + reason, async t => {
+    const nodeId = "x".repeat(24);
+    const { n, viewer, barriers, change, lists, health } =
+      await workspace(t, { detail: { sources: [{ conversationId: "A", nodeId }] } });
+    await viewer();
+    const link = find(n.viewer, "viewer-folder");
+    barriers.holdOpen = true;
+    const refresh = reason === "refresh" ? n.refresh.onclick() : change(reason === "host" ? "B" : "A", "focus");
+    const pending = link.onclick();
+    await tick();
+    if (reason === "page") { health(); press(); }
+    if (reason === "close") press();
+    barriers.release();
+    await Promise.all([refresh, pending]);
+    await tick();
+    assert.ok(!lists.some(row => row.nodeId === nodeId));
+    page(n, reason === "page" || reason === "refresh" ? "viewer" : "gallery");
+    if (reason === "refresh") assert.notEqual(find(n.viewer, "viewer-folder"), link);
+  });
+}
 
 test("round trip during refresh invalidates page revision even when the same Viewer resumes", async t => {
   const { n, viewer, health, barriers, calls } = await workspace(t);

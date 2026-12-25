@@ -252,6 +252,24 @@ test("P2-04: group before sorting and paging at root; mixed folder search still 
   assert.deepEqual(mixed.items.map(i => i.name), ["命中1", "命中2", "命中3", "命中10"]);
 });
 
+test("folder terms can span the displayed name or alias and the same conversation ID", async t => {
+  const { list, note, vault } = setup(t, [
+    { projects: ["Blue summer"] }, { userTitle: "Blue cover" }, { userTitle: "Green" }, { userTitle: "Blue" },
+  ]);
+  note(0, ["summer-1"]);
+  note(1, ["summer-2"]);
+  note(2, ["summer-3"]);
+  note(3, ["other"]);
+  fs.writeFileSync(path.join(vault.root, "conversation-aliases.json"), JSON.stringify({
+    schemaVersion: 1, revision: 1, entries: [{ conversationId: "summer-1", label: "Blue alias" }],
+  }));
+  const page = await list({ ...folders, ...byName, query: " summer\tBLUE  blue " });
+  assert.deepEqual(page.items.map(row => row.name), ["Blue alias", "Blue cover", "Blue summer"]);
+  assert.equal(page.items[0].alias, "Blue alias");
+  assert.equal((await list({ ...folders, query: "aliassummer" })).total, 0);
+  assert.deepEqual((await list({ ...folders, query: "  " })).items, (await list(folders)).items);
+});
+
 test("project groupCounts count filtered folders, not members or page rows, and keep conversations contiguous", async t => {
   const { list, note } = setup(t, Array.from({ length: 7 }, (_, i) => ({
     projects: ["P"], tags: i === 6 ? [] : ["visible"],
@@ -368,7 +386,7 @@ test("intersections deduplicate CAS membership, distinguish standalone C and who
     { ...all, nodeId: "../index.json" }, { ...all, nodeId: "a".repeat(24) }, { nodeId: p.nodeId }, { view: "folders" },
     { nodeId: "root" }, { ...folders, nodeId: pc.nodeId }, { ...all, sortBy: "activity" }, { ...folders, sortBy: "bytes" },
     { ...all, sortBy: "conversationActivity" }, { ...all, nodeId: p.nodeId, sortBy: "conversationActivity" },
-    { searchIn: "all", query: " " }, { refresh: 1 }, { order: "ascending" }, { searchIn: "body" }, { conversationId: "C" },
+    { ...folders, searchIn: "all", query: "x" }, { refresh: 1 }, { order: "ascending" }, { searchIn: "body" }, { conversationId: "C" },
     { ...folders, snapshotId: top.snapshotId, refresh: true }, { ...all, snapshotId: top.snapshotId },
   ]) assert.equal((await rpc(args, "C")).error.code, -32602, JSON.stringify(args));
   const other = fixture(t, [{}]);
@@ -493,6 +511,42 @@ test("image order is global, millisecond-accurate, collated and stable both ways
   }
 });
 
+test("AND relevance leads explicit image sorts, stays inside project/size buckets and only breaks date ties", async t => {
+  const early = "2026-01-01", mid = "2026-01-02", late = "2026-01-04";
+  const { list, keys } = setup(t, [
+    { userTitle: "amber", originalNames: ["blue.jpg"], projects: ["A"], firstSeenAt: late, bytes: 2_100_000 },
+    { aiTitle: "blue", tags: ["amber"], projects: ["A"], firstSeenAt: mid, bytes: 500_000 },
+    { userTitle: "amber", summary: "blue", projects: ["B"], firstSeenAt: late, bytes: 2_000_000 },
+    { userTitle: "blue amber", projects: ["A", "B"], firstSeenAt: early, bytes: 2_000_000 },
+    { aiTitle: "blue", originalNames: ["amber"], projects: ["A"], firstSeenAt: mid, bytes: 499_999 },
+    { userTitle: "blue amber", projects: ["B"], firstSeenAt: null, bytes: 500_000 },
+    { userTitle: "blue", projects: ["A"] },
+    { userTitle: "amber blue", projects: ["B"], firstSeenAt: early, bytes: 2_120_000 },
+  ]);
+  const reads = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const unfiltered = await list(all);
+  for (const searchIn of ["metadata", "all"]) {
+    const cleared = await list({ ...all, query: " \t ", searchIn });
+    assert.deepEqual(cleared.items, unfiltered.items);
+    assert.equal(cleared.skipped, 0);
+  }
+  for (const [args, asc, desc] of [
+    [{ ...all, sortBy: "bytes" }, "1537240", "7315204"],
+    [{ ...album("none"), sortBy: "bytes" }, "1537240", "7315204"],
+    [album("size"), "4153720", "7320154"],
+    [album("date"), "3714205", "2014375"],
+    [album("project"), "13043752"],
+  ]) {
+    for (const [order, expected] of [["asc", asc], ["desc", desc]]) {
+      if (!expected) continue;
+      const page = await list({ ...args, order, query: " amber\tBLUE  blue " });
+      assert.deepEqual(shas(page), [...expected].map(i => keys[i]), JSON.stringify({ args, order }));
+      assert.ok(page.items.every(row => !("tier" in row || "missing" in row || "tokens" in row)));
+    }
+  }
+  assert.equal(reads.mock.callCount(), 0);
+});
+
 test("album arguments are all-image only; the grouping is part of the snapshot identity", async t => {
   const { list, rpc, keys } = setup(t, [{ lastSeenAt: "2020-12-31" }, { firstSeenAt: "2020-12-31" }]);
   const legacy = await list(all);
@@ -596,14 +650,14 @@ test("project deep search reads each SHA once across slices, concurrent continua
   assert.equal(page.total, 6);
   assert.equal(page.scanned, 10);
   assert.equal(page.skipped, 2);
-  assert.deepEqual(found.map(i => i.sha256), [..."013013"].map(i => keys[i]));
+  assert.deepEqual(found.map(i => i.sha256), [..."301301"].map(i => keys[i]));
   assert.deepEqual(found.map(i => i.groupLabel), ["P2", "P2", "P2", "P10", "P10", "P10"]);
-  assert.equal(found[2].hit, undefined);
-  assert.deepEqual(found[0].hit, found[3].hit);
-  assert.notEqual(found[0].hit, found[3].hit);
-  assert.ok(Buffer.byteLength(found[0].hit.text) <= 120 && found[0].hit.text.includes("needle"));
+  assert.equal(found[0].hit, undefined);
+  assert.deepEqual(found[1].hit, found[4].hit);
+  assert.notEqual(found[1].hit, found[4].hit);
+  assert.ok(Buffer.byteLength(found[1].hit.text) <= 120 && found[1].hit.text.includes("needle"));
   assert.deepEqual((await next(0)).items, first.items);
-  assert.deepEqual(read.mock.calls.map(c => c.arguments[0]), keys);
+  assert.deepEqual(read.mock.calls.map(c => c.arguments[0]), [..."30124"].map(i => keys[i]));
 });
 
 test("P2-03: cancel after the final project note read but before parsing; immediate retry does not reread disk", async t => {
@@ -827,11 +881,42 @@ test("conversation deep search only reads matching observations, returns one UTF
   assert.ok(Buffer.byteLength(hit.text) <= 120);
   assert.match(hit.text, /Needle-visible/);
   assert.doesNotMatch(hit.text, /private|�/);
-  assert.deepEqual(shas(await list(deep, "A")), [keys[1], keys[2]]);
+  assert.deepEqual(shas(await list(deep, "A")), [keys[2], keys[1]]);
   assert.deepEqual(shas(await list({ ...all, nodeId: p.nodeId, ...deep })), [keys[0], keys[1]]);
   assert.equal((await list({ ...all, query: "needle" })).total, 1);
   assert.equal((await list({ ...all, ...deep })).total, 3);
   assert.equal((await list(deep)).total, 0);
+});
+
+test("deep AND combines eligible observations only, retaining the newest contributing crop or metadata hit", async t => {
+  const { list, note, keys } = setup(t, [
+    { summary: "amber", width: 2600 }, { userTitle: "amber" }, { tags: ["amber", "blue", "violet"] },
+    { userTitle: "amber" },
+  ]);
+  note(0, ["A"], [obs("A", "violet"), { ...obs("A", "blue crop"), level: "verified-1:1",
+    region: { x: 0, y: 0, w: 3, h: 4 }, cropEvidence: "covered" }, obs("A", "amber"), obs("B", "violet blue")]);
+  note(1, ["A"], [obs("A", "blue"), obs("a", "violet"), obs(null, "violet"), obs("B", "violet")]);
+  note(2, ["A"], [obs("A", "blue"), obs("A", "amber"), obs("B", "violet")]);
+  note(3, ["A"], [obs("A", "blue")]);
+  async function hits(scope, host) {
+    const args = { scope, query: "amber blue violet", searchIn: "all", limit: 1 };
+    const items = [];
+    let page = await list(args, host);
+    for (;;) {
+      items.push(...page.items);
+      if (page.nextOffset === null) return items;
+      page = await list({ ...args, snapshotId: page.snapshotId, offset: page.nextOffset }, host);
+    }
+  }
+  const scoped = await hits("conversation", "A");
+  assert.deepEqual(scoped.map(row => row.sha256), [keys[2], keys[0]]);
+  assert.deepEqual(scoped.map(row => row.hit), [
+    { id: "obs_1", text: "amber" }, { id: "obs_1", text: "blue crop", cropEvidence: "covered" },
+  ]);
+  const unscoped = await hits("all");
+  assert.deepEqual(unscoped.map(row => row.sha256), [keys[2], keys[0], keys[1]]);
+  assert.deepEqual(unscoped[1].hit, { id: "obs_3", text: "violet blue" });
+  assert.deepEqual(unscoped[2].hit, { id: "obs_3", text: "violet" });
 });
 
 test("bounded slices allow empty intermediate pages, repeated backwards reads, and no scan through a changed index", async t => {

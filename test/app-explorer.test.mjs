@@ -199,6 +199,135 @@ test("both history stacks cap at 50; new navigation after a back discards the fo
   assert.equal(n.forward.disabled, true);
 });
 
+function jump(gallery, target, scrollTop) {
+  const position = { scrollTop };
+  gallery.setHidden(true);
+  document.getElementById("gallery-scroll").scrollTop = 0;
+  return gallery.openFolder(target, { position });
+}
+const jumpPage = args => rows([image], {
+  total: 2, nextOffset: args.offset ? null : 1, snapshotId: args.groupBy ?? args.nodeId ?? "root",
+  breadcrumbs: args.nodeId === unlinked.nodeId ? [root, project, unlinked] : [root, thread],
+});
+
+test("Viewer jump uses the saved frame and returns to a private Overview snapshot and its prior folder", async t => {
+  const { gallery, nodes: n, calls } = setup(t, jumpPage);
+  await gallery.refresh();
+  n.list.onclick();
+  await n.more.onclick();
+  n["gallery-scroll"].scrollTop = 63;
+  await n.overview.onclick();
+  n.groupBy.value = "none";
+  await n.groupBy.onchange();
+  n.tag.value = "ink";
+  await type(n, "alpha beta");
+  await n.more.onclick();
+  const before = calls.length;
+  await jump(gallery, unlinked, 241);
+  assert.equal(calls.length, before + 1, "no old resume or duplicate first read");
+  assert.equal(n.gallery.hidden, false);
+  assert.equal(n.images.dataset.layout, "list");
+  assert.equal(pathText(n), "资料库›品牌›未关联");
+  assert.equal(n["gallery-scroll"].scrollTop, 0);
+  assert.equal(n.tag.value + n.query.value, "");
+  await n.overview.onclick();
+  await type(n, "edited while away");
+  await n.folders.onclick();
+  await n.back.onclick();
+  const returned = calls.at(-1);
+  assert.equal(n.overview.attributes["aria-pressed"], "true");
+  assert.deepEqual([returned.query, returned.tag, returned.groupBy, returned.offset, returned.snapshotId],
+    ["alpha beta", "ink", "none", 1, "none"]);
+  assert.equal(n["gallery-scroll"].scrollTop, 241);
+  await n.folders.onclick();
+  assert.equal(pathText(n), "资料库");
+  assert.equal(calls.at(-1).offset, 1);
+  assert.equal(n["gallery-scroll"].scrollTop, 63);
+  await n.forward.onclick();
+  assert.equal(calls.at(-1).nodeId, unlinked.nodeId);
+  await n.up.onclick();
+  assert.equal(calls.at(-1).nodeId, project.nodeId);
+});
+
+for (const invalidate of ["metadataChanged", "recordsDeleted"]) {
+  test(invalidate + " rewinds typed Viewer history, including its displaced Folders cursor", async t => {
+    const { gallery, nodes: n, calls } = setup(t, jumpPage);
+    await gallery.refresh();
+    await n.more.onclick();
+    await n.overview.onclick();
+    await type(n, "kept");
+    await n.more.onclick();
+    await jump(gallery, thread, 93);
+    await gallery[invalidate]();
+    await n.back.onclick();
+    assert.equal(n["gallery-scroll"].scrollTop, 0);
+    assert.equal(calls.at(-1).query, "kept");
+    await n.folders.onclick();
+    assert.ok(calls.slice(-2).every(a => a.offset === 0 && !a.snapshotId));
+  });
+}
+
+test("same clean destination is inert, but page, search, facets and alternate scope make a return location", async t => {
+  const { gallery, nodes: n, calls } = setup(t, jumpPage);
+  await gallery.refresh();
+  await jump(gallery, thread, 93);
+  const count = calls.length;
+  await jump(gallery, thread, 87);
+  assert.equal(calls.length, count);
+  assert.equal(n["gallery-scroll"].scrollTop, 87);
+  await n.more.onclick();
+  await jump(gallery, thread, 81);
+  assert.equal(calls.at(-1).offset, 0);
+  await n.back.onclick();
+  assert.equal(calls.at(-1).offset, 1);
+  assert.equal(n["gallery-scroll"].scrollTop, 81);
+  n.tag.value = "Cold";
+  await type(n, "sea sky");
+  await n.world.onclick();
+  await n.more.onclick();
+  await n.local.onclick();
+  await jump(gallery, thread, 207);
+  assert.ok(n.forward.disabled);
+  assert.deepEqual([n.query.value, n.tag.value, calls.at(-1).snapshotId], ["", "", undefined]);
+  await n.back.onclick();
+  assert.deepEqual([n.query.value, n.tag.value, n["gallery-scroll"].scrollTop], ["sea sky", "Cold", 207]);
+  await n.world.onclick();
+  assert.equal(calls.findLast(a => a.view === "images").offset, 1);
+  await n.back.onclick();
+  assert.ok(n.back.disabled, "no duplicate clean target");
+  assert.equal(pathText(n), "资料库");
+});
+
+test("missing issued jump walks canonical parents, evicted jump falls back once, ordinary -32602 remains an error", async t => {
+  const notices = [];
+  let missing = true, failRoot = false;
+  const { gallery, nodes: n, calls } = setup(t, args => {
+    if (missing) return { ...jumpPage(args), nodeMissing: args.nodeId === unlinked.nodeId };
+    if (args.nodeId || failRoot) throw Object.assign(new Error("Unknown or incompatible node"), { code: -32602 });
+    return rows([thread]);
+  }, { notify: text => notices.push(text) });
+  await gallery.refresh();
+  await jump(gallery, unlinked, 12);
+  assert.equal(calls.at(-1).nodeId, project.nodeId);
+  assert.equal(pathText(n), "资料库›品牌");
+  assert.match(notices.pop(), /文件夹.*不可用/);
+  missing = false;
+  const start = calls.length;
+  await jump(gallery, thread, 88);
+  assert.deepEqual(calls.slice(start).map(a => a.nodeId), [thread.nodeId, undefined]);
+  assert.equal(pathText(n), "资料库");
+  assert.match(notices.pop(), /文件夹.*不可用/);
+  await find(n.images, "tile-open").onclick();
+  assert.equal(calls.at(-1).nodeId, thread.nodeId);
+  assert.equal(n.empty.children[1].textContent, "无法读取图库");
+  assert.equal(notices.length, 0);
+  failRoot = true;
+  await jump(gallery, unlinked, 0);
+  assert.equal(calls.length, start + 5);
+  assert.equal(n.empty.children[1].textContent, "无法读取图库");
+  assert.equal(notices.length, 1);
+});
+
 test("overview: local date boundary across midnight, continued pages, empty dates and four image-only orders", async t => {
   const midnight = new Date(2027, 0, 1).getTime();
   let clock = midnight - 1;

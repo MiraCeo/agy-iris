@@ -22,7 +22,7 @@ import { readAliases } from "./conversation-aliases.mjs";
 import {
   bumpGenerationLocked, computeNoteRevision, governanceError, governanceReceiptFields, normalizeMetadataPatch, readGenerations,
 } from "./governance.mjs";
-import { indexCandidates, indexFilters, inConversation, skippableNoteError, timestamp } from "./index-query.mjs";
+import { indexCandidates, indexFilters, inConversation, matchObservations, skippableNoteError, timestamp } from "./index-query.mjs";
 import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
   ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, InvalidVaultEntryError, TRANSIENT_FS_CODES,
@@ -2070,24 +2070,28 @@ export class IrisVault {
   }
 
   #cliIndex(index, query, requestedLimit) {
-    let items = indexCandidates(index, query);
-    if (query.conversationId) {
-      items = items.filter(it => {
-        try { return inConversation(this.loadNoteDoc(it.sha256), query.conversationId); }
-        catch (err) {
+    let candidates = indexCandidates(index, query);
+    if (query.conversationId || query.includeObservations) {
+      candidates = candidates.filter(({ it, missing }) => {
+        if (!query.conversationId && !missing.length) return true;
+        try {
+          const note = this.loadNoteDoc(it.sha256);
+          if (query.conversationId && !inConversation(note, query.conversationId)) return false;
+          return matchObservations(note.observations, query.tokens, missing, { wantsHit: false }).match;
+        } catch (err) {
           if (!skippableNoteError(err)) throw err;
           return false;
         }
       });
     }
-    const totalMatched = items.length;
+    const totalMatched = candidates.length;
     const limit = Math.min(Math.max(Number(requestedLimit) || 30, 1), 100);
-    const sliced = items.slice(0, limit);
+    const sliced = candidates.slice(0, limit);
     return {
       ...this.indexStats(index),
       matched: totalMatched,
       showing: sliced.length,
-      items: sliced.map((it) => ({
+      items: sliced.map(({ it }) => ({
         shortId: it.sha256.slice(0, 12),
         sha256: it.sha256,
         format: it.format,

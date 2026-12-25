@@ -140,6 +140,94 @@ test("viewer shows literal aliases and copies exact raw IDs without nesting butt
     copy.onclick();
   }
   assert.equal(find(find(panel, "viewer-card"), "copy-id"), undefined);
-  assert.deepEqual(copied, [[source.conversationId, true], [review.conversationId, true]]);
+  assert.deepEqual(copied, [[source.conversationId, "conversation"], [review.conversationId, "conversation"]]);
+  assert.equal(find(panel, "viewer-folder"), undefined, "aliases on an older server do not imply a node");
+  viewer.close();
+});
+
+test("source and review controls isolate literal IDs, with or without aliases and issued tokens", async t => {
+  const { viewer: panel } = dom(t), copies = [], jumps = [];
+  const id = "aB-<img>-123", token = "X".repeat(24);
+  let row;
+  const viewer = createViewer({ root: panel,
+    copyPath: (...args) => copies.push(args), onOpenFolder: (...args) => jumps.push(args),
+    call: async () => ({ ...image, image, sources: [row], observations: [row], obsTotal: 1 }) });
+  for (const alias of [undefined, "设置"]) for (const nodeId of [token, undefined]) {
+    row = { conversationId: id, alias, nodeId, text: "Inspect", level: "overview" };
+    await viewer.open(image.sha256);
+    const review = find(panel, "viewer-review"), card = find(review, "viewer-card");
+    assert.equal(card.tagName, "BUTTON");
+    assert.equal(review.children[1].className, "viewer-sub");
+    for (const name of ["copy-id", "viewer-folder"]) assert.equal(find(card, name), undefined);
+    for (const group of [find(panel, "viewer-source"), review]) {
+      const session = find(group, "viewer-session"), copy = find(session, "copy-id");
+      const link = find(session, "viewer-folder");
+      assert.equal(!!link, !!nodeId);
+      assert.ok(session.children.includes(copy));
+      const literal = link ? link.children.at(-1) : session.children[0];
+      assert.equal(literal.tagName, "BDI");
+      assert.equal(literal.textContent, alias ?? id);
+      if (alias) assert.equal(copy.children[0].textContent, id);
+      copy.onclick();
+      assert.deepEqual(copies.pop(), [id, "conversation"]);
+      assert.equal(jumps.length, 0);
+      if (link) {
+        link.onclick();
+        const [target, signal] = jumps.pop();
+        assert.deepEqual(target, { kind: "conversation", nodeId, conversationId: id, name: alias ?? id });
+        assert.equal(signal.aborted, false);
+      }
+    }
+    assert.notEqual(card.attributes["aria-pressed"], "true");
+  }
+  viewer.close();
+});
+
+test("unbound rows use only the image's unlinked token, including with zero sources", async t => {
+  const { viewer: panel } = dom(t), jumps = [];
+  const unlinkedNodeId = "u".repeat(24);
+  const data = { ...image, image, sources: [{}], observations: [{ level: "overview", text: "local" }], obsTotal: 1 };
+  const viewer = createViewer({ root: panel, onOpenFolder: target => jumps.push(target), call: async () => data });
+  t.after(() => setLocale("zh"));
+  setLocale("en");
+  await viewer.open(image.sha256);
+  assert.match(find(find(panel, "viewer-review").children[1], "viewer-sub").textContent, /Unbound/);
+  assert.equal(find(panel, "viewer-folder"), undefined);
+  data.unlinkedNodeId = unlinkedNodeId;
+  for (const sources of [[{}], []]) {
+    data.sources = sources;
+    await viewer.open(image.sha256);
+    const aside = find(panel, "viewer-info");
+    for (const section of [find(aside, "viewer-review"), aside.children.at(-1)]) {
+      const link = find(section, "viewer-folder");
+      assert.equal(link.children.at(-1).textContent, "Unlinked local images");
+      link.onclick();
+      assert.deepEqual(jumps.pop(), { kind: "unlinked", nodeId: unlinkedNodeId });
+    }
+    assert.equal(find(panel, "copy-id"), undefined);
+    assert.equal(find(find(aside, "viewer-card"), "viewer-folder"), undefined);
+  }
+  viewer.close();
+});
+
+test("compact observation with server-issued nodeId and omitted oversized conversationId still navigates", async t => {
+  const { viewer: panel } = dom(t), jumps = [];
+  const compactToken = "c".repeat(24);
+  const data = {
+    ...image, image, sources: [],
+    observations: [{ id: "obs_1", level: "overview", text: "compact", nodeId: compactToken }],
+    obsTotal: 1,
+  };
+  const viewer = createViewer({ root: panel, onOpenFolder: target => jumps.push(target), call: async () => data });
+  t.after(() => setLocale("zh"));
+  setLocale("en");
+  await viewer.open(image.sha256);
+  const review = find(panel, "viewer-review");
+  const link = find(review.children[1], "viewer-folder");
+  assert.equal(link.children.at(-1).textContent, "This conversation");
+  assert.equal(find(review, "copy-id"), undefined);
+  assert.equal(find(review.children[0], "viewer-folder"), undefined);
+  link.onclick();
+  assert.deepEqual(jumps.pop(), { kind: "conversation", nodeId: compactToken, nameKey: "untitled" });
   viewer.close();
 });

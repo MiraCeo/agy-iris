@@ -14,8 +14,9 @@ const find = (node, name) => node.className === name ? node :
 const rows = (items, rest) => ({ total: items.length, items, nextOffset: null, ...rest });
 
 function dom(t, visible = () => false) {
-  function element() {
+  function element(tag = "") {
     return {
+      tagName: tag.toUpperCase(),
       children: [], classList: { toggle(key, on) { this[key] = on; }, add() {} },
       value: "", attributes: {}, dataset: {}, style: { setProperty(key, value) { this[key] = value; } },
       scrollTop: 0, offsetHeight: 50, clientHeight: 400,
@@ -27,6 +28,9 @@ function dom(t, visible = () => false) {
       prepend(...children) { this.children.unshift(...children); },
       replaceChildren(...children) { this.children = children; },
       focus(options) { doc.activeElement = this; this.focused = true; this.focusOptions = options; },
+      select() { this.focus(); this.selectionStart = 0; this.selectionEnd = this.value.length; },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.onclose?.(); },
       scrollIntoView() {}, remove() {},
     };
   }
@@ -60,13 +64,19 @@ function dom(t, visible = () => false) {
   }
   function Option(_, value) { return { ...element(), value }; }
   const globals = { window: win, document: doc, ResizeObserver: Observer, Option,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.2" };
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.3" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
   }
   return nodes;
+}
+
+export function clipboard(t, writeText) {
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText } } });
+  t.after(() => nav ? Object.defineProperty(globalThis, "navigator", nav) : delete globalThis.navigator);
 }
 
 // Exercise the actual entry point and SDK. Delay responses independently of

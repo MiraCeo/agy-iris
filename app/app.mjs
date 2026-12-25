@@ -129,20 +129,26 @@ function mount(aux, postNotice = null) {
     toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
   }
 
-  async function copyPath(path, conversation = false) {
+  async function copyPath(value, kind = "path") {
     if (disposed) return;
+    const [copied, manual] = {
+      path: ["原图路径已复制", "请按 Ctrl+C 复制原图路径"],
+      conversation: ["会话 ID 已复制", "请按 Ctrl+C 复制会话 ID"],
+      shortId: ["短 ID 已复制", "请按 Ctrl+C 复制短 ID"],
+      ref: ["ref= 已复制", "请按 Ctrl+C 复制 ref="],
+    }[kind === true ? "conversation" : kind || "path"];
     const origin = page, revision = pageRevision;
     try {
-      await navigator.clipboard.writeText(path);
-      notify(msg(conversation ? "会话 ID 已复制" : "原图路径已复制"));
+      await navigator.clipboard.writeText(value);
+      if (revision === pageRevision) notify(msg(copied));
     } catch {
       if (disposed || origin !== page || revision !== pageRevision) return;
       // Clipboard permission may be unavailable inside sandboxed host frames.
       const prompt = el("dialog", "copy-dialog");
-      const label = el("label", "", msg(conversation ? "请按 Ctrl+C 复制会话 ID" : "请按 Ctrl+C 复制原图路径"));
+      const label = el("label", "", msg(manual));
       const input = el("textarea");
       input.readOnly = true;
-      input.value = path;
+      input.value = value;
       label.append(input);
       const close = el("button", "btn", msg("关闭"));
       close.onclick = () => prompt.close();
@@ -388,10 +394,11 @@ function mount(aux, postNotice = null) {
     document.body.dataset.page = page;
     booting = false;
     get("boot").hidden = true;
-    for (const id of ["gallery", "viewer", "health", "settings"]) get(id).hidden = page !== id;
+    for (const id of ["viewer", "health", "settings"]) get(id).hidden = page !== id;
     renderTop();
     if (page === "gallery") {
       capture?.setHidden(false);
+      if (options.folder) return gallery.openFolder(options.folder, previous);
       return gallery.setHidden(false, previous);
     }
     let result;
@@ -432,7 +439,6 @@ function mount(aux, postNotice = null) {
     if (page === "gallery") {
       capture?.setHidden(true);
       gallery.setHidden(true);
-      get("gallery").hidden = true;
     } else if (page === "viewer") {
       if (previous) {
         active = null;
@@ -524,6 +530,20 @@ function mount(aux, postNotice = null) {
     viewer = createViewer({
       root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
       onBack: back,
+      async onOpenFolder(target, signal) {
+        const entry = active, origin = pageRevision, epoch = hostEpoch;
+        const stale = () => disposed || signal.aborted || page !== "viewer" || !entry ||
+          active !== entry || origin !== pageRevision || epoch !== hostEpoch;
+        try { await confirmedHost(); }
+        catch {
+          if (!stale()) notify(msg("无法确认当前对话，请刷新重试"));
+          return;
+        }
+        if (stale()) return;
+        const current = aux && target.kind === "conversation" && hostConversationId != null &&
+          target.conversationId === hostConversationId;
+        return navigate("gallery", { folder: current ? { kind: "current" } : target });
+      },
       fileView: detail => openFileView(app, detail),
       attach: capture?.attach, metadata, canDelete, deletion,
       onMetadataSaved(detail) {

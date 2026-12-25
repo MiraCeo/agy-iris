@@ -85,7 +85,7 @@ function setTitle(heading, detail) {
   bind(heading, "title", title);
 }
 
-function metadata(detail, panel, deletion) {
+function metadata(detail, panel, deletion, copyPath) {
   const { image } = detail;
   const summary = div("section");
   summary.append(panel);
@@ -99,30 +99,64 @@ function metadata(detail, panel, deletion) {
     ["观察精度", () => level(detail.noteStatus)], ["SHA-256", detail.sha256],
   ];
   for (const [key, value] of fields) specs.append(node("dt", null, msg(key)), node("dd", null, value));
-  summary.append(specs, deletion);
+  const actions = div("anchors");
+  const short = el("button", "btn primary copy-short-id", msg("复制短 ID"));
+  const ref = el("button", "btn copy-ref", msg("复制 ref="));
+  short.type = ref.type = "button";
+  short.onclick = () => copyPath(detail.sha256.slice(0, 12), "shortId");
+  ref.onclick = () => copyPath("ref=" + detail.sha256, "ref");
+  actions.append(short, ref);
+  summary.append(specs, actions, deletion);
   return summary;
 }
 
-function conversation(label, { alias, conversationId: id }, copyPath) {
-  if (!alias || !id) return div("sub", msg(label, id || msg("未绑定")));
-  const text = div("sub", msg(label, ""));
-  const copy = el("button", "copy-id");
-  bind(copy, "title", msg("复制会话 ID"));
-  copy.append(el("bdi", "", id), icon("copy", 13));
-  copy.onclick = () => copyPath(id, true);
-  text.append(el("bdi", "thread-alias", alias), copy);
+// Membership belongs to the whole image. An unbound row alone is never
+// evidence that this image belongs in an unlinked directory.
+function sessionControls(ctx, label, { alias, conversationId: id, nodeId }, unlinkedNodeId) {
+  const conversation = Boolean(id || nodeId);
+  const token = conversation ? nodeId : unlinkedNodeId;
+  if (!conversation && !token) return div("sub", () => t(label) + " · " + t("未绑定"));
+  const text = div("sub");
+  if (label) text.append(node("span", null, msg(label)));
+  const actions = div("session");
+  const name = id ? alias || id : msg(conversation ? "此对话" : "未关联对话");
+  const title = el("bdi", id && alias ? "thread-alias" : "", name);
+  if (token && ctx.onOpenFolder) {
+    const folder = node("button", "folder");
+    folder.type = "button";
+    bind(folder, "title", msg("打开文件夹 · {0}", name));
+    folder.append(icon("folder", 14), title);
+    folder.onclick = () => ctx.onOpenFolder(conversation
+      ? { kind: "conversation", nodeId: token, ...(id ? { conversationId: id, name } : { nameKey: "untitled" }) }
+      : { kind: "unlinked", nodeId: token }, ctx.signal);
+    actions.append(folder);
+  } else actions.append(title);
+  if (id) {
+    const copy = el("button", "copy-id");
+    copy.type = "button";
+    bind(copy, "title", msg("复制会话 ID"));
+    bind(copy, "aria-label", msg("复制会话 ID"));
+    if (alias) copy.append(el("bdi", "", id));
+    copy.append(icon("copy", 14));
+    copy.onclick = () => ctx.copyPath(id, "conversation");
+    actions.append(copy);
+  }
+  text.append(actions);
   return text;
 }
 
-function provenance(detail, copyPath) {
+function provenance(detail, ctx) {
   const group = node("details", "section");
   group.open = true;
   group.append(node("summary", null, msg("来源投递记录 · {0}", detail.sources.length)));
-  if (!detail.sources.length) group.append(div("sub", msg("暂无投递记录")));
+  if (!detail.sources.length) {
+    group.append(div("sub", msg("暂无投递记录")));
+    if (detail.unlinkedNodeId) group.append(sessionControls(ctx, null, {}, detail.unlinkedNodeId));
+  }
   for (const source of detail.sources) {
     const row = div("source");
     row.append(node("strong", null, [source.client, source.via].filter(Boolean).join(" · ")),
-      div("sub", () => date(source.recordedAt)), conversation("投递会话 · {0}", source, copyPath));
+      div("sub", () => date(source.recordedAt)), sessionControls(ctx, "投递会话", source, detail.unlinkedNodeId));
     if (source.originalName || source.path) row.append(div("name", source.originalName || source.path));
     group.append(row);
   }
@@ -225,42 +259,67 @@ function workspace(ctx, detail, target, initialRegion) {
   const obsTitle = node("h3", null, msg("对话核验记录"));
   const count = node("small", "sub");
   obsTitle.append(count);
+  const advances = (after, offset) => Number.isSafeInteger(after) && after > offset;
   const more = button("更多观察记录", "chevron-down", action(async () => {
-    const base = detail;
-    const result = await call("detail", { sha256, obsOffset: next }, signal);
-    if (signal.aborted || detail !== base) return;
+    const base = detail, offset = next, { noteRev, aliasRevision } = base;
+    const stale = () => signal.aborted || base !== detail || next !== offset;
+    if (stale() || !advances(offset, 0)) return;
+    const read = async obsOffset => {
+      try { return await call("detail", { sha256, obsOffset }, signal); }
+      catch (err) { if (!stale()) throw err; }
+    };
+    const accept = (page, obsOffset) => {
+      if (stale()) return false;
+      const after = page.nextObsOffset;
+      if (page.sha256 !== sha256 || page.obsOffset !== obsOffset || (after != null && !advances(after, obsOffset))) {
+        throw new Error(t("观察记录分页无效，请刷新重试。"));
+      }
+      return true;
+    };
+    const result = await read(offset);
+    if (!accept(result, offset)) return;
+    if (noteRev !== result.noteRev || aliasRevision !== result.aliasRevision) {
+      const first = await read(0);
+      if (!accept(first, 0)) return;
+      // Keep any draft and its original conflict revision, or a
+      // committed-write notice, even as the observation pages change.
+      if (first.noteRev !== noteRev) editor.sync(first);
+      updateDetail(first);
+      return;
+    }
     next = result.nextObsOffset;
-    appendRows(result.observations);
+    appendRows(result.observations, result.unlinkedNodeId);
   }));
   observations.append(obsTitle, cards, more);
   const deletion = createDeleteControl(ctx, sha256);
-  // Refresh the note in place: a title edit must not reset zoom, ROI or the
-  // decoded bitmap. Subsequent attachments also use the refreshed title.
-  const { panel, setMetadata } = createMetadataPanel(ctx, detail, fresh => {
-    const previous = detail;
+  const editor = createMetadataPanel(ctx, detail, updateDetail);
+  function renderInfo() {
+    aside.replaceChildren(metadata(detail, editor.panel, deletion.panel, ctx.copyPath), observations, provenance(detail, ctx));
+  }
+  // Refresh in place: even equal counts can hide changed conversations.
+  // Keep the decoded bitmap, zoom and ROI, never mix observation revisions.
+  function updateDetail(fresh) {
     detail = fresh;
     setTitle(ctx.heading, detail);
     if (bitmap) bitmap.img.alt = imageTitle(detail);
-    // The concurrent writer behind a conflict may have appended observations
-    // or sources. Keep the user's viewport, but never mix observation pages.
-    if (detail.obsTotal !== previous.obsTotal || detail.aliasRevision !== previous.aliasRevision) {
-      const selectionId = selected?.row.id;
-      selected = hovered = null;
-      entries.length = 0;
-      cards.replaceChildren();
-      next = detail.nextObsOffset;
-      appendRows(detail.observations);
-      if (selectionId) {
-        selected = entries.find(entry => entry.row.id === selectionId);
-        highlight(selected);
-      }
+    const selectionId = selected?.row.id;
+    selected = hovered = null;
+    entries.length = 0;
+    cards.replaceChildren();
+    next = detail.nextObsOffset;
+    appendRows(detail.observations);
+    if (selectionId) {
+      selected = entries.find(entry => entry.row.id === selectionId);
+      highlight(selected);
     }
-    if (detail.sources.length !== previous.sources.length || detail.aliasRevision !== previous.aliasRevision) {
-      aside.replaceChildren(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
-    }
-  });
+    renderInfo();
+  }
   let scrollTop, center = backend && initialRegion;
-  const controls = { refreshSelection, setMetadata, setDelete: deletion.setDelete, clearRegion,
+  const controls = { refreshSelection, setDelete: deletion.setDelete, clearRegion,
+    setMetadata(enabled) {
+      ctx.metadata = enabled;
+      editor.setMetadata(enabled);
+    },
     suspend() {
       scrollTop = aside.scrollTop;
       drag = null;
@@ -271,7 +330,7 @@ function workspace(ctx, detail, target, initialRegion) {
       layout();
     },
   };
-  aside.append(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
+  renderInfo();
   target.append(pane, aside);
 
   function setMode(value) {
@@ -378,7 +437,7 @@ function workspace(ctx, detail, target, initialRegion) {
     draw();
   }
 
-  function appendRows(rows) {
+  function appendRows(rows, unlinkedNodeId = detail.unlinkedNodeId) {
     for (const row of rows) {
       const number = entries.length + 1;
       const region = row.region && row.region !== "full" ? row.region : full;
@@ -391,10 +450,8 @@ function workspace(ctx, detail, target, initialRegion) {
       const line = div("card-title");
       line.append(node("strong", null, warning ? number + " · 1:1" : label), node("span", null, () => coords(row.region)));
       if (warning) line.append(node("span", "evidence", warning));
-      const session = conversation("核验会话 · {0}", row, ctx.copyPath);
-      card.append(line, div("text", row.text + (row.truncated ? "…" : "")));
-      if (!row.alias) card.append(session);
-      card.append(div("sub", () => date(row.recordedAt)));
+      const session = sessionControls(ctx, "核验会话", row, unlinkedNodeId);
+      card.append(line, div("text", row.text + (row.truncated ? "…" : "")), div("sub", () => date(row.recordedAt)));
       bind(mark, "aria-label", () => label() + " " + coords(row.region));
       bind(mark, "title", () => label() + " · " + coords(row.region));
       mark.append(node("span", null, number));
@@ -406,19 +463,17 @@ function workspace(ctx, detail, target, initialRegion) {
         el.onpointerleave = el.onblur = () => { if (hovered === entry) highlight(null); };
         el.onclick = () => choose(entry, el === mark);
       }
-      if (row.alias) {
-        // The observation itself is a button. Keep the copy action outside it.
-        const review = div("review");
-        review.append(card, session);
-        cards.append(review);
-      } else cards.append(card);
+      // Session navigation and copying must never select this observation.
+      const review = div("review");
+      review.append(card, session);
+      cards.append(review);
     }
     // Full-image observations go behind small regions so that both remain clickable.
     const sorted = entries.slice().sort((a, b) => b.region.w * b.region.h - a.region.w * a.region.h);
     overlays.replaceChildren(...sorted.map(entry => entry.mark));
     count.textContent = entries.length + " / " + detail.obsTotal;
     if (!entries.length) cards.append(div("sub", msg("暂无观察记录")));
-    more.hidden = next == null;
+    more.hidden = !advances(next, detail.obsOffset ?? 0);
     marks.hidden = !entries.length;
     draw();
   }
@@ -524,7 +579,7 @@ function workspace(ctx, detail, target, initialRegion) {
   return controls;
 }
 
-export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath, onBack,
+export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath, onBack, onOpenFolder,
   metadata = false, onMetadataSaved, canDelete = false, deletion }) {
   let current, controls, suspended = false;
   function suspend() {
@@ -583,7 +638,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
       controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify, suspended: () => suspended,
-        heading, metadata, onMetadataSaved, canDelete, deletion }, detail, content, region);
+        heading, metadata, onMetadataSaved, canDelete, deletion, onOpenFolder }, detail, content, region);
     } catch (err) {
       if (signal.aborted) return;
       setText(heading, msg("无法读取图片详情"));

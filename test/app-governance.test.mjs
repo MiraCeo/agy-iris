@@ -8,9 +8,12 @@ import { createCapture } from "../app/capture.mjs";
 import { createThumbnails } from "../app/gallery.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { dom, find, image, mountApp, project, root, thread } from "./app-fixture.mjs";
-import { upgradeVault } from "./upgrade-vault.mjs";
+import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
-test("0.3.2 vault → 0.4.2 governance → verify, rebuild-index, verify leaves surviving bytes intact", upgradeVault);
+for (const release of upgradeCases) {
+  test(`${release.version} vault → 0.4.3 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+    t => upgradeVault(t, release));
+}
 
 const sha = image.sha256;
 const target = { ...image, pixelOpsSupported: true, format: "png" };

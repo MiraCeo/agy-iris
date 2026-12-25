@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { PNG } from "pngjs";
 import { IrisVault, InvalidParamsError } from "../src/vault.mjs";
+import { classifyMetadata, matchesMetadata, queryTokens, snippet } from "../src/index-query.mjs";
 import { MAX_INLINE_BYTES, createMcpHandler, executeTool, serializeIndexPage, truncateUtf8Safe } from "../src/mcp-server.mjs";
 import { fixture, ref, seen } from "./index-fixture.mjs";
 
@@ -132,7 +133,7 @@ test("observation hits include newest UTF-8 context, never backfill summary, and
   assert.equal(read.mock.callCount(), 4);
 });
 
-test("cheap filters and metadata OR precede note I/O; both sources and observations qualify", t => {
+test("cheap filters and metadata coverage precede note I/O; both sources and observations qualify", t => {
   const good = { projects: ["Project1"], tags: ["ok"], noteStatus: "overview", summary: "NEEDLE" };
   const ctx = fixture(t, [
     good, { ...good, summary: "other" }, { ...good, tags: [] }, { ...good, clients: [] }, { ...good, projects: [] },
@@ -461,12 +462,125 @@ test("P2-04: direct page serialization bounds escaped lock errors on empty and n
   assert.throws(() => serializeIndexPage(invalid, ctx.vault), { code: "INDEX_PAGE_TOO_LARGE" });
 });
 
-test("P2-01: literal spaces in the query both constrain matching and survive in the hit", t => {
+test("query whitespace separates terms, not literal spaces; excerpts retain source whitespace", t => {
   const ctx = fixture(t, rows(2), noTimeout);
   note(ctx, 1, ["first needle last"]);
   note(ctx, 2, ["firstneedlelast"]);
-  const result = ctx.query({ ...deep, query: " needle ", fields: ["hit"] });
-  assert.deepEqual(result.items, [{ ref: ref(1), hit: { id: "obs_0", text: "first needle last" } }]);
+  const result = ctx.query({ ...deep, query: " needle \t first\nNEEDLE ", fields: ["hit"] });
+  assert.deepEqual(result.items, [
+    { ref: ref(1), hit: { id: "obs_0", text: "first needle last" } },
+    { ref: ref(2), hit: { id: "obs_0", text: "firstneedlelast" } },
+  ]);
+});
+
+test("metadata matches literal folded terms within fields and ranks by the weakest required tier", t => {
+  const { items } = fixture(t, [{
+    userTitle: "Straße", aiTitle: "RED", tags: ["ink", "black"], summary: "red lines",
+    originalNames: ["page.png"], projects: ["atlas"],
+  }]);
+  const [item] = Object.values(items);
+  assert.deepEqual(queryTokens(), []);
+  assert.deepEqual(queryTokens("  Straße\u3000STRASSE\tΣ ς \n red "), ["STRASSE", "Σ", "RED"]);
+  for (const [query, tier] of [
+    ["", 0], ["ink STRASSE red", 1], ["lines red", 2], ["page red lines", 3],
+    ["black atlas " + ref(1), 3], ["inkblack", 4], ["redlines", 4], ["red.*", 4],
+    ['"red lines"', 4], ["red OR ink", 4],
+  ]) {
+    const tokens = queryTokens(query);
+    assert.equal(classifyMetadata(item, tokens).tier, tier, query);
+    for (const input of [query, tokens]) assert.equal(matchesMetadata(item, input), tier > 0 && tier < 4, query);
+  }
+  const result = classifyMetadata(item, queryTokens("red blue lines violet atlas"));
+  assert.equal(result.tier, 4);
+  assert.deepEqual([...result.missing], [1, 3]);
+});
+
+test("deep cursors freeze metadata rank and uncovered terms; compact complete rows need no note reads", t => {
+  const ctx = fixture(t, [
+    { aiTitle: "amber", projects: ["blue"], fileMtime: "2026-01-06" },
+    { tags: ["blue"], fileMtime: "2026-01-07" },
+    { userTitle: "amber", summary: "blue", fileMtime: "2026-01-05" },
+    { aiTitle: "blue", tags: ["amber"] },
+    { aiTitle: "amber blue", fileMtime: "2026-01-02" },
+    { aiTitle: "blue amber", fileMtime: "2026-01-02" },
+    { aiTitle: "blue amber", fileMtime: "2026-01-03" },
+  ], noTimeout);
+  const args = { query: "blue amber", fields: [], sortBy: "fileMtime" };
+  const expected = [7, 5, 6, 4, 3, 1].map(n => ({ ref: ref(n) }));
+  note(ctx, 2, ["only AMBER lives here"]);
+  const read = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  assert.deepEqual(ctx.query(args), { items: expected, matched: 6, nextCursor: null });
+  const first = ctx.query({ ...args, includeObservations: true, limit: 6 });
+  assert.deepEqual(first.items, expected);
+  assert.equal(read.mock.callCount(), 0);
+  const changed = Object.values(ctx.items)[1];
+  changed.tags = ["amber"];
+  ctx.vault.saveIndex({ items: ctx.items });
+  const last = ctx.query({ cursor: first.nextCursor });
+  assert.deepEqual(last, { scanned: 7, matched: 7, nextCursor: null, items: [{ ref: ref(2) }] });
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("record AND combines observations but only quotes the newest contributor, not a newer metadata echo", t => {
+  const ctx = fixture(t, [{ userTitle: "red" }, { tags: ["red", "blue", "violet"] }, {}], noTimeout);
+  note(ctx, 1, ["old blue", "red " + ".".repeat(150) + "violet crop", "latest red"]);
+  note(ctx, 2, ["blue", "latest red", "unrelated"]);
+  note(ctx, 3, ["red", "blue"]);
+  const args = { includeObservations: true, query: "red blue violet", conversationId: "c" };
+  const { items, scanned, matched } = ctx.query({ ...args, fields: ["hit"] });
+  assert.deepEqual([scanned, matched], [3, 2]);
+  assert.deepEqual(items[0], { ref: ref(2), hit: { id: "obs_1", text: "latest red" } });
+  assert.equal(items[1].ref, ref(1));
+  assert.equal(items[1].hit.id, "obs_1");
+  assert.match(items[1].hit.text, /violet crop$/);
+  assert.doesNotMatch(items[1].hit.text, /red|blue/);
+  assert.deepEqual(ctx.query({ ...args, fields: [] }).items, [{ ref: ref(2) }, { ref: ref(1) }]);
+  assert.deepEqual(ctx.vault.queryIndex(args).items.map(i => i.shortId), [ref(2), ref(1)]);
+});
+
+test("a failed deep page cannot combine evidence from two versions of a note on retry", t => {
+  const ctx = fixture(t, [{ userTitle: "blue red" }, {}, {}], noTimeout);
+  note(ctx, 2, ["red"]);
+  note(ctx, 3, ["blue", "red"]);
+  const { nextCursor: cursor } = ctx.query({ ...deep, query: "red blue", fields: [], limit: 1 });
+  const load = IrisVault.prototype.loadNoteDoc;
+  const fault = t.mock.method(IrisVault.prototype, "loadNoteDoc", function (sha, opts) {
+    if (sha.startsWith(ref(3))) throw Object.assign(new Error("transient"), { code: "EIO" });
+    return load.call(this, sha, opts);
+  });
+  assert.throws(() => ctx.query({ cursor }), { code: "EIO" });
+  fault.mock.restore();
+  note(ctx, 2, ["blue"]);
+  assert.deepEqual(ctx.query({ cursor }), { items: [{ ref: ref(3) }], matched: 2, scanned: 3, nextCursor: null });
+});
+
+test("missing term indices survive 32 and 256 terms and cannot alias earlier matches", t => {
+  const terms = Array.from({ length: 260 }, (_, i) => "k" + String(i).padStart(3, "0"));
+  const metadata = { summary: terms.slice(0, 32).join(" ") };
+  const ctx = fixture(t, [metadata, metadata], noTimeout);
+  note(ctx, 1, [terms.slice(32, 256).join(" "), terms.slice(256).join(" ")]);
+  note(ctx, 2, [terms.slice(32, 256).join(" "), terms.slice(257).join(" ")]);
+  const page = ctx.query({ ...deep, query: terms.join(" "), fields: ["hit"] });
+  assert.deepEqual(page.items, [{ ref: ref(1), hit: { id: "obs_1", text: "k256 k257 k258 k259" } }]);
+});
+
+test("snippets map folded offsets to one UTF-8 window, cover nearby terms and center distant anchors", () => {
+  const head = "İß".repeat(100) + "\udc00";
+  const near = "ΟΣ🙂" + "字".repeat(34) + "Straße";
+  const source = head + near + "\ud800" + "尾".repeat(90);
+  const hit = snippet(source, "STRASSE σ🙂");
+  assert.ok(hit.includes(near.slice(1)) && hit.isWellFormed());
+  assert.ok(Buffer.byteLength(hit) <= 120);
+  assert.equal(snippet(source, "missing"), null);
+  assert.equal(snippet("İß\ud800🙂", ["\u0307S", "S🙂"]), "İß🙂");
+  for (const half of ["\ud83d", "\ude42"]) assert.equal(snippet("A🙂B", half), "A🙂B");
+  const far = "p".repeat(200) + "ALPHA" + "-".repeat(240) + "BETA" + "s".repeat(200);
+  const centered = snippet(far, "beta alpha");
+  assert.equal(centered, snippet(far, "alpha"));
+  assert.ok(centered.includes("ALPHA") && !centered.includes("BETA"));
+  assert.equal(snippet(far, ["ALPHA", "BETA"], ["BETA"]), snippet(far, "beta"));
+  const long = "q".repeat(150);
+  assert.equal(snippet("p".repeat(200) + long, ["q", long]), "q".repeat(117) + "…");
 });
 
 test("P2-03: sigma folds identically inside words and in isolation, with or without a hit", t => {

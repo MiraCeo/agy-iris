@@ -9,7 +9,18 @@ import { conversationField } from "../src/consumption.mjs";
 import { readGenerations } from "../src/governance.mjs";
 import { createMcpHandler } from "../src/mcp-server.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
-import { release032 } from "./fixtures/historical-deployment.mjs";
+import { historicalInstaller, release032, release032Files, release032Rev } from "./fixtures/historical-deployment.mjs";
+
+export const release040Files = [...release032Files, "src/governance.mjs", "src/conversation-aliases.mjs",
+  "src/crop-evidence.mjs", "src/cache-maintenance.mjs"];
+// 0.4.2 changed the shipped bytes, not the 0.4.1 runtime file set.
+export const release041Files = [...release040Files, "src/pill-source.mjs", "src/timestamp.mjs"];
+export const release042Rev = "00f6112a0e74d0b0b38fd175ec5968948c8f0a16";
+export const upgradeCases = [
+  { version: "0.3.2", rev: release032Rev, load: release032 },
+  { version: "0.4.2", rev: release042Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release042Rev, release041Files, options) },
+];
 
 const read = file => fs.readFileSync(file);
 const snapshot = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name => {
@@ -19,7 +30,7 @@ const snapshot = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name
 
 // Exercise the old writer and the new reader on the very same physical vault.
 // Everything, including config, legacy discovery and the old runtime, is local to this test.
-export async function upgradeVault(t) {
+export async function upgradeVault(t, { version: previous, rev, load }) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-v1-upgrade-")));
   const vaultDir = path.join(home, "archive"), configPath = path.join(home, "prefs", "config.json");
   const configOptions = { home, env: {}, vaultDir, configPath, legacyDir: path.join(home, "legacy"),
@@ -30,31 +41,35 @@ export async function upgradeVault(t) {
     if (html !== undefined) process.env.IRIS_APP_HTML = html;
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
-  const release = await release032(t, home, vaultDir, { skipMissing: false });
+  const release = await load(t, home, vaultDir, { skipMissing: previous !== "0.3.2" });
+  if (!release && previous !== "0.3.2") return;
   let Writer = IrisVault;
   if (release) {
     const { source } = release;
-    assert.equal(JSON.parse(read(path.join(source, "package.json"))).version, "0.3.2");
+    assert.equal(JSON.parse(read(path.join(source, "package.json"))).version, previous);
     Writer = (await import(pathToFileURL(path.join(source, "src/vault.mjs")))).IrisVault;
     assert.notEqual(Writer, IrisVault);
-    t.diagnostic("Created the fixture using d63c603's IrisVault");
+    t.diagnostic(`Created the fixture using ${rev.slice(0, 7)}'s IrisVault`);
   } else t.diagnostic("No historical Git objects: exercising unextended schema-v1 records only");
 
   const old = new Writer(vaultDir);
   const conversationId = "upgrade-fixture";
-  function archive(width) {
+  function archive(width, manual = false) {
     const png = new PNG({ width, height: 12 });
     png.data.fill(width % 256);
     const file = path.join(home, "sample-" + width + ".png");
     fs.writeFileSync(file, PNG.sync.write(png));
     const item = old.ingestFile(file, { conversationId });
     old.appendNote(item.sha256, { level: "overview", content: "Original observation" });
+    if (manual) old.patchMetadataManual({ sha256: item.sha256, expectedRev: sha256Buffer(read(item.notePath)),
+      patch: { summary: "Preserved human summary" } });
     const note = read(item.notePath);
     assert.equal(JSON.parse(note).schemaVersion, 1);
-    assert.doesNotMatch(note.toString(), /"summaryOwner"|"cropEvidence"/);
+    if (manual) assert.equal(JSON.parse(note).summaryOwner, "user");
+    else assert.doesNotMatch(note.toString(), /"summaryOwner"|"cropEvidence"/);
     return { ...item, file, note, blob: read(item.blobPath) };
   }
-  const edit = archive(2100), untouched = archive(23), remove = archive(25);
+  const edit = archive(2100), untouched = archive(23, previous === "0.4.2"), remove = archive(25);
   const vault = new IrisVault(vaultDir);
   for (const name of ["conversation-aliases.json", ".iris-generations.json"]) {
     assert.equal(fs.existsSync(path.join(vaultDir, name)), false);
@@ -78,7 +93,7 @@ export async function upgradeVault(t) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.4.2");
+  assert.equal(version, "0.4.3");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });

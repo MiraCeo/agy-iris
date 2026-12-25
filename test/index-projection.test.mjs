@@ -31,6 +31,14 @@ test("fields replace defaults, preserve first occurrence order and support 100 c
   assert.equal(ordered.matched, 100);
 });
 
+test("compact ranked sweeps retain explicit null dates, empty summaries and arrays", t => {
+  const { query } = fixture(t, [{ aiTitle: "green leaf", clients: [] }]);
+  const fields = ["date", "fileMtime", "summary", "tags", "projects", "clients", "originalNames"];
+  assert.deepEqual(query({ query: "leaf green", sortBy: "fileMtime", fields }).items, [{
+    ref: ref(1), date: null, fileMtime: null, summary: "", tags: [], projects: [], clients: [], originalNames: [],
+  }]);
+});
+
 test("explicit index fields expose full summary, provenance, paths and timestamps only on request", t => {
   const row = {
     sha256: "a".repeat(64), aiTitle: "标题", summary: "摘要\n   第二行", noteStatus: "overview",

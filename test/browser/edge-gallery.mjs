@@ -22,7 +22,7 @@ console.log(out);
 
 // Synthetic MCP host and generated fixtures only. Use the shipped script,
 // CSP, iframe transport, decoders and layout without opening any local file.
-function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false }) {
+function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false, provenance }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:none";
   const colors = ["#2b628c", "#267e7a", "#df9852", "#9d685f", "#667ac6"];
@@ -73,7 +73,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
   const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
     health: 0, logs: 0, detail: 0, manage: 0 };
   window.imageCalls = 0;
-  window.conversation = "A";
+  window.conversation = provenance?.source.conversationId ?? "A";
+  if (provenance) images[0].sha256 = provenance.sha256;
   window.failures = [];
   addEventListener("message", ({ data, source: from }) => {
     const { id, method, params } = data;
@@ -150,6 +151,17 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
           breadcrumbs: [{ kind: "root", nodeId: "root" }, ...folders.filter(folder => folder.nodeId === a.nodeId)],
           groupCounts: { projects: 0, conversations: 24, unlinked: 0 },
         };
+        if (provenance && a.nodeId) {
+          const { source, first, more, unlinked } = provenance;
+          if (a.nodeId === unlinked) data.breadcrumbs.push(
+            { kind: "project", nodeId: "p".repeat(24), name: "Offline project" },
+            { kind: "unlinked", nodeId: unlinked, nameKey: "unlinked" });
+          else {
+            const thread = [source, first, more].find(item => item.nodeId === a.nodeId);
+            if (!thread) window.failures.push(a.nodeId);
+            else data.breadcrumbs.push({ ...thread, kind: "conversation", name: thread === source ? "Delivery" : "Review" });
+          }
+        }
         if (matrix && a.searchIn) {
           data.items = data.items.map(item => ({ ...item, hit: { text: "Deep-search match" } }));
           Object.assign(data, { scanned: 48, totalCandidates: 48, scanComplete: true });
@@ -171,6 +183,18 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
       case "iris_app_detail": {
         if (window.holdDetail) { window.reading = true; return; }
         const image = images.find(it => it.sha256 === a.sha256);
+        if (provenance) {
+          window.lastDetail = a;
+          const { source, first, more, legacy, unlinked } = provenance;
+          const obsOffset = a.obsOffset ?? 0;
+          const detail = { ...image, image, noteRev: "a".repeat(64), aliasRevision: 1, metadataTruncated: {}, obsOffset };
+          const row = { level: "overview", region: "full", recordedAt: date, text: "Review" };
+          if (image === images[1]) return ok({ ...detail, sources: [], unlinkedNodeId: unlinked,
+            obsTotal: 1, observations: [row], nextObsOffset: null });
+          return ok({ ...detail, sources: [source, { client: "local" }, { conversationId: legacy }],
+            obsTotal: 3, observations: obsOffset ? [{ ...row, ...more }] : [{ ...row, ...first }, row],
+            nextObsOffset: obsOffset ? null : 2 });
+        }
         return ok({ ...image, image, userTitle: matrix ? image.userTitle : image.title,
           noteRev: "a".repeat(64), metadataTruncated: {},
           sources: [{ client: "test", originalName: "底部.png" }],
@@ -191,7 +215,7 @@ const browser = await chromium.launch({
   args: ["--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"],
 });
 const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"),
-  http: [], cases: [], touch: [], workspaces: [], matrix: [] };
+  http: [], cases: [], touch: [], workspaces: [], matrix: [], provenance: [] };
 
 async function offlineContext(width, height, hasTouch = false) {
   const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height }, hasTouch });
@@ -217,6 +241,169 @@ async function noOverflow(f, selectors) {
     return !el?.clientWidth || el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth + 1;
   }), selectors);
   assert.deepEqual(overflow, []);
+}
+
+// The new node tokens are opaque, distinct from both the host ID and the
+// display alias. Keep clipboard traffic inside this one synthetic iframe.
+const provenance = {
+  sha256: "abcdef0123456789".repeat(4),
+  source: { conversationId: "ceafd100-18a0-42f1-abcd-e1e210abcdef", nodeId: "s".repeat(24), alias: "LongAlias".repeat(7) },
+  first: { conversationId: "ceafd101-18a0-42f1-abcd-e1e210abcdef", nodeId: "f".repeat(24) },
+  more: { conversationId: "ceafd102-18a0-42f1-abcd-e1e210abcdef", nodeId: "m".repeat(24) },
+  legacy: "ceafd103-18a0-42f1-abcd-e1e210abcdef", unlinked: "u".repeat(24),
+};
+
+async function checkCopies(f, zh) {
+  const { sha256, source, first } = provenance;
+  const anchors = f.locator(".viewer-anchors");
+  const shortId = anchors.locator(".copy-short-id"), ref = anchors.locator(".copy-ref");
+  assert.ok((await f.textContent(".viewer-specs dd:last-child")).includes(sha256));
+  assert.equal(await shortId.innerText(), zh ? "复制短 ID" : "Copy short ID");
+  assert.equal(await ref.innerText(), zh ? "复制 ref=" : "Copy ref=");
+  await f.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: {
+      async writeText(text) {
+        if (window.deny) throw new DOMException("Denied", "NotAllowedError");
+        window.copied = text;
+      },
+    } });
+  });
+  const actions = [
+    [shortId, sha256.slice(0, 12), zh ? /短 ID/ : /short ID/i],
+    [ref, "ref=" + sha256, /ref=/i],
+    [f.locator(".viewer-source .copy-id").first(), source.conversationId, zh ? /会话 ID/ : /conversation ID/i],
+    [f.locator(".viewer-review .copy-id").first(), first.conversationId, zh ? /会话 ID/ : /conversation ID/i],
+  ];
+  for (const [button, value, label] of actions) {
+    await button.click();
+    assert.equal(await f.evaluate(() => window.copied), value);
+    assert.match(await f.innerText("#toast:visible"), label);
+    assert.equal(await f.locator('.viewer-card[aria-pressed="true"]').count(), 0);
+  }
+  await f.evaluate(() => { window.deny = true; });
+  for (const [button, value, label] of actions.slice(0, 3)) {
+    await button.click();
+    const dialog = f.locator(".copy-dialog[open]");
+    const hint = await dialog.locator("label").innerText();
+    assert.match(hint, /Ctrl\+C/);
+    assert.match(hint, label);
+    assert.deepEqual(await dialog.locator("textarea").evaluate(el =>
+      [el.readOnly, el.value, el.selectionStart, el.selectionEnd]), [true, value, 0, value.length]);
+    await dialog.locator("button").click();
+    await dialog.waitFor({ state: "detached" });
+  }
+}
+
+async function checkProvenance(aux, locale, dark) {
+  const zh = locale === "zh-CN";
+  const tag = ["provenance", aux ? "aux" : "global", locale, dark ? "dark" : "light"].join("-");
+  const context = await offlineContext(360, 800), page = await context.newPage(), errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.evaluate(host, { source: html, aux, locale, dark, provenance });
+    await page.frameLocator("iframe").locator(".tile").first().waitFor();
+    const f = page.frames()[1], tiles = f.locator("#images .tile:not(.folder)");
+    const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const open = async index => {
+      const tile = tiles.nth(index);
+      if (aux) {
+        await tile.hover();
+        await tile.getByRole("button", { name: zh ? "查看详情" : "View details", exact: true }).click();
+      } else await tile.locator(".tile-open").click();
+      await f.waitForSelector(".viewer-stage img");
+    };
+    const queue = () => f.locator(".queue-rail .queue-name").allTextContents();
+    if (aux) {
+      await tiles.first().locator(".tile-open").click();
+      await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
+    }
+    const draft = await queue();
+    assert.equal(draft.length, aux ? 1 : 0);
+    const sends = await page.evaluate(() => window.calls.updateModelContext);
+    const jump = async (button, nodeId, crumb) => {
+      await button.click();
+      await f.waitForSelector('#folders[aria-pressed=true]');
+      await tiles.first().waitFor();
+      await paint();
+      const args = await page.evaluate(() => window.lastList);
+      assert.deepEqual([args.view, args.scope, args.nodeId, args.offset, args.query, args.groupBy],
+        ["images", nodeId ? "all" : "conversation", nodeId, 0, undefined, undefined]);
+      assert.equal(await f.textContent("#crumbs [aria-current]"), crumb);
+      assert.ok(await f.isHidden("#viewer"));
+      assert.equal(await f.inputValue("#query"), "");
+      assert.equal(await f.locator("#gallery-scroll").evaluate(el => el.scrollTop), 0);
+      assert.deepEqual(await queue(), draft);
+      assert.equal(await page.evaluate(() => window.calls.updateModelContext), sends);
+      if (aux) assert.equal(await tiles.first().locator(".tile-number").textContent(), "1");
+    };
+    await f.click("#overview");
+    await f.fill("#query", "色彩 提案");
+    await f.press("#query", "Enter");
+    await page.waitForFunction(() => window.lastList.query === "色彩 提案");
+    await f.waitForSelector("[data-layout=album] .tile img");
+    await paint();
+    const pane = f.locator("#gallery-scroll");
+    await pane.evaluate(el => { el.scrollTop = 20; });
+    assert.equal(await pane.evaluate(el => el.scrollTop), 20);
+    await open(0);
+    assert.equal(await f.evaluate(() => document.documentElement.style.colorScheme), dark ? "dark" : "light");
+    const sources = f.locator(".viewer-source"), delivery = sources.first().locator(".viewer-folder");
+    assert.equal(await delivery.locator("bdi").textContent(), provenance.source.alias);
+    assert.equal(await sources.nth(2).locator(".viewer-folder").count(), 0);
+    assert.ok(await sources.nth(2).locator(".copy-id").isVisible());
+    assert.ok((await sources.nth(2).locator("bdi").allTextContents()).includes(provenance.legacy));
+    for (const mixed of [sources.nth(1), f.locator(".viewer-cards > *").nth(1)]) {
+      assert.match(await mixed.innerText(), zh ? /未绑定/ : /Unbound/);
+      assert.equal(await mixed.locator(".viewer-folder, .copy-id").count(), 0);
+    }
+    const sessions = f.locator(".viewer-review > .viewer-card + .viewer-sub");
+    assert.ok(await sessions.first().locator(".viewer-folder").isVisible());
+    await checkCopies(f, zh);
+    const more = f.getByRole("button", { name: zh ? "更多观察记录" : "More observations" });
+    await more.click();
+    await f.locator(".viewer-card").nth(2).waitFor();
+    assert.equal(await page.evaluate(() => window.lastDetail.obsOffset), 2);
+    assert.ok(await more.isHidden());
+    assert.equal(await sessions.locator(".copy-id").count(), 2);
+    assert.equal(await sessions.locator(".viewer-folder").count(), 2);
+    assert.equal(await f.locator("#viewer button button").count(), 0);
+    const widths = [320, 1280, 1440, 360];
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 800 });
+      await paint();
+      await noOverflow(f, ["#viewer", ".viewer-body", ".viewer-info", ".viewer-specs", ".viewer-anchors", ".viewer-cards"]);
+      const overflow = await f.evaluate(() => [...document.querySelectorAll(
+        ".viewer-specs dd,.viewer-anchors button,.viewer-source,.viewer-review,.viewer-sub,.viewer-folder,.copy-id"
+      )].filter(el => el.clientWidth && (el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth + 1))
+        .map(el => el.className || el.tagName));
+      assert.deepEqual(overflow, [], tag + " " + width + ": " + overflow);
+    }
+    await jump(delivery, aux ? undefined : provenance.source.nodeId, aux ? (zh ? "当前对话" : "Current conversation") : "Delivery");
+    await f.click("#back");
+    await f.waitForSelector("[data-layout=album] .tile img");
+    await paint();
+    assert.equal(await f.getAttribute("#overview", "aria-pressed"), "true");
+    assert.equal(await f.inputValue("#query"), "色彩 提案");
+    assert.equal(await pane.evaluate(el => el.scrollTop), 20);
+    await open(0);
+    await more.click();
+    await jump(sessions.last().locator(".viewer-folder"), provenance.more.nodeId, "Review");
+    await open(1);
+    const unlinked = f.locator("details .viewer-folder");
+    assert.equal(await unlinked.innerText(), zh ? "未关联对话" : "Unlinked local images");
+    assert.equal(await sessions.locator(".viewer-folder").count(), 1);
+    assert.equal(await f.locator("#viewer .copy-id, #viewer button button").count(), 0);
+    await jump(unlinked, provenance.unlinked, zh ? "未关联对话的本地图片" : "Unlinked local images");
+    assert.ok((await f.textContent("#crumbs")).includes("Offline project"));
+    assert.deepEqual(await page.evaluate(() => window.failures), []);
+    assert.deepEqual(errors, []);
+    report.provenance.push({ tag, widths, sends });
+    console.log(tag, widths, "anchor copy, navigation, Back and unlinked");
+  } catch (error) {
+    console.error(tag, errors, await page.evaluate(() => [window.calls, window.lastList, window.failures]));
+    await page.screenshot({ path: join(out, tag + "-failure.png") });
+    throw error;
+  } finally { await context.close(); }
 }
 
 function actionLabels(aux, zh, canDelete) {
@@ -1110,7 +1297,7 @@ async function checkWorkspace(width, height) {
         roi: get(".viewer-status").textContent, outline: get(".viewer-outline").style.cssText,
         draft: get(".metadata-userTitle").value, scroll: get(".viewer-info").scrollTop };
     });
-    assert.equal(await page.evaluate(() => window.version), "0.4.2");
+    assert.equal(await page.evaluate(() => window.version), "0.4.3");
     assert.ok(await f.isHidden("#boot"));
     assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
     let before, settingsCalls;
@@ -1255,6 +1442,9 @@ async function checkWorkspace(width, height) {
 }
 
 try {
+  for (const aux of [true, false]) for (const locale of ["en-US", "zh-CN"]) {
+    for (const dark of [false, true]) await checkProvenance(aux, locale, dark);
+  }
   for (const aux of [true, false]) for (const locale of ["en-US", "zh-CN"]) for (const canDelete of [true, false]) {
     const tag = [aux ? "aux" : "global", locale, canDelete ? "delete" : "no-delete"].join("-");
     const mode = { aux, locale, canDelete, tag };
@@ -1266,7 +1456,7 @@ try {
     for (const aux of [true, false]) await check(w, h, aux);
   }
   assert.deepEqual(report.http, []);
-  console.log("Passed:", report.matrix.length, "matrix,", report.cases.length, "gallery,", report.touch.length,
+  console.log("Passed:", report.provenance.length, "provenance,", report.matrix.length, "matrix,", report.cases.length, "gallery,", report.touch.length,
     "touch,", report.workspaces.length, "workspace;", report.http.length, "HTTP requests");
 } finally {
   writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));

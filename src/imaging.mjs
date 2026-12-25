@@ -93,9 +93,11 @@ export function decodeImageFile(filePath, format, expected = null) {
  * Encode { width, height, data (RGBA) } as a lossless 8-bit PNG Buffer.
  */
 export function encodePng(rgba) {
-  const png = new PNG({ width: rgba.width, height: rgba.height });
-  png.data = Buffer.from(rgba.data.buffer, rgba.data.byteOffset, rgba.data.byteLength);
-  return PNG.sync.write(png, { colorType: 6, filterType: 4, deflateStrategy: 3 });
+  return PNG.sync.write({
+    width: rgba.width,
+    height: rgba.height,
+    data: Buffer.from(rgba.data.buffer, rgba.data.byteOffset, rgba.data.byteLength),
+  }, { colorType: 6, filterType: 4, deflateStrategy: 3 });
 }
 
 /**

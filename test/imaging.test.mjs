@@ -17,12 +17,29 @@ import {
   decodeImageFile,
   downscaleArea,
   downscaleIntegerBox,
+  encodePng,
   generateCrops,
   generateOverview,
   planOverviewScale,
   subdivideBox,
 } from "../src/imaging.mjs";
 import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
+
+test("encodePng preserves PNG bytes and RGBA pixels for offset views", () => {
+  const width = 2, height = 2;
+  const legacy = new PNG({ width, height });
+  legacy.data.set([255, 0, 0, 255, 0, 255, 0, 127, 0, 0, 255, 0, 1, 2, 3, 4]);
+  const expected = PNG.sync.write(legacy, { colorType: 6, filterType: 4, deflateStrategy: 3 });
+  for (const storage of [new Uint8Array(24), Buffer.alloc(24)]) {
+    const data = storage.fill(0xaa).subarray(3, 3 + legacy.data.length);
+    data.set(legacy.data);
+    const encoded = encodePng({ width, height, data });
+    assert.deepEqual(encoded, expected);
+    const decoded = PNG.sync.read(encoded);
+    assert.deepEqual([decoded.width, decoded.height], [width, height]);
+    assert.deepEqual(decoded.data, legacy.data);
+  }
+});
 
 test("downscaleIntegerBox uses Math.ceil, preserves trailing row, handles 4000x1, and uses premultiplied alpha (P1-14, P2-25)", () => {
   // 3x3 image with distinctive sentinel in trailing row y=2

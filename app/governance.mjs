@@ -154,11 +154,12 @@ const metadataFields = [
 export function createMetadataPanel({ call, signal, metadata, onMetadataSaved }, detail, update) {
   const { sha256 } = detail;
   const panel = el("div", "metadata-panel");
-  let editor, notice;
+  let editor, notice, latest = detail;
 
   function show(draft = null) {
     editor?.abort();
     editor = null;
+    if (!draft && !notice) detail = latest;
     const heading = el("h3", "", msg("图像信息"));
     const status = el("div", "metadata-status");
     status.setAttribute("role", "alert");
@@ -286,7 +287,7 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
         }
         if (!active.aborted) {
           if (fresh) {
-            detail = fresh;
+            detail = latest = fresh;
             update(detail);
           }
           show(read ? changes : null);
@@ -305,7 +306,10 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
   }
 
   show();
-  return { panel, setMetadata(enabled) {
+  return { panel, sync(fresh) {
+    latest = fresh;
+    if (!editor && !notice) show();
+  }, setMetadata(enabled) {
     if (metadata !== enabled) {
       metadata = enabled;
       show();

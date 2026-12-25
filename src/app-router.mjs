@@ -7,7 +7,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
-  albumGroups, appAliases, appIndex, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader,
+  albumGroups, appAliases, appIndex, detailNodeIssuer, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader,
   pillNameHint, resolveConversationNode,
 } from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
@@ -242,6 +242,23 @@ function boundMetadata(data, id) {
     flags[key] = value !== data[key];
     if (flags[key]) data.truncated = true;
   }
+  function boundRows(key, room) {
+    const values = data[key];
+    let length = 0;
+    for (const row of values) {
+      room -= Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (key === "verificationConversationIds") room -= Buffer.byteLength(JSON.stringify(data.verificationAliases[length])) + 1;
+      if (room < 0) break;
+      length++;
+    }
+    if (length === values.length) return;
+    data.truncated = true;
+    data[key] = values.slice(0, length);
+    if (key === "verificationConversationIds") data.verificationAliases = data.verificationAliases.slice(0, length);
+    omitted[key] = values.length - length;
+  }
+  // One byte plus (row + separator) per entry includes both array brackets.
+  boundRows("sources", 96 * 1024 - 1);
   if (Object.keys(omitted).length) data.omitted = omitted;
   if (wireBytes(id, success(data)) <= pageBudget - 16384) return;
   data.truncated = true;
@@ -249,36 +266,39 @@ function boundMetadata(data, id) {
   data.aiTitle = prefix(data.aiTitle, METADATA_LIMITS.userTitle.points);
   // The two already bounded editable lists fit together in < 34 KiB even
   // with six-byte JSON escapes. Never budget them away due to large sources.
-  for (const key of ["sources", "originalNames", "clients", "verificationConversationIds"]) {
-    const values = data[key];
-    let length = 0, room = key === "sources" ? 96 * 1024 : 16 * 1024;
-    for (const row of values) {
-      room -= Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (key === "verificationConversationIds") room -= Buffer.byteLength(JSON.stringify(data.verificationAliases[length])) + 1;
-      if (room < 0) break;
-      length++;
-    }
-    data[key] = values.slice(0, length);
-    if (key === "verificationConversationIds") data.verificationAliases = data.verificationAliases.slice(0, length);
-    if (length < values.length) data.omitted[key] = values.length - length;
-  }
+  for (const key of ["originalNames", "clients", "verificationConversationIds"]) boundRows(key, 16 * 1024);
 }
+
+const reservedNodeId = "_".repeat(24);
+const linkedRow = row => !!row.conversationId?.trim();
 
 async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signal) {
   const { item, blobPath } = locate(vault, sha256);
-  const { note: { observations, uploadCommits, ...note }, noteRev } = vault.loadNoteWithRevision(sha256, { forApp: true });
-  if (!matchesAppHeader(note, item)) throw new Error("Inconsistent archive");
-  if (needsImageProbe(note.image)) Object.assign(note.image, await probeAppImage(vault, item, signal));
+  const { note: full, noteRev } = vault.loadNoteWithRevision(sha256, { forApp: true });
+  if (!matchesAppHeader(full, item)) throw new Error("Inconsistent archive");
+  // Only emptiness and the first distinct project matter. Check the entire
+  // record, including rows that will not fit on this page.
+  const linked = full.sources.some(linkedRow) || full.observations.some(linkedRow);
+  const firstProject = item.projects.find(project => project.trim());
+  const { observations, uploadCommits, unlinkedNodeId, ...note } = full;
+  if (needsImageProbe(note.image)) {
+    const { deleteGen } = readGenerations(vault.root);
+    Object.assign(note.image, await probeAppImage(vault, item, signal));
+    if (readGenerations(vault.root).deleteGen !== deleteGen) throw fault("IMAGE_NOT_FOUND");
+  }
   const aliases = appAliases(vault);
-  const named = ({ alias: ignored, ...row }) => {
+  const named = ({ alias: ignored, nodeId: ignoredNode, ...row }) => {
     const alias = aliases.entries.get(row.conversationId);
-    return alias ? { ...row, alias } : row;
+    if (alias) row.alias = alias;
+    if (linkedRow(row)) row.nodeId = reservedNodeId;
+    return row;
   };
   const verificationConversationIds = [...new Set(observations.filter(o => o.level === "verified-1:1" && o.conversationId)
     .map(o => o.conversationId))];
   const data = {
     ...note, noteRev, recordId: recordId(vault, item), noteStatus: item.noteStatus, blobPath, blobUri: pathToFileURL(blobPath).href,
     aliasRevision: aliases.revision, sources: note.sources.map(named),
+    ...(!linked && { unlinkedNodeId: reservedNodeId }),
     pixelOpsSupported: pixelOpsSupported(note.image), nativePreviewEligible: nativePreviewEligible(note.image),
     browserPreviewEligible: nativePreviewEligible(note.image),
     verificationConversationIds, verificationAliases: verificationConversationIds.map(id => aliases.entries.get(id) ?? null),
@@ -289,14 +309,27 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signa
   // prefix: a meaningful filename may follow thousands of placeholders.
   if (data.omitted?.originalNames) data.pillNameHint = pillNameHint(note);
   data.nextObsOffset = pageRows(data, "observations", observations, obsOffset, obsLimit, named,
-    ({ id, level, recordedAt, region, text, conversationId, cropEvidence }) => named({
-      id, level, recordedAt, region, ...(cropEvidence && { cropEvidence }),
+    ({ id, level, recordedAt, region, text, conversationId, cropEvidence }) => {
+      const row = named({ id, level, recordedAt, region, conversationId, ...(cropEvidence && { cropEvidence }),
+        text: text.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ""),
+        originalTextBytes: Buffer.byteLength(text),
+      });
       // A legacy ID can itself exceed the page. Never give the user a
       // truncated value that looks like a copyable exact conversation ID.
-      ...(conversationId && Buffer.byteLength(conversationId) <= 4096 && { conversationId }),
-      text: text.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ""),
-      originalTextBytes: Buffer.byteLength(text),
-    }), id);
+      if (!conversationId || Buffer.byteLength(conversationId) > 4096) {
+        delete row.conversationId;
+        delete row.alias;
+      }
+      return row;
+    }, id);
+  // Allocate only retained addresses. Compact rows may hide an oversized
+  // ID; their opaque navigation token still targets the exact original.
+  const nodes = detailNodeIssuer(vault);
+  if (!linked) data.unlinkedNodeId = nodes.unlinked(firstProject);
+  for (const row of data.sources) if (row.nodeId) row.nodeId = nodes.conversation(row.conversationId);
+  for (const [i, row] of data.observations.entries()) {
+    if (row.nodeId) row.nodeId = nodes.conversation(observations[obsOffset + i].conversationId);
+  }
   return data;
 }
 
@@ -767,7 +800,7 @@ function checkRecords(vault, items) {
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.2", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.3", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";

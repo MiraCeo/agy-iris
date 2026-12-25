@@ -93,7 +93,7 @@ export function createGallery(options) {
     }
     // A settled page, stopped scan or unsubmitted draft has no work to
     // resume. load (not refresh) keeps every acknowledged cursor and offset.
-    else if (resume) return load(resume.force, resume.position, resume.focus);
+    else if (resume) return load(resume.force, resume.position, resume.focus, resume.jump);
     else scroll.flush();
   }
   document.addEventListener("visibilitychange", visibility);
@@ -180,14 +180,14 @@ export function createGallery(options) {
     if (aliases && !world && browseNode.type === "conversation") editor.add(crumbs, browseNode, state.aliasRevision);
   }
 
-  function show(target) {
+  function show(target, jump = false) {
     state = target;
     if (!album()) folders.current = target;
     search.value = state.draft;
     for (const key of filters) get(key).value = state.filters[key] ?? "";
     filterPanel(false);
     composing = false;
-    return load(false, state.position);
+    return load(false, state.position, undefined, jump);
   }
   function switchTab(toAlbum) {
     if (toAlbum === album()) return;
@@ -196,10 +196,12 @@ export function createGallery(options) {
   }
   // Move ownership of a whole location, including both mixed cursors and
   // the alternate scope. The active location is never also in either stack.
-  function remember(stack) {
-    state.position = saveScroll();
+  function remember(stack, position = saveScroll()) {
+    state.position = position;
     if (stack.length === 50) stack.shift();
-    stack.push(state);
+    // The inactive Overview tab remains editable after a Viewer jump.
+    // Back owns a separate snapshot and the displaced Folders location.
+    stack.push(album() ? { returnTab: "overview", overview: structuredClone(state), priorFolder: folders.current } : state);
   }
   function go(path) {
     const node = path.at(-1);
@@ -214,6 +216,11 @@ export function createGallery(options) {
     const target = (forward ? forwardStack : backStack).pop();
     if (!target) return;
     remember(forward ? backStack : forwardStack);
+    if (target.returnTab === "overview") {
+      folders.current = target.priorFolder;
+      overview = target.overview;
+      return show(overview);
+    }
     return show(target);
   }
   function openPath(i) {
@@ -350,18 +357,20 @@ export function createGallery(options) {
     }
   }
 
+  function canonicalPath(data) {
+    if (state.world || state.browseNode?.kind !== "issued" ||
+        data.breadcrumbs?.at(-1)?.nodeId !== state.browseNode.nodeId) return;
+    state.path = [root, ...data.breadcrumbs.slice(1).map(issued)];
+    state.browseNode = state.path.at(-1);
+    state.aliasRevision = data.aliasRevision;
+    return true;
+  }
   function results(data, matches) {
     const type = view(), cursor = state.pages[type];
     if (current() && !state.world) {
       linked = !!data.conversationScoped;
       controls();
-    } else if (!state.world && state.browseNode?.kind === "issued" &&
-               data.breadcrumbs?.at(-1)?.nodeId === state.browseNode.nodeId) {
-      state.path = [root, ...data.breadcrumbs.slice(1).map(issued)];
-      state.browseNode = state.path.at(-1);
-      state.aliasRevision = data.aliasRevision;
-      controls();
-    }
+    } else if (canonicalPath(data)) controls();
     if (state.browseNode?.kind === "issued" && data.conversationTotal && data.conversationNodeId && !state.world) {
       const all = get("all-in-thread");
       all.hidden = false;
@@ -433,8 +442,8 @@ export function createGallery(options) {
     setText(get("checked"), msg("已停止 · {0}/{1}", p?.scanned ?? 0, p?.totalCandidates ?? "…"));
     setText(stop, msg("继续检查"));
   }
-  async function load(force = false, position = { scrollTop: 0 }, focus) {
-    invalidate(state.stopped ? undefined : { force, position, focus });
+  async function load(force = false, position = { scrollTop: 0 }, focus, jump = false) {
+    invalidate(state.stopped ? undefined : { force, position, focus, jump });
     if (state.stopped) {
       showStopped();
       scroll.restore(position, focus);
@@ -470,6 +479,10 @@ export function createGallery(options) {
       // Only unfiltered membership can prove that a folder disappeared.
       // Walk the issued path, not a project name or a synthesized node id.
       if (data.nodeMissing && !state.world && state.browseNode?.kind === "issued") {
+        canonicalPath(data);
+        // Ordinary invalidations (notably deletion) already have a receipt
+        // whose recovery instructions must survive the parent walk.
+        if (jump) notify?.(t("该文件夹已不可用。"));
         state.path = state.path.slice(0, -1);
         state.browseNode = state.path.at(-1);
         return refresh(false, local());
@@ -478,6 +491,12 @@ export function createGallery(options) {
     } catch (err) {
       if (signal.aborted) return;
       listing.abort();
+      // Only the first unfiltered read of a freshly issued Viewer target
+      // may interpret invalid params as an evicted token. Never retry root.
+      if (jump && state.browseNode.kind === "issued" && String(err.code) === "-32602") {
+        notify?.(t("该文件夹已不可用。"));
+        return show(location([root], state.layout));
+      }
       if (err.code === "SNAPSHOT_EXPIRED" && !force) {
         notify?.(t("分页快照已过期，已返回第一页"));
         return refresh(true);
@@ -671,6 +690,22 @@ export function createGallery(options) {
       return refresh(force, !force && state.alternate?.stopped);
     },
     saveScroll,
+    openFolder(target, previous) {
+      const node = target.kind === "current" ? CURRENT : issued(target.kind === "unlinked"
+        ? { ...target, nameKey: "unlinked" } : target);
+      const here = state.browseNode;
+      if (!album() && here.kind === node.kind && here.nodeId === node.nodeId &&
+          !state.world && !state.query && !state.draft && !state.deep && !Object.keys(state.filters).length &&
+          state.pages.images.stack.length === 1 && state.images.sortBy === "lastSeenAt" && state.images.order === "desc") {
+        return this.setHidden(false, previous);
+      }
+      // The old DOM has no geometry while hidden. Install the destination
+      // before resuming reads; the old return frame belongs only to Back.
+      remember(folders.backStack, previous?.position ?? state.position);
+      folders.forwardStack.length = 0;
+      const loading = show(location([root, node], folders.current.layout), node.kind === "issued");
+      return paused ? this.setHidden(false) : loading;
+    },
     recordsDeleted() {
       editor.close();
       // Invalidate all occurrences (mosaics and project duplicates), not
@@ -681,13 +716,17 @@ export function createGallery(options) {
       // All snapshots freeze membership and ordering, even those tucked
       // behind Back, the other search scope, or the inactive tab.
       function rewind(target) {
+        if (target.returnTab === "overview") {
+          rewind(target.overview);
+          return rewind(target.priorFolder);
+        }
         target.pages = pages(!!target.groupBy);
         target.position = { scrollTop: 0 };
         if (!keepStopped) target.stopped = false;
+        if (target.alternate) rewind(target.alternate);
       }
       for (const target of [overview, folders.current, ...folders.backStack, ...folders.forwardStack]) {
         rewind(target);
-        if (target.alternate) rewind(target.alternate);
       }
       return load();
     },
@@ -709,7 +748,7 @@ export function createGallery(options) {
     },
     refreshSelection() { for (const card of cards.values()) card.refreshSelection?.(); },
     setHidden(value, previous) {
-      hidden = value;
+      get("gallery").hidden = hidden = value;
       if (hidden) filterPanel(false);
       if (previous) {
         if (resume) Object.assign(resume, { position: previous.position, focus: previous.focus });

@@ -267,6 +267,24 @@ function commandFixture(t, maxCrops = 120, nodeArgs = []) {
   return { tmp, vaultDir, spawn, png };
 }
 
+test("CLI index uses MCP AND ranking before limiting, without changing totals or row shape", t => {
+  const { spawn, vaultDir, png } = commandFixture(t);
+  const vault = new IrisVault(vaultDir);
+  const [title, summary, project] = [
+    { aiTitle: "ocean", tags: ["blue"] }, { userTitle: "blue", summary: "ocean" },
+    { aiTitle: "ocean", project: "blue" }, { userTitle: "deep blue" }, { aiTitle: "blue ocean", conversationId: "elsewhere" },
+  ].map((meta, i) => vault.ingestFile(png("item-" + i, 10 + i), { conversationId: "thread", ...meta }));
+  const args = ["index", "--query", " BLUE \tocean blue ", "--conversation-id", "Thread"];
+  const { status, out } = spawn(...args);
+  assert.equal(status, 0);
+  assert.deepEqual([out.totalItems, out.matched, out.showing], [5, 3, 3]);
+  assert.deepEqual(out.items.map(i => i.sha256), [title, summary, project].map(i => i.sha256));
+  assert.ok(out.items.every(i => !("tier" in i || "missing" in i || "tokens" in i)));
+  const limited = spawn(...args, "--limit", "1").out;
+  assert.deepEqual([limited.matched, limited.showing, limited.items], [3, 1, out.items.slice(0, 1)]);
+  assert.equal(spawn("index", "--query", "   ").status, 1);
+});
+
 test("P1-07: CLI index reports both a failed recovery unlock and a later EMFILE on stderr", t => {
   const { tmp, vaultDir, png, spawn } = commandFixture(t, 120, ["--import", "./fault.mjs"]);
   const vault = new IrisVault(vaultDir);

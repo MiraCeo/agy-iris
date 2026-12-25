@@ -1,4 +1,4 @@
-// The CLI and model share index-level filtering, not response shape or paging.
+// The CLI, model and App share search semantics, not response shape or paging.
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { readGenerations } from "./governance.mjs";
@@ -23,6 +23,10 @@ function bound(value, key) {
 // equally. Lowercase first so expansions such as İ and ß remain searchable.
 export const fold = s => s.toLowerCase().toUpperCase();
 
+export function queryTokens(value = "") {
+  return [...new Set(value.trim().split(/\s+/u).filter(Boolean).map(fold))];
+}
+
 export function indexFilters(args) {
   const since = bound(args.since, "since"), until = bound(args.until, "until");
   if (since !== null && until !== null && since >= until) throw new InvalidParamsError("since must precede until");
@@ -32,24 +36,50 @@ export function indexFilters(args) {
       throw new InvalidParamsError(key + " must be a non-empty string");
     }
   }
-  const query = fold(args.query ?? "");
-  if (args.includeObservations && !query) {
+  const tokens = queryTokens(args.query);
+  if (args.includeObservations && !tokens.length) {
     throw new InvalidParamsError("includeObservations requires a non-empty query");
   }
   const defaults = ["date", "title", "preview"];
   if (args.includeObservations) defaults.push("hit");
   return {
     client: args.client?.trim().toLowerCase(), project: args.project?.toLowerCase(), tag: args.tag?.toLowerCase(),
-    conversationId: args.conversationId?.trim().toLowerCase(), noteStatus: args.noteStatus, query,
+    conversationId: args.conversationId?.trim().toLowerCase(), noteStatus: args.noteStatus, tokens,
     since, until, sortBy: args.sortBy ?? "lastSeenAt", includeObservations: args.includeObservations ?? false,
     fields: args.fields ? [...new Set(args.fields)] : defaults,
   };
 }
 
+const none = Object.freeze([]);
+
+// Each term uses its strongest field. The weakest of those choices determines
+// the row's rank. Never let a substring straddle two titles, tags or names.
+export function classifyMetadata(item, tokens) {
+  if (!tokens.length) return { tier: 0, missing: none };
+  const primary = [item.userTitle, item.aiTitle, ...item.tags].map(fold);
+  let tier = 1, summary, provenance;
+  const missing = [];
+  for (const [i, token] of tokens.entries()) {
+    const contains = value => value.includes(token);
+    if (primary.some(contains)) continue;
+    summary ??= fold(item.summary);
+    if (summary.includes(token)) {
+      tier = Math.max(tier, 2);
+      continue;
+    }
+    provenance ??= [...item.originalNames, ...item.projects, item.sha256].map(fold);
+    if (provenance.some(contains)) tier = 3;
+    else missing.push(i);
+  }
+  if (!missing.length) return { tier, missing: none };
+  // Exact-size index vectors, not a fixed-width bitmask or copies of terms.
+  const Indices = tokens.length <= 256 ? Uint8Array : tokens.length <= 65536 ? Uint16Array : Uint32Array;
+  return { tier: 4, missing: Indices.from(missing) };
+}
+
 export function matchesMetadata(it, q) {
-  const contains = s => fold(s).includes(q);
-  return contains(it.sha256) || contains(it.userTitle) || contains(it.aiTitle) || contains(it.summary) ||
-    it.originalNames.some(contains) || it.projects.some(contains) || it.tags.some(contains);
+  const { tier } = classifyMetadata(it, Array.isArray(q) ? q.map(fold) : queryTokens(q));
+  return tier >= 1 && tier <= 3;
 }
 
 export function inConversation(doc, id) {
@@ -57,7 +87,9 @@ export function inConversation(doc, id) {
   return doc.sources.some(matches) || doc.observations.some(matches);
 }
 
-export function indexCandidates(index, f) {
+// Capture at classification time so a deep snapshot can enforce its byte
+// limit before accumulating missing-term vectors for the entire index.
+export function indexCandidates(index, f, capture = entry => entry) {
   const rows = [];
   for (const it of Object.values(index.items)) {
     if (f.client && !it.clients.some(c => c.toLowerCase() === f.client)) continue;
@@ -67,15 +99,17 @@ export function indexCandidates(index, f) {
     const time = timestamp(it[f.sortBy]);
     if (f.since !== null && (time === null || time < f.since)) continue;
     if (f.until !== null && (time === null || time >= f.until)) continue;
-    if (!f.includeObservations && f.query && !matchesMetadata(it, f.query)) continue;
-    rows.push({ it, time: time ?? -Infinity });
+    const { tier, missing } = classifyMetadata(it, f.tokens);
+    if (tier === 4 && !f.includeObservations) continue;
+    rows.push({ tier, time: time ?? -Infinity, sha: it.sha256, value: capture({ it, tier, missing }) });
   }
   rows.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
     if (a.time !== b.time) return b.time - a.time;
     // The validated index map has exactly one entry per SHA.
-    return a.it.sha256 === b.it.sha256 ? 0 : a.it.sha256 < b.it.sha256 ? -1 : 1;
+    return a.sha === b.sha ? 0 : a.sha < b.sha ? -1 : 1;
   });
-  return rows.map(row => row.it);
+  return rows.map(row => row.value);
 }
 
 // The longest common prefix of a key with any other key is attained by
@@ -185,15 +219,17 @@ export class IndexQueries {
     // Keep only immutable projections and metadata decisions. Reserve a
     // bounded pending hit as well as the SHA, buffer and row object overhead.
     const refs = uniqueRefs(index.items);
-    page.bytes = 1024 + 2 * JSON.stringify([page.root, f, page.recovery]).length;
+    // Charge the token strings once, including their array slots and headers.
+    page.bytes = 1024 + 2 * JSON.stringify([page.root, f, page.recovery]).length + 32 * f.tokens.length;
     if (f.includeObservations && f.fields.includes("hit")) page.bytes += 2 * inlineBytes;
-    page.rows = indexCandidates(index, f).map(it => {
+    page.rows = indexCandidates(index, f, ({ it, missing }) => {
       const data = encode(project(it, refs.get(it.sha256), f));
       page.bytes += data.buffer.byteLength + 384; // charge backing storage, not just the view
+      if (missing.length) page.bytes += missing.buffer.byteLength + 160; // vector and ArrayBuffer
       if (page.bytes > this.maxBytes) {
         throw Object.assign(new Error("Index snapshot too large; narrow filters or fields"), { code: "SNAPSHOT_TOO_LARGE" });
       }
-      return { sha: it.sha256, metadata: !f.includeObservations || matchesMetadata(it, f.query), data };
+      return { sha: it.sha256, missing, data };
     });
   }
 
@@ -231,25 +267,35 @@ function readBounded(file, budget) {
   }
 }
 
-export function snippet(text, query) {
-  const normalized = fold(text);
-  let offset = normalized.indexOf(query);
-  if (offset < 0) return null;
-  // Some case mappings expand (e.g. U+0130); translate back to source offsets.
-  let end = offset + query.length;
-  if (normalized.length !== text.length) {
-    let src = 0, folded = 0, start = 0;
-    for (const ch of text) {
-      if (folded <= offset) start = src;
-      src += ch.length;
-      folded += fold(ch).length;
-      if (folded >= end) break;
+function excerpt(text, normalized, spans) {
+  // The earliest occurrence wins; a prefix must not displace a longer
+  // anchor at the same position. Try to fit additional terms in source order.
+  const anchor = spans.reduce((a, b) => b.start < a.start || (b.start === a.start && b.end > a.end) ? b : a);
+  const ends = spans.map(s => s.end).filter(end => end >= anchor.end).sort((a, b) => a - b);
+  // Map boundaries back in one pass, including matches inside expansions
+  // such as İ → I + combining dot or ß → SS. Never walk megabytes past
+  // the anchor to map a distant term that cannot fit in the excerpt.
+  const expanded = normalized.length !== text.length;
+  let src = expanded ? 0 : anchor.start;
+  // A lone low surrogate in the query can point into a valid source pair.
+  if (src && text.codePointAt(src - 1) > 0xffff) src--;
+  let folded = src, offset = src, end = src, next = 0, bytes = 0;
+  for (const ch of text.slice(src)) {
+    if (folded <= anchor.start) offset = src;
+    src += ch.length;
+    folded += expanded ? fold(ch).length : ch.length;
+    if (folded <= anchor.start) continue;
+    bytes += Buffer.byteLength(clean(ch));
+    if (bytes > 120) {
+      if (!next) return truncateUtf8Safe(text.slice(offset, src), 120, "…");
+      break;
     }
-    offset = start;
-    end = src;
+    while (next < ends.length && folded >= ends[next]) {
+      end = src;
+      next++;
+    }
+    if (next === ends.length) break;
   }
-  // Slice the source, not the folded string. Do not trim the match in
-  // isolation: the query itself may supply the spaces separating words.
   const keyword = clean(text.slice(offset, end));
   const remaining = 120 - Buffer.byteLength(keyword);
   if (remaining <= 0) return truncateUtf8Safe(keyword, 120, "…");
@@ -261,6 +307,46 @@ export function snippet(text, query) {
   return prefix + keyword + truncateUtf8Safe(after, remaining - Buffer.byteLength(prefix), "…");
 }
 
+// Fold an observation once. Only the first contributing observation needs
+// offsets; earlier observations can finish the AND without changing the hit.
+function matchText(text, tokens, wantsHit) {
+  const normalized = fold(text);
+  const remaining = [], spans = [];
+  for (const token of tokens) {
+    const start = normalized.indexOf(token);
+    if (start < 0) remaining.push(token);
+    else if (wantsHit) spans.push({ start, end: start + token.length });
+  }
+  return { remaining, text: spans.length ? excerpt(text, normalized, spans) : null };
+}
+
+export function snippet(text, queryOrTokens, preferredTokens) {
+  const terms = preferredTokens?.length ? preferredTokens : queryOrTokens;
+  return matchText(text, Array.isArray(terms) ? terms.map(fold) : queryTokens(terms), true).text;
+}
+
+export function matchObservations(observations, tokens, missing, { conversationId, wantsHit = true } = {}) {
+  const complete = !missing.length;
+  if (complete && !wantsHit) return { match: true };
+  // Never consume the snapshot's vector: a transient error can replay a page.
+  let needed = complete ? tokens : Array.from(missing, i => tokens[i]);
+  let hit;
+  for (let i = observations.length - 1; i >= 0; i--) {
+    const obs = observations[i];
+    if (conversationId && obs.conversationId !== conversationId) continue;
+    const result = matchText(obs.text, needed, wantsHit && !hit);
+    if (result.text !== null) hit = { obs, text: result.text };
+    if (complete) {
+      if (hit) break;
+    } else {
+      needed = result.remaining;
+      if (!needed.length) break;
+    }
+  }
+  if (!complete && needed.length) return { match: false };
+  return hit ? { match: true, hit } : { match: true };
+}
+
 // Allowlist only deterministic per-entry failures. All other exceptions,
 // including transient system errors, abort the page before cursor commit.
 export function skippableNoteError(err) {
@@ -270,7 +356,8 @@ export function skippableNoteError(err) {
 
 function searchNote(vault, row, f, budget) {
   const wantsHit = f.includeObservations && f.fields.includes("hit");
-  if (row.metadata && !f.conversationId && !wantsHit) return { match: true };
+  const metadata = !row.missing.length;
+  if (metadata && !f.conversationId && !wantsHit) return { match: true };
   let doc;
   budget.notes++;
   try {
@@ -280,21 +367,12 @@ function searchNote(vault, row, f, budget) {
     if (!skippableNoteError(err)) throw err;
     // Missing evidence cannot satisfy a conversation constraint. An independent
     // metadata hit remains a hit, but its missing text is still disclosed.
-    return { match: row.metadata && !f.conversationId, skipped: true };
+    return { match: metadata && !f.conversationId, skipped: true };
   }
   if (f.conversationId && !inConversation(doc, f.conversationId)) return { match: false };
-  if (f.includeObservations && (wantsHit || !row.metadata)) {
-    for (let i = doc.observations.length - 1; i >= 0; i--) {
-      const obs = doc.observations[i];
-      if (!wantsHit) {
-        if (fold(obs.text).includes(f.query)) return { match: true };
-      } else {
-        const text = snippet(obs.text, f.query);
-        if (text !== null) return { match: true, hit: { id: clean(obs.id), text } };
-      }
-    }
-  }
-  return { match: row.metadata };
+  // MCP conversationId is record membership, not an evidence restriction.
+  const { match, hit } = matchObservations(doc.observations, f.tokens, row.missing, { wantsHit });
+  return hit ? { match, hit: { id: clean(hit.obs.id), text: hit.text } } : { match };
 }
 
 // Yield decisions without advancing the stored position. Only the serializer

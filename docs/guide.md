@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.2 — User Guide, CLI & Recovery
+# agy-iris v0.4.3 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
@@ -18,9 +18,19 @@ Use **Back** to retrace your steps. For example, open Settings from an image, th
 - **Refresh current view** beside the address bar reloads the active folder or search from its first page. It does not recheck the host, read settings, poll consumption or resubmit attachments. The top-bar refresh also checks the host and is available only in the gallery and viewer.
 - **Rename:** hover the address bar or a conversation folder in Grid view, or tab into either, to reveal the pencil. On touch devices and in folder list rows it stays visible.
 
+### Finding related images from Details
+
+- Click a **Source conversation** or **Review conversation** to open its whole IRIS folder across projects. This also works after **More observations**. In the side pane, a link to the active host conversation opens **Current conversation**. Browsing a different conversation never switches the send target or resubmits the queue.
+- The folder opens without your old search, filters or page number. Use the address bar’s **Back** button or **Alt+←** to restore the previous results and scroll position, even if you started in **Overview**. If you were already on the first page of that folder without a search or filters, no duplicate history entry is added.
+- **Unlinked local images** opens the corresponding folder under the vault root or a project. This link appears only if no source or observation links the image to a conversation. It works even with no sources. If another record is linked, a row without a conversation simply says **Unbound**.
+- **Copy conversation ID** copies the exact ID, not an alias. Older servers may show a copyable ID without a folder link. Neither copying nor opening a folder selects the observation.
+- Under the full SHA-256, **Copy short ID** copies its first 12 characters (`shortId`). For an unambiguous image reference, **Copy ref=** copies `ref=` followed by all 64 characters. If clipboard access is blocked, use **Ctrl+C** in the dialog.
+
 ### Reading the gallery
 
-**Folders** and **Overview** stay in the gallery toolbar. Below 620px, use **Sort and filter** to change the sort order or switch between Grid and List in Folders. In a deep search, press Enter after editing the query to search observation text.
+**Folders** and **Overview** stay in the gallery toolbar. Below 620px, use **Sort and filter** to change the sort order or switch between Grid and List in Folders.
+
+The App and `iris_index` split a query on whitespace, require **every term** (AND), and rank matches by relevance tier. For example, `invoice April` finds only results matching both terms. Search metadata first. To include observation text, turn on deep search and press Enter after editing the query.
 
 - **Grid:** Both surfaces use 200px cards for folders and images. On the 4:3 image frame, the upper left shows send order and region count, the upper right holds actions, the lower left shows review level only when available, and the lower right shows pixel dimensions. A subtle mat and border separate white screenshots from the background. Click the centered play control to load a GIF.
 - **List:** Switch layouts without losing your place. Titles use one line instead of up to two, and actions stay visible. In Grid and Overview, hover or tab into the card to reveal actions; touch devices show them by default. **Overview** keeps its compact square wall, with no text strip.
@@ -90,6 +100,8 @@ Temporary overrides are never persisted. On first unoverridden run, Windows reco
 | `iris_crop` | Read 1:1 native-resolution regions (boxes or grid, max 32 tiles) in unrotated original pixel coordinates. |
 | `iris_note` | Read a note or batch-append 1–32 observations with evidence level (`overview` / `verified-1:1`) and coordinates. |
 
+For example, `iris_index({query:"invoice April"})` searches metadata. Add `includeObservations:true` to search notes too. Each result page fits in 8,000 UTF-8 bytes. The returned `ref` is a vault-unique SHA prefix and may be longer than the viewer’s 12-character short ID.
+
 ```sh
 node src/cli.mjs inspect ./table.png --project report
 node src/cli.mjs index --project report
@@ -108,7 +120,7 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
-- `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`≤512 KiB`, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
+- `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`< 480 KiB` in CI, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
 For optional offline browser checks, point `IRIS_PLAYWRIGHT` at an existing Playwright package and `IRIS_CHROMIUM` at the Edge executable. Run `node test/browser/delete-governance.mjs` and `node test/browser/edge-gallery.mjs`. The gallery comparison also needs the local `v0.2.4` tag. Both scripts use isolated browser contexts and mock hosts, not an installed plugin or a live vault.
@@ -120,4 +132,4 @@ For optional offline browser checks, point `IRIS_PLAYWRIGHT` at an existing Play
 - **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish. `UPLOAD_RECEIPT_STALE` means the old receipt no longer proves that record exists. It cannot reattach a later import.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
 - **Interrupted deletion:** `DELETE_PENDING` blocks normal reads. Stop all writers, back up the vault, resolve stranded locks offline, then run `node src/cli.mjs verify` → `node src/cli.mjs rebuild-index` → `node src/cli.mjs verify`. Verification is read-only. Rebuild preserves an intact pair or finishes cleanup after the original was removed. If `deleteCommitted:true`, **do not repeat the delete**, even with `pendingRecovery:true`. On `DELETE_RECOVERY_REQUIRED`, preserve the scene and reconcile it with a backup; do not discard the index or intent.
-- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0` and `v0.4.1`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.
+- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.2`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.

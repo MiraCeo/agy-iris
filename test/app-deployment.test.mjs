@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { deployRuntime } from "../scripts/deployment.mjs";
 import { appRuntime, catalogRuntime, historicalInstaller, release032Files, release032Rev } from "./fixtures/historical-deployment.mjs";
+import { release040Files, release041Files, release042Rev } from "./upgrade-vault.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const manifest = ".agy-iris-manifest.json";
@@ -21,7 +22,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.4.2");
+    assert.equal(descriptor.version, "0.4.3");
   }
   assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
   const homepage = "https://github.com/MiraCeo/agy-iris";
@@ -69,7 +70,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
   assert.equal(scripts.length, 1);
   const bytes = Buffer.byteLength(html);
-  assert.ok(bytes <= 512 * 1024, `App exceeds hard limit: ${bytes} bytes`);
+  assert.ok(bytes < 480 * 1024, `App must stay below 480 KiB: ${bytes} bytes`);
   assert.doesNotMatch(html, /(?:https?|wss?|ftp):\/\/|<script[^>]+src=|<link\b|sourceMappingURL|@import\b|localStorage|indexedDB/i);
   assert.match(html, /Content-Security-Policy" content="default-src 'none';[^"]*img-src blob:/);
   assert.doesNotMatch(html, /药丸|capture-pick/);
@@ -98,7 +99,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
           hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: { locale: "en-US" },
         } : params.name === "iris_app_open" ? {
           content: [], structuredContent: { ok: true, data: {
-            conversationId: "A", version: settings ? "0.4.2" : "0.2.5",
+            conversationId: "A", version: settings ? "0.4.3" : "0.2.5",
             ...(settings && { vaultEpoch: 3, settingsRevision: 4, capabilities: { settings: true } }),
           } },
         } : params.name === "iris_app_settings" ? {
@@ -142,7 +143,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized",
       "tools/call", ...(settings ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.4.2");
+    assert.equal(calls[0].params.appInfo.version, "0.4.3");
     assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(nodes["settings-toggle"].hidden, !settings);
     assert.equal(nodes["update-notice"].hidden, settings);
@@ -195,7 +196,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.4.2");
+  assert.equal(lock.version, "0.4.3");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -319,11 +320,9 @@ test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.4.2");
+  assert.equal(json(target, manifest).version, "0.4.3");
 });
 
-const release040Files = [...release032Files, "src/governance.mjs", "src/conversation-aliases.mjs",
-  "src/crop-evidence.mjs", "src/cache-maintenance.mjs"];
 for (const [version, rev, extras] of [
   ["0.1.3", "1a9d9dc70cf0ddc34628ba05502309028675a194", []],
   ["0.2.0", "ef8de66c1bb7fad31113d5ee9d5bdd5737c5f055", appRuntime],
@@ -336,7 +335,8 @@ for (const [version, rev, extras] of [
   ["0.3.1", "3fab1da65a3d3910eb7c1fe81d71865dd362f7e9", [...catalogRuntime, "src/config.mjs", "src/prewarm.mjs"]],
   ["0.3.2", release032Rev, release032Files],
   ["0.4.0", "4239c633b441a7e216a71cedd7b5a97d4d0761e4", release040Files],
-  ["0.4.1", "fb0b77c5164908e45752a4776dcab69f21283ea1", [...release040Files, "src/pill-source.mjs", "src/timestamp.mjs"]],
+  ["0.4.1", "fb0b77c5164908e45752a4776dcab69f21283ea1", release041Files],
+  ["0.4.2", release042Rev, release041Files],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -358,7 +358,7 @@ for (const [version, rev, extras] of [
       assert.equal(Boolean(previous.files["src/governance.mjs"]), extras.includes("src/governance.mjs"));
       assert.equal(Boolean(previous.files["src/pill-source.mjs"]), extras.includes("src/pill-source.mjs"));
       assert.equal(Boolean(previous.files["src/timestamp.mjs"]), extras.includes("src/timestamp.mjs"));
-      if (rev === release032Rev || version === "0.4.1") assert.notEqual(previous.files["assets/app.html"], htmlSha);
+      if (version !== "0.1.3") assert.notEqual(previous.files["assets/app.html"], htmlSha);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
         if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
@@ -367,7 +367,7 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.4.2");
+      assert.equal(result.version, "0.4.3");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files, version: installed } = json(target, manifest);
       assert.equal(installed, result.version);

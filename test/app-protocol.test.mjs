@@ -172,7 +172,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.4.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.3", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -402,7 +402,99 @@ test("conversation filtering is exact, missing scope cannot become all; detail s
   assert.deepEqual(detail.sources.map(s => s.conversationId), ["A"]);
   assert.deepEqual(detail.verificationConversationIds, ["B"]);
   assert.equal(detail.obsTotal, 2);
-  assert.deepEqual(detail.observations, vault.loadNoteDoc(sha256).observations.slice(1));
+  const [{ nodeId, ...observation }] = detail.observations;
+  assert.match(nodeId, /^[A-Za-z0-9_-]{24}$/);
+  assert.deepEqual([observation], vault.loadNoteDoc(sha256).observations.slice(1));
+});
+
+test("cold detail issues trusted whole-conversation nodes without enumerating the catalog", async t => {
+  const { call, vault, ingest } = setup(t);
+  const { sha256 } = ingest(1, { project: "East", conversationId: "thread" });
+  const other = ingest(2, { project: "West", conversationId: "thread" });
+  const separate = ingest(3, { conversationId: "review" });
+  vault.appendNote(sha256, { conversationId: "thread", level: "overview", content: "normal" });
+  vault.appendNote(sha256, { conversationId: "review", level: "overview", content: "长".repeat(100000) });
+  const note = vault.loadNoteDoc(sha256), forged = "x".repeat(24);
+  note.unlinkedNodeId = forged;
+  for (const row of [...note.sources, ...note.observations]) Object.assign(row, { alias: "forged", nodeId: forged });
+  vault.saveNoteDoc(note);
+  const reads = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const first = await call("detail", { sha256 });
+  assert.deepEqual(reads.mock.calls.map(c => c.arguments[0]), [sha256]);
+  reads.mock.restore();
+  assert.ok(!("unlinkedNodeId" in first));
+  assert.equal(first.nextObsOffset, 1);
+  const tail = await call("detail", { sha256, obsOffset: first.nextObsOffset });
+  const [source] = first.sources, [normal] = first.observations, [compact] = tail.observations;
+  for (const row of [source, normal, compact]) {
+    assert.ok(!("alias" in row));
+    assert.match(row.nodeId, /^[A-Za-z0-9_-]{24}$/);
+    assert.notEqual(row.nodeId, forged);
+  }
+  assert.equal(source.nodeId, normal.nodeId);
+  assert.equal(compact.truncated, true);
+  assert.equal(compact.conversationId, "review");
+  const members = async nodeId => (await call("list", { scope: "all", nodeId })).items.map(row => row.sha256).sort();
+  assert.deepEqual(await members(source.nodeId), [sha256, other.sha256].sort());
+  assert.deepEqual(await members(compact.nodeId), [sha256, separate.sha256].sort());
+  assert.deepEqual(vault.loadNoteDoc(sha256), note);
+});
+
+test("detail unlinked nodes select root or the first project only when the full record has no links", async t => {
+  const { call, vault, ingest } = setup(t);
+  const root = ingest(1), project = ingest(2, { project: "Z" });
+  vault.updateMeta(project.sha256, { project: "A" });
+  ingest(3, { project: "A" });
+  const note = vault.loadNoteDoc(root.sha256);
+  Object.assign(note.sources[0], { conversationId: "   ", alias: "forged", nodeId: "x".repeat(24) });
+  vault.saveNoteDoc(note);
+  for (const [item, kinds] of [[root, ["root", "unlinked"]], [project, ["root", "project", "unlinked"]]]) {
+    const detail = await call("detail", { sha256: item.sha256 });
+    assert.ok(!("nodeId" in detail.sources[0]) && !("alias" in detail.sources[0]));
+    assert.match(detail.unlinkedNodeId, /^[A-Za-z0-9_-]{24}$/);
+    const page = await call("list", { scope: "all", nodeId: detail.unlinkedNodeId });
+    assert.deepEqual(page.items.map(row => row.sha256), [item.sha256]);
+    assert.deepEqual(page.breadcrumbs.map(node => node.kind), kinds);
+    if (item === project) assert.equal(page.breadcrumbs[1].name, "Z");
+  }
+  note.sources.push({ ...note.sources[0], path: "x".repeat(100000), conversationId: "hidden" });
+  vault.saveNoteDoc(note);
+  const hidden = await call("detail", { sha256: root.sha256 });
+  assert.equal(hidden.omitted.sources, 1);
+  assert.ok(!("unlinkedNodeId" in hidden));
+  vault.appendNote(project.sha256, { level: "overview", content: "first" });
+  vault.appendNote(project.sha256, { level: "overview", content: "next", conversationId: "x".repeat(300000) });
+  const page = await call("detail", { sha256: project.sha256, obsLimit: 1 });
+  assert.ok(!("unlinkedNodeId" in page));
+  assert.ok(!("nodeId" in page.observations[0]));
+  const tail = await call("detail", { sha256: project.sha256, obsOffset: page.nextObsOffset });
+  const [compact] = tail.observations;
+  assert.equal(compact.truncated, true);
+  assert.ok(!("conversationId" in compact));
+  assert.match(compact.nodeId, /^[A-Za-z0-9_-]{24}$/);
+  assert.equal((await call("list", { scope: "all", nodeId: compact.nodeId })).items[0].sha256, project.sha256);
+});
+
+test("detail budgets navigation IDs before fitting the 96 KiB source array and 256 KiB wire page", async t => {
+  const { call, vault, ingest } = setup(t);
+  const { sha256 } = ingest(1, { conversationId: "first" });
+  const note = vault.loadNoteDoc(sha256);
+  const source = { ...note.sources[0], path: "" };
+  source.path = "x".repeat(96 * 1024 - size([{ ...source, nodeId: "x".repeat(24) }]));
+  note.sources = [source, { ...source, path: "", conversationId: "omitted" }];
+  note.observations = Array.from({ length: 100 }, (_, i) => ({
+    id: String(i), conversationId: "thread-" + i, recordedAt: source.recordedAt, client: "agy",
+    level: "overview", text: "字".repeat(500),
+  }));
+  vault.saveNoteDoc(note);
+  const first = await call("detail", { sha256, obsLimit: 100 });
+  assert.equal(size(first.sources), 96 * 1024);
+  assert.equal(first.omitted.sources, 1);
+  assert.ok(first.nextObsOffset > 0 && first.nextObsOffset < 100);
+  const tail = await call("detail", { sha256, obsOffset: first.nextObsOffset });
+  const rows = [...first.observations, ...tail.observations];
+  assert.deepEqual(rows.map(row => row.id), note.observations.map(row => row.id));
+  for (const row of rows) assert.match(row.nodeId, /^[A-Za-z0-9_-]{24}$/);
 });
 
 test("stdio cancels running and queued App lists without aborting another subscriber or dropping ping", async t => {

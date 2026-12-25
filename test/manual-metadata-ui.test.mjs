@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { setLocale } from "../app/i18n.mjs";
-import { find, image, mountApp, project, root, thread } from "./app-fixture.mjs";
+import { createViewer } from "../app/viewer.mjs";
+import { clipboard, dom, find, image, mountApp, project, root, thread } from "./app-fixture.mjs";
 
 const ok = data => ({ content: [], structuredContent: { ok: true, data } });
 const fail = error => ({ content: [], isError: true, structuredContent: { ok: false, error } });
@@ -197,6 +198,150 @@ test("conflict keeps the draft, requires a fresh detail and explicit resave agai
   assert.equal(reads.length, 3);
   assert.equal(title(n), "My title");
 });
+
+const review = id => ({ id, conversationId: id, nodeId: id.repeat(24), level: "overview", text: "row " + id });
+const sourceLink = n => find(find(n.viewer, "viewer-source"), "viewer-folder");
+const reviews = n => find(n.viewer, "viewer-cards").children;
+const moreReviews = n => find(n.viewer, "viewer-info").children[1].children.at(-1);
+const moreClick = n => moreReviews(n).onclick({ currentTarget: moreReviews(n) });
+
+test("authoritative edits replace equal-count session controls and leave both SHA anchors usable", async t => {
+  const { n, note, lists } = await mount(t, { fields: {
+    aliasRevision: 1, sources: [review("s")], observations: [review("a")], obsTotal: 1,
+  } });
+  const copied = [];
+  clipboard(t, async value => copied.push(value));
+  await n.overview.onclick();
+  await open(n);
+  edit(n).onclick();
+  type(n, "summary", "edit");
+  note.sources = [review("x")];
+  note.observations = [review("y")];
+  await save(n).onclick();
+  assert.equal(sourceLink(n).children.at(-1).textContent, "x");
+  assert.equal(find(reviews(n)[0], "viewer-folder").children.at(-1).textContent, "y");
+  await find(n.viewer, "btn primary copy-short-id").onclick();
+  await find(n.viewer, "btn copy-ref").onclick();
+  await find(reviews(n)[0], "copy-id").onclick();
+  assert.deepEqual(copied, [image.sha256.slice(0, 12), "ref=" + image.sha256, "y"]);
+  await sourceLink(n).onclick();
+  assert.equal(lists.at(-1).nodeId, "x".repeat(24));
+  await n.back.onclick();
+  assert.equal(lists.at(-1).snapshotId, undefined, "the saved Overview must not restore a pre-edit cursor");
+});
+
+async function pagedViewer(t) {
+  const n = dom(t), make = document.createElement;
+  document.createElement = tag => Object.assign(make(tag), { clientWidth: 400, decode: async () => {} });
+  const pixels = { ...image, width: 800, height: 400 };
+  const first = { ...image, image: pixels, pixelOpsSupported: true, noteRev: "a".repeat(64), aliasRevision: 1,
+    metadataTruncated: {}, obsOffset: 0, nextObsOffset: 1, obsTotal: 2, sources: [review("s")], observations: [review("a")] };
+  const offsets = [], notifications = [], jumps = [], copies = [];
+  const state = { decodes: 0, read: () => first };
+  const viewer = createViewer({
+    root: n.viewer, metadata: true, notify: label => notifications.push(label),
+    copyPath: value => copies.push(value), onOpenFolder: target => jumps.push(target),
+    call: async (tool, args, signal) => {
+      if (tool === "manage") return { noteCommitted: true, indexUpdated: true };
+      offsets.push(args.obsOffset);
+      return state.read(args, signal);
+    },
+    loadImage: async () => {
+      state.decodes++;
+      return { blob: new Blob(["image"]), renderedSize: pixels, scale: { p: 1, q: 1 } };
+    },
+  });
+  t.after(viewer.close);
+  await viewer.open(image.sha256, { x: 300, y: 80, w: 120, h: 120 });
+  await tick();
+  return { n, viewer, state, first, offsets, notifications, jumps, copies };
+}
+
+for (const revision of ["noteRev", "aliasRevision"]) {
+  test("More observations: " + revision + " drift re-reads page zero without losing zoom, pixels or ROI", async t => {
+    const { n, state, first, offsets, notifications, jumps, copies } = await pagedViewer(t);
+    const bitmap = find(n.viewer, "viewer-image"), outline = find(n.viewer, "viewer-outline");
+    const zoom = bitmap.style.transform, roi = outline.style.transform;
+    assert.ok(zoom && roi && !outline.hidden);
+    const changed = { ...first, [revision]: revision === "noteRev" ? "c".repeat(64) : 2,
+      observations: [review("b")], sources: [review("t")] };
+    const tail = { ...changed, obsOffset: 1, nextObsOffset: null, observations: [review("z")] };
+    state.read = args => args.obsOffset === 0 ? changed : tail;
+    await moreClick(n);
+    assert.deepEqual(offsets, [undefined, 1, 0]);
+    assert.equal(reviews(n).length, 1);
+    assert.equal(find(reviews(n)[0], "viewer-text").textContent, "row b");
+    assert.equal(sourceLink(n).children.at(-1).textContent, "t");
+    assert.equal(find(n.viewer, "viewer-image"), bitmap);
+    assert.equal(state.decodes, 1);
+    assert.deepEqual([bitmap.style.transform, outline.style.transform, outline.hidden], [zoom, roi, false]);
+    await moreClick(n);
+    assert.deepEqual(offsets, [undefined, 1, 0, 1]);
+    assert.equal(reviews(n).length, 2);
+    assert.equal(moreReviews(n).hidden, true);
+    const last = reviews(n).at(-1);
+    assert.equal(last.children[1].className, "viewer-sub");
+    assert.equal(find(last.children[0], "copy-id"), undefined);
+    find(last, "copy-id").onclick();
+    find(last, "viewer-folder").onclick();
+    assert.deepEqual([copies, jumps.map(item => item.nodeId)], [["z"], ["z".repeat(24)]]);
+    assert.equal(outline.hidden, false);
+    assert.deepEqual(notifications, []);
+  });
+}
+
+test("canceling an open metadata form after More observations noteRev drift adopts latest metadata", async t => {
+  const { n, state, first } = await pagedViewer(t);
+  edit(n).onclick();
+  type(n, "summary", "local draft");
+  const changed = { ...first, noteRev: "d".repeat(64), summary: "fresh summary", observations: [review("b")], nextObsOffset: null };
+  state.read = args => args.obsOffset === 0 ? changed : { ...changed, obsOffset: 1 };
+  await moreClick(n);
+  assert.equal(field(n, "summary").value, "local draft", "open draft stays intact during background drift");
+  find(n.viewer, "btn metadata-cancel").onclick();
+  assert.equal(find(n.viewer, "viewer-summary").textContent, "fresh summary");
+  edit(n).onclick();
+  assert.equal(field(n, "summary").value, "fresh summary");
+});
+
+test("More observations rejects mismatched images, incorrect offsets and stalled cursors without advancing", async t => {
+  const { n, state, first, offsets, notifications } = await pagedViewer(t);
+  for (const invalid of [{ sha256: "f".repeat(64) }, { obsOffset: 0 }, { nextObsOffset: 1 }, { nextObsOffset: -1 }]) {
+    state.read = () => ({ ...first, obsOffset: 1, nextObsOffset: null, ...invalid });
+    await moreClick(n);
+    assert.equal(reviews(n).length, 1);
+    assert.equal(moreReviews(n).disabled, false);
+    assert.match(notifications.pop(), /分页/);
+  }
+  assert.deepEqual(offsets, [undefined, 1, 1, 1, 1]);
+});
+
+for (const reason of ["save", "switch", "close"]) {
+  test("More observations ignores a late page after " + reason, async t => {
+    const { n, state, first, viewer, offsets, notifications } = await pagedViewer(t);
+    let release;
+    const original = reviews(n);
+    state.read = () => new Promise(resolve => { release = resolve; });
+    const pending = moreClick(n);
+    state.read = args => ({ ...first, sha256: args.sha256, noteRev: "b".repeat(64), observations: [review("b")] });
+    if (reason === "close") viewer.close();
+    else if (reason === "switch") await viewer.open("f".repeat(64));
+    else {
+      edit(n).onclick();
+      type(n, "summary", "save");
+      await save(n).onclick();
+    }
+    release({ ...first, obsOffset: 1, nextObsOffset: null, observations: [review("z")] });
+    await pending;
+    assert.equal(original.length, 1);
+    if (reason !== "close") {
+      assert.equal(reviews(n).length, 1);
+      assert.equal(find(reviews(n)[0], "viewer-text").textContent, "row b");
+    }
+    assert.ok(!offsets.includes(0));
+    assert.deepEqual(notifications, []);
+  });
+}
 
 test("a field that becomes truncated during conflict review is not resubmitted", async t => {
   const { n, note, writes } = await mount(t);

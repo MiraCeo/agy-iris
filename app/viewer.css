@@ -107,10 +107,24 @@
 .viewer-section summary { cursor: pointer; }
 .viewer-section p { margin: 0; font-size: 13px; }
 .viewer-sub { color: var(--muted); font-weight: 400; }
-.viewer-review { display:grid; gap:4px; min-width:0; }
-.thread-alias { color:var(--fg); font-weight:600; }
-.copy-id { display:flex; gap:6px; align-items:center; font:12px/18px monospace; text-align:left; padding:3px 0; }
-.copy-id:hover { color:var(--accent); }
+.viewer-review { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+.viewer-anchors, .viewer-session {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px;
+}
+.viewer-specs dd, .viewer-anchors, .viewer-session, .viewer-session bdi, .viewer-info button {
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+}
+.viewer-anchors { margin-top: 9px; }
+.viewer-anchors .btn { font-size: 12px; padding: 4px 8px; min-height: 28px; white-space: normal; }
+.viewer-folder, .copy-id {
+  display: inline-flex; align-items: center; gap: 5px; text-align: left; padding: 4px; border-radius: 5px;
+}
+.viewer-folder { color: var(--accent); background: var(--tint); font-weight: 600; }
+.viewer-folder:hover bdi { text-decoration: underline; }
+.thread-alias { font-weight: 600; }
+.copy-id { font: 12px/18px monospace; }
+.copy-id:hover { color: var(--accent); background: var(--soft); }
+.viewer-info button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .viewer-tags { gap: 5px; flex-wrap: wrap; margin-top: 10px; }
 .viewer-tag {
   padding: 3px 8px; background: var(--soft); color: var(--muted);
