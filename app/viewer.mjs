@@ -240,7 +240,7 @@ function workspace(ctx, detail, target, initialRegion) {
     const previous = detail;
     detail = fresh;
     setTitle(ctx.heading, detail);
-    if (bitmap) bitmap.img.alt = ctx.heading.textContent;
+    if (bitmap) bitmap.img.alt = imageTitle(detail);
     // The concurrent writer behind a conflict may have appended observations
     // or sources. Keep the user's viewport, but never mix observation pages.
     if (detail.obsTotal !== previous.obsTotal || detail.aliasRevision !== previous.aliasRevision) {
@@ -525,7 +525,7 @@ function workspace(ctx, detail, target, initialRegion) {
 }
 
 export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath, onBack,
-  metadata = false, onMetadataSaved, canDelete = false, paneId, onDeleted }) {
+  metadata = false, onMetadataSaved, canDelete = false, deletion }) {
   let current, controls, suspended = false;
   function suspend() {
     if (!current || suspended) return;
@@ -583,7 +583,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
       controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify, suspended: () => suspended,
-        heading, metadata, onMetadataSaved, canDelete, paneId, onDeleted }, detail, content, region);
+        heading, metadata, onMetadataSaved, canDelete, deletion }, detail, content, region);
     } catch (err) {
       if (signal.aborted) return;
       setText(heading, msg("无法读取图片详情"));

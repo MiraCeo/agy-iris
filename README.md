@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.4.1
+# agy-iris v0.4.2
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -54,13 +54,14 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 
 - **Immutable Vault v1:** Stores original bytes once in `blobs/` by SHA-256, keeps authoritative provenance and pixel-coordinated notes in `notes/`, and builds a rebuildable `index.json` with separate `thumbs/` and `crops/` cache budgets.
 - **Workspace navigation:** Open Settings or Health & Log from a zoomed image. Back restores your selection, pan, zoom and unsaved edits. Returning to the gallery preserves the page and scroll position. Use the refresh button beside the address bar to reload just the current view.
-- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Existing v0.3.2 vaults need no conversion.
-- **Delete record** in the viewer shows the full provenance first. Type the displayed 12-character prefix to confirm permanent removal **across every conversation in this vault**. This does not delete your external source file. [Deletion and recovery](docs/guide.md#vault-controls-and-deletion).
+- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Managed installs through v0.4.1 can upgrade without converting Vault v1.
+- **Tiered deletion:** **Quick delete** on an image card and **Delete record** in the viewer open the same preview. Confirm once for an ordinary record. Observations, a review level, a custom title, or multiple conversations or projects trigger a second confirmation. Deletion affects **every conversation in this vault**, not the external source file. [Deletion and recovery](docs/guide.md#vault-controls-and-deletion).
 - **IRIS Vault UI (Side Pane & Full Page):** Drop, paste (`Ctrl+V`), or pick images up to 100 MiB; queue up to 8 whole images or Shift-drag regions per conversation; browse by Folders or Overview album groups (date, project, size); inspect originals with pan/zoom/EXIF controls.
 - **Settings:** The full page groups Vault, Cache & Storage and Interface & Display in a sidebar. The side pane stacks the same groups. The three preferences remain vault directory, language and hover delay; switching vaults never moves files.
 - **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 15 App-only tools (20 total), including `iris_app_manage`, backed by a single-file `≤512 KiB` HTML bundle.
-- **Readable names:** Generic filenames such as `image.png` become labels like `Clipboard 12-24 16:00:00 · 640×360` across the gallery, viewer, queue and composer. Explicit titles and meaningful filenames take priority. Composer labels stay within 60 Unicode code points.
-- **Pre-warming:** After host confirmation, `iris_app_prewarm` uses free cache slots for a large image’s default overview or a full 1:1 selection. Cards show **Warming / Ready / Cold fallback / Direct** with manual retry on cold fallback. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable it.
+- **200px grid cards:** Folders and images share one width in both views. Each image uses four corners for selection, actions, review level (if any) and pixel dimensions. A format pill shows the actual image type; the next line pairs the date or file size with **Used n×** (`seenCount`). Overview keeps its compact square tiles.
+- **Readable names:** Explicit titles take priority. A PNG named `011.png` appears as `011` with a **PNG** pill. Generic names become labels like `Clipboard 12-24 16:00:00` in the gallery and viewer. Queue and composer labels retain filename extensions and add dimensions to generic labels. Composer labels stay within 60 Unicode code points.
+- **Pre-warming:** After host confirmation, `iris_app_prewarm` uses free cache slots for a large image’s default overview or a full 1:1 selection. Click **Cold ↻** at the bottom left to retry without covering the thumbnail. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable it.
 - **Health & Log (full page):** Scroll storage, cache maintenance and verification separately from the operation log. Viewing and verifying are read-only. Opening this page from Settings takes you to the maintenance controls without clearing anything.
 - **Cross-platform defaults:** Defaults to `~/.agy-iris-vault` (with a one-time Windows check for the legacy vault), plus cross-platform file reveal (`explorer.exe`, `open -R`, `xdg-open`).
 
@@ -68,22 +69,22 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 
 **Windows is verified on real Antigravity Desktop hardware.** GitHub Actions CI runs the full test suite, simulated `--target` deployment, and byte-exact `assets/app.html` deterministic build verification across **Windows, macOS, and Linux**; real-world macOS and Linux Desktop testing is welcome via [Issues](https://github.com/MiraCeo/agy-iris/issues) and [PRs](https://github.com/MiraCeo/agy-iris/pulls).
 
-## Guardrails & Non-Goals (v0.4.1)
+## Guardrails & Non-Goals (v0.4.2)
 
 ### Architectural guardrails
 - **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` (`≤512 KiB`) with zero external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.4.1
+### Explicit non-goals in v0.4.2
 - No model or CLI delete command. Clearing a queue or a cache never deletes a record.
 - No detail-view "Jump to IRIS folder", queue drag-to-reorder, or click vs. double-click gesture separation.
 - No access to private host APIs or replacement of native composer controls.
 
 ## Roadmap
 
-- **`v0.4.1` (current — UX, layout & naming):** Unified Back navigation, full-page Health & Log, two Settings layouts, local refresh, accessible rename controls and consistent image names.
-- **`v0.4.2` (planned — search & provenance):** Tokenized AND and relevance ranking within the 8 KB `iris_index` budget, clickable conversation provenance and anchor copying in Details.
+- **`v0.4.2` (current):** Tiered confirmation, gallery Quick delete, responsive toolbars, fixed-width cards and unobtrusive queue retries.
+- **Planned — search & provenance:** Tokenized AND and relevance ranking within the 8 KB `iris_index` budget, clickable conversation provenance and anchor copying in Details.
 - **Later:** Queue history, Model View, drag reordering, distinct click and double-click actions, compact strips and onboarding.
 - **`v0.5.0` (Fast capture & ecosystem):** Zero-daemon `agy-iris clip` CLI, inline verification cards, cross-client reuse, and SEP-1865 `image` block support when available in host.
 

@@ -71,22 +71,31 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only
   assert.equal(part(project, "folder-thread"), undefined, "a navigation token is never a conversation ID");
 });
 
-test("sorted image cards display the active metric, handle missing timestamps and render plain-text hits", t => {
+test("card stats pair a compact local date (or binary size) with usage; deep hits stay separate text", t => {
   dom(t);
-  const item = { ...image("a"), hit: { id: "n1", text: "<strong>局部</strong>笔记" } };
-  for (const [sortBy, pattern] of Object.entries({
-    bytes: /^3\.62 MB$/, pixels: /^8\.29 MP$/, name: /^界面 10\.png$/,
-    firstSeenAt: /入库 · 2024/, lastSeenAt: /更新 · 2025/, fileMtime: /修改 · 2023/,
-    conversationActivity: /2026.*\d+:\d+/,
+  const year = new Date().getFullYear();
+  const item = { ...image("a"), hit: { id: "n1", text: "<strong>局部</strong>笔记" }, seenCount: 42,
+    firstSeenAt: new Date(year, 0, 1, 0, 2).toISOString(), lastSeenAt: new Date(year, 11, 26, 23, 39).toISOString(),
+    fileMtime: new Date(year - 1, 6, 2).toISOString(), conversationActivity: new Date(year, 1, 8).toISOString() };
+  for (const [sortBy, expected] of Object.entries({
+    bytes: "3.5 MiB", pixels: "12/26", name: "12/26",
+    firstSeenAt: "01/01", lastSeenAt: "12/26", fileMtime: year - 1 + "/07/02", conversationActivity: "02/08",
   })) {
     const card = imageCard(item, { sortBy });
-    assert.match(part(card, "tile-info").textContent, pattern);
+    assert.deepEqual(part(card, "tile-stats").children.map(node => node.textContent), [expected, "引用 42 次"]);
+    assert.deepEqual(part(card, "tile-meta").children.map(node => node.className), ["tile-title-row", "tile-stats", "tile-hit"]);
     assert.equal(part(card, "tile-extra").textContent, "3840×2160");
-    assert.equal(part(card, "tile-extra").dataset.format, "PNG");
+    assert.equal(part(card, "tile-extra").parentNode, part(card, "tile-frame"));
+    assert.equal(part(card, "tile-format").textContent, "PNG");
     assert.equal(part(card, "tile-hit").textContent, item.hit.text);
   }
-  const empty = imageCard({ ...item, fileMtime: null }, { sortBy: "fileMtime" });
-  assert.equal(part(empty, "tile-info").textContent, "修改 · —");
+  for (const fileMtime of [null, undefined, "", "nonsense", "2025-02-29", "2025-02-30T01:02:03Z"]) {
+    assert.equal(part(imageCard({ ...item, fileMtime }, { sortBy: "fileMtime" }), "tile-info").textContent, "—");
+  }
+  for (const seenCount of [undefined, null, 0, -1, 1.5, "12", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const empty = imageCard({ ...item, seenCount, bytes: undefined }, { sortBy: "bytes" });
+    assert.deepEqual(part(empty, "tile-stats").children.map(node => node.textContent), ["—"]);
+  }
 });
 
 test("visible mains decode before fill, at most two fill requests run, and image tiles can still start", async t => {

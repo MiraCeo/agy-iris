@@ -671,7 +671,7 @@ test("only terse App rows carry bounded name hints; explicit titles, stored orde
     { aiTitle: "image.png", originalNames: ["real.png"] },
     { originalNames: ["image.png", screenshot] },
     { originalNames: [screenshot, "image.png"] },
-    { originalNames: ["image.png", "payment-error.png"] },
+    { originalNames: ["image.png", "payment-error.png"], seenCount: 12 },
     {},
   ]);
   const before = fs.readFileSync(vault.indexPath);
@@ -683,25 +683,26 @@ test("only terse App rows carry bounded name hints; explicit titles, stored orde
     { title: "image.png", nameKind: "name" },
     { title: "image.png", nameKind: "clipboard" },
     { title: screenshot, nameKind: "screenshot" },
-    { title: "payment-error.png", nameKind: "name" },
+    { title: "payment-error.png", nameKind: "name", filenameTitle: true },
     { title: keys[5].slice(0, 12), nameKind: "sha" },
   ]);
   assert.ok(overview.items.every(i => !("originalNames" in i) && !("userTitle" in i) && !("aiTitle" in i)));
   assert.ok(full.items.every(i => !("pillNameHint" in i)));
+  for (const { items } of [full, overview]) assert.deepEqual(items.map(i => i.seenCount), [1, 1, 1, 1, 12, 1]);
   assert.equal(reads.mock.callCount(), 0);
   const model = query({ fields: ["title", "originalNames"] });
   assert.deepEqual(model.items.map(i => i.title), full.items.map(i => i.title));
   assert.deepEqual(model.items.map(i => i.title), overview.items.map(i => i.title));
   assert.deepEqual(model.items.map(i => i.originalNames), full.items.map(i => i.originalNames));
-  assert.ok(model.items.every(i => !("pillNameHint" in i)));
+  assert.doesNotMatch(JSON.stringify(model), /pillNameHint|filenameTitle/);
   assert.deepEqual(fs.readFileSync(vault.indexPath), before);
 });
 
 test("compact directory and overview rows keep name provenance and valid times without leaking the originals", async t => {
   const epoch = "1970-01-01T00:00:00." + "0".repeat(270000) + "Z";
   const { list } = setup(t, [
-    { firstSeenAt: epoch, userTitle: "image.png", originalNames: ["meaningful.png"] },
-    { firstSeenAt: "2026-02-30", fileMtime: epoch, originalNames: ["image.png"] },
+    { firstSeenAt: epoch, userTitle: "image.png", originalNames: ["meaningful.png"], seenCount: 17 },
+    { firstSeenAt: "2026-02-30", fileMtime: epoch, originalNames: ["image.png"], seenCount: 43 },
   ]);
   for (const args of [all, album("none")]) {
     const first = await list(args);
@@ -709,6 +710,7 @@ test("compact directory and overview rows keep name provenance and valid times w
     const second = await list({ ...args, snapshotId: first.snapshotId, offset: first.nextOffset });
     assert.equal(second.nextOffset, null);
     const [manual, paste] = [...first.items, ...second.items];
+    assert.deepEqual([manual.seenCount, paste.seenCount], [17, 43]);
     for (const item of [manual, paste]) {
       assert.equal(item.truncated, true);
       assert.equal(item.title, "image.png");
@@ -720,6 +722,20 @@ test("compact directory and overview rows keep name provenance and valid times w
     assert.equal(paste.firstSeenAt, null);
     assert.equal(paste.fileMtime, new Date(0).toISOString());
   }
+});
+
+test("oversized rows retain the selected filename provenance and count without expanding the wire budget", async t => {
+  const { list, vault } = setup(t, [{ originalNames: ["image.png", "011.PNG"],
+    seenCount: 21, fileMtime: "2024-01-01T00:00:00." + "0".repeat(270000) + "Z" }]);
+  const before = fs.readFileSync(vault.indexPath);
+  for (const args of [all, album("none"), album("project")]) {
+    const [row] = (await list(args)).items;
+    assert.equal(row.truncated, true);
+    assert.equal(row.seenCount, 21);
+    assert.deepEqual(row.pillNameHint, { title: "011.PNG", nameKind: "name", filenameTitle: true });
+    assert.ok(!("originalNames" in row));
+  }
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
 });
 
 test("oversized album rows retain distinct stable group identity, title and preview eligibility", async t => {

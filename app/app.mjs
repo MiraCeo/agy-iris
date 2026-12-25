@@ -4,6 +4,7 @@ import { dismissPreview } from "./hover-preview.mjs";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { applyTheme, canRename, createCaller, openFileView, readImage } from "./bridge.mjs";
 import { createCapture } from "./capture.mjs";
+import { createDeleteCoordinator } from "./delete.mjs";
 import { createGallery } from "./gallery.mjs";
 import { createHealth } from "./health.mjs";
 import { createViewer } from "./viewer.mjs";
@@ -162,11 +163,11 @@ function mount(aux, postNotice = null) {
     capture?.setPrewarm(null);
   }
 
-  function invalidateGalleryReturn() {
+  function invalidateGalleryReturn(focus = null) {
     const frame = backStack.find(entry => entry.page === "gallery");
     if (frame) {
       frame.position = { scrollTop: 0 };
-      frame.focus = null;
+      frame.focus = focus;
     }
   }
 
@@ -183,15 +184,19 @@ function mount(aux, postNotice = null) {
 
   function retirePages(sha256) {
     dismissPreview();
-    invalidateGalleryReturn();
+    invalidateGalleryReturn(get("query"));
     gallery?.recordsDeleted(sha256);
     if (!sha256 || active?.sha256 === sha256) retireViewer();
   }
 
-  function onDeleted(sha256) {
-    if (disposed) return;
+  const deletion = createDeleteCoordinator({ call, paneId: paneKey(), canDelete, onDeleted, notify });
+  function onDeleted(sha256, receipt) {
+    if (disposed || !receipt.deleteCommitted) return;
     const replacement = capture?.deleteRecord(sha256);
     retirePages(sha256);
+    // Card DOM is gone; use the stable search field even if a second
+    // generation invalidation overtakes the replacement list.
+    if (page === "gallery") get("query").focus({ preventScroll: true });
     // A queued context replacement samples open itself. Without one,
     // advance the pane before its next selection or visibility check.
     if (!replacement) syncConversation().catch(() => {});
@@ -241,8 +246,13 @@ function mount(aux, postNotice = null) {
       gallery?.setAliases(enabled);
     }
     const editable = bound && meta?.["agy-iris/governance"]?.metadata === 1;
-    canDelete = bound && meta?.["agy-iris/governance"]?.delete === 1;
-    viewer?.setDelete(canDelete);
+    const deletable = bound && meta?.["agy-iris/governance"]?.delete === 1 && !!paneKey();
+    if (canDelete !== deletable) {
+      canDelete = deletable;
+      deletion.setEnabled(canDelete);
+      viewer?.setDelete(canDelete);
+      gallery?.setDelete(canDelete);
+    }
     const next = meta?.["agy-iris/delete-gen"];
     const generation = Number.isSafeInteger(next) && next >= 0 ? next : undefined;
     if (generation !== undefined && deleteGen !== generation) {
@@ -466,6 +476,7 @@ function mount(aux, postNotice = null) {
     document.removeEventListener("keydown", keydown);
     clearTimeout(toastTimer);
     get("toast").hidden = true;
+    deletion.destroy();
     resetNavigation();
     scope.abort();
     dismissPreview();
@@ -514,7 +525,7 @@ function mount(aux, postNotice = null) {
       root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
       onBack: back,
       fileView: detail => openFileView(app, detail),
-      attach: capture?.attach, metadata, canDelete, paneId: paneKey(), onDeleted,
+      attach: capture?.attach, metadata, canDelete, deletion,
       onMetadataSaved(detail) {
         if (disposed) return;
         invalidateGalleryReturn();
@@ -532,7 +543,7 @@ function mount(aux, postNotice = null) {
       await opening;
       if (!disposed && pageRevision === revision && page === "viewer") view.scrollIntoView({ block: "start" });
     }
-    gallery = createGallery({ aux, call, loadImage, open, notify, aliases, confirmedHost: confirmBrowseHost,
+    gallery = createGallery({ aux, call, loadImage, open, notify, aliases, canDelete, deletion, confirmedHost: confirmBrowseHost,
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
       selection: capture?.selection, toggleFull: capture?.toggleFull });

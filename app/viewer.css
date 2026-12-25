@@ -164,9 +164,8 @@
   padding: 12px 18px; flex: none;
 }
 .delete-dialog header { justify-content: space-between; border-bottom: 1px solid var(--line); font-size: 16px; }
-.delete-dialog header code, .delete-code { font: 14px/1.5 monospace; letter-spacing: .05em; }
-.delete-dialog header code { color: var(--muted); }
-.delete-body { padding: 16px 18px; overflow: auto; overscroll-behavior: contain; }
+.delete-dialog header code { color: var(--muted); font: 14px/1.5 monospace; letter-spacing: .05em; }
+.delete-body { min-height: 0; padding: 16px 18px; overflow: auto; overscroll-behavior: contain; }
 .delete-warning {
   margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; color: var(--red);
   background: color-mix(in srgb, var(--red) 8%, var(--panel)); font-weight: 550;
@@ -175,25 +174,20 @@
   display: grid; grid-template-columns: minmax(64px, 27%) minmax(0, 1fr);
   margin: 12px 0 0; gap: 8px 12px;
 }
-.delete-facts dt, .delete-grace small { color: var(--muted); }
+.delete-facts dt { color: var(--muted); }
 .delete-facts dd { margin: 0; }
 .delete-facts dd div + div { margin-top: 5px; border-top: 1px dashed var(--line); padding-top: 5px; }
 .delete-facts bdi { display: block; white-space: pre-wrap; }
-.delete-grace, .delete-challenge {
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px;
-  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
-}
-.delete-grace label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.delete-grace small { font-size: 12px; }
-.delete-force { margin: 0; width: 16px; height: 16px; flex: none; accent-color: var(--red); }
-.delete-code { border: 1px solid var(--line); padding: 7px 10px; background: var(--bg); border-radius: 7px; }
+.delete-summary bdi { display: block; white-space: pre-wrap; margin-top: 8px; font-size: 15px; }
 .delete-status:not(:empty) { color: var(--red); margin-top: 12px; }
 .delete-dialog footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.delete-dialog .delete-back { margin-right: auto; }
+.delete-dialog .delete-continue { color: var(--red); border-color: currentColor; }
 .btn.delete-confirm { color: var(--on-accent); border-color: transparent; background: var(--red); }
 .btn.delete-confirm:enabled:hover { background: color-mix(in srgb, var(--red) 85%, var(--fg)); border-color: transparent; }
 @media (max-width: 410px), (max-height: 520px) {
   .delete-body, .delete-dialog header, .delete-dialog footer { padding: 10px 12px; }
-  .delete-dialog .btn { padding-inline: 8px; }
+  .delete-dialog .btn { padding-inline: 8px; white-space: normal; }
   .delete-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .delete-facts dd + dt { margin-top: 6px; }
 }

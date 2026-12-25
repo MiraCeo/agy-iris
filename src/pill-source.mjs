@@ -33,22 +33,24 @@ export function resolvePillName(item) {
   const hint = item.pillNameHint ?? item;
   if (["name", "clipboard", "screenshot", "sha"].includes(hint.nameKind)) {
     const title = clean(hint.title);
-    if (title) return { title, nameKind: hint.nameKind };
+    if (title) return { title, nameKind: hint.nameKind,
+      ...(hint.nameKind === "name" && hint.filenameTitle === true && { filenameTitle: true }) };
   }
 
   // An upload can supply a new meaningful name, but a repeated paste must
   // not reclassify an earlier screenshot of the very same bytes.
   const upload = candidate(item.originalName);
-  if (upload?.nameKind === "name") return upload;
+  if (upload?.nameKind === "name") return { ...upload, filenameTitle: true };
   let first;
   const stored = Array.isArray(item.originalNames);
   if (stored) for (const raw of item.originalNames) {
     const name = candidate(raw);
-    if (name?.nameKind === "name") return name;
+    if (name?.nameKind === "name") return { ...name, filenameTitle: true };
     first ??= name;
   }
   // A full record's derived title can be stale after clearing a manual
-  // title. Only fall back to it for rows without authoritative metadata.
+  // title. Only fall back to it for rows without authoritative metadata;
+  // a legacy display string alone is never evidence of a filename.
   const fallback = stored && ("userTitle" in item || "aiTitle" in item) ? null : candidate(item.title);
   if (fallback?.nameKind === "name") return fallback;
   return first ?? upload ?? fallback ?? { title: item.sha256.slice(0, 12), nameKind: "sha" };

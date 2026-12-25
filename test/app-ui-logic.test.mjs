@@ -124,6 +124,23 @@ test("pills: sanitize titles before ranking, but never demote explicit filename-
   }
 });
 
+test("filename provenance follows the winning source but never changes a Queue or Chat label", () => {
+  const hint = { title: "011.PNG", nameKind: "name", filenameTitle: true };
+  for (const source of [{ originalName: hint.title }, { originalNames: ["image.png", hint.title] }, { pillNameHint: hint }]) {
+    const item = { ...sourcePill, ...source };
+    assert.deepEqual(resolvePillName(item), hint);
+    assert.equal(formatPlaceholder(item, { showDimensions: false }), hint.title);
+    const pill = makePill(item);
+    assert.equal(formatQueueName(pill), hint.title);
+    assert.equal(pill.label, "🖼 " + hint.title);
+    assert.equal("filenameTitle" in pill, false);
+    for (const field of ["userTitle", "aiTitle"]) {
+      assert.deepEqual(resolvePillName({ ...item, [field]: hint.title }), { title: hint.title, nameKind: "name" });
+    }
+  }
+  assert.deepEqual(resolvePillName({ title: hint.title }), { title: hint.title, nameKind: "name" });
+});
+
 test("pills: search all original names before title, then distinguish placeholders from no name", () => {
   const row = { ...screenshot, originalNames: ["clipboard.png", "  payment-error.png ", "third.png"], title: "other" };
   assert.equal(pillLabel({ ...row, originalName: "first.png" }), "🖼 first.png");
@@ -171,6 +188,9 @@ test("pills: first seen, then file mtime, never last seen; strict UTC legacy par
   assert.equal(resolveLabelTime(source), when.getTime());
   assert.equal(formatLabelTime(when.getTime()), "01-02 03:04:05");
   assert.equal(formatPlaceholder(source, { showSeconds: false }), "剪贴板 01-02 03:04 · 1920×1080");
+  assert.equal(formatPlaceholder(source, { showDimensions: false }), "剪贴板 01-02 03:04:05");
+  assert.equal(formatPlaceholder(source, { showSeconds: false, showDimensions: false }), "剪贴板 01-02 03:04");
+  assert.equal(formatPlaceholder(screenshot, { showDimensions: false }), "剪贴板");
   assert.equal(makePill(source).label, "🖼 剪贴板 01-02 03:04:05 · 1920×1080");
   for (const firstSeenAt of [0, "1970-01-01", "1970-01-01T00:00:00.000", "1970-01-01T08:00:00+08:00"]) {
     const draft = makePill({ ...screenshot, firstSeenAt, fileMtime: source.firstSeenAt });

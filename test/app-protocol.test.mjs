@@ -172,7 +172,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.4.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -643,23 +643,25 @@ test("App-only hints unify duplicate uploads and compact selections without chan
   const row = (await call("list", { scope: "all", groupBy: "none" })).items[0];
   assert.deepEqual(row.pillNameHint, { nameKind: "screenshot", title: names[0] });
   assert.ok(!("originalNames" in row));
-  assert.match(imageTitle(row), /^截图 \d\d-\d\d \d\d:\d\d:\d\d · 45×32$/);
+  assert.equal(row.seenCount, 2);
+  assert.match(imageTitle(row), /^截图 \d\d-\d\d \d\d:\d\d:\d\d$/);
   for (const item of [first, detail, { ...detail, originalName: names[1] }, row]) {
     assert.equal(imageTitle(item), imageTitle(row));
-    assert.equal(makePill(item).label, "🖼 " + imageTitle(row));
+    assert.equal(makePill(item).label, "🖼 " + imageTitle(row) + " · 45×32");
   }
   const model = run(tool("model", "iris_index", { fields: ["title", "originalNames"] })).result.content[0].text;
   const [raw] = JSON.parse(model).items;
   assert.equal(raw.title, names[0]);
   assert.deepEqual(raw.originalNames, names);
-  assert.doesNotMatch(model, /pillNameHint|labelTimeMs|截图/);
+  assert.doesNotMatch(model, /pillNameHint|filenameTitle|labelTimeMs|截图/);
   assert.deepEqual(fs.readFileSync(notePath), note);
   assert.deepEqual(fs.readFileSync(vault.indexPath), index);
-  assert.doesNotMatch(JSON.stringify(await call("logs", {})), /Screenshot|image\.png|pillNameHint|labelTimeMs|截图/);
+  assert.doesNotMatch(JSON.stringify(await call("logs", {})), /Screenshot|image\.png|pillNameHint|filenameTitle|labelTimeMs|截图/);
 
   vault.updateMeta(sha256, { userTitle: "image.png", allowOverwriteUserTitle: true, tags: ["x".repeat(270000)] });
   const manual = (await call("list", { scope: "all" })).items[0];
   assert.equal(manual.truncated, true);
+  assert.equal(manual.seenCount, 2);
   assert.deepEqual(manual.pillNameHint, { title: "image.png", nameKind: "name" });
   assert.equal(imageTitle(manual), "image.png");
   assert.equal(makePill(manual).label, "🖼 image.png");
@@ -675,8 +677,18 @@ test("a bounded detail keeps the meaningful name beyond an omitted originalNames
   assert.ok(detail.omitted.originalNames > 0);
   assert.equal(detail.originalNames[0], "image.png");
   assert.equal(detail.originalNames.includes("receipt.png"), false);
-  assert.equal(imageTitle(detail), "receipt.png");
+  assert.deepEqual(detail.pillNameHint, { nameKind: "name", title: "receipt.png", filenameTitle: true });
+  assert.equal(imageTitle(detail), "receipt");
   assert.equal(makePill(detail).label, "🖼 receipt.png");
+  for (const field of ["userTitle", "aiTitle"]) {
+    note[field] = "receipt.png";
+    fs.writeFileSync(file, JSON.stringify(note));
+    const literal = await call("detail", { sha256 });
+    assert.deepEqual(literal.pillNameHint, { nameKind: "name", title: "receipt.png" });
+    assert.equal(imageTitle(literal), "receipt.png");
+    note[field] = "";
+  }
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /filenameTitle|pillNameHint/);
 });
 
 test("G02 / P1-F01: consecutive session replacements fail at completion and reclaim, preserving CAS facts on the wire", async t => {

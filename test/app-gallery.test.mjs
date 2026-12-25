@@ -323,6 +323,7 @@ test("P2-04: only hover-capable devices hide idle grid and album shortcuts", t =
   const hover = /@media\s*\(hover:\s*hover\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g;
   const desktop = css.match(hover).join("\n"), touch = css.replace(hover, "");
   for (const selector of [
+    "#address:not(:hover,:focus-within) #crumbs .alias-rename",
     "[data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions",
     "[data-layout=album] .tile:not(:hover,:focus-within) .tile-actions",
     "[data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename",
@@ -354,11 +355,69 @@ test("compact gallery and album distinguish placeholder sources from literal tit
       const title = descendants(tile).find(node => node.className === "tile-title");
       for (const [locale, prefix] of [["zh", "剪贴板"], ["en", "Clipboard"], ["zh", "剪贴板"]]) {
         setLocale(locale);
-        const expected = nameKind === "name" ? row.title : prefix + " 12-26 18:30:15 · 2400×1200";
+        const expected = nameKind === "name" ? row.title : prefix + " 12-26 18:30:15";
         assert.ok(main.attributes["aria-label"].includes(expected));
+        assert.ok(!main.attributes["aria-label"].includes("2400×1200"));
         if (!album) assert.equal(title.textContent, expected);
       }
     }
+  }
+});
+
+test("title row only elides proven matching filename extensions; header drives the adjacent format pill", t => {
+  galleryDOM(t);
+  const name = { nameKind: "name", title: "011.png" };
+  for (const [format, source, label, pill] of [
+    ["png", { originalNames: ["image.png", "011.png"] }, "011", "PNG"],
+    ["png", { originalNames: ["wrong.jpg"] }, "wrong.jpg", "PNG"],
+    ["png", { userTitle: "image.png", originalNames: ["image.png"] }, "image.png", "PNG"],
+    ["png", { aiTitle: "011.png", originalNames: ["011.png"] }, "011.png", "PNG"],
+    ["png", { originalName: ".png" }, ".png", "PNG"],
+    ["png", { originalName: "  slide.PNG.PNG " }, "slide.PNG", "PNG"],
+    ["png", { title: "011.png" }, "011.png", "PNG"],
+    ["png", { pillNameHint: name }, "011.png", "PNG"],
+    ["png", { pillNameHint: { ...name, filenameTitle: "true" } }, "011.png", "PNG"],
+    ["png", { pillNameHint: { ...name, filenameTitle: true } }, "011", "PNG"],
+    ["jpeg", { originalName: "a.b.JpG" }, "a.b", "JPG"],
+    ["jpeg", { originalName: "a.JPeg" }, "a", "JPG"],
+    ["webp", { originalName: "photo.WebP" }, "photo", "WEBP"],
+  ]) {
+    const { tile } = imageCard({ ...image, format, ...source }, {});
+    const row = descendants(tile).find(node => node.className === "tile-title-row");
+    assert.deepEqual(row.children.map(node => node.className), ["tile-title", "tile-format"]);
+    assert.deepEqual(row.children.map(node => node.textContent), [label, pill]);
+  }
+});
+
+test("grid metadata has only two rows; badges and dimensions belong to the frame, never the thumbnail", t => {
+  galleryDOM(t);
+  t.after(() => setLocale("zh"));
+  for (const noteStatus of ["none", "overview", "verified-1:1"]) {
+    const card = imageCard({ ...image, noteStatus, seenCount: 17 }, {
+      aux: true, selection: () => ({ canAttach: true, fullIndex: 1, regionCount: 2 }),
+    });
+    document.body.append(card.tile);
+    const part = name => descendants(card.tile).find(node => node.className === "tile-" + name);
+    assert.deepEqual(part("meta").children.map(node => node.className), ["tile-title-row", "tile-stats"]);
+    assert.equal(part("selection").parentNode, part("frame"));
+    assert.deepEqual(part("selection").children.map(node => node.textContent), ["1", "2区"]);
+    assert.equal(part("extra").parentNode, part("frame"));
+    assert.equal(part("usage").textContent, "引用 17 次");
+    if (noteStatus === "none") {
+      assert.equal(part("badge"), undefined);
+      assert.doesNotMatch(part("open").attributes["aria-label"], /无记录/);
+    } else {
+      assert.equal(part("badge").parentNode, part("frame"));
+      assert.equal(part("badge").textContent, noteStatus === "overview" ? "概览" : "1:1");
+      assert.equal(part("badge").children.length, noteStatus === "overview" ? 0 : 1);
+    }
+    setLocale("en");
+    assert.equal(part("usage").textContent, "Used 17×");
+    assert.equal(part("regions").textContent, "2R");
+    assert.doesNotMatch(part("open").attributes["aria-label"], /No notes/);
+    assert.match(part("open").attributes["aria-label"], /Regions: 2/);
+    if (noteStatus === "overview") assert.equal(part("badge").textContent, "Overview");
+    setLocale("zh");
   }
 });
 
@@ -584,9 +643,9 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   assert.match(main.attributes["aria-label"], /加入整图 · 测试图片/);
   for (const name of ["open", "meta", "title"]) assert.equal(part(name).title, undefined);
   assert.ok(descendants(part("actions")).every(node => !node.onpointerenter));
-  assert.equal(part("badge").parentNode, part("meta"));
+  assert.equal(part("badge").parentNode, part("frame"));
   assert.equal(order.hidden, true);
-  assert.equal(regions.textContent, "1 个区域");
+  assert.equal(regions.textContent, "1区");
   assert.equal(main.attributes["aria-pressed"], "false");
   nodes.visibility(tile, true);
   await tick();
@@ -638,6 +697,52 @@ test("global gallery cards only open details and have one location shortcut", as
   assert.deepEqual(actions.children.map(b => b.attributes["aria-label"]), ["打开原图位置"]);
   assert.equal(main.attributes["aria-pressed"], undefined);
   gallery.destroy();
+});
+
+test("quick delete is a localized sibling shortcut on both surfaces; revocation and retirement fence old clicks", t => {
+  galleryDOM(t);
+  t.after(() => setLocale("zh"));
+  for (const aux of [false, true]) for (const album of [false, true]) {
+    const requests = [];
+    const card = imageCard(image, {
+      aux, album, canDelete: true, deletion: { open: args => requests.push(args) },
+      selection: () => ({ canAttach: true }), open: assert.fail, toggleFull: assert.fail, call: assert.fail,
+    });
+    document.body.append(card.tile);
+    const [main, actions] = card.tile.children;
+    const quick = actions.children.at(-1);
+    assert.equal(actions.children.length, aux ? 3 : 2);
+    assert.equal(main.contains(quick), false);
+    assert.equal(quick.type, "button");
+    assert.equal(quick.attributes["aria-haspopup"], "dialog");
+    assert.equal(quick.attributes["aria-label"], "快捷删除");
+    assert.equal(quick.children[0].attributes.width, album ? 14 : 16);
+    assert.ok(quick.children[0].children[0].attributes.d);
+    setLocale("en");
+    assert.equal(quick.attributes["aria-label"], "Quick delete");
+    if (album) assert.ok(descendants(card.tile).every(node => !node.title));
+    setLocale("zh");
+    quick.onclick();
+    assert.equal(requests[0].sha256, image.sha256);
+    assert.equal(requests[0].opener, quick);
+    assert.equal(requests[0].signal.aborted, false);
+    assert.notEqual(quick.disabled, true);
+    card.setDelete(false);
+    assert.equal(actions.children.length, aux ? 2 : 1);
+    assert.ok(requests[0].signal.aborted);
+    card.setDelete(true);
+    card.setDelete(true);
+    assert.equal(actions.children.length, aux ? 3 : 2);
+    const replacement = actions.children.at(-1);
+    quick.onclick();
+    replacement.onclick();
+    assert.equal(requests[1].opener, replacement);
+    assert.equal(requests[1].signal.aborted, false);
+    card.retire();
+    assert.ok(requests[1].signal.aborted);
+    replacement.onclick();
+    assert.equal(requests.length, 2);
+  }
 });
 
 test("both viewers default to pan; a queued ROI is centered after EXIF and reused unrotated without a region request", async t => {

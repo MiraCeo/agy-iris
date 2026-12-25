@@ -78,7 +78,7 @@ export async function upgradeVault(t) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.4.1");
+  assert.equal(version, "0.4.2");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });

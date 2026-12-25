@@ -100,7 +100,7 @@ test("read-only full-SHA preview includes all sources, observation-only IDs, ali
     ok: true, action: "previewDelete", sha256, shortId: sha256.slice(0, 8), confirmShortId: sha256.slice(0, 12),
     bytes, width: 9, height: 11, userTitle: sentinel, aiTitle: "AI-" + sentinel,
     originalNames: [path.basename(file)], projects: [sentinel], conversationIds: ["source-" + sentinel, long, "only-in-overview"],
-    conversationAliases: [null, sentinel, null], sourceCount: 2, observationCount: 2,
+    conversationAliases: [null, sentinel, null], sourceCount: 2, observationCount: 2, noteStatus: "overview",
     protectedCropCount: 0, protectedCropRetryAfterMs: 0, noteRev: sha256Buffer(read(notePath)),
     confirmToken: p.confirmToken, expiresInMs: 120_000,
   });
@@ -131,6 +131,20 @@ test("oversized provenance fails closed without truncating, minting a token or l
   code(await manage({ action: "previewDelete" }, { deleteTokens: tokens }), "DELETE_PREVIEW_TOO_LARGE");
   assert.equal(issue.mock.callCount(), 0);
   assert.ok(!fs.existsSync(vault.logsDir));
+});
+
+test("the preview wire budget includes noteStatus before issuing a token", async t => {
+  const { preview, manage } = fixture(t);
+  const data = await preview();
+  assert.equal(data.noteStatus, "none");
+  const result = { content: [], structuredContent: { ok: true, data } };
+  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: "2.0", id: "", result }));
+  const id = "x".repeat(256 * 1024 - bytes);
+  const deleteTokens = new DeleteTokenStore();
+  const issue = t.mock.method(deleteTokens, "issue");
+  assert.ok((await manage({ action: "previewDelete" }, { deleteTokens, id })).ok);
+  code(await manage({ action: "previewDelete" }, { deleteTokens, id: id + "x" }), "DELETE_PREVIEW_TOO_LARGE");
+  assert.equal(issue.mock.callCount(), 1);
 });
 
 test("wrong pane, SHA, epoch, revision and vault all burn the matched token; TTL is monotonic", async t => {
@@ -222,46 +236,30 @@ test("note byte edits, same-content replacement blobs and index drift are confli
   }
 });
 
-test("A3 counts crop pairs, honors newest sidecar, rejects before intent, and force unlinks PNG first", async t => {
-  const { vault, preview, confirm, crop, thumb, intact } = fixture(t);
-  vault.directory(vault.thumbsDir, true);
-  const now = Math.floor(Date.now() / 1000) * 1000;
-  t.mock.method(Date, "now", () => now);
-  for (const file of [crop, crop + ".sha256", thumb, thumb + ".sha256"]) {
-    fs.writeFileSync(file, "fixture");
-    const date = new Date(now - (file === crop ? 6000 : 1500));
-    fs.utimesSync(file, date, date);
-  }
-  const first = await preview();
-  assert.equal(first.protectedCropCount, 1);
-  assert.equal(first.protectedCropRetryAfterMs, 3500);
-  for (const [p, opt] of [[first, {}], [await preview(), { forceProtectedCrops: false }]]) {
-    const steps = [];
-    const result = await confirm(p, opt, { onDeleteStep: step => steps.push(step) });
-    code(result, "DELETE_BUSY");
-    assert.equal(result.error.retryAfterMs, 3500);
-    assert.ok(!steps.includes("beforeIntent"));
-    intact();
-    code(await confirm(p, { forceProtectedCrops: true }), invalid);
-  }
-  const spy = t.mock.method(fs, "unlinkSync");
-  assert.equal((await confirm(await preview(), { forceProtectedCrops: true })).data?.deleteCommitted, true);
-  assert.deepEqual(spy.mock.calls.map(call => call.arguments[0]).filter(s => s.startsWith(thumb) || s.startsWith(crop)),
-    [thumb, thumb + ".sha256", crop, crop + ".sha256"]);
-});
-
-test("A3 boundary: 5000 ms crops are eligible, fresh thumbnails do not veto", async t => {
-  const { vault, preview, confirm, crop, thumb } = fixture(t);
-  vault.directory(vault.thumbsDir, true);
-  const now = Math.floor(Date.now() / 1000) * 1000, old = new Date(now - 5000);
-  fs.writeFileSync(crop, "fixture");
-  fs.utimesSync(crop, old, old);
-  fs.writeFileSync(thumb, "fixture");
-  t.mock.method(Date, "now", () => now);
-  const p = await preview();
-  assert.equal(p.protectedCropCount, 0);
-  assert.ok((await confirm(p)).data?.deleteCommitted);
-});
+for (const opt of [{}, { forceProtectedCrops: false }, { forceProtectedCrops: true }]) {
+  test("explicit delete removes fresh PNGs before sidecars with forceProtectedCrops " +
+    (opt.forceProtectedCrops ?? "omitted"), async t => {
+    const { vault, preview, confirm, crop, thumb } = fixture(t);
+    vault.directory(vault.thumbsDir, true);
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    t.mock.method(Date, "now", () => now);
+    const files = [thumb, thumb + ".sha256", crop, crop + ".sha256"];
+    for (const file of files) {
+      fs.writeFileSync(file, "fixture");
+      const date = new Date(now - (file === crop ? 4999 : 0));
+      fs.utimesSync(file, date, date);
+    }
+    const p = await preview();
+    assert.equal(p.protectedCropCount, 0);
+    assert.equal(p.protectedCropRetryAfterMs, 0);
+    const spy = t.mock.method(fs, "unlinkSync");
+    const result = await confirm(p, opt);
+    assert.equal(result.data?.deleteCommitted, true);
+    assert.equal(result.data.cacheCleared, true);
+    assert.deepEqual(spy.mock.calls.map(call => call.arguments[0]).filter(s => files.includes(s)), files);
+    code(await confirm(p), invalid);
+  });
+}
 
 for (const state of ["active", "unknown digest", "committing", "unreadable", "upload lock", "pending update", "thumb lock"]) {
   test("force cannot bypass " + state, async t => {
@@ -318,7 +316,7 @@ for (const node of ["blob", "note", "index", "crop", "thumb sidecar", "generatio
   });
 }
 
-test("case variants of managed cache pairs cannot evade crop protection on insensitive volumes", async t => {
+test("case variants of managed cache pairs are rejected on insensitive volumes", async t => {
   const { crop, preview, confirm, intact } = fixture(t);
   const p = await preview();
   const variant = path.join(path.dirname(crop), path.basename(crop).toUpperCase());

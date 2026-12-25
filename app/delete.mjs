@@ -11,13 +11,24 @@ function complete(p, sha256) {
     digest(p.confirmToken) && digest(p.noteRev) &&
     [p.width, p.height, p.bytes, p.expiresInMs].every(n => count(n) && n > 0) &&
     [p.sourceCount, p.observationCount, p.protectedCropCount, p.protectedCropRetryAfterMs].every(count) &&
+    (!Object.hasOwn(p, "noteStatus") || ["none", "overview", "verified-1:1"].includes(p.noteStatus)) &&
     typeof p.userTitle === "string" && typeof p.aiTitle === "string" &&
     [p.originalNames, p.projects, p.conversationIds].every(a => Array.isArray(a) && a.every(v => typeof v === "string")) &&
     Array.isArray(p.conversationAliases) && p.conversationAliases.length === p.conversationIds.length &&
     p.conversationAliases.every(v => v === null || typeof v === "string");
 }
 
-function provenance(p) {
+// Classify only a complete preview. An older server without a review
+// level cannot establish that the record has no notes.
+export function isHighValue(p) {
+  return p.observationCount > 0 ||
+    p.noteStatus !== "none" ||
+    p.conversationIds.length >= 2 ||
+    p.projects.length >= 2 ||
+    p.userTitle.trim().length > 0;
+}
+
+function provenance(p, high) {
   const facts = el("dl", "delete-facts");
   function field(label, values, aliases) {
     const value = el("dd");
@@ -31,8 +42,10 @@ function provenance(p) {
     facts.append(el("dt", "", msg(label)), value);
   }
   field("原始尺寸", [p.width + " × " + p.height + " px · " + p.bytes + " B"]);
-  field("自定义标题", [p.userTitle]);
-  field("AI 标题", [p.aiTitle]);
+  if (high) {
+    field("自定义标题", [p.userTitle]);
+    field("AI 标题", [p.aiTitle]);
+  }
   field("原始文件名", p.originalNames);
   field("关联项目", p.projects);
   field("会话 ID", p.conversationIds, p.conversationAliases);
@@ -53,159 +66,162 @@ function committedNotice(receipt) {
   return msg(receipt.pendingRecovery ? "记录已删除。请执行 rebuild-index 完成恢复，请勿重复删除。" : "记录已永久删除");
 }
 
-export function createDeleteControl({ root, signal, call, paneId, canDelete, onDeleted, notify }, sha256) {
+export function createDeleteControl({ signal, canDelete, deletion }, sha256) {
   const panel = el("div", "delete-actions");
-  let active, entry;
-  signal.addEventListener("abort", () => active?.abort(), { once: true });
+  let entry;
 
   function setDelete(enabled) {
-    active?.abort();
     entry = null;
     panel.replaceChildren();
-    if (enabled !== true || !paneId || signal.aborted) return;
+    if (enabled !== true || !deletion || signal.aborted) return;
     const open = entry = button("record", "删除记录");
     open.setAttribute("aria-haspopup", "dialog");
     open.onclick = () => {
-      if (!signal.aborted && entry === open && !active) return show();
+      if (entry === open && !signal.aborted) return deletion.open({ sha256, opener: open, signal });
     };
     panel.append(open);
   }
+  setDelete(canDelete);
+  return { panel, setDelete };
+}
 
-  function show() {
+// One owner per mount. The opener owns the lifetime of a preview, not
+// that of a dispatched confirmation (see the transport in bridge.mjs).
+export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, notify }) {
+  let active, destroyed = false;
+  function setEnabled(enabled) {
+    canDelete = enabled === true;
+    if (!canDelete) active?.abort();
+  }
+
+  function open({ sha256, opener, signal }) {
+    if (destroyed || active || canDelete !== true || !paneId || signal?.aborted ||
+        opener?.isConnected === false || !digest(sha256)) return;
     const owner = active = new AbortController();
     const dialog = el("dialog", "delete-dialog");
-    bind(dialog, "aria-label", msg("删除记录"));
     const header = el("header");
+    const heading = el("strong");
     const id = el("code");
-    header.append(el("strong", "", msg("删除记录")), id);
+    header.append(heading, id);
     const body = el("div", "delete-body");
     const warning = el("p", "delete-warning", msg("将从整个资料库永久删除这条记录的原件、笔记和缓存，影响所有关联会话。此操作无法撤销。"));
     const details = el("div");
-    const grace = el("div", "delete-grace");
-    const optIn = el("label");
-    const force = el("input", "delete-force");
-    force.type = "checkbox";
-    force.autocomplete = "off";
-    const wait = el("small");
-    optIn.append(force, el("span", "", msg("强制跳过 5 秒切片保护窗")));
-    grace.append(optIn, wait);
-    const challenge = el("label", "delete-challenge");
-    const prompt = el("span");
-    const code = el("input", "delete-code");
-    code.type = "text";
-    code.autocomplete = "off";
-    code.spellcheck = false;
-    code.autocapitalize = "off";
-    challenge.append(prompt, code);
+    const summary = el("div", "delete-summary");
     const status = el("div", "delete-status");
     status.setAttribute("role", "alert");
     const footer = el("footer");
     const cancel = button("cancel", "取消"), refresh = button("refresh", "重新预览");
+    const next = button("continue", "继续删除"), back = button("back", "上一步");
     const confirm = button("confirm", "永久删除");
     cancel.autofocus = true;
-    footer.append(cancel, refresh, confirm);
-    body.append(warning, details, grace, challenge, status);
+    footer.append(back, cancel, refresh, next, confirm);
+    body.append(warning, details, summary, status);
     dialog.append(header, body, footer);
-    let preview, busyRev, loading = false, committing = false;
-    const close = () => { if (!committing) owner.abort(); };
+    let preview, step;
+    const retire = () => owner.abort();
+    signal?.addEventListener("abort", retire, { once: true });
     owner.signal.onabort = () => {
+      signal?.removeEventListener("abort", retire);
       preview = null;
       active = null;
       if (dialog.open) dialog.close();
       dialog.remove();
     };
-    dialog.oncancel = e => { e.preventDefault(); close(); };
-    dialog.onclose = () => owner.abort();
-    cancel.onclick = close;
+    function cancelDialog() {
+      if (owner.signal.aborted || step === "committing") return;
+      retire();
+      if (opener && opener.isConnected !== false) opener.focus({ preventScroll: true });
+    }
+    dialog.oncancel = e => { e.preventDefault(); cancelDialog(); };
+    dialog.onclose = cancelDialog;
+    cancel.onclick = cancelDialog;
     refresh.onclick = load;
-    code.oninput = () => { confirm.disabled = !preview || code.value !== preview.confirmShortId; };
+    next.onclick = () => { if (preview && step === "review") show("final"); };
+    back.onclick = () => { if (preview && step === "final") show("review"); };
     confirm.onclick = submit;
-    root.append(dialog);
-    dialog.showModal();
+    document.body.append(dialog);
     return load();
 
-    function protect(ms) {
-      grace.hidden = false;
-      setText(wait, msg("切片仍受保护。可等待约 {0} 秒，或明确跳过保护窗。", Math.ceil(ms / 1000)));
+    function show(state, message = "") {
+      step = state;
+      const final = step === "final";
+      const title = msg(final ? "确认永久删除" : "删除记录");
+      bind(dialog, "aria-label", title);
+      setText(heading, title);
+      setText(status, message);
+      details.hidden = step !== "ordinary" && step !== "review";
+      summary.hidden = back.hidden = !final;
+      next.hidden = step !== "review";
+      refresh.hidden = step !== "retry";
+      confirm.hidden = !final && step !== "ordinary";
+      setText(confirm, msg(final ? "确认永久删除" : "永久删除"));
+      cancel.disabled = back.disabled = confirm.disabled = false;
+      if (!dialog.open) dialog.showModal();
+      body.scrollTop = 0;
+      cancel.focus({ preventScroll: true });
     }
 
-    function failure({ code: reason, details: error }, attemptedRev) {
+    function failure({ code: reason, details: error }) {
       if (owner.signal.aborted) return;
-      cancel.disabled = false;
-      confirm.hidden = challenge.hidden = grace.hidden = true;
-      force.checked = false;
-      force.disabled = false;
-      const busy = reason === "DELETE_BUSY" && error?.retryAfterMs > 0;
-      busyRev = busy ? attemptedRev : undefined;
-      if (busy) protect(error.retryAfterMs);
+      preview = null;
       if (error?.pendingRecovery || error?.lockReleased === false) {
-        setText(status, msg(error.lockReleased === false ? "请先停止所有写入并执行离线锁恢复" :
+        return show("failed", msg(error.lockReleased === false ? "请先停止所有写入并执行离线锁恢复" :
           "删除状态待恢复。请暂停操作并执行 rebuild-index。"));
-      } else {
-        refresh.hidden = !["DELETE_BUSY", "DELETE_TOKEN_EXPIRED", "DELETE_TOKEN_INVALID", "DELETE_CONFLICT"].includes(reason);
-        setText(status, busy ? msg("本次未删除。请重新预览并再次核对。") :
-          reason === "UNSAFE_VAULT_ENTRY" ? msg("资料库中存在不安全的文件，已阻止删除。") :
-          () => errorLabel(reason, "无法确认删除结果，请刷新图库核对，不要重复提交。"));
       }
-      body.scrollTop = body.scrollHeight;
-      cancel.focus({ preventScroll: true });
+      const retry = ["DELETE_BUSY", "DELETE_TOKEN_EXPIRED", "DELETE_TOKEN_INVALID", "DELETE_CONFLICT"].includes(reason);
+      show(retry ? "retry" : "failed", reason === "UNSAFE_VAULT_ENTRY" ? msg("资料库中存在不安全的文件，已阻止删除。") :
+        () => errorLabel(reason, "无法确认删除结果，请刷新图库核对，不要重复提交。"));
     }
 
     async function load() {
-      if (loading || committing || preview || owner.signal.aborted) return;
-      loading = true;
-      const optedIn = !grace.hidden && force.checked === true;
-      force.checked = false;
-      code.value = id.textContent = "";
+      if (owner.signal.aborted || (step && step !== "retry")) return;
+      id.textContent = "";
       details.replaceChildren();
-      challenge.hidden = grace.hidden = refresh.hidden = confirm.hidden = confirm.disabled = true;
-      setText(status, msg("正在核对删除范围…"));
-      cancel.focus({ preventScroll: true });
+      summary.replaceChildren();
+      show("loading", msg("正在核对删除范围…"));
       try {
         const data = await call("manage", { action: "previewDelete", paneId, sha256 }, owner.signal);
         if (owner.signal.aborted) return;
         if (!complete(data, sha256)) return failure({ code: "DELETE_PREVIEW_TOO_LARGE" });
+        const high = isHighValue(data);
         id.textContent = data.confirmShortId;
         details.append(el("strong", "delete-counts", msg("{0} 条来源 · {1} 条观察", data.sourceCount, data.observationCount)),
-          provenance(data));
-        if (data.protectedCropCount) {
-          protect(data.protectedCropRetryAfterMs);
-          // Only preserve an explicit opt-in made on the busy screen
-          // for this same record revision, never for changed provenance.
-          force.checked = optedIn && busyRev === data.noteRev;
+          provenance(data, high));
+        if (high) {
+          const title = data.userTitle.trim() || data.aiTitle.trim() || data.originalNames[0] || data.confirmShortId;
+          summary.append(el("strong", "", msg("{0} 个项目 · {1} 个会话 · {2} 条观察",
+            data.projects.length, data.conversationIds.length, data.observationCount)), el("bdi", "", title));
         }
-        setText(prompt, msg("输入 {0} 确认删除", data.confirmShortId));
-        setText(status, "");
-        challenge.hidden = confirm.hidden = code.disabled = force.disabled = false;
-        body.scrollTop = 0;
         preview = data;
+        show(high ? "review" : "ordinary");
       } catch (err) { failure(err); }
-      finally { loading = false; }
     }
 
-    async function submit() {
-      if (owner.signal.aborted || !preview || code.value !== preview.confirmShortId) return;
+    async function submit(event) {
+      // Never reinterpret the second click of Continue as confirmation,
+      // even if the new button happens to land under the pointer.
+      if (!preview || (step !== "ordinary" && step !== "final") || event?.detail > 1) return;
       const { noteRev: expectedRev, confirmToken } = preview;
       // Burn locally before dispatch. No failure may reuse this token.
       preview = null;
-      committing = cancel.disabled = confirm.disabled = code.disabled = force.disabled = true;
+      step = "committing";
+      cancel.disabled = confirm.disabled = back.disabled = true;
       setText(status, msg("正在删除记录…"));
       let receipt;
       try {
-        receipt = await call("manage", { action: "confirmDelete", sha256, paneId, expectedRev, confirmToken,
-          forceProtectedCrops: !grace.hidden && force.checked === true }, owner.signal);
+        receipt = await call("manage", { action: "confirmDelete", sha256, paneId, expectedRev, confirmToken }, owner.signal);
       } catch (err) {
-        if (err.details?.deleteCommitted !== true) return failure(err, expectedRev);
+        if (err.details?.deleteCommitted !== true) return failure(err);
         receipt = err.details;
-      } finally { committing = false; }
+      }
+      if (destroyed) return;
       if (receipt?.deleteCommitted !== true || (receipt.sha256 && receipt.sha256 !== sha256)) return failure({});
-      // The confirmation may already have committed when a host event
-      // closed the viewer. Retire this SHA even if our dialog is gone.
-      owner.abort();
+      // A host event may have retired the opener since dispatch. A
+      // committed receipt still invalidates this mount, not a new vault.
+      retire();
       try { return onDeleted?.(sha256, receipt); }
       finally { notify(committedNotice(receipt)); }
     }
   }
-  setDelete(canDelete);
-  return { panel, setDelete };
+  return { open, setEnabled, destroy() { destroyed = true; active?.abort(); } };
 }

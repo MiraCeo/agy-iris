@@ -51,7 +51,7 @@ export function createGallery(options) {
   const thumbs = createThumbnails(loadImage, { maxConcurrent: 3 });
   const cards = new Map();
   const editor = createAliasEditor(call, notify, refresh);
-  let aliases = options.aliases;
+  let { aliases, canDelete } = options;
   const scroll = scrollState(get, cards, positionPanel);
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
@@ -274,7 +274,7 @@ export function createGallery(options) {
         images.append(el("h3", "group", () => t(groups[item.group]) + " " + counts[item.group]));
       }
       const card = item.nodeId ? folderCard(item, { enter })
-        : imageCard(item, { ...options, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
+        : imageCard(item, { ...options, canDelete, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
       if (aliases && item.kind === "conversation") editor.add(card.tile, item, aliasRevision);
       cards.set(card.tile, card);
       images.append(card.tile);
@@ -695,6 +695,11 @@ export function createGallery(options) {
       aliases = enabled;
       editor.close();
       return load(false, saveScroll());
+    },
+    setDelete(enabled) {
+      if (canDelete === enabled) return;
+      canDelete = enabled;
+      for (const card of cards.values()) card.setDelete?.(enabled);
     },
     hostChanged() {
       editor.close();

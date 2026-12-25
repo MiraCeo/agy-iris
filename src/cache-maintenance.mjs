@@ -74,10 +74,9 @@ export function tryThumbLock(vault, fn) {
 
 // Deletion is all-or-stop, unlike best-effort cache maintenance. Inspect
 // both directories before writing the intent. Capture orphan sidecars too;
-// only crops carry the read-file grace period, never thumbnails.
-export function inspectDeleteCache(vault, sha256, nowMs = Date.now()) {
+// explicit deletion has no age filter, unlike maintenance and eviction.
+export function inspectDeleteCache(vault, sha256) {
   const groups = new Map();
-  let protectedCropCount = 0, protectedCropRetryAfterMs = 0;
   const reject = () => { throw governanceError("UNSAFE_VAULT_ENTRY"); };
   for (const [group, dir, pattern] of [
     ["thumbs", vault.thumbsDir, THUMB_RE], ["crops", vault.cropsDir, MANAGED_CROP_RE],
@@ -100,23 +99,17 @@ export function inspectDeleteCache(vault, sha256, nowMs = Date.now()) {
     }
     const files = [];
     for (const base of bases) {
-      let retry = 0;
       for (const name of [base, base + ".sha256"]) {
         const file = vault.absPath(path.join(dir, name));
         const stat = lstat(file);
         if (!stat && !names.has(name)) continue;
         if (!stat?.isFile() || stat.nlink !== 1 || !names.has(name)) reject();
         files.push({ file, identity: sourceFileIdentity(file), png: path.join(dir, base) });
-        if (group === "crops") retry = Math.max(retry, Math.ceil(stat.mtimeMs + CROP_GRACE_MS - nowMs));
-      }
-      if (retry > 0) {
-        protectedCropCount++;
-        protectedCropRetryAfterMs = Math.max(protectedCropRetryAfterMs, retry);
       }
     }
     groups.set(group, { dir, parent, files });
   }
-  return { protectedCropCount, protectedCropRetryAfterMs, remove(group) {
+  return { protectedCropCount: 0, protectedCropRetryAfterMs: 0, remove(group) {
     const plan = groups.get(group);
     if (!plan) return;
     const { dir, parent, files } = plan;

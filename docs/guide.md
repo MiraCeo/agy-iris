@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.1 — User Guide, CLI & Recovery
+# agy-iris v0.4.2 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
@@ -16,8 +16,17 @@ Use **Back** to retrace your steps. For example, open Settings from an image, th
 
 - **Esc / Alt+←:** dismiss a hover preview first. An open dialog handles its own keys. Otherwise clear the viewer selection or close the gallery filters before going back a page. In Folders, Alt+← then goes back through folder history.
 - **Refresh current view** beside the address bar reloads the active folder or search from its first page. It does not recheck the host, read settings, poll consumption or resubmit attachments. The top-bar refresh also checks the host and is available only in the gallery and viewer.
-- **Rename:** hover a conversation folder in grid view or tab into it to reveal the pencil. On touch devices and in list view it stays visible.
-- **Image labels:** a user title, AI title or meaningful filename takes precedence. Generic names such as `image.png` become **Clipboard** or **Screenshot** plus local time and dimensions. Time comes from the first archive date, then file modification time; missing time is omitted. A selection uses its own dimensions. Composer labels have a 60-code-point limit. Original names and model instructions are unchanged.
+- **Rename:** hover the address bar or a conversation folder in Grid view, or tab into either, to reveal the pencil. On touch devices and in folder list rows it stays visible.
+
+### Reading the gallery
+
+**Folders** and **Overview** stay in the gallery toolbar. Below 620px, use **Sort and filter** to change the sort order or switch between Grid and List in Folders. In a deep search, press Enter after editing the query to search observation text.
+
+- **Grid:** Both surfaces use 200px cards for folders and images. On the 4:3 image frame, the upper left shows send order and region count, the upper right holds actions, the lower left shows review level only when available, and the lower right shows pixel dimensions. A subtle mat and border separate white screenshots from the background. Click the centered play control to load a GIF.
+- **List:** Switch layouts without losing your place. Titles use one line instead of up to two, and actions stay visible. In Grid and Overview, hover or tab into the card to reveal actions; touch devices show them by default. **Overview** keeps its compact square wall, with no text strip.
+- **Names and format:** A user title, AI title or meaningful filename takes precedence, in that order. The format pill comes from the image header, not the filename. A PNG named `011.png` shows `011` **PNG**, but a mislabeled PNG named `wrong.jpg` shows `wrong.jpg` **PNG**. Matching extensions on explicit titles are never removed.
+- **Generic names:** An automatically named `image.png` may appear as `Clipboard 12-26 00:19:49` in the gallery and viewer. Local time comes from the first archive date, then file modification time; missing time is omitted. Queue and composer labels preserve meaningful filenames and append dimensions to generic labels, e.g. `Clipboard 12-26 00:19:49 · 640×360`. Regions use their own dimensions. Composer labels have a 60-code-point limit. Original names and model instructions are unchanged.
+- **Statistics:** Read the local date on the left (`12/26` this year, `2025/12/26` otherwise; `—` if unknown), or file size when sorting by bytes. **Used n×** on the right is the record's `seenCount`, not the number of distinct conversations or thumbnail views. Missing counts on older servers are omitted. Deep-search matches keep their own snippet.
 
 ## Vault controls and deletion
 
@@ -26,11 +35,17 @@ These controls appear only when the connected server advertises them. Servers be
 - **Folders → Rename conversation:** set a vault-only alias (up to 80 characters). Clear it to restore automatic naming. The conversation ID and host title stay unchanged.
 - **Image details → Edit:** replace the user title, summary, tags or projects. A saved nonempty summary is protected from model updates until you clear it. Truncated fields are read-only. If another editor saved first, reload and review before saving again.
 - **Full page → Health & Log → Clear cache:** choose crops, thumbnails or both. Check the counts of cleared, protected, active, unsafe and failed entries. This skips recent files and never removes a note or original. Settings and Health show the effective limits and their sources.
-- **Viewer → Delete record:** review the 12-character prefix, dimensions, bytes, both titles, filenames, projects, conversation IDs and aliases, and source and observation counts. Type the prefix exactly, then choose **Delete permanently**. Cancel has initial focus. This removes the archived image, its note and its managed caches for **every conversation in this vault**, not the file you imported from outside the vault. Whole images and regions are removed from all local drafts. If composer sync fails, retry the queue update, not deletion.
 
-The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Oversized previews cannot be confirmed. Wait for the five-second crop protection window, or explicitly check **Force skip 5s crop protection window**. It starts unchecked and never overrides foreground model work, uploads, pending commits or unsafe files. Nothing retries deletion automatically.
+### Deleting a record
 
-The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
+Choose **Quick delete** on an image in Grid, List or Overview, or **Delete record** in the viewer. Both open the same read-only preview. Check the dimensions, byte size, filenames, projects, conversation IDs and aliases, and source and observation counts. The short ID is for reference only. **Cancel** has initial focus.
+
+- **Ordinary record:** choose **Delete permanently** after reviewing the preview.
+- **Extra confirmation:** any observation, review level other than `none`, nonblank custom title, two or more conversations, or two or more projects triggers another step. The same applies if an older server omits the review level. Review both titles, choose **Continue**, then check the summary before choosing **Confirm permanent deletion**. An AI title alone does not trigger this step.
+
+Confirmation removes the archived image, note and managed caches for **every conversation in this vault**, not the external source file. Unlike routine cache clearing, explicit deletion includes recent crops. Active foreground work, uploads, pending commits and unsafe files still block deletion. The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Incomplete or oversized previews cannot be confirmed. Deletion never retries automatically.
+
+Whole images and regions are removed from all local drafts. If composer sync fails, retry the queue update, not deletion. The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
 
 ## Background pre-warming
 
@@ -39,7 +54,7 @@ Once the host has accepted the attachment and the side pane has recorded its rea
 - **Whole image:** prepare the default `auto` overview for eligible images over 2000 px on the long edge unless already marked `verified-1:1`. It uses `AGY_IRIS_OVERVIEW_MAX_SIDE` and never generates pages automatically.
 - **Selection:** prepare the entire 1:1 box, even on a small or verified image. A 1900×900 selection becomes two overlapping tiles, not a center crop like the viewer’s local preview.
 
-Pre-warming uses free `crops/` slots only. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show a lightweight bottom-left status badge (**Warming / Ready / Cold fallback / Direct**) and an explicit **Retry prewarm** button on cold fallback (without editing the composer or auto-retrying). Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
+Pre-warming uses free `crops/` slots only. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show **Warming**, **Ready** or **Direct** at the bottom left. On cold fallback, **Cold ↻** replaces the badge. Click it to **Retry prewarm** in the filmstrip or expanded queue; the center still opens the image. No automatic retries. Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
 
 ## Settings and vault path resolution
 
@@ -96,6 +111,8 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`≤512 KiB`, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
+For optional offline browser checks, point `IRIS_PLAYWRIGHT` at an existing Playwright package and `IRIS_CHROMIUM` at the Edge executable. Run `node test/browser/delete-governance.mjs` and `node test/browser/edge-gallery.mjs`. The gallery comparison also needs the local `v0.2.4` tag. Both scripts use isolated browser contexts and mock hosts, not an installed plugin or a live vault.
+
 ## Recovery and troubleshooting
 
 - **Version notice or missing Settings:** restart Antigravity Desktop to load the matching MCP server. Older servers still serve the gallery, viewer, and uploads; unsupported Settings stay hidden.
@@ -103,4 +120,4 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish. `UPLOAD_RECEIPT_STALE` means the old receipt no longer proves that record exists. It cannot reattach a later import.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
 - **Interrupted deletion:** `DELETE_PENDING` blocks normal reads. Stop all writers, back up the vault, resolve stranded locks offline, then run `node src/cli.mjs verify` → `node src/cli.mjs rebuild-index` → `node src/cli.mjs verify`. Verification is read-only. Rebuild preserves an intact pair or finishes cleanup after the original was removed. If `deleteCommitted:true`, **do not repeat the delete**, even with `pendingRecovery:true`. On `DELETE_RECOVERY_REQUIRED`, preserve the scene and reconcile it with a backup; do not discard the index or intent.
-- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.
+- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0` and `v0.4.1`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.

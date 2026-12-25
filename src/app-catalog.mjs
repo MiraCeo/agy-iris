@@ -487,21 +487,22 @@ function images(catalog, node, args, conversation, query, deep) {
 function brief({ item, conversationActivity, hit }) {
   const header = cover(item);
   return { ...header, browserPreviewEligible: header.nativePreviewEligible, noteStatus: item.noteStatus,
-    firstSeenAt: item.firstSeenAt, lastSeenAt: item.lastSeenAt, fileMtime: item.fileMtime,
+    firstSeenAt: item.firstSeenAt, lastSeenAt: item.lastSeenAt, fileMtime: item.fileMtime, seenCount: item.seenCount,
     ...(conversationActivity !== undefined && { conversationActivity }), ...(hit && { hit }) };
 }
 
 function imageRow(row) {
   const { item } = row;
-  const { userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount } = item;
-  return { ...brief(row), title: title(item), userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount };
+  const { userTitle, aiTitle, summary, tags, projects, clients, originalNames } = item;
+  return { ...brief(row), title: title(item), userTitle, aiTitle, summary, tags, projects, clients, originalNames };
 }
 
 // Overview and compact rows omit the source fields. Rank before truncation:
 // "image.png" can be a literal title, and a later filename may be meaningful.
 export function pillNameHint({ sha256, userTitle, aiTitle, originalNames }) {
   const hint = resolvePillName({ sha256, userTitle, aiTitle, originalNames });
-  return { nameKind: hint.nameKind, title: compactTitle(hint.title) };
+  return { nameKind: hint.nameKind, title: compactTitle(hint.title),
+    ...(hint.filenameTitle === true && { filenameTitle: true }) };
 }
 
 function terseImageRow(row, compact) {

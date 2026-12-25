@@ -60,7 +60,7 @@ function dom(t, visible = () => false) {
   }
   function Option(_, value) { return { ...element(), value }; }
   const globals = { window: win, document: doc, ResizeObserver: Observer, Option,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.1" };
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.2" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });

@@ -7,13 +7,18 @@
 .tile-frame { position: relative; }
 .tile-cover {
   display: grid; place-items: center; container-type: size;
-  background: var(--soft); overflow: hidden; position: relative;
+  background: color-mix(in srgb, var(--soft) 92%, var(--fg)); overflow: hidden; position: relative;
+}
+.tile-cover::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 16%, transparent);
 }
 .tile-cover img {
   position: absolute; top: 50%; left: 50%;
   width: 100%; height: 100%; object-fit: contain; translate: -50% -50%;
 }
 .tile-cover img.swap { width: 100cqh; height: 100cqw; }
+.tile-selection { position: absolute; display: flex; align-items: center; gap: 5px; left: 8px; top: 8px; }
 .tile-number, .tile-regions {
   position: absolute; font-size: 12px; font-weight: 650;
   color: var(--on-accent); background: var(--accent);
@@ -23,13 +28,21 @@
   left: 8px; top: 8px; display: grid; place-items: center;
   width: 23px; height: 23px; border-radius: 50%;
 }
-.tile-regions { bottom: 7px; right: 7px; padding: 1px 6px; border-radius: 5px; }
+.tile-regions { padding: 1px 6px; border-radius: 5px; }
 .tile-meta {
   display: grid; min-width: 0; font-size: 12px; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.tile-meta > * { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; min-width: 0; }
+.tile-meta > *, .tile-title, .tile-stats > * { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; min-width: 0; }
+.tile-title-row { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
 .tile-title { font-size: 14px; font-weight: 600; color: var(--fg); }
+.tile-format {
+  flex: none; font-size: 10px; line-height: 17px; font-weight: 650; letter-spacing: .3px;
+  padding-inline: 5px; margin-top: 2px; border-radius: 4px; background: var(--soft); color: var(--muted);
+}
+.tile-stats { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+.tile-info { flex: none; }
+.tile-extra { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tile-badge { display: flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; }
 .tile-badge[data-level="verified-1:1"] { color: var(--green); }
 .tile-badge[data-level=overview] { color: var(--accent); }
@@ -50,33 +63,48 @@
   justify-self: end; color: var(--accent); background: var(--tint);
 }
 .tile-actions { display: flex; gap: 4px; }
-.tile-actions .btn { border-radius: 6px; min-width: 30px; min-height: 30px; padding: 5px; }
+.tile-actions .btn { border-radius: 6px; }
+.tile-actions [aria-haspopup=dialog]:is(:hover,:focus-visible) { color: var(--red); }
 .tile-placeholder { color: var(--muted); display: grid; justify-items: center; gap: 6px; font-size: 12px; }
 .tile-placeholder b { font-size: 17px; }
 .tile-load { position: absolute; translate: -50% -50%; }
 
 /* Photo cards and tabbed folders. Folder backs never participate in sizing. */
 #images[data-layout=grid] {
-  display: grid; gap: 17px;
-  grid-template-columns: repeat(auto-fill,minmax(min(240px,100%),1fr));
-}
-[data-surface=aux_pane] #images[data-layout=grid] {
-  /* Keep two columns in a narrow pane; let covers grow in a widened pane. */
-  gap: 10px; grid-template-columns: repeat(auto-fill,minmax(min(100%,max(152px,15% + 40px)),1fr));
+  --card-w: 200px;
+  display: grid;
+  gap: 17px;
+  grid-template-columns: repeat(auto-fill, min(var(--card-w), 100%));
+  justify-content: start;
+  align-items: stretch;
 }
 [data-layout=grid] .tile { border-radius: var(--r); }
-[data-layout=grid] .tile:not(.folder) { background: var(--panel); border: 1px solid var(--line); }
+[data-layout=grid] .tile:not(.folder) {
+  display: grid; grid-template: auto 1fr / minmax(0,1fr); background: var(--panel); border: 1px solid var(--line);
+}
 [data-layout=grid] .tile:is(:hover,:focus-within) { box-shadow: var(--shadow); }
 [data-layout=grid] .tile-open {
   display: grid; width: 100%; grid-template-columns: minmax(0,1fr); align-content: start;
 }
+/* The GIF control is a sibling button, not nested in .tile-open. Share the
+   frame's grid row so variable-height titles and match snippets never move it. */
+[data-layout=grid] .tile:not(.folder) .tile-open { grid-area: 1/1/3/2; grid-template-rows: subgrid; }
+[data-layout=grid] .tile-load { grid-area: 1/1/2/2; left: 50%; top: 50%; box-shadow: var(--shadow); }
 [data-layout=grid] .tile-frame > .tile-cover {
   width: 100%; aspect-ratio: 4/3; border-radius: var(--r) var(--r) 0 0;
 }
-[data-layout=grid] .tile-meta { gap: 3px; padding: 9px; }
-[data-layout=grid] :is(.tile-extra,.folder-thread) { display: none; }
-[data-layout=grid] .tile-hit {
+[data-layout=grid] .tile-selection > * { position: static; }
+[data-layout=grid] :is(.tile-extra,.tile-badge) {
+  position: absolute; bottom: 7px; padding: 2px 6px; border-radius: 5px; line-height: 16px;
+  background: var(--panel); box-shadow: 0 1px 4px #0003;
+}
+[data-layout=grid] .tile-badge { left: 7px; }
+[data-layout=grid] .tile-extra { right: 7px; font-size: 11px; font-weight: 550; }
+[data-layout=grid] .tile-meta { gap: 3px; padding: 9px; align-content: start; }
+[data-layout=grid] .folder-thread { display: none; }
+[data-layout=grid] :is(.tile-title,.tile-hit) {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal;
+  overflow-wrap: anywhere;
 }
 [data-layout=grid] .folder .tile-frame { padding: 17px 6px 6px; isolation: isolate; }
 [data-layout=grid] .folder .tile-frame::before,
@@ -95,8 +123,10 @@
 [data-layout=grid] .folder .tile-meta { grid-template-columns: minmax(0,1fr) auto; padding-inline: 5px; }
 [data-layout=grid] .folder :is(.tile-title,.tile-info) { grid-column: 1/-1; }
 [data-layout=grid] .tile-actions { position: absolute; right: 8px; top: 8px; }
-[data-layout=grid] .tile-load { left: 50%; top: max(60px, (100% - 83px) / 2); box-shadow: var(--shadow); }
+[data-layout=list] .tile-actions .btn.icon-only,
+[data-layout=grid] .tile-actions .btn.icon-only { min-width: 30px; min-height: 30px; padding: 5px; }
 @media (hover:hover) {
+  #address:not(:hover,:focus-within) #crumbs .alias-rename,
   [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions,
   [data-layout=album] .tile:not(:hover,:focus-within) .tile-actions,
   [data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename { opacity: 0; pointer-events: none; }
@@ -129,6 +159,11 @@
   min-width: 24px; min-height: 24px; width: 24px; height: 24px; padding: 0; border-radius: 5px;
 }
 [data-layout=album] .tile-load { left: 50%; top: 50%; min-height: 24px; padding: 2px 6px; gap: 2px; font-size: 11px; }
+/* Three actions occupy a 24 × 76 strip. Keep both badges on the left
+   and the labelled play icon centered even on an 88px square. */
+[data-layout=album] .tile-actions:has(> :nth-child(3)) { flex-direction: column; }
+[data-layout=album] .tile:has(.tile-actions > :nth-child(3)) .tile-regions { left: 4px; right: auto; }
+[data-layout=album] .tile-actions:has(> :nth-child(3)) ~ .tile-load { width: 24px; padding: 0; font-size: 0; gap: 0; }
 
 /* Explorer rows use the actual results width, not the host viewport. */
 #images[data-layout=list] { container: rows / inline-size; gap: 0; }
@@ -138,13 +173,13 @@
 }
 [data-layout=list] .folder { height: 52px; }
 [data-layout=list] .tile:is(:hover,:focus-within) { background: var(--soft); }
+[data-layout=list] .tile:is(:hover,:focus-within) .tile-format { background: var(--panel); }
 [data-layout=list] .tile-open { display: flex; align-items: center; flex: 1; gap: 9px; padding-inline: 6px; }
 [data-layout=list] .tile-frame > .tile-cover { width: 36px; height: 36px; border-radius: 5px; }
 [data-layout=list] .tile-mosaic { width: 40px; height: 40px; gap: 1px; font-size: 7px; }
+[data-layout=list] .tile-selection { left: 6px; top: 50%; translate: 0 -50%; width: 36px; height: 36px; }
 [data-layout=list] .tile-number { top: -2px; left: -2px; width: 16px; height: 16px; font-size: 10px; }
-[data-layout=list] .tile-regions { bottom: -2px; right: -2px; font-size: 0; padding: 0 3px; }
-[data-layout=list] .tile-regions::after { content: attr(data-count) "区"; font-size: 10px; }
-:lang(en) [data-layout=list] .tile-regions::after { content: attr(data-count) "R"; }
+[data-layout=list] .tile-regions { bottom: -2px; right: -2px; font-size: 10px; padding: 0 3px; }
 [data-layout=list] .tile-actions { padding-right: 3px; }
 [data-layout=list] .tile-actions .btn { border-color: transparent; background: transparent; }
 [data-layout=list] .tile:not(:hover,:focus-within) .tile-actions { opacity: .62; }
@@ -152,31 +187,42 @@
 [data-layout=list] :is(.tile-load,.tile-placeholder) { gap: 0; font-size: 0; }
 [data-layout=list] :is(.tile-placeholder svg,.folder-id) { display: none; }
 [data-layout=list] .tile-placeholder b { font-size: 10px; }
-[data-layout=list] .tile-meta {
-  flex: 1; align-items: center; column-gap: 8px;
-  grid-template: "name badge" "metric hit" / minmax(0,1fr) minmax(74px,.8fr);
+/* Reflow the same nodes (and decoded cover) into list columns. */
+[data-layout=list] .tile:not(.folder) .tile-open {
+  display: grid; gap: 0 6px; color: var(--muted); font-size: 12px;
+  grid-template: "cover name badge" "cover metric size" / 36px minmax(0,1fr) auto;
 }
+[data-layout=list] .tile:not(.folder) :is(.tile-frame,.tile-meta) { display: contents; }
+[data-layout=list] .tile-frame > .tile-cover { grid-area: cover; }
+[data-layout=list] .tile-extra { grid-area: size; }
+[data-layout=list] .tile-title-row, [data-layout=list] .folder .tile-title { grid-area: name; }
 [data-layout=list] .folder .tile-meta {
+  flex: 1; align-items: center; column-gap: 8px;
   grid-template: "name metric current" "thread thread thread" / minmax(0,1fr) auto auto;
 }
-[data-layout=list] .tile-title { grid-area: name; font-size: 13px; }
+[data-layout=list] .tile-title { font-size: 13px; }
 [data-layout=list] .tile-badge { grid-area: badge; }
-[data-layout=list] .tile-info { grid-area: metric; }
+[data-layout=list] .tile-stats, [data-layout=list] .folder .tile-info { grid-area: metric; }
 [data-layout=list] .tile-hit { grid-area: hit; }
 [data-layout=list] .folder-thread { grid-area: thread; }
 [data-layout=list] .folder-current { grid-area: current; }
-@container rows (width < 430px) {
-  .tile-meta { font-size: 11px; }
-  .tile-extra { grid-area: hit; }
-  .tile-extra:has(~ .tile-hit) { display: none; }
+@container rows (width < 520px) {
+  [data-layout=list] .tile-actions { gap: 2px; }
+  [data-layout=list] .tile-actions .btn.icon-only { min-width: 28px; min-height: 28px; padding: 4px; }
+  .tile-meta, [data-layout=list] .tile:not(.folder) .tile-open { font-size: 11px; }
+  [data-layout=list] .tile:not(.folder) .tile-open:has(.tile-hit) { grid-template-columns: 36px minmax(0,1fr) minmax(60px,.8fr); }
+  [data-layout=list] .tile-hit { grid-area: size; }
+  .tile-open:has(.tile-hit) .tile-extra { display: none; }
 }
-@container rows (min-width:430px) {
-  [data-layout=list] .tile-meta { grid-template: "name metric badge" "hit size badge" / minmax(0,1fr) 135px 76px; }
-  .tile-extra { grid-area: size; }
-  .tile-extra::before { content: attr(data-format) " · "; }
-  .tile:not(.folder) .tile-meta:not(:has(.tile-hit)) .tile-title { grid-row: 1/-1; }
+@container rows (min-width:520px) {
+  [data-layout=list] .tile:not(.folder) .tile-open {
+    grid-template: "cover name metric badge" "cover hit size badge" / 36px minmax(0,1fr) 145px 64px;
+  }
+  [data-layout=list] .tile-meta:not(:has(.tile-hit)) .tile-title-row { grid-row: 1/-1; }
 }
 @container rows (min-width:760px) {
-  [data-layout=list] .tile-meta { grid-template: "name metric size badge" "hit metric size badge" / minmax(0,1fr) 17% 150px 76px; }
+  [data-layout=list] .tile:not(.folder) .tile-open {
+    grid-template: "cover name metric size badge" "cover hit metric size badge" / 36px minmax(0,1fr) 150px 120px 70px;
+  }
   [data-layout=list] .folder .tile-meta { grid-template: "name thread metric current" / minmax(0,1fr) minmax(330px,1fr) 130px 60px; }
 }

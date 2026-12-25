@@ -305,7 +305,7 @@ for (const vanished of [false, true]) {
   });
 }
 
-test("one localized placeholder across Gallery, Viewer, Queue and Pills never replaces provenance or editable metadata", async t => {
+test("localized Gallery and Viewer headings omit dimensions while Queue and Pills preserve them and provenance", async t => {
   const firstSeenAt = new Date(2026, 11, 26, 18, 30, 15).toISOString();
   const originalName = "屏幕截图 (1).png";
   const { n, updates, writes, reads } = await mount(t, { aux: true, fields: {
@@ -313,17 +313,17 @@ test("one localized placeholder across Gallery, Viewer, Queue and Pills never re
     sources: [{ originalName, path: "/fixture/ignored.png" }, { path: "/fixture/image.png" }],
   } });
   await open(n);
-  const smart = "截图 12-26 18:30:15 · 40×20";
-  assert.equal(updates[0].params.content[0]._meta["com.google.antigravity/ui"].label, "🖼 " + smart);
+  const smart = "截图 12-26 18:30:15", dimensions = " · 40×20";
+  assert.equal(updates[0].params.content[0]._meta["com.google.antigravity/ui"].label, "🖼 " + smart + dimensions);
   assert.equal(reads.length, 0, "attaching a card does not require a detail lookup");
   await find(n.capture, "queue-open").onclick();
   edit(n).onclick();
-  for (const [locale, name] of [["zh", smart], ["en", "Screenshot 12-26 18:30:15 · 40×20"], ["zh", smart]]) {
+  for (const [locale, name] of [["zh", smart], ["en", "Screenshot 12-26 18:30:15"], ["zh", smart]]) {
     setLocale(locale);
     assert.equal(find(n.images, "tile-title").textContent, name);
     assert.ok(find(n.images, "tile-open").attributes["aria-label"].includes(name));
-    assert.equal(find(n.capture, "queue-name").textContent, name);
-    assert.ok(find(n.capture, "queue-open").attributes["aria-label"].includes(name));
+    assert.equal(find(n.capture, "queue-name").textContent, name + dimensions);
+    assert.ok(find(n.capture, "queue-open").attributes["aria-label"].includes(name + dimensions));
     assert.equal(title(n), name);
     assert.equal(find(n.viewer, "viewer-header").children[1].title, name);
     assert.equal(find(n.viewer, "viewer-name").textContent, originalName);
@@ -340,7 +340,7 @@ test("one localized placeholder across Gallery, Viewer, Queue and Pills never re
   await save(n).onclick();
   assert.deepEqual(writes.map(write => write.patch), [{ userTitle: "image.png" }, { userTitle: "" }]);
   assert.equal(title(n), smart);
-  assert.equal(find(n.capture, "queue-name").textContent, smart);
+  assert.equal(find(n.capture, "queue-name").textContent, smart + dimensions);
   assert.equal(updates.length, 1);
 });
 
@@ -349,10 +349,11 @@ test("aux rename and clear refresh the local queue and gallery without a new mod
   await open(n);
   assert.equal(updates.length, 1);
   assert.equal(find(n.capture, "queue-name").textContent, image.title);
-  for (const [next, aiTitle, names, expected] of [
+  for (const [next, aiTitle, names, expected, heading = expected] of [
     ["New name", "AI", ["原件.bmp"], "New name"],
     ["", "AI", ["原件.bmp"], "AI"],
-    ["", "", ["原件.bmp", "other"], "原件.bmp"],
+    ["原件.bmp", "", ["原件.bmp"], "原件.bmp"],
+    ["", "", ["原件.bmp", "other"], "原件.bmp", "原件"],
     ["", "", [], image.sha256.slice(0, 12)],
   ]) {
     // The detail fixture retains a stale title property; explicit fields must win.
@@ -361,11 +362,12 @@ test("aux rename and clear refresh the local queue and gallery without a new mod
     edit(n).onclick();
     type(n, "userTitle", next);
     await save(n).onclick();
-    assert.equal(title(n), expected);
+    assert.equal(title(n), heading);
     await back(n);
     assert.equal(find(n.capture, "queue-name").textContent, expected);
     assert.ok(find(n.capture, "queue-open").attributes["aria-label"].includes(expected));
-    assert.equal(find(n.images, "tile-title").textContent, expected);
+    assert.equal(find(n.images, "tile-title").textContent, heading);
+    assert.equal(find(n.images, "tile-format").textContent, "BMP");
     assert.equal(updates.length, 1);
   }
   change("B");

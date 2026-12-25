@@ -1071,7 +1071,7 @@ export class IrisVault {
 
   // Called only inside config -> vault -> thumbnail lock, with a consumed
   // token. onStep is a synchronous fault seam, never a request parameter.
-  deleteLocked({ sha256, expectedRev, blobIdentity, forceProtectedCrops }, { onStep, onChecked } = {}) {
+  deleteLocked({ sha256, expectedRev, blobIdentity }, { onStep, onChecked } = {}) {
     if (!this._lockDepth) throw governanceError("VAULT_LOCK_REQUIRED");
     requireVaultLock(this.root);
     const thumbLock = this.directory(path.join(this.thumbsDir, ".cache.lock"));
@@ -1089,9 +1089,6 @@ export class IrisVault {
     onChecked?.(item);
     if (readGenerations(this.root).deleteGen === Number.MAX_SAFE_INTEGER) throw governanceError("GENERATIONS_INVALID");
     const cache = inspectDeleteCache(this, sha256);
-    if (cache.protectedCropCount && forceProtectedCrops !== true) {
-      throw governanceError("DELETE_BUSY", { retryable: true, retryAfterMs: cache.protectedCropRetryAfterMs });
-    }
 
     const intent = { schemaVersion: 1, kind: "delete", sha256, operationId: crypto.randomUUID(),
       ext: item.ext, noteDigest: expectedRev, blobIdentity };

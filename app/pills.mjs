@@ -32,13 +32,15 @@ export function formatLabelTime(ms, { showSeconds = true } = {}) {
 
 // Only placeholders are localized. Keep the raw name on the draft and
 // format it at render/send time, not as an edit when the locale changes.
-export function formatPlaceholder(item, options) {
+export function formatPlaceholder(item, { showDimensions = true, showSeconds = true } = {}) {
   const { nameKind, title } = resolvePillName(item);
   if (nameKind === "name" || nameKind === "sha") return title;
   const source = t(nameKind === "screenshot" ? "截图" : "剪贴板");
-  const when = formatLabelTime(resolveLabelTime(item), options);
+  const when = formatLabelTime(resolveLabelTime(item), { showSeconds });
+  const label = source + (when ? " " + when : "");
+  if (!showDimensions) return label;
   const { width, height } = item.image ?? item;
-  return source + (when ? " " + when : "") + " · " + (item.region?.w ?? width) + "×" + (item.region?.h ?? height);
+  return label + " · " + (item.region?.w ?? width) + "×" + (item.region?.h ?? height);
 }
 
 function labelParts(item, number) {
@@ -78,10 +80,12 @@ export function makePill(item, region = null, number = 1) {
     ? "[agy-iris] Original 0-based unrotated pixels.\nref=" + sha256 + "\niris_crop boxes=" + JSON.stringify([box])
     : "[agy-iris] Original image " + width + "×" + height + '.\nref=' + sha256 + '\nUse iris_inspect; use layout:"pages" for full reading.';
   const regionKey = box ? "roi:" + [box.x, box.y, box.w, box.h].join(",") : "full";
+  // Filename elision is a Gallery/Viewer presentation choice only.
+  const { title, nameKind } = resolvePillName(item);
   const pill = {
     key: pillKey(sha256, regionKey), regionKey, sha256, region: box && Object.freeze(box),
     number: box ? number : 0, width, height, format: (item.image ?? item).format,
-    ...resolvePillName(item), labelTimeMs: resolveLabelTime(item), bytes: item.bytes ?? item.image?.bytes,
+    title, nameKind, labelTimeMs: resolveLabelTime(item), bytes: item.bytes ?? item.image?.bytes,
     browserPreviewEligible: item.browserPreviewEligible ?? item.nativePreviewEligible,
     pixelOpsSupported: item.pixelOpsSupported, text,
   };
@@ -225,10 +229,10 @@ export class PillSet {
   // A title edit is not an attachment. Keep the same instances and delivery
   // baselines across conversation switches; never schedule a host write.
   refreshTitle({ sha256, userTitle, aiTitle, originalNames, pillNameHint }) {
-    const name = resolvePillName({ sha256, userTitle, aiTitle, originalNames, pillNameHint });
+    const { title, nameKind } = resolvePillName({ sha256, userTitle, aiTitle, originalNames, pillNameHint });
     for (const draft of this.#drafts.values()) for (const item of draft.pills.values()) {
       if (item.sha256 !== sha256) continue;
-      Object.assign(item, name);
+      Object.assign(item, { title, nameKind });
       item.label = formatPillLabel(item);
     }
   }

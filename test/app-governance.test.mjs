@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { File } from "node:buffer";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller } from "../app/bridge.mjs";
 import { createCapture } from "../app/capture.mjs";
 import { createThumbnails } from "../app/gallery.mjs";
@@ -9,7 +10,7 @@ import { PillSet } from "../app/pills.mjs";
 import { dom, find, image, mountApp, project, root, thread } from "./app-fixture.mjs";
 import { upgradeVault } from "./upgrade-vault.mjs";
 
-test("0.3.2 vault → 0.4.0 governance → verify, rebuild-index, verify leaves surviving bytes intact", upgradeVault);
+test("0.3.2 vault → 0.4.2 governance → verify, rebuild-index, verify leaves surviving bytes intact", upgradeVault);
 
 const sha = image.sha256;
 const target = { ...image, pixelOpsSupported: true, format: "png" };
@@ -273,7 +274,7 @@ async function mount(t, aux = true) {
       if (name === "iris_app_open") {
         const flag = state.capability;
         if (flag !== undefined) result._meta = { "agy-iris/delete-gen": state.gen,
-          "agy-iris/governance": { aliases: flag, metadata: flag, delete: flag, cacheClear: flag } };
+          "agy-iris/governance": { aliases: flag, metadata: flag, delete: state.delete ?? flag, cacheClear: flag } };
       }
       if (name === "iris_app_consumption" && args.checkRecords) {
         Object.assign(result.structuredContent.data, { deleteGen: state.gen, recordIds: args.items.map(() => state.record) });
@@ -293,7 +294,7 @@ async function mount(t, aux = true) {
       if (args.action === "previewDelete") return ok({ ok: true, action: args.action, sha256: sha,
         confirmShortId: sha.slice(0, 12), width: 40, height: 20, bytes: 160, userTitle: "one", aiTitle: "two",
         originalNames: ["test.png"], projects: ["A"], conversationIds: ["first", "second"], conversationAliases: ["alias", null],
-        sourceCount: 1, observationCount: 1, protectedCropCount: 1, protectedCropRetryAfterMs: 2400,
+        sourceCount: 1, observationCount: 1, noteStatus: "overview", protectedCropCount: 0, protectedCropRetryAfterMs: 0,
         noteRev: digest("d"), confirmToken: digest("e"), expiresInMs: 120000 });
       state.gen++;
       state.record = null;
@@ -304,33 +305,56 @@ async function mount(t, aux = true) {
   const create = document.createElement;
   document.createElement = tag => {
     const node = create(tag);
-    if (tag === "dialog") Object.assign(node, { showModal() { this.open = true; }, close() { this.open = false; } });
+    if (tag === "dialog") Object.assign(node, {
+      showModal() { this.open = true; }, close() { this.open = false; },
+      remove() { document.body.children = document.body.children.filter(child => child !== this); },
+    });
     return node;
   };
   const { n } = app;
-  async function erase() {
-    await find(n.viewer, "btn delete-record").onclick();
-    const dialog = find(n.viewer, "delete-dialog");
-    assert.ok(find(dialog, "btn delete-cancel").focused);
-    const force = find(dialog, "delete-force");
-    assert.equal(force.checked, false);
-    force.checked = true;
-    const code = find(dialog, "delete-code");
-    code.value = sha.slice(0, 12);
-    code.oninput();
+  async function erase(opener = find(n.viewer, "btn delete-record")) {
+    const start = commands.length;
+    const dialog = await preview(opener);
+    find(dialog, "btn delete-continue").onclick();
     await find(dialog, "btn delete-confirm").onclick();
     await tick();
     assert.equal(n.viewer.hidden, true);
-    assert.equal(commands.length, 2);
-    assert.equal(commands[0].vaultEpoch, 3);
-    assert.equal(commands[1].paneId, commands[0].paneId);
-    assert.equal(commands[1].forceProtectedCrops, true);
-    assert.equal(commands[1].confirmToken, digest("e"));
+    const [request, confirmation] = commands.slice(start);
+    assert.equal(commands.length, start + 2);
+    assert.equal(request.vaultEpoch, 3);
+    assert.equal(confirmation.paneId, request.paneId);
+    assert.ok(!Object.hasOwn(confirmation, "forceProtectedCrops"));
+    assert.equal(confirmation.confirmToken, digest("e"));
   }
-  return { ...app, commands, state, erase };
+  return { ...app, commands, state, server, erase };
 }
 
 const click = n => find(n.images, "tile-open").onclick();
+const quick = n => find(n.images, "tile-actions")?.children.find(b => b.attributes["aria-haspopup"] === "dialog");
+async function preview(opener) {
+  await opener.onclick();
+  const dialog = find(document.body, "delete-dialog");
+  assert.ok(dialog.open && document.body.children.includes(dialog));
+  assert.equal(document.activeElement, find(dialog, "btn delete-cancel"));
+  return dialog;
+}
+
+// Hold only the SDK response. The request has reached the server and its
+// real transport signal must still be cancelled for reads, never for commits.
+function holdReply(t, action) {
+  const held = gate();
+  const send = App.prototype.callServerTool;
+  t.mock.method(App.prototype, "callServerTool", async function(params, opts) {
+    const reply = await send.call(this, params, opts);
+    if (params.arguments.action === action) {
+      held.signal = opts.signal;
+      await held.promise;
+    }
+    return reply;
+  });
+  return held;
+}
+
 test("aux SDK: A3 committed receipt closes viewer, expires cards and sends a single empty replacement", async t => {
   const { n, updates, lists, erase } = await mount(t);
   const stale = find(n.images, "tile-open");
@@ -355,14 +379,94 @@ test("global SDK: return to nearest surviving ancestor after delete and retain r
   assert.match(n.toast.textContent, /rebuild-index/);
 });
 
+test("aux SDK: Gallery and Viewer share one modal and the same committed deletion path", async t => {
+  const { n, commands, updates, erase } = await mount(t);
+  const opener = quick(n);
+  await click(n);
+  await find(n.capture, "queue-open").onclick();
+  const dialog = await preview(find(n.viewer, "btn delete-record"));
+  await opener.onclick();
+  assert.equal(commands.length, 1);
+  assert.deepEqual(document.body.children.filter(node => node.open), [dialog]);
+  find(dialog, "btn delete-cancel").onclick();
+  find(n.viewer, "viewer-header").children[0].onclick();
+  await erase(quick(n));
+  assert.equal(n.capture.dataset.queued, "false");
+  assert.equal(find(n.images, "tile-open"), undefined);
+  assert.deepEqual(updates.map(r => r.params.content.length), [1, 0]);
+});
+
+for (const reason of ["card retirement", "host switch", "vault switch", "capability loss"]) {
+  test("aux SDK: " + reason + " cancels an outstanding quick-delete preview", async t => {
+    const { n, commands, server, state, change, lists } = await mount(t);
+    const held = holdReply(t, "previewDelete");
+    const opener = quick(n), count = lists.length;
+    // The minimal fixture's remove() is a no-op; model this card's parent.
+    const actions = find(n.images, "tile-actions");
+    opener.remove = () => { actions.children = actions.children.filter(child => child !== opener); };
+    const pending = opener.onclick();
+    await tick();
+    const dialog = find(document.body, "delete-dialog");
+    assert.ok(dialog.open && !held.signal.aborted);
+    if (reason === "card retirement") await n.refresh.onclick();
+    else {
+      if (reason === "vault switch") server.settings.vaultEpoch++;
+      if (reason === "capability loss") state.delete = 0;
+      change(reason === "host switch" ? "B" : "A", "focus");
+      await tick();
+    }
+    assert.ok(held.signal.aborted && !dialog.open);
+    held.release();
+    await pending;
+    await opener.onclick();
+    assert.equal(commands.length, 1);
+    assert.ok(!find(document.body, "delete-dialog"));
+    if (reason === "capability loss") {
+      assert.equal(quick(n), undefined);
+      state.delete = 1;
+      change("A", "focus");
+      await tick();
+      assert.equal(lists.length, count);
+      await preview(quick(n));
+      assert.equal(commands.length, 2);
+    }
+  });
+}
+
+test("aux SDK: a late commit retires a suspended Viewer without interrupting Settings", async t => {
+  const { n, commands, updates, lists } = await mount(t);
+  await click(n);
+  await find(n.capture, "queue-open").onclick();
+  const dialog = await preview(find(n.viewer, "btn delete-record"));
+  find(dialog, "btn delete-continue").onclick();
+  const held = holdReply(t, "confirmDelete");
+  const pending = find(dialog, "btn delete-confirm").onclick();
+  await tick();
+  assert.equal(commands.at(-1).action, "confirmDelete");
+  assert.ok(Object.hasOwn(held, "signal"));
+  assert.equal(held.signal, undefined);
+  await n["settings-toggle"].onclick();
+  assert.ok(n.viewer.hidden && n.viewer.children.length);
+  held.release();
+  await pending;
+  await tick();
+  assert.equal(n.settings.hidden, false);
+  assert.equal(n.viewer.children.length, 0);
+  assert.deepEqual(updates.map(r => r.params.content.length), [1, 0]);
+  n["settings-back"].onclick();
+  await tick();
+  assert.equal(n.gallery.hidden, false);
+  assert.equal(find(n.images, "tile-open"), undefined);
+  assert.equal(lists.at(-1).snapshotId, undefined);
+});
+
 test("real SDK: older servers or nonnumeric capabilities retire every open governance editor", async t => {
   const { n, change, state, commands } = await mount(t, false);
   await click(n);
   assert.ok(find(n.images, "btn icon-only alias-rename"));
   await click(n);
   await click(n);
-  await find(n.viewer, "btn delete-record").onclick();
-  const dialog = find(n.viewer, "delete-dialog");
+  const dialog = await preview(find(n.viewer, "btn delete-record"));
   assert.ok(find(n.viewer, "btn metadata-edit") && dialog.open);
   for (const value of [0, true, "1", undefined]) {
     state.capability = value;

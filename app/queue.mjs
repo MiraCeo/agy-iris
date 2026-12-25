@@ -70,8 +70,11 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     const removeLabel = msg("移除 {0}", label);
     const drop = button("x", removeLabel, () => remove(item.key));
     drop.className = "queue-remove";
-    const retry = el("button", "queue-retry-warm", msg("重试预热"));
+    const retry = el("button", "queue-retry-warm", msg("冷回退 ↻"));
     retry.type = "button";
+    const retryLabel = msg("重试预热");
+    bind(retry, "title", retryLabel);
+    bind(retry, "aria-label", retryLabel);
     retry.onclick = () => {
       if (!warmPaused && entry.warm === "cold" && entries.get(item.instanceId) === entry) return retryWarm?.(item.instanceId);
     };
@@ -80,7 +83,7 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     function refreshWarm() {
       const state = entry.warm;
       const text = warmLabels[state];
-      badge.hidden = !text;
+      badge.hidden = !text || state === "cold";
       badge.setAttribute("data-state", state ?? "");
       setText(badge, text ?? "");
       const hint = state === "skip" && item.pixelOpsSupported === false ? msg("此图片不支持预热") : "";

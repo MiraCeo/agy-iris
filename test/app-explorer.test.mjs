@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { setImmediate as tick } from "node:timers/promises";
 import test from "node:test";
 import { root, project, thread, unlinked, image, find, rows, dom, mountApp } from "./app-fixture.mjs";
@@ -248,7 +249,87 @@ test("project B has its own detail return anchor even after cards were replaced"
   assert.equal(pane.scrollTop, 888);
 });
 
-test("compact toolbar: deep and filters float at either width, sort alone stays inactive, no redundant results row", async t => {
+test("quick delete updates live layouts without a list read and retires every project copy and frozen cursor", async t => {
+  const opened = [];
+  let deleted = false;
+  const { nodes: n, gallery, calls } = setup(t, a => {
+    if (a.view === "folders") return rows([thread]);
+    const items = a.groupBy === "project"
+      ? ["A", "B"].map(groupKey => ({ ...image, groupKey, groupLabel: groupKey })) : [image];
+    return deleted ? rows([]) : rows(items, { snapshotId: "old", total: 3, nextOffset: a.offset ? null : 1 });
+  }, { aux: true, deletion: { open: args => opened.push(args) } });
+  const quick = tile => find(tile, "tile-actions")?.children.find(b => b.attributes["aria-haspopup"] === "dialog");
+  const tiles = () => n.images.children.filter(el => el.className === "tile");
+  await gallery.refresh();
+  const first = tiles()[0];
+  assert.equal(quick(first), undefined);
+  gallery.setDelete(true);
+  quick(first).onclick();
+  n.list.onclick();
+  assert.equal(n.images.dataset.layout, "list");
+  assert.equal(quick(tiles()[0]), opened[0].opener);
+  gallery.setDelete(false);
+  assert.ok(opened[0].signal.aborted);
+  assert.equal(calls.length, 1);
+  await n.more.onclick();
+  assert.equal(quick(tiles()[0]), undefined, "revoked while the next page is rendered");
+  assert.equal(calls.at(-1).snapshotId, "old");
+  gallery.setDelete(true);
+  quick(tiles()[0]).onclick();
+  assert.equal(calls.length, 2);
+  await n.overview.onclick();
+  assert.ok(opened[1].signal.aborted);
+  n.groupBy.value = "project";
+  await n.groupBy.onchange();
+  const copies = tiles().map(quick);
+  assert.equal(copies.length, 2);
+  for (const button of copies) button.onclick();
+  assert.equal(opened.length, 4);
+  assert.ok(opened.slice(2).every(({ sha256, signal }) => sha256 === image.sha256 && !signal.aborted));
+  deleted = true;
+  await gallery.recordsDeleted(image.sha256);
+  assert.equal(tiles().length, 0);
+  assert.ok(opened.every(({ signal }) => signal.aborted));
+  for (const button of copies) button.onclick();
+  assert.equal(opened.length, 4, "obsolete controls cannot reopen a deleted record");
+  await n.folders.onclick();
+  assert.ok(calls.slice(-2).every(a => a.snapshotId === undefined && a.offset === 0));
+  deleted = false;
+  await gallery.refresh();
+  quick(tiles()[0]).onclick();
+  await gallery.hostChanged();
+  assert.ok(opened.at(-1).signal.aborted);
+  await n.up.onclick();
+  assert.equal(quick(find(n.images, "tile folder")), undefined);
+});
+
+test("toolbar: scope belongs only to the gallery; both overview selectors and the draft hint remain available", async t => {
+  const html = readFileSync(new URL("../app/index.html", import.meta.url), "utf8");
+  const galleryShell = html.match(/<section id="gallery"[^>]*>([\s\S]*?)<\/section>/)[1];
+  assert.equal(html.match(/id="scope"/g).length, 1);
+  assert.match(galleryShell, /class="tools"[\s\S]*id="scope"[\s\S]*id="query"[\s\S]*id="filter-toggle"[\s\S]*id="sorting"/);
+  const { nodes: n, gallery } = setup(t, () => rows([]));
+  await gallery.refresh();
+  await n.overview.onclick();
+  n.groupBy.value = "none";
+  await n.groupBy.onchange();
+  assert.equal(n.layout.hidden, true);
+  assert.equal(n.grouping.hidden, false);
+  assert.equal(n["sort-field"].hidden, false);
+  await type(n, "committed");
+  n.deep.checked = true;
+  await n.deep.onchange();
+  n.query.value = "draft";
+  n.query.oninput();
+  assert.equal(n["run-search"].hidden, false);
+  assert.equal(n["run-search"].textContent, "按 Enter 搜索");
+  await n.folders.onclick();
+  assert.equal(n["run-search"].hidden, true);
+  assert.equal(n.layout.hidden, false);
+  assert.equal(n.grouping.hidden, true);
+});
+
+test("compact toolbar: deep and filters float at each breakpoint, sort alone stays inactive, no redundant results row", async t => {
   const { nodes: n, gallery } = setup(t, () => rows([]));
   await gallery.refresh();
   assert.ok(!n.count && !n.heading && !n["send-hint"]);
@@ -256,7 +337,7 @@ test("compact toolbar: deep and filters float at either width, sort alone stays 
   const toggle = n["filter-toggle"];
   await n.order.onclick();
   assert.equal(toggle.classList.active, false);
-  for (const width of [360, 1280]) {
+  for (const width of [360, 619, 620, 639, 640, 800, 929, 930, 1280]) {
     window.innerWidth = width;
     toggle.rect = { top: 380, bottom: 418 };
     toggle.onclick();

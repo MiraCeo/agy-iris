@@ -2,7 +2,8 @@ import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
-import { formatPlaceholder } from "./pills.mjs";
+import { formatPlaceholder, resolvePillName } from "./pills.mjs";
+import { timestamp } from "../src/timestamp.mjs";
 
 export function previewTier(item, animated = false) {
   if (item.browserPreviewEligible ?? item.nativePreviewEligible) {
@@ -230,16 +231,14 @@ function stamp(value, time = false) {
     { dateStyle: "short", ...(time && { timeStyle: "short" }) }));
   return formats.get(key).format(ms);
 }
-const labels = { firstSeenAt: "入库", lastSeenAt: "更新", fileMtime: "修改" };
 function metric(item, field) {
-  if (field === "conversationActivity") return stamp(item[field], true);
-  if (field === "pixels") return (item.width * item.height / 1e6).toFixed(2) + " MP";
-  if (field === "bytes") {
-    const b = item.bytes;
-    return b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(2) + " KB" : b + " B";
-  }
-  if (labels[field]) return t(labels[field]) + " · " + stamp(item[field]);
-  return item.originalNames?.[0] || formatBytes(item.bytes);
+  if (field === "bytes") return formatBytes(item.bytes);
+  const ms = timestamp(["firstSeenAt", "fileMtime", "conversationActivity"].includes(field) ? item[field] : item.lastSeenAt);
+  if (ms === null) return "—";
+  const date = new Date(ms), year = date.getFullYear();
+  const pad = n => String(n).padStart(2, "0");
+  return (year === new Date().getFullYear() ? "" : String(year).padStart(4, "0") + "/") +
+    pad(date.getMonth() + 1) + "/" + pad(date.getDate());
 }
 
 function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, revoke, failed, ready) {
@@ -307,10 +306,21 @@ export function folderCard(item, { enter }) {
   return { tile, cells };
 }
 
-const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
-export const imageTitle = formatPlaceholder;
+const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览" };
+export function imageTitle(item) {
+  const text = formatPlaceholder(item, { showDimensions: false });
+  const dot = text.lastIndexOf(".");
+  if (dot <= 0) return text;
+  const ext = text.slice(dot + 1).toLowerCase(), format = (item.image ?? item).format;
+  if (ext !== format && !(format === "jpeg" && ext === "jpg")) return text;
+  // The format is authoritative, but only an actual filename can be elided.
+  // Literal titles and older, unproven display strings are never rewritten.
+  return resolvePillName(item).filenameTitle === true ? text.slice(0, dot).trimEnd() : text;
+}
+
 export function imageCard(item, {
-  aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt", album, groupKey = item.groupKey,
+  aux, open, call, notify, selection, toggleFull, thumbs, deletion, canDelete,
+  sortBy = "lastSeenAt", album, groupKey = item.groupKey,
 }) {
   const { sha256, format, width, height, noteStatus } = item;
   const name = () => imageTitle(item);
@@ -324,7 +334,11 @@ export function imageCard(item, {
   const cover = el("span", "tile-cover");
   const number = el("span", "tile-number"), regions = el("span", "tile-regions");
   frame.append(cover);
-  if (aux) frame.append(number, regions);
+  if (aux) {
+    const indicators = album ? frame : el("span", "tile-selection");
+    indicators.append(number, regions);
+    if (!album) frame.append(indicators);
+  }
   let preview, retired = false;
   const ready = bindPreview(main, item, name, () => preview);
   function refreshSelection() {
@@ -333,10 +347,9 @@ export function imageCard(item, {
     number.hidden = !fullIndex;
     number.textContent = fullIndex ? String(fullIndex) : "";
     regions.hidden = !regionCount;
-    const count = regionCount ? msg(album ? "{0}区" : "{0} 个区域", regionCount) : () => "";
-    setText(regions, count);
-    regions.dataset.count = regionCount;
-    bind(main, "aria-label", () => [t(action), name(), t(titles[noteStatus]), count()].filter(Boolean).join(" · "));
+    setText(regions, regionCount ? msg("{0}区", regionCount) : "");
+    bind(main, "aria-label", () => [t(action), name(), titles[noteStatus] && t(titles[noteStatus]),
+      regionCount && t("{0} 个区域", regionCount)].filter(Boolean).join(" · "));
     if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
     else main.removeAttribute("aria-pressed");
   }
@@ -349,14 +362,21 @@ export function imageCard(item, {
   };
   main.append(frame);
   if (!album) {
+    if (titles[noteStatus]) {
+      const badge = el("span", "tile-badge", noteStatus === "overview" ? msg("概览") : "1:1");
+      badge.dataset.level = noteStatus;
+      if (noteStatus === "verified-1:1") badge.prepend(icon("check", 13));
+      frame.append(badge);
+    }
+    frame.append(el("span", "tile-extra", width + "×" + height));
     const info = el("span", "tile-meta");
-    const extra = el("span", "tile-extra", width + "×" + height);
-    extra.dataset.format = format.toUpperCase();
-    info.append(el("bdi", "tile-title", name), el("span", "tile-info", () => metric(item, sortBy)), extra);
-    const badge = el("span", "tile-badge", msg(titles[noteStatus]));
-    badge.dataset.level = noteStatus;
-    if (noteStatus !== "none") badge.prepend(icon(noteStatus === "overview" ? "layers" : "check", 13));
-    info.append(badge);
+    const row = el("span", "tile-title-row"), stats = el("span", "tile-stats");
+    row.append(el("bdi", "tile-title", name), el("span", "tile-format", format === "jpeg" ? "JPG" : format.toUpperCase()));
+    stats.append(el("span", "tile-info", () => metric(item, sortBy)));
+    if (Number.isSafeInteger(item.seenCount) && item.seenCount > 0) {
+      stats.append(el("span", "tile-usage", msg("引用 {0} 次", item.seenCount)));
+    }
+    info.append(row, stats);
     if (item.hit) info.append(el("span", "tile-hit", item.hit.text));
     main.append(info);
   }
@@ -367,7 +387,7 @@ export function imageCard(item, {
     if (!album) bind(control, "title", msg(label));
     bind(control, "aria-label", msg(label));
     control.append(icon(glyph, album ? 14 : 16));
-    control.onclick = async () => {
+    if (run) control.onclick = async () => {
       if (retired) return;
       control.disabled = true;
       try { await run(); }
@@ -375,12 +395,34 @@ export function imageCard(item, {
       finally { control.disabled = false; }
     };
     actions.append(control);
+    return control;
   }
   if (aux) shortcut("maximize", "查看详情", () => open(sha256));
   shortcut("folder", "打开原图位置", async () => {
     const response = await call("reveal", { sha256 });
     notify(t(response?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
   });
+  let quick;
+  function setDelete(enabled) {
+    if (enabled !== true) {
+      quick?.owner.abort();
+      quick?.opener.remove();
+      quick = null;
+      return;
+    }
+    if (!deletion || retired || quick) return;
+    const opener = shortcut("trash", "快捷删除");
+    const owner = new AbortController();
+    quick = { opener, owner };
+    opener.setAttribute("aria-haspopup", "dialog");
+    // Leave the opener focusable even while the preview is pending.
+    opener.onclick = () => {
+      if (owner.signal.aborted) return;
+      dismissPreview();
+      return deletion.open({ sha256, opener, signal: owner.signal });
+    };
+  }
+  setDelete(canDelete);
   tile.append(main, actions);
   function placeholder(text) {
     const note = el("span", "tile-placeholder");
@@ -389,10 +431,11 @@ export function imageCard(item, {
     cover.replaceChildren(note);
   }
   const card = {
-    item, tile, refreshSelection, tier: previewTier(item),
+    item, tile, refreshSelection, setDelete, tier: previewTier(item),
     dismiss: () => dismissPreview(main),
     retire() {
       retired = true;
+      setDelete(false);
       dismissPreview(main);
       preview = undefined;
       main.onfocus = main.onpointerenter = main.onpointermove = null;

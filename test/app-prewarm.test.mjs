@@ -126,7 +126,11 @@ test("a clear observed on the next focus check retires ready badges without a re
   change("A", "focus");
   await tick();
   assert.equal(badge.textContent, "冷回退");
-  assert.equal(find(n.capture, "queue-retry-warm").hidden, false);
+  assert.equal(badge.hidden, true, "a cache clear replaces rather than stacks badges");
+  const retry = find(n.capture, "queue-retry-warm");
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, "冷回退 ↻");
+  assert.equal(retry.attributes["aria-label"], "重试预热");
   assert.equal(clock.size, 0);
   assert.equal(barriers.prewarms.filter(r => r.items.length).length, 1);
   assert.equal(updates.length, 1);
@@ -402,6 +406,7 @@ test("real SDK: vault remount isolates late states; retry sends a new attempt, n
   await clock.fire();
   const badge = find(n.capture, "queue-warm"), retry = find(n.capture, "queue-retry-warm");
   assert.equal(badge.textContent, "冷回退");
+  assert.equal(badge.hidden, true);
   assert.equal(retry.hidden, false);
   barriers.releasePrewarm();
   await tick();
@@ -410,6 +415,8 @@ test("real SDK: vault remount isolates late states; retry sends a new attempt, n
   const before = reads.length;
   retry.onclick();
   assert.equal(badge.textContent, "预热中");
+  assert.equal(badge.hidden, false);
+  assert.equal(retry.hidden, true);
   await tick();
   assert.equal(badge.textContent, "就绪");
   assert.equal(retry.hidden, true);

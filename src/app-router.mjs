@@ -285,7 +285,8 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signa
     obsOffset, obsTotal: observations.length,
   };
   boundMetadata(data, id);
-  // The first meaningful filename may be beyond the detail page's prefix.
+  // Resolve filename provenance against the entire note, not the visible
+  // prefix: a meaningful filename may follow thousands of placeholders.
   if (data.omitted?.originalNames) data.pillNameHint = pillNameHint(note);
   data.nextObsOffset = pageRows(data, "observations", observations, obsOffset, obsLimit, named,
     ({ id, level, recordedAt, region, text, conversationId, cropEvidence }) => named({
@@ -480,7 +481,7 @@ function withSelection(vault, { configOptions, state }, write) {
 
 function previewDelete(vault, { action, vaultEpoch, paneId, sha256 }, { deleteTokens, id, config }) {
   if (!checkNode(vault.root, "dir")) throw governanceError("IMAGE_NOT_FOUND");
-  const { note, noteRev, blobIdentity } = vault.readDeleteTarget(sha256);
+  const { item, note, noteRev, blobIdentity } = vault.readDeleteTarget(sha256);
   const { protectedCropCount, protectedCropRetryAfterMs } = inspectDeleteCache(vault, sha256);
   const aliases = readAliases(vault.root);
   if (!aliases.ok) throw governanceError("ALIASES_INVALID");
@@ -494,8 +495,8 @@ function previewDelete(vault, { action, vaultEpoch, paneId, sha256 }, { deleteTo
     ok: true, action, sha256, shortId: sha256.slice(0, 8), confirmShortId: sha256.slice(0, 12), bytes, width, height,
     userTitle: note.userTitle, aiTitle: note.aiTitle, originalNames: note.originalNames, projects: note.projects,
     conversationIds, conversationAliases: conversationIds.map(key => aliases.entries.get(key) ?? null),
-    sourceCount: note.sources.length, observationCount: note.observations.length, protectedCropCount,
-    protectedCropRetryAfterMs, noteRev, confirmToken: "0".repeat(64), expiresInMs: DELETE_TOKEN_TTL_MS,
+    sourceCount: note.sources.length, observationCount: note.observations.length, noteStatus: item.noteStatus,
+    protectedCropCount, protectedCropRetryAfterMs, noteRev, confirmToken: "0".repeat(64), expiresInMs: DELETE_TOKEN_TTL_MS,
   };
   // Charge the entire escaped frame, including the real RPC id. Do not even
   // issue a capability (or evict one) for a preview that cannot be delivered.
@@ -513,7 +514,7 @@ function requireIdle(vault, sha256) {
 }
 
 function confirmDelete(vault, args, context) {
-  const { action, sha256, expectedRev, confirmToken, forceProtectedCrops } = args;
+  const { action, sha256, expectedRev, confirmToken } = args;
   const { deleteTokens, config, configOptions, state, evidenceTracker, onDeleteStep } = context;
   const key = vault.physicalKey;
   const blobIdentity = deleteTokens.consumeConfirmation(confirmToken, { ...args, physicalVaultKey: key }, config.vaultEpoch);
@@ -528,7 +529,7 @@ function confirmDelete(vault, args, context) {
       throw governanceError("VAULT_CHANGED");
     }
     requireIdle(vault, sha256);
-    return vault.deleteLocked({ sha256, expectedRev, blobIdentity, forceProtectedCrops }, {
+    return vault.deleteLocked({ sha256, expectedRev, blobIdentity }, {
       onStep: onDeleteStep, onChecked: item => { bytes = item.bytes; },
     });
   }), { createRoot: false, beforeUnlock: () => onDeleteStep?.("beforeUnlock") }));
@@ -766,7 +767,7 @@ function checkRecords(vault, items) {
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.2", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";

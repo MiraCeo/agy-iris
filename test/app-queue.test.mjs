@@ -384,18 +384,24 @@ test("queue: prewarm badges bind both live views without replacing cards, thumbn
         assert.equal(parent.children[1], tile);
         assert.equal(tile.children[0], main);
         assert.equal(tile.children[2], retry);
+        assert.equal(retry.tag, "button");
+        assert.equal(retry.type, "button");
+        assert.equal(main.contains(retry), false, "retry must never nest inside open");
         assert.equal(main.children[0], cover);
         assert.equal(cover.children[1], img);
         assert.equal(cover.children[4], badge);
         assert.equal(img.src, url);
         assert.equal(order.textContent, "2");
         assert.equal(region.textContent, locale === "zh" ? "区域 7" : "Region 7");
-        assert.equal(badge.hidden, !text);
+        assert.equal(badge.hidden, !text || state === "cold", "the cold pill replaces the badge");
+        assert.equal(badge["data-state"], state ?? "");
         assert.equal(badge.textContent, text);
         assert.equal(main["aria-description"], text);
         assert.equal(main.title, "");
         assert.equal(retry.hidden, state !== "cold");
-        assert.equal(retry.textContent, locale === "zh" ? "重试预热" : "Retry prewarm");
+        assert.equal(retry.textContent, locale === "zh" ? "冷回退 ↻" : "Cold ↻");
+        assert.equal(retry["aria-label"], locale === "zh" ? "重试预热" : "Retry prewarm");
+        assert.equal(retry.title, retry["aria-label"]);
         assert.equal(otherCover.children.at(-1).hidden, true, "same SHA, other instance");
       }
     }
@@ -423,6 +429,43 @@ test("queue: prewarm badges bind both live views without replacing cards, thumbn
   assert.deepEqual(retries, [roi.instanceId, roi.instanceId], "detached controls are inert");
   queue.destroy();
   assert.equal(revoked.length, 2);
+});
+
+test("queue: already-cold region opens in a synced dialog and pausing returns focus on the same card", t => {
+  const { root } = fixture(t);
+  document.body.append(root);
+  const attempts = [], opened = [];
+  const queue = createQueue({ root, retryWarm: id => attempts.push(id), open: (...args) => opened.push(args) });
+  queue.render([{ ...roi, preview: { img: {}, transform } }]);
+  queue.setWarm(roi.instanceId, "cold");
+  queue.expand();
+  const dialog = document.body.children[1];
+  const views = [root.children[0], dialog.children[1]].map(parent => {
+    const [main, , retry] = parent.children[0].children;
+    assert.equal(main.children[0].children.at(-1).hidden, true);
+    assert.equal(main["aria-description"], "冷回退");
+    assert.equal(retry.hidden, false);
+    return { main, retry };
+  });
+  views[1].retry.focus();
+  queue.setWarmPaused(true);
+  assert.equal(document.activeElement, views[1].main);
+  for (const { retry } of views) {
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.disabled, true);
+    retry.onclick();
+  }
+  assert.deepEqual(attempts, []);
+  queue.setWarmPaused(false);
+  for (const { retry } of views) assert.equal(retry.disabled, false);
+  views[1].retry.onclick();
+  assert.deepEqual(attempts, [roi.instanceId]);
+  assert.deepEqual(opened, []);
+  assert.equal(dialog.open, true);
+  views[1].main.onclick();
+  assert.deepEqual(opened, [[roi.sha256, roi.region]]);
+  assert.equal(dialog.open, false);
+  queue.destroy();
 });
 
 test("queue: skip only marks explicitly unsupported whole images, not verified or unknown ones", t => {
