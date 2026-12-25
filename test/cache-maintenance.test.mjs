@@ -74,39 +74,44 @@ test("clear counts logical pairs and orphan digests, deleting PNG first under va
   const single = put(crops, crop(2)), thumbPng = pair(thumbs, thumb(1)), thumbOrphan = put(thumbs, thumb(2) + ".sha256");
   const order = [];
   const unlink = fs.unlinkSync;
-  t.mock.method(fs, "unlinkSync", file => {
-    const dir = path.dirname(file);
+  const mockUnlink = t.mock.method(fs, "unlinkSync", file => {
+    const target = String(file);
+    const dir = path.dirname(target);
     if (dir === crops || dir === thumbs) {
       assert.equal(vault._lockDepth, 1);
       assert.ok(fs.existsSync(vault.lockPath));
       if (dir === thumbs) assert.ok(fs.existsSync(path.join(thumbs, ".cache.lock")));
       assert.deepEqual(readGenerations(vault.root), generations(1, dir === thumbs ? 1 : 0));
-      order.push(file);
+      order.push(target);
     }
     return unlink(file);
   });
-  assert.deepEqual(clear("crops"), {
-    ok: true, action: "clearCache", target: "crops", partial: false,
-    crops: { ...empty, cleared: 3, bytesCleared: 13 }, thumbs: empty,
-  });
-  assert.deepEqual(new Set(order), new Set([png, png + ".sha256", single, orphan]));
-  assert.ok(order.indexOf(png) < order.indexOf(png + ".sha256"));
-  assert.ok(fs.existsSync(thumbPng));
-  const revoke = t.mock.fn();
-  cacheEvents.on("beforeCropClear", revoke);
-  t.after(() => cacheEvents.off("beforeCropClear", revoke));
-  assert.deepEqual(clear("thumbs"), {
-    ok: true, action: "clearCache", target: "thumbs", partial: false,
-    crops: empty, thumbs: { ...empty, cleared: 2, bytesCleared: 10 },
-  });
-  assert.equal(revoke.mock.callCount(), 0);
-  assert.equal(order.length, 7);
-  assert.ok(order.indexOf(thumbPng) < order.indexOf(thumbPng + ".sha256"));
-  assert.ok(order.includes(thumbOrphan));
-  assert.deepEqual(fs.readdirSync(crops), []);
-  assert.deepEqual(fs.readdirSync(thumbs), []);
-  assert.equal(clear("both").partial, false);
-  assert.deepEqual(readGenerations(vault.root), generations(2, 2)); // fence even a still-empty cache
+  try {
+    assert.deepEqual(clear("crops"), {
+      ok: true, action: "clearCache", target: "crops", partial: false,
+      crops: { ...empty, cleared: 3, bytesCleared: 13 }, thumbs: empty,
+    });
+    assert.deepEqual(new Set(order), new Set([png, png + ".sha256", single, orphan]));
+    assert.ok(order.indexOf(png) < order.indexOf(png + ".sha256"));
+    assert.ok(fs.existsSync(thumbPng));
+    const revoke = t.mock.fn();
+    cacheEvents.on("beforeCropClear", revoke);
+    t.after(() => cacheEvents.off("beforeCropClear", revoke));
+    assert.deepEqual(clear("thumbs"), {
+      ok: true, action: "clearCache", target: "thumbs", partial: false,
+      crops: empty, thumbs: { ...empty, cleared: 2, bytesCleared: 10 },
+    });
+    assert.equal(revoke.mock.callCount(), 0);
+    assert.equal(order.length, 7);
+    assert.ok(order.indexOf(thumbPng) < order.indexOf(thumbPng + ".sha256"));
+    assert.ok(order.includes(thumbOrphan));
+    assert.deepEqual(fs.readdirSync(crops), []);
+    assert.deepEqual(fs.readdirSync(thumbs), []);
+    assert.equal(clear("both").partial, false);
+    assert.deepEqual(readGenerations(vault.root), generations(2, 2)); // fence even a still-empty cache
+  } finally {
+    mockUnlink.mock.restore();
+  }
 });
 
 test("4999 ms, future mtimes and a recently updated half protect the whole entry; 5000 ms is clearable", t => {
