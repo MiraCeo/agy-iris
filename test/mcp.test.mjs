@@ -25,7 +25,7 @@ function boundedJson(text) {
 const initParams = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 
 function fixture(t, maxCrops = 120) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-"));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   for (const [key, value] of [["AGY_IRIS_OVERVIEW_MAX_SIDE", 2000], ["AGY_IRIS_MAX_CROPS", maxCrops]]) {
     const saved = process.env[key];
@@ -438,7 +438,7 @@ test("32 crops keep all regions and recovery flags under two maximally escaped d
 });
 
 test("Stdio MCP: real entrypoint, negotiated session, batches, errors, provenance and bounded UTF-8", async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-"));
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-mcp-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const imgPath = path.join(tmp, "board.png");
   const png = new PNG({ width: 300, height: 200 });

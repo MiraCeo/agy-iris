@@ -41,7 +41,7 @@ function canonical(requested) {
     if (path.dirname(ancestor) === ancestor) throw new Error("Volume unavailable: " + requested);
     ancestor = path.dirname(ancestor);
   }
-  return path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, requested));
+  return path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, requested));
 }
 
 function destination(source, requested, options) {
@@ -852,7 +852,7 @@ function publish(tmp, target, assertOwner, transactionPath, verifyDestination) {
 
 export function deployRuntime(sourceDir, targetDir, vaultDir, env = process.env) {
   if (!targetDir?.trim()) throw new Error("A target directory is required");
-  const source = fs.realpathSync(sourceDir);
+  const source = fs.realpathSync.native(sourceDir);
   const requested = path.resolve(targetDir);
   const target = destination(source, requested, { vaultDir, env });
   const parent = path.dirname(target);

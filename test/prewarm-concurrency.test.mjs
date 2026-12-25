@@ -464,8 +464,8 @@ for (const lockTarget of ["vault", "config"]) {
     const f = fixture(t);
     delete process.env.AGY_IRIS_VAULT;
     const matchTarget = lockTarget === "vault"
-      ? p => path.resolve(p) === path.resolve(f.vault.lockPath)
-      : p => path.resolve(p) === path.resolve(f.options.configPath + ".lock");
+      ? p => path.resolve(String(p)) === path.resolve(f.vault.lockPath)
+      : p => path.resolve(String(p)) === path.resolve(f.options.configPath + ".lock");
     const realRmdir = fs.rmdirSync;
     let remaining = 7;
     const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
@@ -492,21 +492,22 @@ test("P1-01: permanent prewarm unlock failure retains diagnostic instead of swal
   const f = fixture(t);
   const realRmdir = fs.rmdirSync;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       throw Object.assign(new Error("EPERM permanent"), { code: "EPERM" });
     }
     return realRmdir(p, ...rest);
   });
-  t.after(() => {
+  try {
+    await f.replace([f.item()]);
+    await f.idle();
+    const diags = getPrewarmDiagnostics();
+    assert.ok(diags.length >= 1);
+    assert.equal(diags[0].lockReleased, false);
+    assert.equal(diags[0].lockRecovery, "offline-lock-recovery");
+  } finally {
     mock.mock.restore();
     fs.rmSync(f.vault.lockPath, { recursive: true, force: true });
-  });
-  await f.replace([f.item()]);
-  await f.idle();
-  const diags = getPrewarmDiagnostics();
-  assert.ok(diags.length >= 1);
-  assert.equal(diags[0].lockReleased, false);
-  assert.equal(diags[0].lockRecovery, "offline-lock-recovery");
+  }
 });
 
 test("P1-02: settling last joined model tile demotes remaining ROI tiles back to P3 and lets P1 preview preempt", async t => {
@@ -609,7 +610,7 @@ test("R2-P1-01: P0 joined model waits for async unlock before entering foregroun
   const realRmdir = fs.rmdirSync;
   let remaining = 7;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -634,14 +635,14 @@ test("R2-P1-02: transient lstat/readdir errors during unlock retry never misrepo
   const realLstat = fs.lstatSync;
   let rmdirFail = 7, lstatFail = 2;
   const m1 = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (rmdirFail > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (rmdirFail > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       rmdirFail--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
     return realRmdir(p, ...rest);
   });
   const m2 = t.mock.method(fs, "lstatSync", (p, ...rest) => {
-    if (rmdirFail === 0 && lstatFail > 0 && typeof p === "string" && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (rmdirFail === 0 && lstatFail > 0 && typeof p === "string" && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       lstatFail--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -664,7 +665,7 @@ test("R2-P1-03: stdio EOF drains pending async unlock before completing", async 
   const realRmdir = fs.rmdirSync;
   let remaining = 7;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -719,25 +720,26 @@ test("R2-P2-06: vault async unlock recovery does not mask permanent config lock 
   const realRmdir = fs.rmdirSync;
   let vaultFail = 7;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (vaultFail > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (vaultFail > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       vaultFail--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
-    if (path.resolve(p) === path.resolve(f.options.configPath + ".lock")) {
+    if (path.resolve(String(p)) === path.resolve(f.options.configPath + ".lock")) {
       throw Object.assign(new Error("EIO"), { code: "EIO" });
     }
     return realRmdir(p, ...rest);
   });
-  t.after(() => {
+  try {
+    await f.replace([f.item()]);
+    await f.idle();
+    assert.equal(vaultFail, 0);
+    assert.equal(fs.existsSync(f.vault.lockPath), false);
+    const diags = getPrewarmDiagnostics();
+    assert.ok(diags.some(d => d.code === "EIO" && d.lockPath.endsWith("config.json.lock")));
+  } finally {
     mock.mock.restore();
     fs.rmSync(f.options.configPath + ".lock", { recursive: true, force: true });
-  });
-  await f.replace([f.item()]);
-  await f.idle();
-  assert.equal(vaultFail, 0);
-  assert.equal(fs.existsSync(f.vault.lockPath), false);
-  const diags = getPrewarmDiagnostics();
-  assert.ok(diags.some(d => d.code === "EIO" && d.lockPath.endsWith("config.json.lock")));
+  }
 });
 
 test("R3-P1-01: two independent flights and Settings share the async unlock barrier (zero 10s starvation)", async t => {
@@ -755,7 +757,7 @@ test("R3-P1-01: two independent flights and Settings share the async unlock barr
   const realRmdir = fs.rmdirSync;
   let remaining = 7;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -779,7 +781,7 @@ test("R3-P1-02: single transient EBUSY on initial lock identity lstat or pre-rel
   const realLstat = fs.lstatSync;
   let injected = false;
   const mock = t.mock.method(fs, "lstatSync", (p, opts) => {
-    if (!injected && opts?.bigint && typeof p === "string" && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (!injected && opts?.bigint && typeof p === "string" && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       injected = true;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -801,7 +803,7 @@ test("R3-P2-01: extra file inside same-inode lock dir reports ENOTEMPTY diagnost
   const realRmdir = fs.rmdirSync;
   let remaining = 7, contaminated = false;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       if (!contaminated && remaining === 0) {
         contaminated = true;
@@ -832,7 +834,7 @@ test("R3-P2-03: calling whenIdle() early still waits for async unlock spawned du
   const realRmdir = fs.rmdirSync;
   let remaining = 7;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
     }
@@ -865,7 +867,7 @@ test("R4-P1-02: unrelated Vault A async unlock never delays Session B default in
   let remaining = 7;
   const published = barrier();
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       if (remaining === 0) published.release();
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
@@ -890,7 +892,7 @@ test("R4-P2-04: disappearing owner subdir during async retry still verifies and 
   const realRmdir = fs.rmdirSync;
   let remaining = 7, droppedOwner = false;
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.dirname(path.resolve(p)) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.dirname(path.resolve(String(p))) === path.resolve(f.vault.lockPath)) {
       remaining--;
       if (!droppedOwner && remaining === 0) {
         droppedOwner = true;
@@ -923,7 +925,7 @@ test("R5-P1-01: configured default vault binds read-only during config.json.lock
   let remaining = 7;
   const unlockedConfig = barrier();
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.options.configPath + ".lock")) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.options.configPath + ".lock")) {
       remaining--;
       if (remaining === 0) unlockedConfig.release();
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
@@ -959,7 +961,7 @@ test("R5-P2-02: duplicate iris_index one-time cursor during vault async unlock r
   let remaining = 7;
   const unlocking = barrier();
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       if (remaining === 0) unlocking.release();
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
@@ -989,7 +991,7 @@ test("R6-P1-02: ingest_begin omitting optional vaultEpoch during vault unlock is
   let remaining = 7;
   const unlocking = barrier();
   const mock = t.mock.method(fs, "rmdirSync", (p, ...rest) => {
-    if (remaining > 0 && path.resolve(p) === path.resolve(f.vault.lockPath)) {
+    if (remaining > 0 && path.resolve(String(p)) === path.resolve(f.vault.lockPath)) {
       remaining--;
       if (remaining === 0) unlocking.release();
       throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });

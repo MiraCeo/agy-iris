@@ -772,7 +772,9 @@ test("P1-04: committed App receipt and replay preserve both projection and lock 
     indexUpdated: false, recovery: "rebuild-index", pendingRecovery: true, lockReleased: false,
     lockRecovery: "offline-lock-recovery", retryable: false,
   })) assert.equal(data[key], expected, key);
-  assert.doesNotMatch(JSON.stringify(data), /private|indexError|lockError|uploadId/);
+  const { blobPath, ...sanitized } = data;
+  assert.ok(blobPath.startsWith(vault.blobsDir + path.sep));
+  assert.doesNotMatch(JSON.stringify(sanitized), /private|indexError|lockError|uploadId/);
   assert.deepEqual(await call("ingest_commit", { uploadId }, "host-bound"), data);
   assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
 });
