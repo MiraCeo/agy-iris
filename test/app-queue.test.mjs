@@ -239,6 +239,16 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(dialog.children[2].className, "hover-preview");
   assert.equal(document.body.children.length, 1, "dialog-owned preview stays in the top layer");
   const esc = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+  for (const guard of [{ repeat: true }, { isComposing: true }]) {
+    const ignored = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape", ...guard });
+    window.dispatchEvent(ignored);
+    assert.ok(!ignored.defaultPrevented && dialog.open && dialog.children.length === 3);
+  }
+  const alt = Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowLeft", altKey: true });
+  window.dispatchEvent(alt);
+  assert.ok(alt.defaultPrevented && dialog.open && dialog.children.length === 2);
+  expanded.children[0].focus();
+  fire();
   window.dispatchEvent(esc);
   assert.ok(esc.defaultPrevented && dialog.open);
   assert.equal(dialog.children.length, 2);
@@ -269,7 +279,8 @@ test("queue: placeholder names and accessible labels follow locale and order in 
   document.body.append(root);
   t.after(() => setLocale("zh"));
   const queue = createQueue({ root });
-  const source = { ...transform.originalSize, sha256: "a83f21cd".repeat(8), originalName: "image.png" };
+  const source = { ...transform.originalSize, sha256: "a83f21cd".repeat(8), originalName: "image.png",
+    firstSeenAt: new Date(2026, 11, 26, 18, 30, 15).toISOString() };
   const preview = { img: {}, transform };
   const whole = { ...makePill(source), instanceId: 1, preview };
   const crop = { ...makePill(source, { x: 3, y: 7, w: 680, h: 420 }, 3), instanceId: 2, preview };
@@ -281,7 +292,7 @@ test("queue: placeholder names and accessible labels follow locale and order in 
   for (const locale of ["zh", "en", "zh"]) {
     setLocale(locale);
     const zh = locale === "zh";
-    const stem = zh ? "图片 #a83f21cd · " : "Image #a83f21cd · ";
+    const stem = (zh ? "剪贴板" : "Clipboard") + " 12-26 18:30:15 · ";
     const names = [stem + "1001×601", stem + "680×420"];
     const labels = ["🖼 " + names[0], "▣ " + names[1] + (zh ? " · 区域3" : " · Region 3")];
     for (const view of views) {
@@ -299,9 +310,38 @@ test("queue: placeholder names and accessible labels follow locale and order in 
   setLocale("en");
   views.forEach((view, i) => {
     assert.equal(view.children[0], crops[i]);
-    assert.equal(crops[i].children[0]["aria-label"], "View details · 1 · ▣ Image #a83f21cd · 680×420 · Region 3");
+    assert.equal(crops[i].children[0]["aria-label"], "View details · 1 · ▣ Clipboard 12-26 18:30:15 · 680×420 · Region 3");
   });
   assert.equal(urls.length, 2);
+  queue.destroy();
+});
+
+test("queue: pointer and keyboard previews show the full smart name and the original filename separately", async t => {
+  const { root } = fixture(t);
+  document.body.append(root);
+  setHoverDwellMs(400);
+  t.after(() => setLocale("zh"));
+  const queue = createQueue({ root });
+  const originalName = "Screenshot 2026-12-25 at 6.30.15 PM.png";
+  const firstSeenAt = new Date(2026, 11, 26, 18, 30, 15).toISOString();
+  const pill = makePill({ ...transform.originalSize, sha256: item.sha256, firstSeenAt, originalName }, roi.region, 3);
+  queue.render([{ ...pill, instanceId: 1, preview: { img: {}, transform } }]);
+  await tick();
+  const main = root.children[0].children[0].children[0];
+  document.elementFromPoint = () => main;
+  let fire;
+  t.mock.method(globalThis, "setTimeout", fn => { fire = fn; });
+  for (const show of [() => main.onpointerenter({ pointerType: "mouse", clientX: 123, clientY: 123 }), () => main.focus()]) {
+    show();
+    fire();
+    const popup = document.body.children[1];
+    for (const [locale, label] of [["zh", "截图"], ["en", "Screenshot"]]) {
+      setLocale(locale);
+      assert.equal(popup.children[1].textContent, label + " 12-26 18:30:15 · 202×204");
+      assert.equal(popup.children[2].textContent, originalName);
+    }
+    main.onblur();
+  }
   queue.destroy();
 });
 

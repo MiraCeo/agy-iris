@@ -2,6 +2,7 @@ import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
+import { formatPlaceholder } from "./pills.mjs";
 
 export function previewTier(item, animated = false) {
   if (item.browserPreviewEligible ?? item.nativePreviewEligible) {
@@ -307,16 +308,12 @@ export function folderCard(item, { enter }) {
 }
 
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
-export function imageTitle(item) {
-  // Compact rows carry only the server's precomputed title.
-  return item.userTitle?.trim() || item.aiTitle?.trim() ||
-    (item.originalNames ? item.originalNames[0]?.trim() : item.title) || item.sha256.slice(0, 12);
-}
+export const imageTitle = formatPlaceholder;
 export function imageCard(item, {
   aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt", album, groupKey = item.groupKey,
 }) {
   const { sha256, format, width, height, noteStatus } = item;
-  const name = imageTitle(item);
+  const name = () => imageTitle(item);
   const tile = el("article", "tile"), main = el("button", "tile-open");
   // A single CAS can occur in multiple projects. Only navigation uses the
   // occurrence key; queue membership and thumbnail sharing stay SHA-based.
@@ -339,7 +336,7 @@ export function imageCard(item, {
     const count = regionCount ? msg(album ? "{0}区" : "{0} 个区域", regionCount) : () => "";
     setText(regions, count);
     regions.dataset.count = regionCount;
-    bind(main, "aria-label", () => [t(action), name, t(titles[noteStatus]), count()].filter(Boolean).join(" · "));
+    bind(main, "aria-label", () => [t(action), name(), t(titles[noteStatus]), count()].filter(Boolean).join(" · "));
     if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
     else main.removeAttribute("aria-pressed");
   }

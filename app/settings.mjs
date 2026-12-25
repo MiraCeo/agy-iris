@@ -28,15 +28,35 @@ export function versionNotice(appVersion) {
   };
 }
 
-export function createSettings({ call, blocked, reload, hostLocale, notify }) {
-  const toggle = get("settings-toggle"), dialog = get("settings"), close = get("settings-close");
+export function createSettings({ aux = false, call, blocked, reload, hostLocale, notify, onBack, onHealth, onChange }) {
+  const back = get("settings-back"), health = get("settings-health"), content = get("settings-content");
+  const categories = ["vault", "cache", "display"].map(name => ({
+    button: get("settings-nav-" + name), section: get("settings-" + name),
+  }));
   const dir = get("vault-dir"), preview = get("vault-preview"), create = get("vault-create");
   const change = get("vault-switch"), result = get("vault-result"), status = get("settings-status");
   const canonical = get("vault-canonical"), active = get("vault-active"), source = get("vault-source");
   const budget = get("settings-budget");
   const locale = get("locale"), dwell = get("hover-dwell");
   let enabled = false, pending = false, disposed = false, saved, checked, pref = "auto", timer, check;
-  toggle.hidden = true;
+  // A suspended edit owns both its draft and its original config revision.
+  // Directory confirmation, unlike the draft, only lives while visible.
+  let editing = false, visible = false, scrollTop = 0, loading;
+  get("settings-nav").hidden = health.hidden = aux;
+  function select(current) {
+    for (const category of categories) {
+      const selected = !aux && category === current;
+      category.section.hidden = !aux && !selected;
+      if (selected) category.button.setAttribute("aria-current", "page");
+      else category.button.removeAttribute("aria-current");
+    }
+    content.scrollTop = 0;
+  }
+  for (const category of categories) category.button.onclick = () => {
+    if (!aux && visible && !pending && category.section.hidden) select(category);
+  };
+  back.onclick = () => { if (visible && !pending) return onBack(); };
+  health.onclick = () => { if (!aux && visible && enabled && !pending) return onHealth(); };
   function applyLanguage() {
     if (setLocale(resolveLocale(pref, hostLocale()))) dismissPreview();
   }
@@ -47,17 +67,20 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
     applyLanguage();
   }
   function refresh() {
-    const locked = !saved || saved.vaultOverridden;
-    dir.readOnly = !!locked || pending;
+    if (disposed) return;
+    const locked = !visible || !enabled || !saved || !!saved.vaultOverridden;
+    dir.readOnly = locked || pending;
     get("vault-override").hidden = !saved?.vaultOverridden;
     const busy = !locked && blocked();
     get("vault-blocked").hidden = !busy;
     get("create-option").hidden = !checked?.needsCreate;
+    create.disabled = pending || locked || busy;
     preview.disabled = pending || locked || busy || !!pathError(dir.value);
     change.disabled = pending || locked || busy || !checked || checked.input !== dir.value ||
       (checked.needsCreate && !create.checked);
-    locale.disabled = dwell.disabled = pending || !saved;
-    close.disabled = pending;
+    locale.disabled = dwell.disabled = pending || !visible || !enabled || !saved;
+    back.disabled = health.disabled = pending;
+    for (const category of categories) category.button.disabled = pending;
   }
   function invalidate() {
     clearTimeout(timer);
@@ -74,6 +97,7 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
     if (disposed || pending || !enabled) return;
     pending = true;
     refresh();
+    onChange?.();
     setText(status, action === "get" ? msg("正在读取设置…") : args.vaultDir ? msg("正在切换资料库…") : "");
     try {
       const data = await call("settings", { action, ...args });
@@ -88,7 +112,8 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
       done(data);
       if (diagnostic) {
         setText(status, diagnostic);
-        if (!dialog.open) notify(diagnostic);
+        if (visible) status.scrollIntoView?.({ block: "nearest" });
+        else notify(diagnostic);
       }
     } catch (err) {
       if (disposed) return;
@@ -101,10 +126,14 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
         return lockFailed ? primary + " " + errorLabel("CONFIG_LOCK_RECOVERY") : primary;
       };
       setText(status, label);
-      if (!dialog.open) notify(label);
+      if (visible) status.scrollIntoView?.({ block: "nearest" });
+      else notify(label);
     } finally {
       pending = false;
-      if (!disposed) refresh();
+      if (!disposed) {
+        refresh();
+        onChange?.();
+      }
     }
   }
   function describe(data) {
@@ -112,9 +141,10 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
     setText(source, sourceLabel(data.vaultSource));
     setText(get("vault-override"), msg(data.vaultSource === "explicit"
       ? "启动参数已指定资料库，目录只读。" : "AGY_IRIS_VAULT 已指定资料库，目录只读。"));
-    budget.hidden = !data.cachePolicy;
-    if (data.cachePolicy) budget.replaceChildren(cachePolicyBlock(data.cachePolicy),
-      el("p", "", msg("请在完整版的「健康与日志」中清理缓存。")));
+    budget.hidden = !data.cachePolicy && !aux;
+    budget.replaceChildren();
+    if (data.cachePolicy) budget.append(cachePolicyBlock(data.cachePolicy));
+    if (aux) budget.append(el("p", "", msg("请在完整版的「健康与日志」中清理缓存。")));
   }
   function accept(data) {
     saved = data;
@@ -141,14 +171,14 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
     setText(result, text);
   }
   dir.oninput = () => {
-    if (disposed || dir.readOnly) return;
+    if (disposed || !visible || dir.readOnly) return;
     invalidate();
     const invalid = pathError(dir.value);
     if (invalid) return badge("invalid", msg(invalid));
     if (!preview.disabled) timer = setTimeout(preview.onclick, 350);
   };
   dir.onpaste = event => {
-    if (disposed || dir.readOnly) return;
+    if (disposed || !visible || dir.readOnly) return;
     const text = event.clipboardData?.getData("text/plain");
     if (!text) return;
     // A single-line input silently joins pasted lines. Never validate the
@@ -166,13 +196,13 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
   };
   create.onchange = refresh;
   preview.onclick = async () => {
-    if (disposed || !enabled || !dialog.open || pending) return;
+    if (disposed || !enabled || !visible || pending) return;
     invalidate();
     if (preview.disabled) return;
     const input = dir.value;
     check = new AbortController();
     const { signal } = check;
-    const stale = () => signal.aborted || dir.value !== input || !dialog.open;
+    const stale = () => signal.aborted || dir.value !== input || !visible;
     badge("checking", msg("正在检查…"));
     try {
       const data = await call("settings", { action: "preview", vaultDir: input }, signal);
@@ -190,60 +220,91 @@ export function createSettings({ call, blocked, reload, hostLocale, notify }) {
   };
   change.onclick = () => {
     // Re-check immediately before dispatch, not just when the preview ran.
+    if (!visible) return;
     refresh();
     if (change.disabled) return;
     return update({ vaultDir: checked.vaultDir, ...(checked.needsCreate && { createIfMissing: true }) });
   };
   locale.onchange = () => {
-    if (locale.disabled) return;
+    if (!visible || locale.disabled) return;
     pref = locale.value;
     applyLanguage();
     return update({ locale: pref });
   };
   dwell.onchange = () => {
-    if (dwell.disabled) return;
+    if (!visible || dwell.disabled) return;
     const hoverDwellMs = Number(dwell.value);
     setHoverDwellMs(hoverDwellMs);
     return update({ hoverDwellMs });
   };
-  close.onclick = () => { if (!pending) { invalidate(); dialog.close(); } };
-  dialog.oncancel = event => { if (pending) event.preventDefault(); else invalidate(); };
-  toggle.onclick = () => {
-    if (!enabled || pending || dialog.open) return;
-    dismissPreview();
-    saved = null;
-    setText(active, "");
-    setText(source, "");
-    budget.hidden = true;
-    dir.value = "";
-    invalidate();
-    dialog.showModal();
-    return run("get", {}, accept);
-  };
+  async function show() {
+    if (disposed || !enabled || visible) return;
+    visible = true;
+    if (editing) {
+      refresh();
+      content.scrollTop = scrollTop;
+    } else {
+      editing = true;
+      select(categories[0]);
+      saved = null;
+      setText(active, "");
+      setText(source, "");
+      budget.hidden = true;
+      dir.value = "";
+      invalidate();
+      // A read already started by a host notification can serve this entry.
+      if (pending) onChange?.();
+      const origin = document.activeElement;
+      await (pending ? loading : run("get", {}, accept));
+      if (document.activeElement !== origin && document.activeElement !== document.body) return;
+    }
+    if (visible && enabled && !disposed) back.focus({ preventScroll: true });
+  }
+  function hide({ exit = false } = {}) {
+    if (visible) {
+      scrollTop = content.scrollTop;
+      visible = false;
+      invalidate();
+    }
+    if (exit) {
+      editing = false;
+      dir.value = "";
+    }
+  }
   return {
+    show, hide,
+    get enabled() { return enabled; },
+    get pending() { return visible && pending; },
     observe(data) {
-      enabled = data.capabilities?.settings === true;
-      toggle.hidden = !enabled;
-      if (!enabled && dialog.open) { invalidate(); dialog.close(); }
+      const available = data.capabilities?.settings === true;
+      if (enabled !== available) {
+        enabled = available;
+        if (!enabled) invalidate();
+        onChange?.();
+      }
       // An unchanged revision does not generate another settings read.
       // Never overwrite the revision of an edit already shown to the user.
-      if (enabled && !dialog.open && (!saved || data.settingsRevision > saved.revision)) {
-        return run("get", {}, accept);
+      if (enabled && !editing && (!saved || data.settingsRevision > saved.revision)) {
+        if (!pending) loading = run("get", {}, accept);
+        return loading;
       }
     },
     hostChanged() { if (pref === "auto") applyLanguage(); },
-    refresh() { if (dialog.open) refresh(); },
+    refresh() { if (visible) refresh(); },
     destroy() {
       disposed = true;
+      editing = visible = false;
       clearTimeout(timer);
       check?.abort();
-      if (dialog.open) dialog.close();
+      create.checked = false;
+      change.disabled = true;
       dir.value = "";
       setText(result, "");
       setText(canonical, "");
       setText(active, "");
       setText(source, "");
       budget.hidden = true;
+      budget.replaceChildren();
       setText(status, "");
     },
   };

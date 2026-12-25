@@ -20,9 +20,9 @@
       </h1>
       <span id="status" role="status">正在连接…</span>
       <div class="head-actions">
-        <button class="btn icon-only" id="settings-toggle" aria-label="设置" aria-haspopup="dialog" aria-controls="settings" title="设置" hidden>⚙</button>
+        <button class="btn icon-only" id="settings-toggle" aria-label="设置" aria-controls="settings" title="设置" hidden disabled>⚙</button>
         <button class="btn icon-only" id="refresh" data-icon="refresh" aria-label="刷新图库" title="刷新图库" disabled></button>
-        <button class="btn" id="health-toggle" data-icon="activity" aria-expanded="false" aria-controls="health" hidden>健康与日志</button>
+        <button class="btn" id="health-toggle" data-icon="activity" aria-controls="health" title="健康与日志" hidden disabled>健康与日志</button>
       </div>
     </div>
     <div id="update-notice" class="wrap" role="status" hidden>
@@ -81,6 +81,7 @@
           <button id="forward" data-icon="arrow-right" aria-label="前进" title="前进 (Alt+→)"></button>
           <button id="up" data-icon="arrow-up" aria-label="上一级" title="上一级 (Alt+↑)"></button>
           <button id="home" data-icon="home" aria-label="回到当前对话" title="回到当前对话" hidden></button>
+          <button id="nav-refresh" data-icon="refresh" aria-label="刷新当前视图" title="刷新当前视图" disabled></button>
           <div id="address" data-icon="folder"><div id="crumbs"></div></div>
         </nav>
         <div class="switch" id="search-scope" role="group" aria-label="搜索范围" hidden>
@@ -103,48 +104,65 @@
         </nav>
       </div>
     </section>
+    <section id="health" aria-labelledby="health-title" hidden></section>
+    <section id="settings" aria-labelledby="settings-heading" hidden>
+      <header class="workspace-header">
+        <button class="btn" id="settings-back" data-icon="arrow-left">返回</button>
+        <h2 id="settings-heading">设置</h2>
+      </header>
+      <div class="settings-workspace">
+        <nav id="settings-nav" aria-labelledby="settings-heading">
+          <button id="settings-nav-vault" aria-controls="settings-vault">资料库</button>
+          <button id="settings-nav-cache" aria-controls="settings-cache">缓存与存储</button>
+          <button id="settings-nav-display" aria-controls="settings-display">界面与显示</button>
+        </nav>
+        <div id="settings-content">
+          <p id="settings-status" role="alert"></p>
+          <section id="settings-vault" class="settings-path">
+            <h3>资料库</h3>
+            <div><strong>当前资料库</strong><span id="vault-source"></span></div>
+            <p id="vault-active" dir="ltr"></p>
+            <label for="vault-dir">资料库目录</label>
+            <div>
+              <input id="vault-dir" autocomplete="off" spellcheck="false" dir="ltr" placeholder="输入或粘贴绝对路径" aria-describedby="vault-result vault-canonical">
+              <button id="vault-preview" class="btn">预览</button>
+            </div>
+            <p id="vault-override" hidden>AGY_IRIS_VAULT 已指定资料库，目录只读。</p>
+            <p>切换资料库不会移动或复制文件。</p>
+            <p id="vault-result" role="status"></p>
+            <p id="vault-canonical" dir="ltr"></p>
+            <label id="create-option" hidden><input type="checkbox" id="vault-create">将新建此目录</label>
+            <p id="vault-blocked" hidden>先清空待发送队列并等待上传、发送和回执核对完成。</p>
+            <button class="btn primary" id="vault-switch" disabled>切换资料库</button>
+          </section>
+          <section id="settings-cache">
+            <h3>缓存与存储</h3>
+            <div id="settings-budget" hidden></div>
+            <button id="settings-health" class="btn" aria-controls="health" hidden>前往健康与日志 →</button>
+          </section>
+          <section id="settings-display">
+            <h3>界面与显示</h3>
+            <label>语言
+              <select id="locale">
+                <option value="auto">跟随宿主</option>
+                <option value="zh">简体中文</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+            <label>悬停预览延迟
+              <select id="hover-dwell">
+                <option value="0">禁用</option>
+                <option value="200">200 ms</option>
+                <option value="400">400 ms</option>
+                <option value="800">800 ms</option>
+              </select>
+            </label>
+          </section>
+        </div>
+      </div>
+    </section>
     <section id="boot" aria-live="polite"><span class="spinner"></span></section>
   </main>
-  <section id="health" hidden></section>
-  <dialog id="settings" aria-labelledby="settings-heading">
-    <header>
-      <h2 id="settings-heading">设置</h2>
-      <button class="btn icon-only" id="settings-close" aria-label="关闭设置" title="关闭设置" autofocus>×</button>
-    </header>
-    <div class="settings-path">
-      <div><strong>当前资料库</strong><span id="vault-source"></span></div>
-      <p id="vault-active" dir="ltr"></p>
-      <label for="vault-dir">资料库目录</label>
-      <div>
-        <input id="vault-dir" autocomplete="off" spellcheck="false" dir="ltr" placeholder="输入或粘贴绝对路径" aria-describedby="vault-result vault-canonical">
-        <button id="vault-preview" class="btn">预览</button>
-      </div>
-      <p id="vault-override" hidden>AGY_IRIS_VAULT 已指定资料库，目录只读。</p>
-      <p>切换资料库不会移动或复制文件。</p>
-      <p id="vault-result" role="status"></p>
-      <p id="vault-canonical" dir="ltr"></p>
-      <label id="create-option" hidden><input type="checkbox" id="vault-create">将新建此目录</label>
-      <p id="vault-blocked" hidden>先清空待发送队列并等待上传、发送和回执核对完成。</p>
-      <button class="btn primary" id="vault-switch" disabled>切换资料库</button>
-    </div>
-    <section id="settings-budget" hidden></section>
-    <label>语言
-      <select id="locale">
-        <option value="auto">跟随宿主</option>
-        <option value="zh">简体中文</option>
-        <option value="en">English</option>
-      </select>
-    </label>
-    <label>悬停预览延迟
-      <select id="hover-dwell">
-        <option value="0">禁用</option>
-        <option value="200">200 ms</option>
-        <option value="400">400 ms</option>
-        <option value="800">800 ms</option>
-      </select>
-    </label>
-    <p id="settings-status" role="alert"></p>
-  </dialog>
   <div role="status" id="toast" hidden></div>
   <script>/* IRIS_APP */</script>
 </body>

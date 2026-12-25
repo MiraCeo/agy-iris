@@ -521,7 +521,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
 
   drop.onclick = () => input.click();
   input.onchange = () => {
-    enqueue(Array.from(input.files), "app-picker");
+    if (visible()) enqueue(Array.from(input.files), "app-picker");
     input.value = "";
   };
   const listen = (name, fn) => document.addEventListener(name, event => {

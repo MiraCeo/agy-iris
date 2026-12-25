@@ -98,7 +98,8 @@
 [data-layout=grid] .tile-load { left: 50%; top: max(60px, (100% - 83px) / 2); box-shadow: var(--shadow); }
 @media (hover:hover) {
   [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions,
-  [data-layout=album] .tile:not(:hover,:focus-within) .tile-actions { opacity: 0; pointer-events: none; }
+  [data-layout=album] .tile:not(:hover,:focus-within) .tile-actions,
+  [data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename { opacity: 0; pointer-events: none; }
 }
 
 /* Cap the entire wall, not individual columns: N = floor((width + gap) /

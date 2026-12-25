@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { createViewer } from "../app/viewer.mjs";
+import { dom, find, image, mountApp } from "./app-fixture.mjs";
+
+const ok = data => ({ content: [], structuredContent: { ok: true, data } });
+const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, blobPath: "/fixture/picture.bmp",
+  metadataTruncated: {}, noteRev: "b".repeat(64), tags: [], projects: [] };
+
+async function workspace(t, options = {}) {
+  const calls = [];
+  const server = {
+    version: "0.4.1", gen: 1, replyDetail: true,
+    settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
+    reply({ name, arguments: args }, result) {
+      calls.push(name);
+      if (name === "iris_app_open") result._meta = {
+        "agy-iris/delete-gen": server.gen, "agy-iris/governance": { metadata: 1, cacheClear: 1 },
+      };
+      if (name === "iris_app_detail") return ok({ ...detail, pixelOpsSupported: !!server.replyImage });
+      if (name === "iris_app_image") return ok({ ...args, offset: 0, base64: "AA==", eof: true,
+        bytes: 1, nextOffset: 1, totalBytes: 1, mimeType: "image/bmp", renderedSize: image, scale: { p: 1, q: 1 } });
+      if (name === "iris_app_health") return ok({ warnings: [] });
+      if (name === "iris_app_logs") return ok({ items: [], total: 0, invalid: 0 });
+      return result;
+    },
+    ...options,
+  };
+  const app = await mountApp(t, { aux: !!options.aux, server });
+  const { n } = app;
+  return { ...app, server, calls,
+    health: () => n["health-toggle"].onclick(),
+    settings: () => n["settings-toggle"].onclick(),
+    async viewer() {
+      await n.overview.onclick();
+      const opener = find(n.images, "tile-open");
+      opener.focus();
+      await opener.onclick();
+      return opener;
+    },
+  };
+}
+
+function page(n, name) {
+  assert.equal(document.body.dataset.page, name);
+  for (const id of ["gallery", "viewer", "health", "settings"]) assert.equal(n[id].hidden, id !== name, id);
+  const aux = document.body.dataset.surface === "aux_pane";
+  assert.equal(n.capture.hidden, !aux || name !== "gallery");
+  assert.equal(n.boot.hidden, true);
+  assert.equal(n.refresh.disabled, name === "settings" || name === "health");
+  for (const id of ["health", "settings"]) {
+    assert.equal(n[id + "-toggle"].attributes["aria-current"], name === id ? "page" : undefined);
+  }
+}
+
+function press(key = "Escape", options = {}) {
+  const event = Object.assign(new Event("keydown", { cancelable: true }), { key, altKey: key === "ArrowLeft", ...options });
+  document.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+test("boot disables every page entry; Health is global-only and lazy", async t => {
+  const { n, health, settings, barriers, calls } = await workspace(t, { holdOpen: true });
+  for (const id of ["refresh", "health-toggle", "settings-toggle"]) assert.ok(n[id].disabled);
+  health();
+  settings();
+  assert.equal(n.boot.hidden, false);
+  barriers.release();
+  await tick();
+  page(n, "gallery");
+  assert.ok(!calls.includes("iris_app_health"));
+  health();
+  await tick();
+  page(n, "health");
+  assert.equal(calls.filter(name => name === "iris_app_health").length, 1);
+});
+
+test("aux Settings hides both panes and fences deferred Gallery focus/scroll", async t => {
+  const { n, settings, health, lists, calls } = await workspace(t, { aux: true });
+  const frames = [];
+  t.mock.method(globalThis, "requestAnimationFrame", fn => frames.push(fn));
+  await n.overview.onclick();
+  const count = lists.length;
+  assert.ok(frames.length);
+  n["gallery-scroll"].scrollTop = 177;
+  n.order.focus();
+  await settings();
+  health();
+  frames.splice(0).forEach(fn => fn());
+  assert.equal(n["gallery-scroll"].scrollTop, 177);
+  assert.equal(document.activeElement, n["settings-back"]);
+  page(n, "settings");
+  assert.ok(n["health-toggle"].hidden && n["settings-health"].hidden && !n.health.innerHTML);
+  assert.ok(!calls.includes("iris_app_health"));
+  n["settings-back"].onclick();
+  frames.splice(0).forEach(fn => fn());
+  page(n, "gallery");
+  assert.equal(lists.length, count);
+  assert.equal(document.activeElement, n.order);
+});
+
+test("active entries do not stack; direct switches unwind, preserving the Gallery snapshot", async t => {
+  const { n, health, settings, lists, calls } = await workspace(t);
+  await n.more.onclick();
+  const count = lists.length, saved = n.images.children[0];
+  n["gallery-scroll"].scrollTop = 241;
+  n.order.focus();
+  health();
+  health();
+  await settings();
+  await settings();
+  page(n, "settings");
+  health();
+  page(n, "health");
+  press("ArrowLeft");
+  page(n, "gallery");
+  assert.equal(document.activeElement, n.order);
+  assert.equal(n["gallery-scroll"].scrollTop, 241);
+  assert.equal(n.images.children[0], saved);
+  assert.equal(lists.length, count);
+  assert.equal(n.range.textContent, "2–2 / 2");
+  assert.equal(calls.filter(name => name === "iris_app_settings").length, 2);
+  await n.previous.onclick();
+  assert.equal(lists.at(-1).snapshotId, lists[1].snapshotId);
+});
+
+test("Settings → Health → Back retains draft, category, scroll and revision but never directory confirmation", async t => {
+  const { n, settings, barriers, server, change, calls } = await workspace(t);
+  await settings();
+  n["vault-dir"].value = "/draft";
+  await n["vault-preview"].onclick();
+  n["vault-create"].checked = true;
+  n["vault-create"].onchange();
+  assert.equal(n["vault-switch"].disabled, false);
+  n["settings-nav-cache"].onclick();
+  n["settings-content"].scrollTop = 98;
+  n["settings-health"].focus();
+  n["settings-health"].onclick();
+  await tick();
+  page(n, "health");
+  assert.equal(document.activeElement, find(n.health, "health-maintenance"));
+  assert.ok(!calls.includes("iris_app_manage"));
+  server.settings.revision++;
+  change("A", "focus");
+  await tick();
+  find(n.health, "health-back").onclick();
+  page(n, "settings");
+  assert.equal(n["settings-content"].scrollTop, 98);
+  assert.equal(n["settings-nav-cache"].attributes["aria-current"], "page");
+  assert.equal(document.activeElement, n["settings-health"]);
+  assert.equal(n["vault-dir"].value, "/draft");
+  assert.equal(n["vault-canonical"].textContent, "");
+  assert.ok(n["vault-switch"].disabled && !n["vault-create"].checked && n["create-option"].hidden);
+  n["vault-switch"].onclick();
+  assert.deepEqual(barriers.settings.map(row => row.action), ["get", "get", "preview"]);
+  n["settings-nav-display"].onclick();
+  n["hover-dwell"].value = "200";
+  await n["hover-dwell"].onchange();
+  assert.equal(barriers.settings.at(-1).expectedRevision, 9);
+  press();
+  await settings();
+  assert.equal(n["vault-dir"].value, "/fixture");
+  assert.equal(barriers.settings.at(-1).action, "get");
+});
+
+test("refresh preflight and a rejected clipboard promise cannot reopen Viewer through another page", async t => {
+  const { n, viewer, settings, health, calls, barriers, lists } = await workspace(t);
+  const opener = await viewer();
+  const count = lists.length;
+  const header = find(n.viewer, "viewer-header");
+  find(n.viewer, "btn metadata-edit").onclick();
+  const title = find(n.viewer, "metadata-userTitle");
+  title.value = "draft";
+  let reject;
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    clipboard: { writeText: () => new Promise((_, fail) => { reject = fail; }) },
+  } });
+  t.after(() => nav ? Object.defineProperty(globalThis, "navigator", nav) : delete globalThis.navigator);
+  const copy = header.children.at(-1);
+  const writing = copy.onclick({ currentTarget: copy });
+  barriers.holdOpen = true;
+  const refresh = n.refresh.onclick();
+  await tick();
+  window.scrollY = 175;
+  title.focus();
+  await settings();
+  health();
+  reject(new Error("no clipboard"));
+  await writing;
+  assert.ok(!find(document.body, "copy-dialog"));
+  barriers.release();
+  await refresh;
+  page(n, "health");
+  press();
+  page(n, "settings");
+  press();
+  page(n, "viewer");
+  assert.equal(document.activeElement, title);
+  assert.equal(title.value, "draft");
+  assert.equal(window.scrollY, 175);
+  assert.equal(find(n.viewer, "viewer-header"), header);
+  assert.equal(calls.filter(name => name === "iris_app_detail").length, 1);
+  header.children[0].onclick();
+  page(n, "gallery");
+  assert.equal(n.viewer.children.length, 0);
+  assert.equal(document.activeElement, opener);
+  assert.equal(lists.length, count);
+});
+
+test("round trip during refresh invalidates page revision even when the same Viewer resumes", async t => {
+  const { n, viewer, health, barriers, calls } = await workspace(t);
+  await viewer();
+  barriers.holdOpen = true;
+  const pending = n.refresh.onclick();
+  await tick();
+  health();
+  press();
+  barriers.release();
+  await pending;
+  page(n, "viewer");
+  assert.equal(calls.filter(name => name === "iris_app_detail").length, 1);
+});
+
+for (const reason of ["host", "delete"]) {
+  test(reason + " invalidation removes the suspended Viewer without showing Gallery under Health", async t => {
+    const { n, viewer, settings, health, change, lists, server } = await workspace(t);
+    await viewer();
+    await settings();
+    health();
+    const count = lists.length;
+    if (reason === "delete") server.gen++;
+    change(reason === "host" ? "B" : "A");
+    await tick();
+    page(n, "health");
+    assert.equal(n.viewer.children.length, 0);
+    assert.equal(lists.length, count);
+    press();
+    page(n, "settings");
+    press();
+    await tick();
+    page(n, "gallery");
+    assert.equal(lists.at(-1).snapshotId, undefined);
+    assert.equal(lists.at(-1).view, reason === "host" ? "folders" : "images");
+    assert.equal(lists.length, count + 1);
+  });
+}
+
+test("vault switch locks Back, shortcuts and page entries and remounts at fresh Gallery", async t => {
+  const { n, viewer, settings, health, barriers, lists } = await workspace(t);
+  await viewer();
+  health();
+  await settings();
+  n["vault-dir"].value = "/new";
+  await n["vault-preview"].onclick();
+  n["vault-create"].checked = true;
+  n["vault-create"].onchange();
+  barriers.holdSettings = "update";
+  const pending = n["vault-switch"].onclick();
+  await tick();
+  for (const id of ["refresh", "settings-toggle", "health-toggle", "settings-back", "settings-health"]) assert.ok(n[id].disabled);
+  press();
+  press("ArrowLeft");
+  n["settings-back"].onclick();
+  health();
+  page(n, "settings");
+  barriers.holdOpen = true;
+  barriers.releaseSettings();
+  await pending;
+  await tick();
+  assert.equal(n.boot.hidden, false);
+  assert.equal(n.viewer.children.length, 0);
+  for (const id of ["refresh", "settings-toggle", "health-toggle"]) assert.ok(n[id].disabled);
+  barriers.release();
+  await tick();
+  page(n, "gallery");
+  assert.equal(lists.at(-1).vaultEpoch, 4);
+  assert.equal(lists.at(-1).view, "folders");
+  assert.equal(n["vault-dir"].value, "/new-canonical");
+  press();
+  page(n, "gallery");
+});
+
+test("Escape and Alt+Left respect native dialogs, IME, repeat, preventDefault, filters and folder history", async t => {
+  const { n, settings } = await workspace(t);
+  await find(n.images, "tile-open").onclick();
+  assert.equal(n.back.disabled, false);
+  n["filter-toggle"].onclick();
+  assert.ok(press("ArrowLeft"));
+  assert.equal(n.filters.hidden, true);
+  assert.equal(n.back.disabled, false);
+  n["filter-toggle"].onclick();
+  press();
+  assert.equal(n.filters.hidden, true);
+  await settings();
+  document.querySelector = selector => selector === "dialog[open]" ? {} : null;
+  for (const key of ["Escape", "ArrowLeft"]) assert.ok(!press(key));
+  document.querySelector = () => null;
+  for (const key of ["Escape", "ArrowLeft"]) {
+    assert.ok(!press(key, { isComposing: true }));
+    assert.ok(!press(key, { repeat: true }));
+    const consumed = Object.assign(new Event("keydown", { cancelable: true }), { key, altKey: true });
+    consumed.preventDefault();
+    document.dispatchEvent(consumed);
+  }
+  page(n, "settings");
+  assert.ok(press());
+  page(n, "gallery");
+  assert.ok(press("ArrowLeft"));
+  await tick();
+  assert.equal(n.back.disabled, true);
+  assert.equal(n.forward.disabled, false);
+});
+
+test("Viewer clears ROI before Back even when the canvas does not own focus", async t => {
+  const { n, viewer } = await workspace(t, { replyImage: true });
+  const make = document.createElement;
+  document.createElement = () => Object.assign(make(), { clientWidth: 400, decode: async () => {},
+    setPointerCapture() {}, closest: () => null, getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+  await viewer();
+  await tick();
+  const stage = find(n.viewer, "viewer-stage"), outline = find(n.viewer, "viewer-outline");
+  const e = { button: 0, shiftKey: true, pointerId: 1, target: stage, clientX: 188, clientY: 195, preventDefault() {} };
+  for (const key of ["Escape", "ArrowLeft"]) {
+    stage.onpointerdown(e);
+    stage.onpointerup({ ...e, clientX: 208, clientY: 202 });
+    assert.equal(outline.hidden, false);
+    n.refresh.focus();
+    assert.ok(press(key));
+    assert.equal(outline.hidden, true);
+    page(n, "viewer");
+  }
+  press();
+  page(n, "gallery");
+});
+
+test("suspended decode defers initial ROI until a measurable resume; only close releases the Blob", async t => {
+  const n = dom(t);
+  let resize;
+  const urls = [], revoked = [], make = document.createElement;
+  document.createElement = () => Object.assign(make(), { clientWidth: 384, clientHeight: 304, decode: async () => {} });
+  t.mock.method(URL, "createObjectURL", () => { urls.push("blob:fixture"); return urls[0]; });
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class {
+    constructor(notify) { resize = notify; }
+    observe() {} disconnect() {}
+  } });
+  const image = { ...detail.image, width: 800, height: 400 };
+  const viewer = createViewer({ root: n.viewer, call: async () => ({ ...detail, image, pixelOpsSupported: true }),
+    loadImage: async () => ({ blob: new Blob(["image"]), renderedSize: image, scale: { p: 1, q: 1 } }) });
+  const opening = viewer.open(detail.sha256, { x: 300, y: 80, w: 120, h: 120 });
+  viewer.suspend();
+  await opening;
+  await tick();
+  const stage = find(n.viewer, "viewer-stage"), bitmap = find(n.viewer, "viewer-image");
+  assert.ok(n.viewer.hidden);
+  assert.equal(bitmap.style.transform, undefined);
+  stage.clientWidth = 0;
+  viewer.resume();
+  assert.equal(bitmap.style.transform, undefined);
+  stage.clientWidth = 384;
+  resize();
+  const matrix = bitmap.style.transform;
+  const outline = find(n.viewer, "viewer-outline");
+  assert.equal(outline.style.transform, "translate(72px,32px)");
+  const aside = find(n.viewer, "viewer-info");
+  aside.scrollTop = 195;
+  viewer.suspend();
+  stage.clientHeight = aside.scrollTop = 0;
+  resize();
+  assert.equal(bitmap.style.transform, matrix);
+  assert.deepEqual(revoked, []);
+  stage.clientHeight = 304;
+  viewer.resume();
+  assert.equal(bitmap.style.transform, matrix);
+  assert.equal(aside.scrollTop, 195);
+  assert.deepEqual(urls, ["blob:fixture"]);
+  viewer.close();
+  assert.deepEqual(revoked, urls);
+});

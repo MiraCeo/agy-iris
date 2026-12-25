@@ -1,8 +1,7 @@
 export const healthTranslations = {
-  "健康与操作日志": "Health & activity",
+  "健康与操作日志": "Health & Log",
   "刷新": "Refresh",
-  "收起健康与日志": "Close health and activity",
-  "收起 (Esc)": "Close (Esc)",
+  "缓存维护": "Cache maintenance",
   "资料库概览": "Vault summary",
   "默认值": "Default",
   "配置文件": "Config file",

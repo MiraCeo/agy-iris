@@ -13,7 +13,8 @@ import { Worker } from "node:worker_threads";
 import { PNG } from "pngjs";
 import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/core";
 import { createCaller, readImage } from "../app/bridge.mjs";
-import { createThumbnails, previewTier } from "../app/gallery.mjs";
+import { createThumbnails, imageTitle, previewTier } from "../app/gallery.mjs";
+import { makePill } from "../app/pills.mjs";
 import { APP_TOOLS } from "../src/app-router.mjs";
 import { IndexQueries } from "../src/index-query.mjs";
 import { MODEL_TOOLS, createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
@@ -171,7 +172,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.4.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -614,15 +615,69 @@ test("MCP chunk wire format, cross-conversation commit, retained receipt and Bas
   assert.ok(!JSON.stringify(logs).includes(uploadId));
 });
 
-async function staged(call, lastModified = 0) {
+async function staged(call, lastModified = 0, originalName = "original.png") {
   const bytes = PNG.sync.write(new PNG({ width: 45, height: 32 }));
   const sha256 = sha256Buffer(bytes);
   const { uploadId } = await call("ingest_begin", {
-    bytes: bytes.length, originalName: "original.png", via: "app-drop", lastModified,
+    bytes: bytes.length, originalName, via: "app-drop", lastModified,
   }, " host-bound ");
   await call("ingest_chunk", { uploadId, offset: 0, chunkSha256: sha256, base64: bytes.toString("base64") });
   return { uploadId, sha256 };
 }
+
+test("App-only hints unify duplicate uploads and compact selections without changing v1, iris_index or logs", async t => {
+  const { call, run, vault } = setup(t);
+  const names = ["Screenshot 2026-12-25 183015.png", "image.png"];
+  async function upload(name) {
+    const { uploadId } = await staged(call, 0, name);
+    return call("ingest_commit", { uploadId }, "host-bound");
+  }
+  const { sha256 } = await upload(names[0]);
+  const first = await call("detail", { sha256 });
+  assert.equal((await upload(names[1])).sha256, sha256);
+  const notePath = vault.absPath(vault.noteRelPath(sha256));
+  const note = fs.readFileSync(notePath), index = fs.readFileSync(vault.indexPath);
+  const detail = await call("detail", { sha256 });
+  assert.deepEqual(detail.originalNames, names);
+  assert.equal(first.firstSeenAt, detail.firstSeenAt);
+  const row = (await call("list", { scope: "all", groupBy: "none" })).items[0];
+  assert.deepEqual(row.pillNameHint, { nameKind: "screenshot", title: names[0] });
+  assert.ok(!("originalNames" in row));
+  assert.match(imageTitle(row), /^截图 \d\d-\d\d \d\d:\d\d:\d\d · 45×32$/);
+  for (const item of [first, detail, { ...detail, originalName: names[1] }, row]) {
+    assert.equal(imageTitle(item), imageTitle(row));
+    assert.equal(makePill(item).label, "🖼 " + imageTitle(row));
+  }
+  const model = run(tool("model", "iris_index", { fields: ["title", "originalNames"] })).result.content[0].text;
+  const [raw] = JSON.parse(model).items;
+  assert.equal(raw.title, names[0]);
+  assert.deepEqual(raw.originalNames, names);
+  assert.doesNotMatch(model, /pillNameHint|labelTimeMs|截图/);
+  assert.deepEqual(fs.readFileSync(notePath), note);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), index);
+  assert.doesNotMatch(JSON.stringify(await call("logs", {})), /Screenshot|image\.png|pillNameHint|labelTimeMs|截图/);
+
+  vault.updateMeta(sha256, { userTitle: "image.png", allowOverwriteUserTitle: true, tags: ["x".repeat(270000)] });
+  const manual = (await call("list", { scope: "all" })).items[0];
+  assert.equal(manual.truncated, true);
+  assert.deepEqual(manual.pillNameHint, { title: "image.png", nameKind: "name" });
+  assert.equal(imageTitle(manual), "image.png");
+  assert.equal(makePill(manual).label, "🖼 image.png");
+});
+
+test("a bounded detail keeps the meaningful name beyond an omitted originalNames tail", async t => {
+  const { ingest, call, vault } = setup(t);
+  const { sha256 } = ingest(2);
+  const file = vault.absPath(vault.noteRelPath(sha256)), note = vault.loadNoteDoc(sha256);
+  note.originalNames = ["image.png", ...Array.from({ length: 18000 }, (_, i) => "image_" + i + ".png"), "receipt.png"];
+  fs.writeFileSync(file, JSON.stringify(note));
+  const detail = await call("detail", { sha256 });
+  assert.ok(detail.omitted.originalNames > 0);
+  assert.equal(detail.originalNames[0], "image.png");
+  assert.equal(detail.originalNames.includes("receipt.png"), false);
+  assert.equal(imageTitle(detail), "receipt.png");
+  assert.equal(makePill(detail).label, "🖼 receipt.png");
+});
 
 test("G02 / P1-F01: consecutive session replacements fail at completion and reclaim, preserving CAS facts on the wire", async t => {
   const { call, run, vault } = setup(t);

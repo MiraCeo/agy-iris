@@ -3,11 +3,15 @@ import { File } from "node:buffer";
 import { createHash, randomBytes, webcrypto } from "node:crypto";
 import test from "node:test";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "../app/coords.mjs";
-import { formatPillLabel, formatQueueName, makePill, MAX_LABEL_POINTS, pillLabel, PillSet } from "../app/pills.mjs";
+import {
+  classifyPlaceholder, formatLabelTime, formatPillLabel, formatPlaceholder, formatQueueName,
+  makePill, MAX_LABEL_POINTS, pillLabel, PillSet, resolveLabelTime, resolvePillName,
+} from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
 import { createCapture, monitorConsumption } from "../app/capture.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { msg, setLocale, setText } from "../app/i18n.mjs";
+import { dom } from "./app-fixture.mjs";
 import { createSettings } from "../app/settings.mjs";
 import { setImmediate as tick } from "node:timers/promises";
 
@@ -125,29 +129,79 @@ test("pills: search all original names before title, then distinguish placeholde
   assert.equal(pillLabel({ ...row, originalName: "first.png" }), "🖼 first.png");
   assert.equal(pillLabel(row), "🖼 payment-error.png");
   assert.equal(pillLabel({ ...row, originalNames: ["\n", "pasted.gif"] }), "🖼 other");
-  assert.equal(pillLabel({ ...row, originalNames: [], title: "screenshot.png" }), "🖼 图片 #a83f21cd · 1920×1080");
+  assert.equal(pillLabel({ ...row, originalNames: [], title: "screenshot.png" }), "🖼 剪贴板 · 1920×1080");
   const missing = { ...screenshot, originalName: " ", originalNames: [null, "\t"], title: "\u202e", shortId: "ignored" };
   assert.equal(pillLabel(missing), "🖼 a83f21cd439e");
   assert.equal(makePill(missing, pixelBox, 4).label, "▣ a83f21cd439e · 区域4");
 });
 
 test("pills: only exact image placeholders and timestamp-only OS screenshots get a smart name", () => {
-  for (const originalName of [
+  const clipboard = [
     "image.png", "IMAGE (1).JPG", "image-2.jpeg", "image_3.WebP", "pasted.gif", "pasted (1).bmp", "pasted-2.heic",
-    "clipboard.heif", "clipboard (1).tif", "clipboard-2.tiff", "screenshot.avif", "Screenshot (1).PNG", "screenshot-2.png",
+    "clipboard.heif", "clipboard (1).tif", "clipboard-2.tiff", "Pasted image 20261225183015.png",
+  ];
+  const screenshots = [
+    "screenshot.avif", "Screenshot (1).PNG", "screenshot-2.png",
     "Screenshot 2026-12-25 183015.png", "Screenshot_20261225_183015.png", "Screenshot 2026-12-25 at 18.30.15.png",
-    "Screenshot 2026-12-25 at 6.30.15 PM.png", "Pasted image 20261225183015.png",
+    "Screenshot 2026-12-25 at 6.30.15 PM.png",
     "屏幕截图 2026-12-25 183015.png", "屏幕截图(1).png", "屏幕截图 (1).png", "截屏2026-12-25 18.30.15.png",
-  ]) {
-    const pill = makePill({ ...screenshot, originalName });
-    assert.equal(pill.title, originalName);
-    assert.equal(pill.label, "🖼 图片 #a83f21cd · 1920×1080", originalName);
+  ];
+  for (const [names, kind, label] of [[clipboard, "clipboard", "剪贴板"], [screenshots, "screenshot", "截图"]]) {
+    for (const originalName of names) {
+      assert.equal(classifyPlaceholder(originalName), kind);
+      const pill = makePill({ ...screenshot, originalName });
+      assert.equal(pill.title, originalName);
+      assert.equal(pill.label, "🖼 " + label + " · 1920×1080", originalName);
+    }
   }
   for (const title of [
     "screenshot-payment-error.png", "image-processing-pipeline.png", "clipboard-history-design.jpg",
     "Screenshot_登录失败_20261225.png", "IMG_4821.jpg", "图像.png", "payment-error.png",
     "image", "screenshot.svg", "image.png.txt", "Screenshot 2026-12-25 183015 draft.png", "my-image.png",
-  ]) assert.equal(pillLabel({ ...screenshot, title }), "🖼 " + title);
+  ]) {
+    assert.equal(classifyPlaceholder(title), null);
+    assert.equal(pillLabel({ ...screenshot, title }), "🖼 " + title);
+  }
+});
+
+test("pills: first seen, then file mtime, never last seen; strict UTC legacy parsing and local display", t => {
+  const when = new Date(2026, 0, 2, 3, 4, 5, 900);
+  const source = { ...screenshot, firstSeenAt: when.toISOString(), lastSeenAt: "2027-02-17",
+    image: { ...screenshot.image, fileMtime: "1970-01-01T00:00:00" }, fileMtime: "2000-01-01" };
+  assert.equal(resolveLabelTime(source), when.getTime());
+  assert.equal(formatLabelTime(when.getTime()), "01-02 03:04:05");
+  assert.equal(formatPlaceholder(source, { showSeconds: false }), "剪贴板 01-02 03:04 · 1920×1080");
+  assert.equal(makePill(source).label, "🖼 剪贴板 01-02 03:04:05 · 1920×1080");
+  for (const firstSeenAt of [0, "1970-01-01", "1970-01-01T00:00:00.000", "1970-01-01T08:00:00+08:00"]) {
+    const draft = makePill({ ...screenshot, firstSeenAt, fileMtime: source.firstSeenAt });
+    assert.equal(draft.labelTimeMs, 0);
+    assert.equal(draft.label, "🖼 剪贴板 " + formatLabelTime(0) + " · 1920×1080");
+  }
+  assert.equal(resolveLabelTime({ firstSeenAt: "2024-02-29T23:00:01" }), Date.UTC(2024, 1, 29, 23, 0, 1));
+  for (const firstSeenAt of [null, undefined, "", "garbage", NaN, Infinity, 9e15, "2026-02-29", "2026-02-30T01:30Z",
+    "2026-04-31T12:00:00+0800", "2026-01-01T24:00", "2026-01-01T01:00:60Z", "01/01/2026"]) {
+    assert.equal(resolveLabelTime({ ...source, firstSeenAt }), 0, String(firstSeenAt));
+    const flat = { ...source, firstSeenAt, image: { ...source.image, fileMtime: "invalid" } };
+    assert.equal(resolveLabelTime(flat), Date.UTC(2000, 0, 1));
+    const draft = makePill({ ...flat, fileMtime: null });
+    assert.equal(draft.labelTimeMs, null);
+    assert.equal(draft.label, "🖼 剪贴板 · 1920×1080");
+  }
+  t.after(() => setLocale("zh"));
+  setLocale("en");
+  assert.equal(makePill(screenshot).label, "🖼 Clipboard · 1920×1080");
+  assert.equal(makePill({ ...source, originalName: "screenshot.png" }, pixelBox, 3).label,
+    "▣ Screenshot 01-02 03:04:05 · 99×15 · Region 3");
+});
+
+test("pills: first stored placeholder outranks a later paste, but not a meaningful filename or explicit title", () => {
+  const name = "Screenshot 2026-12-25 183015.png";
+  const paste = { ...screenshot, originalNames: ["", name, "image.png"] };
+  assert.deepEqual(resolvePillName(paste), { nameKind: "screenshot", title: name });
+  assert.equal(pillLabel(paste), "🖼 截图 · 1920×1080");
+  assert.equal(pillLabel({ ...paste, originalName: name, originalNames: ["pasted.png", name] }), "🖼 剪贴板 · 1920×1080");
+  assert.equal(pillLabel({ ...paste, originalNames: [name, "receipt.png"] }), "🖼 receipt.png");
+  assert.equal(pillLabel({ ...paste, userTitle: "image.png" }), "🖼 image.png");
 });
 
 test("pills: 59/60/61 Unicode points include the icon, spaces, ellipsis and localized multi-digit suffix", t => {
@@ -172,16 +226,64 @@ test("pills: 59/60/61 Unicode points include the icon, spaces, ellipsis and loca
   }
 });
 
-test("pills: eight consecutive image.png uploads of the same size differ before their resolution", async () => {
-  const sent = [], names = [];
+test("pills: seconds distinguish pastes, not hashes; equal labels retain independent ordered selections", async () => {
+  const sent = [], names = [], shas = [];
   const pills = drafts(({ content }) => sent.push(content));
   for (let i = 0; i < 8; i++) {
-    const id = "a83f21c" + i;
-    names.push("图片 #" + id + " · 1920×1080");
-    assert.equal(await pills.add({ ...screenshot, sha256: id.padEnd(64, "0") }), "attached");
+    const sha256 = String(i).repeat(64), second = 15 + Math.floor(i / 2);
+    const firstSeenAt = new Date(2026, 11, 26, 18, 30, second, 100 * i).toISOString();
+    shas.push(sha256);
+    names.push("剪贴板 12-26 18:30:" + second + " · 1920×1080");
+    assert.equal(await pills.add({ ...screenshot, sha256, firstSeenAt }), "attached");
   }
   assert.deepEqual(pills.items.map(formatQueueName), names);
   assert.deepEqual(sent.at(-1).map(hostLabel), names.map(name => "🖼 " + name));
+  assert.deepEqual(pills.items.map(item => item.sha256), shas);
+  shas.forEach((sha, index) => {
+    assert.equal(pills.selection(sha).fullIndex, index + 1);
+    assert.ok(sent.at(-1)[index].text.includes("ref=" + sha));
+  });
+  await pills.remove(pills.items[0].key);
+  assert.equal(pills.selection(shas[0]).fullIndex, 0);
+  assert.equal(pills.selection(shas[1]).fullIndex, 1);
+  assert.deepEqual(sent.at(-1).map(hostLabel), names.slice(1).map(name => "🖼 " + name));
+});
+
+test("pills: even a manually titled draft pins its original time through edits, retry and re-add across midnight", async t => {
+  const calls = [], pills = drafts(({ content }) => calls.push(content));
+  const time = new Date(2026, 11, 26, 23, 59, 59).getTime();
+  let now = time;
+  t.mock.method(Date, "now", () => now);
+  const detail = { ...screenshot, originalNames: ["image.png"], firstSeenAt: new Date(time).toISOString() };
+  await pills.add({ ...detail, userTitle: "image.png" });
+  await pills.add({ ...detail, aiTitle: "draft" }, pixelBox);
+  assert.deepEqual(pills.items.map(p => p.labelTimeMs), [time, time]);
+  now += 86_400_000;
+  pills.refreshTitle({ sha256: detail.sha256, userTitle: "", aiTitle: "", originalNames: detail.originalNames });
+  const labels = ["🖼 剪贴板 12-26 23:59:59 · 1920×1080", "▣ 剪贴板 12-26 23:59:59 · 99×15 · 区域1"];
+  assert.deepEqual(pills.items.map(p => p.label), labels);
+  assert.equal(calls.length, 2);
+  await pills.retry();
+  assert.deepEqual(calls.at(-1).map(hostLabel), labels);
+  await pills.remove(pills.items[0].key);
+  await pills.add({ ...detail, lastSeenAt: new Date(now).toISOString() });
+  assert.deepEqual(calls.at(-1).map(hostLabel), [labels[1], labels[0]]);
+});
+
+test("pills: a reused draft keeps its resolved source and normalized time, never a cached label", async t => {
+  t.after(() => setLocale("zh"));
+  const calls = [], pills = drafts(({ content }) => calls.push(content));
+  const firstSeenAt = new Date(2026, 11, 26, 18, 30, 15).toISOString();
+  await pills.add({ ...screenshot, firstSeenAt, originalName: "Screenshot (1).png" });
+  const [draft] = pills.items;
+  await pills.remove(draft.key);
+  setLocale("en");
+  await pills.add(draft);
+  assert.equal(hostLabel(calls.at(-1)[0]), "🖼 Screenshot 12-26 18:30:15 · 1920×1080");
+  assert.equal(pills.items[0].labelTimeMs, Date.parse(firstSeenAt));
+  const named = makePill({ ...screenshot, firstSeenAt, userTitle: "image.png" });
+  assert.equal(makePill(named).label, "🖼 image.png");
+  assert.equal(pillLabel({ ...draft, userTitle: "image.png" }), "🖼 image.png");
 });
 
 test("pills: locale changes stay local until the next edit; re-adding a region changes only display metadata", async t => {
@@ -191,17 +293,17 @@ test("pills: locale changes stay local until the next edit; re-adding a region c
   await pills.add(screenshot);
   await pills.add(screenshot, box);
   const [whole, crop] = pills.items;
-  assert.deepEqual(calls.at(-1).map(hostLabel), ["🖼 图片 #a83f21cd · 1920×1080", "▣ 图片 #a83f21cd · 680×420 · 区域1"]);
+  assert.deepEqual(calls.at(-1).map(hostLabel), ["🖼 剪贴板 · 1920×1080", "▣ 剪贴板 · 680×420 · 区域1"]);
   setLocale("en");
   await tick();
   assert.equal(calls.length, 2);
   await pills.add({ ...screenshot, aiTitle: "image.png" }, pixelBox);
   assert.deepEqual(calls.at(-1).map(hostLabel),
-    ["🖼 Image #a83f21cd · 1920×1080", "▣ Image #a83f21cd · 680×420 · Region 1", "▣ image.png · Region 2"]);
+    ["🖼 Clipboard · 1920×1080", "▣ Clipboard · 680×420 · Region 1", "▣ image.png · Region 2"]);
   await pills.remove(crop.key);
   await pills.add(screenshot, box);
   assert.notEqual(pills.items.at(-1).instanceId, crop.instanceId);
-  assert.equal(hostLabel(calls.at(-1).at(-1)), "▣ Image #a83f21cd · 680×420 · Region 3");
+  assert.equal(hostLabel(calls.at(-1).at(-1)), "▣ Clipboard · 680×420 · Region 3");
   assert.equal(calls.at(-1)[0].text, whole.text);
   assert.equal(calls.at(-1).at(-1).text, crop.text);
   assert.equal(crop.text, "[agy-iris] Original 0-based unrotated pixels.\nref=" + screenshot.sha256 +
@@ -218,7 +320,7 @@ test("pills: an intervening ROI during duplicate preflight renumbers the origina
   const readd = pills.add(source, box);
   const other = pills.add(source, pixelBox);
   await Promise.all([readd, other]);
-  const expected = ["▣ 图片 #11111111 · 99×15 · 区域2", "▣ 图片 #11111111 · 8100×400 · 区域3"];
+  const expected = ["▣ 剪贴板 · 99×15 · 区域2", "▣ 剪贴板 · 8100×400 · 区域3"];
   assert.deepEqual(pills.items.map(item => item.label), expected);
   assert.deepEqual(sent.at(-1).map(hostLabel), expected);
 });
@@ -1214,6 +1316,35 @@ test("6.3 P1-01: an empty post-prune removal shows progress, then offers a worki
   assert.equal(tray.hidden, true);
 });
 
+test("capture: attaching a duplicate image.png uses the original screenshot category and archive time", { timeout: 5000 }, async t => {
+  t.after(() => capture.destroy());
+  const root = captureFixture(t)(), server = watermarks(), sent = deferred();
+  const sha256 = digestBytes("raw"), calls = [];
+  const capture = createCapture({
+    root, notify() {}, refresh() {}, syncConversation: async () => "A",
+    updateModelContext({ content }) { sent.resolve(content); },
+    async call(name, args) {
+      calls.push(name);
+      if (name === "consumption") return server.read(args);
+      if (name === "ingest_begin") return { uploadId: "paste" };
+      if (name === "ingest_chunk") return { nextOffset: 3 };
+      if (name === "ingest_commit") return { sha256, deduplicated: true, attachAllowed: true, beginConversationId: "A" };
+      if (name === "detail") return {
+        sha256, image: screenshot.image, originalNames: ["Screenshot (1).png", "image.png"],
+        firstSeenAt: new Date(2026, 11, 26, 18, 30, 15).toISOString(), lastSeenAt: "2027-01-01",
+      };
+      throw new Error("unexpected " + name);
+    },
+  });
+  capture.setConversation("A");
+  const [input] = root.children;
+  input.files = [new File(["raw"], "image.png", { type: "image/png" })];
+  input.onchange();
+  assert.deepEqual((await sent.promise).map(hostLabel), ["🖼 截图 12-26 18:30:15 · 1920×1080"]);
+  await tick();
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit", "detail", "consumption"]);
+});
+
 test("6.3 P1-R01: removing X during duplicate upload detail wins without cancelling the next FIFO upload", { timeout: 5000 }, async t => {
   t.after(() => capture.destroy()); // release live queue nodes before restoring the fake DOM
   const root = captureFixture(t)(), server = watermarks();
@@ -1583,30 +1714,7 @@ test("P2-03: empty-queue pendingHost click marks busy, clear ACK releases busy b
   assert.equal(pills.busy, false);
   assert.equal(observedBusy.at(-1), false, "busy must already be false on the final clear render");
 
-  const ids = new Map();
-  const makeNode = id => {
-    const node = {
-      id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-      firstChild: null, dataset: {},
-      showModal() { this.open = true; },
-      close() { this.open = false; },
-    };
-    ids.set(id, node);
-    return node;
-  };
-  for (const id of [
-    "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
-    "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
-    "vault-override", "vault-blocked", "create-option",
-    "vault-active", "vault-source", "settings-budget", "vault-canonical",
-  ]) makeNode(id);
-  const prevDoc = globalThis.document;
-  globalThis.document = {
-    documentElement: { lang: "zh-CN" },
-    body: { children: [], childNodes: [] },
-    getElementById: id => ids.get(id),
-  };
-  t.after(() => { globalThis.document = prevDoc; });
+  const n = dom(t);
   const calls = [];
   let isBusy = true;
   const settings = createSettings({
@@ -1620,15 +1728,15 @@ test("P2-03: empty-queue pendingHost click marks busy, clear ACK releases busy b
     notify() {},
   });
   await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
-  ids.get("settings").open = true;
-  ids.get("vault-dir").value = "/b";
+  await settings.show();
+  n["vault-dir"].value = "/b";
   settings.refresh();
-  assert.equal(ids.get("vault-preview").disabled, true);
-  await ids.get("vault-preview").onclick();
-  assert.deepEqual(calls, [["settings", { action: "get" }]]);
+  assert.equal(n["vault-preview"].disabled, true);
+  await n["vault-preview"].onclick();
+  assert.deepEqual(calls, [["settings", { action: "get" }], ["settings", { action: "get" }]]);
   isBusy = false;
   settings.refresh();
-  assert.equal(ids.get("vault-preview").disabled, false);
+  assert.equal(n["vault-preview"].disabled, false);
   settings.destroy();
 });
 
@@ -1763,26 +1871,7 @@ test("P2-R03 & P2-N02: concurrent failed pendingHost restores idle; settings for
   assert.equal(pills.busy, false);
   assert.equal(renders.at(-1), false);
 
-  const ids = new Map();
-  const makeNode = id => {
-    const node = {
-      id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-      firstChild: null, dataset: {}, showModal() { this.open = true; }, close() { this.open = false; },
-    };
-    ids.set(id, node);
-    return node;
-  };
-  for (const id of [
-    "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
-    "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
-    "vault-override", "vault-blocked", "create-option",
-    "vault-active", "vault-source", "settings-budget", "vault-canonical",
-  ]) makeNode(id);
-  const prevDoc = globalThis.document;
-  globalThis.document = {
-    documentElement: { lang: "zh-CN" }, body: { children: [], childNodes: [] }, getElementById: id => ids.get(id),
-  };
-  t.after(() => { globalThis.document = prevDoc; });
+  const n = dom(t);
   let reloadArg = null;
   const settings = createSettings({
     call: async (_name, args) => {
@@ -1801,10 +1890,10 @@ test("P2-R03 & P2-N02: concurrent failed pendingHost restores idle; settings for
     notify() {},
   });
   await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
-  ids.get("settings").open = true;
-  ids.get("vault-dir").value = "/b";
-  await ids.get("vault-preview").onclick();
-  await ids.get("vault-switch").onclick();
+  await settings.show();
+  n["vault-dir"].value = "/b";
+  await n["vault-preview"].onclick();
+  await n["vault-switch"].onclick();
   assert.equal(typeof reloadArg, "function");
   assert.match(reloadArg(), /配置锁释放失败/);
   settings.destroy();
@@ -1893,26 +1982,7 @@ test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Captur
 
   // 3. P2-F01 (Settings failure preserves both primary CONFIG_CONFLICT and config lock recovery guidance).
   {
-    const ids = new Map();
-    const makeNode = id => {
-      const node = {
-        id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-        firstChild: null, dataset: {}, showModal() { this.open = true; }, close() { this.open = false; },
-      };
-      ids.set(id, node);
-      return node;
-    };
-    for (const id of [
-      "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
-      "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
-      "vault-override", "vault-blocked", "create-option",
-      "vault-active", "vault-source", "settings-budget", "vault-canonical",
-    ]) makeNode(id);
-    const prevDoc = globalThis.document;
-    globalThis.document = {
-      documentElement: { lang: "zh-CN" }, body: { children: [], childNodes: [] }, getElementById: id => ids.get(id),
-    };
-    t.after(() => { globalThis.document = prevDoc; });
+    const n = dom(t);
     const settings = createSettings({
       call: async (_name, args) => {
         if (args.action === "get") {
@@ -1926,11 +1996,11 @@ test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Captur
       blocked: () => false, reload() {}, hostLocale: () => "zh-CN", notify() {},
     });
     await settings.observe({ capabilities: { settings: true }, settingsRevision: 1 });
-    ids.get("settings").open = true;
-    ids.get("locale").value = "en";
-    await ids.get("locale").onchange();
-    assert.match(ids.get("settings-status").textContent, /设置已更改/);
-    assert.match(ids.get("settings-status").textContent, /配置锁释放失败/);
+    await settings.show();
+    n["locale"].value = "en";
+    await n["locale"].onchange();
+    assert.match(n["settings-status"].textContent, /设置已更改/);
+    assert.match(n["settings-status"].textContent, /配置锁释放失败/);
     settings.destroy();
   }
 

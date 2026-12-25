@@ -8,7 +8,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   albumGroups, appAliases, appIndex, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader,
-  resolveConversationNode,
+  pillNameHint, resolveConversationNode,
 } from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
 import { beginUpload, cancelUpload, commitUpload, deleteUploadBusy, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
@@ -285,6 +285,8 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signa
     obsOffset, obsTotal: observations.length,
   };
   boundMetadata(data, id);
+  // The first meaningful filename may be beyond the detail page's prefix.
+  if (data.omitted?.originalNames) data.pillNameHint = pillNameHint(note);
   data.nextObsOffset = pageRows(data, "observations", observations, obsOffset, obsLimit, named,
     ({ id, level, recordedAt, region, text, conversationId, cropEvidence }) => named({
       id, level, recordedAt, region, ...(cropEvidence && { cropEvidence }),
@@ -764,7 +766,7 @@ function checkRecords(vault, items) {
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.0", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";

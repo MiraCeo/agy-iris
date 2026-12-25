@@ -45,6 +45,7 @@ export function createGallery(options) {
   const get = id => document.getElementById(id);
   const images = get("images"), empty = get("empty"), search = get("query"), deep = get("deep");
   const previous = get("previous"), more = get("more"), pager = get("pages");
+  const navRefresh = get("nav-refresh");
   const sort = get("sortBy"), order = get("order"), toggle = get("filter-toggle");
   const panel = get("facets"), scan = get("scan"), stop = get("stop"), meter = get("meter");
   const thumbs = createThumbnails(loadImage, { maxConcurrent: 3 });
@@ -113,7 +114,13 @@ export function createGallery(options) {
     else if (focus) toggle.focus({ preventScroll: true });
   }
 
+  function updateNavRefresh() {
+    // A stopped scan still blocks pagination (busy), but owns no pending
+    // read. A local refresh must never retry a failed host identity check.
+    navRefresh.disabled = Boolean(resume || composing || options.hostUnconfirmed?.());
+  }
   function controls() {
+    updateNavRefresh();
     const { browseNode, world, query, groupBy } = state;
     const count = Object.keys(state.filters).length;
     toggle.classList.toggle("active", state.deep || count > 0);
@@ -400,12 +407,12 @@ export function createGallery(options) {
     } else message("这里还没有图片", "在对话辅栏投递图片，或使用 iris_inspect 归档本地原件。");
   }
 
-  function invalidate() {
+  function invalidate(nextRead) {
     revision++;
     dismissPreview();
     scroll.cancel();
     cancelRead();
-    resume = undefined;
+    resume = nextRead;
     previous.disabled = more.disabled = busy = true;
     pager.hidden = empty.hidden = scan.hidden = get("all-in-thread").hidden = get("unresolved").hidden = true;
     get("all-in-thread").onclick = null;
@@ -427,13 +434,12 @@ export function createGallery(options) {
     setText(stop, msg("继续检查"));
   }
   async function load(force = false, position = { scrollTop: 0 }, focus) {
-    invalidate();
+    invalidate(state.stopped ? undefined : { force, position, focus });
     if (state.stopped) {
       showStopped();
       scroll.restore(position, focus);
       return;
     }
-    resume = { force, position, focus };
     if (paused) return;
     listing = new AbortController();
     const { signal } = listing;
@@ -483,6 +489,7 @@ export function createGallery(options) {
     } finally {
       if (signal === listing?.signal) {
         listing = resume = undefined;
+        updateNavRefresh();
         busy = false;
         scan.hidden = true;
         images.removeAttribute("aria-busy");
@@ -527,8 +534,7 @@ export function createGallery(options) {
     }
     state.stopped = false;
     state.pages = pages(album());
-    invalidate();
-    resume = {};
+    invalidate({});
     if (!paused) timer = setTimeout(() => load(), 240);
   }
   function submit() {
@@ -554,6 +560,10 @@ export function createGallery(options) {
   get("forward").onclick = () => travel(true);
   get("up").onclick = () => !album() && openPath(state.path.length - 2);
   get("home").onclick = () => !get("home").hidden && go([root, CURRENT]);
+  navRefresh.onclick = () => {
+    updateNavRefresh();
+    if (!navRefresh.disabled) return refresh(true, true);
+  };
   get("local").onclick = () => changeScope(false);
   get("world").onclick = () => changeScope(true);
   previous.onclick = () => turn(false);
@@ -596,6 +606,7 @@ export function createGallery(options) {
     input.oncompositionstart = () => {
       composing = true;
       if (!state.deep || key !== "query") invalidate();
+      else updateNavRefresh();
     };
     input.oncompositionend = () => { composing = false; edited(null, key === "query"); };
     input.oninput = event => edited(event, key === "query");
@@ -620,13 +631,15 @@ export function createGallery(options) {
     revision++;
     cancelRead();
     resume = undefined;
+    updateNavRefresh();
     state.stopped = true;
     showStopped();
   };
 
   function keyboard(event) {
-    if (paused || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (event.key === "Escape" && !get("filters").hidden) {
+    if (paused || event.isComposing || event.defaultPrevented || event.repeat || document.querySelector("dialog[open]")) return;
+    const back = event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft";
+    if ((event.key === "Escape" || back) && !get("filters").hidden) {
       event.preventDefault();
       return filterPanel(false, true);
     }
@@ -687,9 +700,7 @@ export function createGallery(options) {
       editor.close();
       ({ folders, overview } = tabs(aux));
       linked = false;
-      const next = show(folders.current);
-      hidden = false;
-      return visibility() ?? next;
+      return show(folders.current);
     },
     refreshSelection() { for (const card of cards.values()) card.refreshSelection?.(); },
     setHidden(value, previous) {

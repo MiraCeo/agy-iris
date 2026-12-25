@@ -1,4 +1,8 @@
+import { resolvePillName } from "../src/pill-source.mjs";
+import { timestamp } from "../src/timestamp.mjs";
 import { t } from "./i18n.mjs";
+
+export { classifyPlaceholder, resolvePillName } from "../src/pill-source.mjs";
 
 // A host context update replaces the entire previous set. Keep the desired
 // draft separate from its delivery status. A retry never repeats an upload.
@@ -6,50 +10,41 @@ export const MAX_PILLS = 8;
 export const MAX_LABEL_POINTS = 60;
 const pillKey = (sha256, regionKey = "full") => sha256 + ":" + regionKey;
 
-function clean(value) {
-  return typeof value === "string"
-    ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/gu, " ").trim()
-    : "";
+function milliseconds(value) {
+  if (Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime())) return value;
+  return timestamp(value);
 }
 
-// Match the entire filename, never just a prefix like "screenshot-".
-function placeholderFilename(name) {
-  const stem = name.replace(/\.(?:png|jpe?g|webp|gif|bmp|heic|heif|tiff?|avif)$/i, "");
-  if (stem === name) return false;
-  return /^(?:image|pasted|clipboard|screenshot)(?: \(\d+\)|-\d+)?$/i.test(stem) ||
-    /^(?:image_\d+|屏幕截图 ?\(\d+\))$/i.test(stem) ||
-    /^pasted image \d{14}$/i.test(stem) ||
-    /^screenshot_\d{8}_\d{6}$/i.test(stem) ||
-    /^(?:screenshot|屏幕截图) \d{4}-\d{2}-\d{2} \d{6}$/i.test(stem) ||
-    /^screenshot \d{4}-\d{2}-\d{2} at \d{1,2}\.\d{2}\.\d{2}(?: [ap]m)?$/i.test(stem) ||
-    /^截屏\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}$/.test(stem);
+export function resolveLabelTime(item) {
+  // Drafts retain only the normalized instant, not the source metadata.
+  return milliseconds(item.firstSeenAt) ?? milliseconds(item.image?.fileMtime) ?? milliseconds(item.fileMtime) ??
+    (item.nameKind ? milliseconds(item.labelTimeMs) : null);
 }
 
-export function resolvePillName(item) {
-  const explicit = clean(item.userTitle) || clean(item.aiTitle);
-  if (explicit) return { title: explicit, nameKind: "name" };
-  const originals = Array.isArray(item.originalNames) ? item.originalNames : [];
-  let placeholder;
-  for (const value of [item.originalName, ...originals, item.title]) {
-    const title = clean(value);
-    if (!title) continue;
-    if (!placeholderFilename(title)) return { title, nameKind: "name" };
-    placeholder ??= title;
-  }
-  // Keep the original, unabridged name for hover, not a localized label.
-  return placeholder ? { title: placeholder, nameKind: "placeholder" }
-    : { title: item.sha256.slice(0, 12), nameKind: "sha" };
+export function formatLabelTime(ms, { showSeconds = true } = {}) {
+  if (!Number.isFinite(ms)) return "";
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return "";
+  const pad = n => String(n).padStart(2, "0");
+  return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" +
+    pad(date.getMinutes()) + (showSeconds ? ":" + pad(date.getSeconds()) : "");
+}
+
+// Only placeholders are localized. Keep the raw name on the draft and
+// format it at render/send time, not as an edit when the locale changes.
+export function formatPlaceholder(item, options) {
+  const { nameKind, title } = resolvePillName(item);
+  if (nameKind === "name" || nameKind === "sha") return title;
+  const source = t(nameKind === "screenshot" ? "截图" : "剪贴板");
+  const when = formatLabelTime(resolveLabelTime(item), options);
+  const { width, height } = item.image ?? item;
+  return source + (when ? " " + when : "") + " · " + (item.region?.w ?? width) + "×" + (item.region?.h ?? height);
 }
 
 function labelParts(item, number) {
-  // Drafts already resolved the name. An explicit title may itself be "image.png".
-  const { title, nameKind } = item.nameKind ? item : resolvePillName(item);
   const prefix = number ? "▣ " : "🖼 ";
   const suffix = number ? t(" · 区域{0}", number) : "";
-  const { width, height } = item.image ?? item;
-  const body = nameKind === "placeholder"
-    ? t("图片 #{0} · {1}×{2}", item.sha256.slice(0, 8), item.region?.w ?? width, item.region?.h ?? height)
-    : title;
+  const body = formatPlaceholder(item);
   const available = MAX_LABEL_POINTS - Array.from(prefix + suffix).length;
   const points = Array.from(body);
   const name = points.length > available ? points.slice(0, available - 1).join("") + "…" : body;
@@ -86,7 +81,7 @@ export function makePill(item, region = null, number = 1) {
   const pill = {
     key: pillKey(sha256, regionKey), regionKey, sha256, region: box && Object.freeze(box),
     number: box ? number : 0, width, height, format: (item.image ?? item).format,
-    ...resolvePillName(item), bytes: item.bytes ?? item.image?.bytes,
+    ...resolvePillName(item), labelTimeMs: resolveLabelTime(item), bytes: item.bytes ?? item.image?.bytes,
     browserPreviewEligible: item.browserPreviewEligible ?? item.nativePreviewEligible,
     pixelOpsSupported: item.pixelOpsSupported, text,
   };
@@ -229,8 +224,8 @@ export class PillSet {
   }
   // A title edit is not an attachment. Keep the same instances and delivery
   // baselines across conversation switches; never schedule a host write.
-  refreshTitle({ sha256, userTitle, aiTitle, originalNames }) {
-    const name = resolvePillName({ sha256, userTitle, aiTitle, originalNames });
+  refreshTitle({ sha256, userTitle, aiTitle, originalNames, pillNameHint }) {
+    const name = resolvePillName({ sha256, userTitle, aiTitle, originalNames, pillNameHint });
     for (const draft of this.#drafts.values()) for (const item of draft.pills.values()) {
       if (item.sha256 !== sha256) continue;
       Object.assign(item, name);

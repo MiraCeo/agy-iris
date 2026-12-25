@@ -23,21 +23,32 @@ function dom(t, visible = () => false) {
       setAttribute(key, value) { this.attributes[key] = value; },
       removeAttribute(key) { delete this.attributes[key]; },
       append(...children) { this.children.push(...children); },
+      contains(node) { return this === node || this.children.some(child => child?.contains?.(node)); },
       prepend(...children) { this.children.unshift(...children); },
       replaceChildren(...children) { this.children = children; },
-      focus(options) { this.focused = true; this.focusOptions = options; }, scrollIntoView() {}, remove() {},
+      focus(options) { doc.activeElement = this; this.focused = true; this.focusOptions = options; },
+      scrollIntoView() {}, remove() {},
     };
   }
   const html = readFileSync(new URL("../app/index.html", import.meta.url), "utf8");
   const nodes = Object.fromEntries(Array.from(html.matchAll(/\bid="([^"]+)"/g), m => [m[1], element()]));
-  nodes["health-toggle"].addEventListener = function (key, fn) { this["on" + key] = fn; };
-  nodes["health-toggle"].removeEventListener = function (key, fn) {
-    if (this["on" + key] === fn) delete this["on" + key];
+  // Only model selectors present in the lazily created Health shell.
+  // Replacing that shell on a vault switch also replaces its child nodes.
+  nodes.health.querySelector = function (selector) {
+    const name = selector.startsWith(".") ? selector.slice(1) : selector;
+    if (!this.innerHTML?.includes(selector.startsWith(".") ? name : "<" + name)) return null;
+    let field = this.children.find(child => child.className === name);
+    if (!field) {
+      field = element();
+      Object.assign(field, { className: name, add: field.append, rows: [] });
+      this.append(field);
+    }
+    return field;
   };
   nodes.viewer.hidden = nodes.filters.hidden = true;
   nodes["gallery-scroll"].rect = { top: 320, bottom: 720 };
   const doc = Object.assign(new EventTarget(), {
-    createElement: element, createElementNS: element, querySelectorAll: () => [], querySelector: () => null,
+    createElement: element, createElementNS: element, createDocumentFragment: element, querySelectorAll: () => [], querySelector: () => null,
     matches: () => false, closest: () => null,
     getElementById: id => nodes[id], body: element(), documentElement: element(),
   });
@@ -47,13 +58,9 @@ function dom(t, visible = () => false) {
     constructor(notify) { super(); this.notify = notify; }
     observe(target) { if (visible()) this.notify([{ target, isIntersecting: true }]); }
   }
-  class MutationObserver {
-    constructor(fn) { this.notify = fn; }
-    observe(node) { node.mutated = this.notify; }
-    disconnect() {}
-  }
-  const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.0" };
+  function Option(_, value) { return { ...element(), value }; }
+  const globals = { window: win, document: doc, ResizeObserver: Observer, Option,
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.1" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -69,15 +76,13 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
   let app, host = initial;
   const updates = [], reads = [], lists = [], cancelled = [];
   const samples = [], details = [], mismatches = [], snapshots = new Map();
-  const barriers = { images: [], reveals: [], settings: [], prewarms: [] };
+  const barriers = { images: [], reveals: [], settings: [], prewarms: [], holdOpen: server.holdOpen };
   t.after(async () => {
     window.dispatchEvent(new Event("pagehide"));
     await app?.close();
   });
   const n = dom(t, () => barriers.dense);
   document.body.append(...Object.values(n));
-  n.settings.showModal = () => { n.settings.open = true; };
-  n.settings.close = () => { n.settings.open = false; };
   const ok = data => ({ content: [], structuredContent: { ok: true, data } });
   const transport = {
     async start() {}, async close() {},
@@ -134,7 +139,7 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
           }
           result = ok({ ...prefs, reloadRequired: !!args.vaultDir });
         }
-      } else if (params.name === "iris_app_image" || params.name === "iris_app_reveal") {
+      } else if ((params.name === "iris_app_image" && !server.replyImage) || params.name === "iris_app_reveal") {
         const pending = params.name === "iris_app_image" ? barriers.images : barriers.reveals;
         pending.push({ id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok({}) }) });
         return;
@@ -172,6 +177,11 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
           _meta: { "antigravity.google/conversation_id": host, "agy-iris/vault": "v" } };
       } else result = { content: [], isError: true };
       if (params?.name && server.reply) result = server.reply(params, result);
+      if (params?.name === "iris_app_settings" && barriers.holdSettings === params.arguments.action) {
+        barriers.holdSettings = null;
+        barriers.releaseSettings = () => this.onmessage({ jsonrpc: "2.0", id, result });
+        return;
+      }
       queueMicrotask(() => this.onmessage({ jsonrpc: "2.0", id, result }));
     },
   };

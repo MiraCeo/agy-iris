@@ -42,7 +42,7 @@ export function scrollState(get, cards, positionPanel) {
     if (!pending) return;
     const ticket = ++generation;
     requestAnimationFrame(() => {
-      if (ticket !== generation || document.hidden || !get("viewer").hidden) return;
+      if (ticket !== generation || document.hidden || get("gallery").hidden || !get("viewer").hidden) return;
       fit();
       const { position: { scrollTop, anchorId, anchorOffset, anchorHeight }, focus } = pending;
       pending = null;

@@ -8,6 +8,7 @@ import { aliasIdentity, readAliases } from "./conversation-aliases.mjs";
 import { readGenerations } from "./governance.mjs";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { fold, matchesMetadata, skippableNoteError, snippet, timestamp } from "./index-query.mjs";
+import { resolvePillName } from "./pill-source.mjs";
 import { InvalidParamsError, sha256Buffer, truncateUtf8Safe } from "./shared.mjs";
 import { indexVersion, indexWrites } from "./vault.mjs";
 
@@ -310,7 +311,7 @@ const label = text => truncateUtf8Safe(text, 512, "…");
 const title = item => item.userTitle.trim() || item.aiTitle.trim() || item.originalNames[0]?.trim() || item.sha256.slice(0, 12);
 // Even the compact fallback can carry all 160 Unicode scalars of a manual
 // title. A huge, unrelated metadata field must not replace it with the SHA.
-const compactTitle = item => truncateUtf8Safe(title(item), 640, "…");
+const compactTitle = text => truncateUtf8Safe(text, 640, "…");
 const orderKey = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const groupRank = { projects: 0, conversations: 1, unlinked: 2 };
 function sortRows(rows, sortBy, order, grouped) {
@@ -496,6 +497,30 @@ function imageRow(row) {
   return { ...brief(row), title: title(item), userTitle, aiTitle, summary, tags, projects, clients, originalNames, seenCount };
 }
 
+// Overview and compact rows omit the source fields. Rank before truncation:
+// "image.png" can be a literal title, and a later filename may be meaningful.
+export function pillNameHint({ sha256, userTitle, aiTitle, originalNames }) {
+  const hint = resolvePillName({ sha256, userTitle, aiTitle, originalNames });
+  return { nameKind: hint.nameKind, title: compactTitle(hint.title) };
+}
+
+function terseImageRow(row, compact) {
+  const fields = brief(row);
+  fields.title = title(row.item);
+  fields.pillNameHint = pillNameHint(row.item);
+  if (compact) {
+    fields.title = compactTitle(fields.title);
+    // Even otherwise valid v1 timestamps can have unbounded fractional digits.
+    for (const key of ["firstSeenAt", "lastSeenAt", "fileMtime", "conversationActivity"]) {
+      if (fields[key]?.length > 64) {
+        const ms = timestamp(fields[key]);
+        fields[key] = ms === null ? null : new Date(ms).toISOString();
+      }
+    }
+  }
+  return fields;
+}
+
 // Sort unique images once; inserting in that order sorts every bucket.
 // Only the immutable index item is shared. Each occurrence owns its scan
 // position, slice boundary and selection as a distinct display row.
@@ -534,14 +559,7 @@ function albumRow(page, row, compact = false) {
   }
   // Days are local to the browser, not the server. No UTC day grouping.
   const sortMs = ["firstSeenAt", "lastSeenAt", "fileMtime", "project"].includes(page.sortBy) ? value : null;
-  const fields = brief(row);
-  if (compact) {
-    // Even otherwise valid v1 timestamps can have unbounded fractional digits.
-    for (const k of ["firstSeenAt", "lastSeenAt", "fileMtime"]) {
-      if (fields[k]?.length > 64) fields[k] = new Date(timestamp(fields[k])).toISOString();
-    }
-  }
-  return { ...fields, title: compact ? compactTitle(item) : title(item), groupKey, groupLabel, sortMs,
+  return { ...terseImageRow(row, compact), groupKey, groupLabel, sortMs,
     ...(hit && { hit: { ...hit } }) };
 }
 
@@ -755,7 +773,7 @@ export async function listCatalog(vault, args, host, signal, paginate) {
   const next = paginate(data, rows, page.deep ? 0 : offset, limit,
     page.folder ? row => row.entry : page.groupBy ? row => albumRow(page, row) : imageRow,
     page.folder ? ({ entry }) => ({ ...entry, covers: [], conversationId: undefined, shortId: undefined }) :
-      page.groupBy ? row => albumRow(page, row, true) : row => ({ ...brief(row), title: compactTitle(row.item) }));
+      page.groupBy ? row => albumRow(page, row, true) : row => terseImageRow(row, true));
   if (page.deep) {
     const end = next === null ? page.rows[offset]?.end : rows[next].index;
     data.nextOffset = end < page.rows.length ? end : null;

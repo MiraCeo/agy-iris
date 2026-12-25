@@ -5,6 +5,8 @@ import { setImmediate as tick } from "node:timers/promises";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller, openFileView, applyTheme, readImage } from "../app/bridge.mjs";
 import { albumGroup, createGallery, createThumbnails, imageCard, previewTier, UrlCache } from "../app/gallery.mjs";
+import { createAliasEditor } from "../app/governance.mjs";
+import { setLocale } from "../app/i18n.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { createViewer } from "../app/viewer.mjs";
 
@@ -316,14 +318,47 @@ const bitmap = () => ({
   blob: new Blob(["preview"]), renderedSize: { width: 1200, height: 600 }, scale: { p: 1, q: 2 }, exifOrientation: 6,
 });
 
-test("P2-04: only hover-capable devices hide idle grid and album shortcuts", () => {
+test("P2-04: only hover-capable devices hide idle grid and album shortcuts", t => {
   const css = readFileSync(new URL("../app/gallery.css", import.meta.url), "utf8");
   const hover = /@media\s*\(hover:\s*hover\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g;
   const desktop = css.match(hover).join("\n"), touch = css.replace(hover, "");
-  for (const layout of ["grid", "album"]) {
-    const selector = "[data-layout=" + layout + "] .tile:not(:hover,:focus-within) .tile-actions";
+  for (const selector of [
+    "[data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions",
+    "[data-layout=album] .tile:not(:hover,:focus-within) .tile-actions",
+    "[data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename",
+  ]) {
     assert.ok(desktop.includes(selector), selector + " must be hover-only");
     assert.ok(!touch.includes(selector), selector + " must not disable touch shortcuts");
+  }
+  galleryDOM(t);
+  const tile = document.createElement("article");
+  const create = document.createElement;
+  t.mock.method(document, "createElement", tag => Object.assign(create(), { tag }));
+  createAliasEditor().add(tile, { nodeId: "conversation" }, 0);
+  const [rename] = tile.children;
+  assert.equal(rename.tag, "button");
+  assert.equal(rename.type, "button");
+  assert.equal(rename.attributes["aria-label"], "重命名对话");
+  assert.ok(!rename.disabled && !rename.hidden && rename.tabIndex !== -1 && rename.attributes.tabindex !== "-1");
+});
+
+test("compact gallery and album distinguish placeholder sources from literal titles, even after a locale switch", t => {
+  galleryDOM(t);
+  t.after(() => setLocale("zh"));
+  const row = { ...image, title: "image.png", firstSeenAt: new Date(2026, 11, 26, 18, 30, 15).toISOString() };
+  for (const album of [false, true]) {
+    for (const nameKind of ["clipboard", "name"]) {
+      const { tile } = imageCard({ ...row, pillNameHint: { title: row.title, nameKind } }, { album });
+      document.body.append(tile);
+      const main = tile.querySelector(".tile-open");
+      const title = descendants(tile).find(node => node.className === "tile-title");
+      for (const [locale, prefix] of [["zh", "剪贴板"], ["en", "Clipboard"], ["zh", "剪贴板"]]) {
+        setLocale(locale);
+        const expected = nameKind === "name" ? row.title : prefix + " 12-26 18:30:15 · 2400×1200";
+        assert.ok(main.attributes["aria-label"].includes(expected));
+        if (!album) assert.equal(title.textContent, expected);
+      }
+    }
   }
 });
 
@@ -625,6 +660,14 @@ test("both viewers default to pan; a queued ROI is centered after EXIF and reuse
     assert.equal(stage.dataset.mode, "pan");
     assert.equal(control("平移").attributes["aria-pressed"], "true");
     assert.equal(outline.hidden, !aux);
+    const img = nodes.find(el => el.className === "viewer-image");
+    const matrix = img.style.transform;
+    viewer.suspend();
+    assert.equal(root.hidden, true);
+    viewer.resume();
+    assert.equal(root.hidden, false);
+    assert.equal(nodes.find(el => el.className === "viewer-image"), img);
+    assert.equal(img.style.transform, matrix);
     if (aux) {
       // Original 160x80 → sampled 80x40 → rotated 40x80 → centered 120x240.
       assert.deepEqual(outline.style, { width: "120px", height: "240px", transform: "translate(132px,32px)" });

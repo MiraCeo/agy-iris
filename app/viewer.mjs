@@ -80,8 +80,9 @@ function inspectPixels(ctx, detail, box) {
 }
 
 function setTitle(heading, detail) {
-  setText(heading, imageTitle(detail));
-  heading.title = heading.textContent;
+  const title = () => imageTitle(detail);
+  setText(heading, title);
+  bind(heading, "title", title);
 }
 
 function metadata(detail, panel, deletion) {
@@ -187,7 +188,13 @@ function workspace(ctx, detail, target, initialRegion) {
   outline.hidden = true;
   const reading = div("reading");
   const status = div("status");
-  const clear = button("取消选区", "x", () => { roi = null; draw(); }, true);
+  function clearRegion() {
+    if (!roi) return false;
+    roi = null;
+    draw();
+    return true;
+  }
+  const clear = button("取消选区", "x", clearRegion, true);
   clear.hidden = true;
   const hd = button("1:1 局部", "zoom-in", () => inspectPixels(ctx, detail, roi || selected?.region || visible()));
   hd.hidden = !backend;
@@ -252,7 +259,18 @@ function workspace(ctx, detail, target, initialRegion) {
       aside.replaceChildren(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
     }
   });
-  const controls = { refreshSelection, setMetadata, setDelete: deletion.setDelete };
+  let scrollTop, center = backend && initialRegion;
+  const controls = { refreshSelection, setMetadata, setDelete: deletion.setDelete, clearRegion,
+    suspend() {
+      scrollTop = aside.scrollTop;
+      drag = null;
+      delete stage.dataset.drag;
+    },
+    resume() {
+      if (scrollTop != null) aside.scrollTop = scrollTop;
+      layout();
+    },
+  };
   aside.append(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
   target.append(pane, aside);
 
@@ -270,7 +288,7 @@ function workspace(ctx, detail, target, initialRegion) {
   }
 
   function draw() {
-    if (!transform || frame || signal.aborted) return;
+    if (!transform || !transform.zoom || frame || signal.aborted) return;
     frame = requestAnimationFrame(() => {
       frame = null;
       const { zoom, scale } = transform;
@@ -297,7 +315,7 @@ function workspace(ctx, detail, target, initialRegion) {
   }
 
   function fit() {
-    if (!transform) return;
+    if (!transform || ctx.suspended()) return;
     const { w, h } = size();
     const { width, height } = displaySize(unit());
     const z = Math.min(Math.max(1, w - 24) / width, Math.max(1, h - 24) / height, transform.scale.q / transform.scale.p);
@@ -453,18 +471,25 @@ function workspace(ctx, detail, target, initialRegion) {
   };
   stage.onlostpointercapture = () => { drag = null; delete stage.dataset.drag; };
   stage.onkeydown = e => {
-    if (!transform) return;
+    if (!transform || e.defaultPrevented || e.isComposing) return;
     if (e.key === "+" || e.key === "=") zoomIn.click();
     else if (e.key === "-") zoomOut.click();
     else if (e.key === "0") fit();
-    else if (e.key === "Escape" && roi) clear.click();
     else return;
     e.preventDefault();
   };
-  const resize = new ResizeObserver(() => {
-    if (fitting) fit();
+  function layout() {
+    if (!transform || signal.aborted || ctx.suspended() || !stage.clientWidth || !stage.clientHeight) return;
+    if (center) {
+      // A decode can finish behind another page. Consume the initial
+      // original-pixel box only once the stage actually has dimensions.
+      roi = center;
+      center = null;
+      focusRegion(roi, Math.max(32, transform.scale.q / transform.scale.p));
+    } else if (fitting) fit();
     else move(transform.pan.x, transform.pan.y);
-  });
+  }
+  const resize = new ResizeObserver(layout);
   resize.observe(stage);
   signal.addEventListener("abort", () => {
     resize.disconnect();
@@ -485,28 +510,34 @@ function workspace(ctx, detail, target, initialRegion) {
     const { renderedSize, scale, exifOrientation = 1 } = meta;
     bitmap = { img, exif: exifOrientation };
     transform = { originalSize: image, renderedSize, scale, exifOrientation };
-    img.alt = ctx.heading.textContent;
+    bind(img, "alt", () => imageTitle(detail));
     img.width = renderedSize.width;
     img.height = renderedSize.height;
     stage.prepend(img);
     state.remove();
     orientation.hidden = exifOrientation === 1;
     tools.forEach(b => { b.disabled = false; });
-    if (backend && initialRegion) {
-      // The queue stores original, unrotated pixel edges, just like a drag.
-      // Focus the box on the decoded preview without issuing a region request.
-      roi = initialRegion;
-      focusRegion(roi, Math.max(32, scale.q / scale.p));
-    } else fit();
+    layout();
   }).catch(() => {
     if (!signal.aborted) setText(state, msg("图片预览失败，可返回后重试或打开原图位置。"));
   });
   return controls;
 }
 
-export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath,
+export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath, onBack,
   metadata = false, onMetadataSaved, canDelete = false, paneId, onDeleted }) {
-  let current, controls;
+  let current, controls, suspended = false;
+  function suspend() {
+    if (!current || suspended) return;
+    suspended = true;
+    controls?.suspend();
+    root.hidden = true;
+  }
+  function resume() {
+    if (!current || !suspended) return;
+    root.hidden = suspended = false;
+    controls?.resume();
+  }
   function close() {
     current?.abort();
     controls = null;
@@ -517,6 +548,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
 
   async function open(sha256, region = null) {
     current?.abort();
+    suspended = false;
     controls = null;
     current = new AbortController();
     const { signal } = current;
@@ -533,7 +565,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
     };
     const header = div("header"), content = div("body");
     const heading = node("h2", null, msg("正在打开图片…"));
-    const back = button("返回图库", "arrow-left", close, true);
+    const back = button("返回图库", "arrow-left", onBack ?? close, true);
     header.append(back, heading);
     root.hidden = false;
     root.replaceChildren(header, content);
@@ -550,7 +582,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
         if (!signal.aborted) notify(t(result?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
-      controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify,
+      controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify, suspended: () => suspended,
         heading, metadata, onMetadataSaved, canDelete, paneId, onDeleted }, detail, content, region);
     } catch (err) {
       if (signal.aborted) return;
@@ -558,7 +590,8 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
       content.append(div("hint", () => errorLabel(err.code, "请确认原件和笔记可用。")), button("重新加载", null, () => open(sha256, region)));
     }
   }
-  return { open, close, refreshSelection() { controls?.refreshSelection(); },
+  return { open, close, suspend, resume, clearRegion() { return controls?.clearRegion(); },
+    refreshSelection() { controls?.refreshSelection(); },
     setDelete(enabled) {
       if (canDelete === enabled) return;
       canDelete = enabled;

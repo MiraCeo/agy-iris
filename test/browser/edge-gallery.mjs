@@ -20,7 +20,7 @@ console.log(out);
 
 // Synthetic MCP host and generated fixtures only. Use the shipped script,
 // CSP, iframe transport, decoders and layout without opening any local file.
-function host({ source, aux, dark }) {
+function host({ source, aux, dark, mismatch }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:none";
   const colors = ["#2b628c", "#267e7a", "#df9852", "#9d685f", "#667ac6"];
@@ -49,6 +49,12 @@ function host({ source, aux, dark }) {
     conversationId: String(i).padStart(8, "0") + "-1234-4123-8888-e1e210abcdef", shortId: "id-" + i,
     covers: images.slice(i, i + i % 4 + 1), count: i + 3, activity: date, current: !i,
   }));
+  const cachePolicy = {
+    crops: { limit: 200, source: "default" }, thumbs: { limit: 1000, source: "default" },
+    thumbBytes: { limit: 64 * 1024 * 1024, source: "config" },
+  };
+  const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
+    health: 0, logs: 0, detail: 0, manage: 0 };
   window.imageCalls = 0;
   window.conversation = "A";
   window.failures = [];
@@ -56,20 +62,49 @@ function host({ source, aux, dark }) {
     const { id, method, params } = data;
     if (from !== frame.contentWindow || id === undefined) return;
     const reply = result => from.postMessage({ jsonrpc: "2.0", id, result }, "*");
-    const ok = data => reply({ content: [], structuredContent: { ok: true, data },
-      _meta: { "antigravity.google/conversation_id": window.conversation, "agy-iris/vault": "fixture" } });
-    if (method === "ui/initialize") return reply({
-      protocolVersion: params.protocolVersion, hostInfo: { name: "offline", version: "1" },
-      hostCapabilities: { serverTools: {}, ...(aux && { updateModelContext: {} }) },
-      hostContext: { theme: dark ? "dark" : "light", locale: "zh-CN" },
-    });
-    if (method === "ui/update-model-context") return reply({});
+    const ok = (data, meta) => reply({ content: [], structuredContent: { ok: true, data },
+      _meta: { "antigravity.google/conversation_id": window.conversation, "agy-iris/vault": "fixture", ...meta } });
+    if (method === "ui/initialize") {
+      window.version = params.appInfo.version;
+      return reply({
+        protocolVersion: params.protocolVersion, hostInfo: { name: "offline", version: "1" },
+        hostCapabilities: { serverTools: {}, ...(aux && { updateModelContext: {} }) },
+        hostContext: { theme: dark ? "dark" : "light", locale: "zh-CN" },
+      });
+    }
+    if (method === "ui/update-model-context") {
+      calls.updateModelContext++;
+      return reply({});
+    }
+    const tool = params.name?.replace(/^iris_app_/, "");
+    if (Object.hasOwn(calls, tool)) calls[tool]++;
     const a = params.arguments;
     switch (params.name) {
-      case "iris_app_open": return ok({ conversationId: window.conversation, version: "0.3.0",
-        vaultEpoch: 1, settingsRevision: 1, capabilities: { settings: true } });
-      case "iris_app_settings": return ok({ revision: 1, vaultEpoch: 1, vaultSource: "default",
-        vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" });
+      case "iris_app_open": return ok({ conversationId: window.conversation, version: mismatch ? "older" : window.version,
+        vaultEpoch: 1, settingsRevision: 1, capabilities: { settings: true } },
+        { "agy-iris/governance": { aliases: 1, cacheClear: 1, metadata: 1 } });
+      case "iris_app_settings": {
+        if (a.action === "preview") return ok({ kind: "missing", needsCreate: true, vaultDir: a.vaultDir });
+        if (a.action === "get") return ok({ revision: 1, vaultEpoch: 1, vaultSource: "default", cachePolicy,
+          vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" });
+        return window.failures.push(a.action);
+      }
+      case "iris_app_health": {
+        if (a.mode === "verify") return ok({ ok: true, checkedBlobs: 48, checkedNotes: 32, totalBytes: 294912,
+          errorCount: 0, warningCount: 18, temporaryFileCount: 0,
+          warnings: Array.from({ length: 18 }, (_, i) => "fixture warning " + (i + 1)) });
+        return ok({ totalItems: 48, totalBlobBytes: 294912, byNoteStatus: { "verified-1:1": 16, overview: 16, none: 16 },
+          cachePolicy, cropsBytes: 4096, thumbsBytes: 8192, cropSlots: { used: 8, limit: 200, protected: 0 },
+          activeUploads: 0, reservedBytes: 0, committingUploads: 0, expiredUploads: 0, invalidUploads: 0,
+          pending: 0, droppedEvents: 0, warnings: [] });
+      }
+      case "iris_app_logs": {
+        if (a.cursor != null && a.cursor !== "next-page") window.failures.push(a.cursor);
+        const items = Array.from({ length: a.cursor ? 2 : 100 }, (_, i) => ({
+          recordedAt: date, event: i % 2 ? "overview" : "inspect", source: "app", ok: true, durationMs: 15, bytes: 6144,
+        }));
+        return ok({ items, nextCursor: a.cursor ? null : "next-page", total: 102, invalid: 0 });
+      }
       case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null) });
       case "iris_app_reveal":
         window.revealed = a.sha256;
@@ -77,7 +112,7 @@ function host({ source, aux, dark }) {
       case "iris_app_list": {
         window.lastList = a;
         const album = images.map((image, i) => ({
-          ...image, sortMs: Date.parse(date) - Math.floor(i / 16) * 86400000,
+          ...image, userTitle: image.title, sortMs: Date.parse(date) - Math.floor(i / 16) * 86400000,
           groupKey: "b", groupLabel: "项目 B",
         }));
         if (a.groupBy === "project") album.splice(0, 0, { ...album[0], groupKey: "a", groupLabel: "项目 A" });
@@ -85,7 +120,8 @@ function host({ source, aux, dark }) {
         const data = {
           items: a.query === "empty" || scoped && (!window.conversation || window.emptyThread) ? [] : a.view === "folders" ? folders :
             a.groupBy ? album.slice(0, 48) : images,
-          nextOffset: null, conversationScoped: scoped && !!window.conversation,
+          nextOffset: null, conversationScoped: scoped && !!window.conversation, aliasRevision: 1,
+          breadcrumbs: [{ kind: "root", nodeId: "root" }, ...folders.filter(folder => folder.nodeId === a.nodeId)],
           groupCounts: { projects: 0, conversations: 24, unlinked: 0 },
         };
         if (a.searchIn) {
@@ -106,7 +142,8 @@ function host({ source, aux, dark }) {
       case "iris_app_detail": {
         if (window.holdDetail) { window.reading = true; return; }
         const image = images.find(it => it.sha256 === a.sha256);
-        return ok({ ...image, image, userTitle: image.title, sources: [{ client: "test", originalName: "底部.png" }],
+        return ok({ ...image, image, userTitle: image.title, noteRev: "a".repeat(64), metadataTruncated: {},
+          sources: [{ client: "test", originalName: "底部.png" }],
           obsTotal: 6, observations: images.slice(0, 6).map(it => ({
             level: "overview", region: "full", recordedAt: date, text: it.title,
           })) });
@@ -122,13 +159,33 @@ const browser = await chromium.launch({
   channel: "msedge", headless: true, ignoreDefaultArgs: ["--hide-scrollbars"],
   args: ["--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"],
 });
-const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"), http: [], cases: [], touch: [] };
+const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"),
+  http: [], cases: [], touch: [], workspaces: [] };
 
 async function offlineContext(width, height, hasTouch = false) {
   const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height }, hasTouch });
   await context.route(/^https?:/i, route => { report.http.push(route.request().url()); return route.abort(); });
   context.setDefaultTimeout(4500);
   return context;
+}
+
+// Visibility alone misses opacity:0 and a sibling blocking pointer events.
+async function checkPencil(folder, expected) {
+  const state = await folder.locator(".alias-rename").evaluate(button => {
+    const style = getComputedStyle(button);
+    const rect = button.getBoundingClientRect();
+    return [Number(style.opacity), style.pointerEvents !== "none",
+      button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))];
+  });
+  assert.deepEqual(state, expected ? [1, true, true] : [0, false, false]);
+}
+
+async function noOverflow(f, selectors) {
+  const overflow = await f.evaluate(selectors => ["html", "#top", "main", ...selectors].filter(selector => {
+    const el = document.querySelector(selector);
+    return !el?.clientWidth || el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth + 1;
+  }), selectors);
+  assert.deepEqual(overflow, []);
 }
 
 // P2-04: no mouse movement, focus or first tap on the card to reveal its buttons.
@@ -141,6 +198,14 @@ async function checkTouch(aux) {
     await page.evaluate(host, { source: html, aux });
     const f = page.frameLocator("iframe");
     await f.locator(".tile").first().waitFor();
+    if (aux) await f.locator("#up").tap();
+    const folder = f.locator("[data-layout=grid] .folder").first();
+    await folder.waitFor();
+    assert.ok(await folder.evaluate(el => !el.matches(":hover,:focus-within")));
+    await checkPencil(folder, true);
+    await folder.locator(".alias-rename").tap();
+    await f.locator(".alias-cancel").tap();
+    await f.locator(".alias-dialog").waitFor({ state: "hidden" });
     await f.locator("#overview").tap();
     const tiles = f.locator("[data-layout=album] .tile");
     await tiles.first().locator("img").waitFor();
@@ -178,7 +243,7 @@ async function check(width, height, aux) {
   const errors = [], tag = (aux ? "aux-" : "global-") + width + "x" + height;
   let page, f;
   const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-  const shot = name => page.screenshot({ path: join(out, tag + "-" + name + ".png") });
+  const shot = name => page.screenshot({ path: join(out, tag + "-" + name + ".png"), animations: "disabled" });
   const start = async source => {
     page = await context.newPage();
     page.on("pageerror", error => errors.push(error.message));
@@ -220,7 +285,49 @@ async function check(width, height, aux) {
           return css.borderWidth === "0px" && css.backgroundColor === "rgba(0, 0, 0, 0)" && button.querySelector("svg");
         });
     }));
+    // Focus the frame before counting: a window focus is itself a host
+    // identity notification. The local refresh must issue only a list read.
+    await f.focus("#nav-refresh");
+    await paint();
+    const calls = await page.evaluate(() => window.calls);
+    await f.click("#nav-refresh");
+    await page.waitForFunction(n => window.calls.list > n, calls.list);
+    await f.waitForSelector("#nav-refresh:enabled");
+    await paint();
+    assert.equal(await page.evaluate(() => window.lastList.refresh), true);
+    assert.deepEqual(await page.evaluate(() => window.calls), { ...calls, list: calls.list + 1 });
     await shot("navigation");
+    if (width === 360) {
+      await noOverflow(f, ["#gallery", "#nav", "#address", "#crumbs"]);
+      await f.click("#settings-toggle");
+      await f.waitForSelector("#settings-back:enabled");
+      assert.equal(await f.getAttribute("body", "data-page"), "settings");
+      assert.equal(await f.getAttribute("#settings-toggle", "aria-current"), "page");
+      assert.ok(await f.isDisabled("#refresh"));
+      assert.ok(await f.isHidden("#gallery") && await f.isHidden("#capture"));
+      await noOverflow(f, ["#settings", "#settings-content"]);
+      if (aux) {
+        assert.ok(await f.isHidden("#health-toggle"));
+        assert.equal(await f.locator("#health > *").count(), 0);
+        assert.ok(await f.isHidden("#settings-nav"));
+        assert.equal(await f.locator("#settings-content > section:visible").count(), 3);
+        assert.match(await f.textContent("#settings-budget"), /请在完整版的「健康与日志」中清理缓存/);
+        await f.locator("#hover-dwell").scrollIntoViewIfNeeded();
+      } else {
+        await f.click("#settings-nav-cache");
+        await f.waitForSelector("#settings-health");
+      }
+      await noOverflow(f, ["#settings", "#settings-content"]);
+      await shot("settings");
+      await f.click("#settings-back");
+      await f.waitForSelector("#gallery .tile");
+      await paint();
+      assert.equal(await f.isVisible("#capture"), aux);
+      assert.ok(await f.isEnabled("#refresh"));
+      assert.equal(await page.evaluate(() => window.calls.list), calls.list + 1);
+      assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
+      await noOverflow(f, ["#nav", "#address", "#crumbs"]);
+    }
     await f.click("#overview");
     await f.waitForSelector('[data-layout=album] .tile img');
     await paint();
@@ -374,6 +481,22 @@ async function check(width, height, aux) {
     assert.equal(await f.textContent(".group"), "对话 24");
     assert.ok(await f.evaluate(() => getComputedStyle(document.querySelector(".tile-frame"), "::before").clipPath.startsWith("polygon")));
     await shot("folders");
+    if (width === 1280 && height === 800) {
+      const folder = f.locator(".folder").first();
+      await page.mouse.move(0, 0);
+      await checkPencil(folder, false);
+      await folder.locator(".tile-open").hover();
+      await checkPencil(folder, true);
+      await page.mouse.move(0, 0);
+      await folder.locator(".tile-open").focus();
+      await page.keyboard.press("Tab");
+      assert.ok(await folder.locator(".alias-rename").evaluate(el => el.matches(":focus-visible")));
+      await checkPencil(folder, true);
+      await page.keyboard.press("Enter");
+      await f.waitForSelector(".alias-dialog[open]");
+      await page.keyboard.press("Escape");
+      await f.waitForSelector(".alias-dialog", { state: "hidden" });
+    }
     await f.click("#filter-toggle");
     await paint();
     const panel = await f.evaluate(() => {
@@ -402,6 +525,7 @@ async function check(width, height, aux) {
     await f.click(aux ? "#home" : ".tile-open");
     await f.waitForSelector(".tile:not(.folder) img");
     await paint();
+    if (width === 360) await noOverflow(f, ["#nav", "#address", "#crumbs"]);
     const rows = await measure();
     assert.equal(rows.height, 46);
     assert.equal(rows.in600, 13);
@@ -586,12 +710,177 @@ async function check(width, height, aux) {
   } finally { await context.close(); }
 }
 
+async function checkWorkspace(width, height) {
+  const tag = "workspace-" + width + "x" + height;
+  const context = await offlineContext(width, height);
+  const page = await context.newPage(), errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const shot = name => page.screenshot({ path: join(out, tag + "-" + name + ".png"), animations: "disabled" });
+  const desktop = height > 500, mismatch = width === 1920;
+  try {
+    await page.evaluate(host, { source: html, aux: false, mismatch });
+    await page.frameLocator("iframe").locator(".folder").first().waitFor();
+    const f = page.frames()[1];
+    const focus = selector => f.evaluate(s => document.activeElement.matches(s), selector);
+    const viewerState = () => f.evaluate(() => {
+      const get = selector => document.querySelector(selector), img = get(".viewer-stage img");
+      return { src: img.src, transform: img.style.transform, zoom: get(".viewer-reading").textContent,
+        roi: get(".viewer-status").textContent, outline: get(".viewer-outline").style.cssText,
+        draft: get(".metadata-userTitle").value, scroll: get(".viewer-info").scrollTop };
+    });
+    assert.equal(await page.evaluate(() => window.version), "0.4.1");
+    assert.ok(await f.isHidden("#boot"));
+    assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
+    let before, settingsCalls;
+    if (desktop) {
+      await f.click(".folder .tile-open");
+      await f.click(".tile:not(.folder) .tile-open");
+      await f.waitForSelector(".viewer-stage img");
+      await f.click('.viewer-toolbar [aria-label="放大"]');
+      await f.click('.viewer-toolbar [aria-label="框选"]');
+      const stage = await f.locator(".viewer-stage").boundingBox();
+      const x = stage.x + stage.width / 2, y = stage.y + stage.height / 2;
+      await page.mouse.move(x - 90, y - 65);
+      await page.mouse.down();
+      await page.mouse.move(x + 50, y + 35, { steps: 5 });
+      await page.mouse.up();
+      await f.waitForSelector(".viewer-outline");
+      await f.click(".metadata-edit");
+      await f.fill(".metadata-userTitle", "未保存的标题");
+      await f.locator(".viewer-info").evaluate(el => el.scrollTop = 240);
+      before = await viewerState();
+      assert.equal(before.zoom, "125%");
+      assert.match(before.roi, /^选区 /);
+      assert.ok(before.scroll > 0);
+      await f.click("#settings-toggle");
+      await f.waitForSelector("#settings-back:enabled");
+      const nav = await f.locator("#settings-nav").boundingBox();
+      const content = await f.locator("#settings-content").boundingBox();
+      assert.ok(nav.width >= 200 && nav.width <= 240 && content.x > nav.x + nav.width &&
+        content.width > 0 && content.width <= 840);
+      await f.fill("#vault-dir", "/fixture/draft");
+      await f.click("#vault-preview");
+      await f.check("#vault-create");
+      assert.ok(await f.isEnabled("#vault-switch"));
+      await shot("settings");
+      await f.click("#settings-nav-cache");
+      settingsCalls = await page.evaluate(() => window.calls.settings);
+      await f.click("#settings-health");
+    } else await f.click("#health-toggle");
+    await f.waitForSelector(".health-more:enabled");
+    assert.equal(await f.getAttribute("#health-toggle", "aria-current"), "page");
+    assert.ok(await f.isDisabled("#refresh"));
+    assert.ok(await f.isHidden("#boot") && await f.isHidden("#gallery") &&
+      await f.isHidden("#settings") && await f.isHidden("#viewer"));
+    if (desktop) {
+      assert.ok(await focus(".health-maintenance"));
+      assert.ok(await f.locator(".clear-both").evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.left + 12, r.top + 12));
+      }));
+    }
+    const bounds = () => f.evaluate(() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      const top = rect("#top"), main = rect("main"), health = rect("#health");
+      const left = rect(".health-overview"), right = rect(".health-history");
+      return { top: top.bottom, main: main.top, end: main.bottom, gap: main.height - health.height,
+        columns: left.width >= 340 && left.width <= 460 && left.right < right.left &&
+          left.top === right.top && left.bottom === right.bottom && left.bottom >= innerHeight - 32 };
+    });
+    const layout = await bounds();
+    assert.ok(layout.columns && layout.top === layout.main && layout.end === height &&
+      layout.gap >= 0 && layout.gap <= 52, JSON.stringify(layout));
+    await noOverflow(f, ["#health", ".health-overview", ".health-history", ".health-scroll"]);
+    if (mismatch) {
+      await f.click("#dismiss-update");
+      const resized = await bounds();
+      assert.ok(resized.columns && resized.top < layout.top && resized.main === resized.top && resized.end === height);
+    }
+    await shot("overview");
+    // The user can reach every action even at 500 px tall. Trial clicks
+    // scroll and hit-test without committing a cache-clear request.
+    for (const name of ["crops", "thumbs", "both"]) await f.locator(".clear-" + name).click({ trial: true });
+    assert.equal(await page.evaluate(() => window.calls.manage), 0);
+    await f.click(".health-verify");
+    const last = f.locator(".health-report li").last();
+    await last.waitFor();
+    await last.scrollIntoViewIfNeeded();
+    assert.equal(await last.textContent(), "fixture warning 18");
+    assert.ok(await last.evaluate(el => {
+      const rect = el.getBoundingClientRect(), pane = el.closest(".health-overview").getBoundingClientRect();
+      return rect.top >= pane.top && rect.bottom <= pane.bottom && rect.bottom <= innerHeight;
+    }));
+    await shot("verify");
+    await f.selectOption(".health-event", "inspect");
+    const scroll = await f.evaluate(() => {
+      const get = selector => document.querySelector(selector);
+      const stats = get(".health-overview"), logs = get(".health-scroll");
+      const bottom = stats.scrollTop;
+      logs.scrollTop = 360;
+      const independent = bottom > 0 && stats.scrollTop === bottom && logs.scrollTop === 360;
+      stats.scrollTop = 125;
+      const fixed = [".health-filters", ".health-counter", ".health-more"].every(selector => {
+        const rect = get(selector).getBoundingClientRect();
+        return rect.top >= get("#top").getBoundingClientRect().bottom && rect.bottom <= innerHeight;
+      });
+      const sticky = get(".health-scroll th").getBoundingClientRect().top - logs.getBoundingClientRect().top;
+      return { bottom, independent, fixed, sticky, left: stats.scrollTop, right: logs.scrollTop };
+    });
+    assert.ok(scroll.independent && scroll.fixed && Math.abs(scroll.sticky) < 3 &&
+      scroll.left === 125 && scroll.right === 360, JSON.stringify(scroll));
+    await shot("independent-scroll");
+    if (desktop) {
+      await f.click(".health-back");
+      await f.waitForSelector("#settings-health");
+      assert.ok(await focus("#settings-health"));
+      assert.equal(await f.getAttribute("#settings-nav-cache", "aria-current"), "page");
+      await f.click("#settings-nav-vault");
+      assert.equal(await f.inputValue("#vault-dir"), "/fixture/draft");
+      assert.ok(await f.isHidden("#create-option") && !await f.isChecked("#vault-create") && await f.isDisabled("#vault-switch"));
+      assert.equal(await page.evaluate(() => window.calls.settings), settingsCalls);
+      await f.click("#settings-back");
+      await f.waitForSelector(".viewer-outline");
+      assert.ok(await focus("#settings-toggle"));
+      assert.deepEqual(await viewerState(), before);
+      assert.equal(await page.evaluate(() => window.calls.detail), 1);
+      await shot("resume");
+      await page.keyboard.press("Escape");
+      await f.waitForSelector(".viewer-outline", { state: "hidden" });
+      assert.ok(await f.isVisible("#viewer"));
+      await page.keyboard.press("Alt+ArrowLeft");
+      await f.waitForFunction(() => document.activeElement.matches(".tile:not(.folder) .tile-open"));
+    } else {
+      await f.click("#settings-toggle");
+      await f.waitForSelector("#settings-back:enabled");
+      await page.keyboard.press("Escape");
+      await f.waitForSelector(".health-more");
+      assert.equal(await f.inputValue(".health-event"), "inspect");
+      assert.equal(await f.locator(".health-overview").evaluate(el => el.scrollTop), scroll.left);
+      assert.equal(await f.locator(".health-scroll").evaluate(el => el.scrollTop), scroll.right);
+      await f.click(".health-more");
+      await f.waitForSelector(".health-scroll tbody tr:nth-child(51)");
+      assert.equal(await page.evaluate(() => window.calls.logs), 2);
+    }
+    assert.deepEqual(await page.evaluate(() => window.failures), []);
+    assert.deepEqual(errors, []);
+    report.workspaces.push({ tag, layout, scroll, zoom: before?.zoom, roi: before?.roi });
+    console.log(tag, "independent scroll", scroll.left, scroll.right, before?.zoom ?? "log cursor");
+  } catch (error) {
+    console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
+    await shot("failure");
+    throw error;
+  } finally { await context.close(); }
+}
+
 try {
+  for (const [w, h] of [[1440, 900], [1920, 1080], [1280, 500]]) await checkWorkspace(w, h);
   for (const aux of [true, false]) await checkTouch(aux);
   for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
     for (const aux of [true, false]) await check(w, h, aux);
   }
   assert.deepEqual(report.http, []);
+  console.log("Passed:", report.cases.length, "gallery,", report.touch.length, "touch,", report.workspaces.length,
+    "workspace;", report.http.length, "HTTP requests");
 } finally {
   writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));
   await browser.close();

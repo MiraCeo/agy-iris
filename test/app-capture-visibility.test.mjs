@@ -91,7 +91,7 @@ test("P2-05: document paste and file drops cannot create invisible upload jobs w
     starts.push([name, args.via]);
     throw new Error("stop before transfer");
   });
-  const [, drop, jobs] = root.children;
+  const [picker, drop, jobs] = root.children;
   const file = new File(["test"], "demo.png", { type: "image/png" });
   function dispatch(type) {
     const data = { types: ["Files"], files: [file] };
@@ -108,14 +108,49 @@ test("P2-05: document paste and file drops cannot create invisible upload jobs w
   dispatch("dragover");
   assert.equal(drop.classList.contains("is-dragging"), false);
   dispatch("drop");
+  picker.files = [file];
+  picker.value = "demo.png";
+  picker.onchange();
+  assert.equal(picker.value, "");
+  capture.setHidden(false);
+  doc.hidden = true;
+  picker.onchange();
+  doc.hidden = false;
   await tick();
   assert.equal(jobs.children.length, 0);
   assert.deepEqual(starts, []);
-  capture.setHidden(false);
+  picker.onchange();
+  await tick();
   assert.ok(dispatch("paste"));
   await tick();
   assert.ok(dispatch("dragover"));
   assert.ok(dispatch("drop"));
   await tick();
-  assert.deepEqual(starts, [["ingest_begin", "app-paste"], ["ingest_begin", "app-drop"]]);
+  assert.deepEqual(starts, [["ingest_begin", "app-picker"], ["ingest_begin", "app-paste"], ["ingest_begin", "app-drop"]]);
+});
+
+test("navigating away after commit leaves the upload receipt intact and never replays or cancels it", async t => {
+  let committed, release;
+  const started = new Promise(resolve => { committed = resolve; });
+  const calls = [];
+  const { root, capture } = setup(t, async name => {
+    calls.push(name);
+    if (name === "ingest_begin") return { uploadId: "fixture" };
+    if (name === "ingest_chunk") return { nextOffset: 3 };
+    if (name === "ingest_commit") {
+      committed();
+      return new Promise(resolve => { release = resolve; });
+    }
+    throw new Error("unexpected " + name);
+  });
+  const [picker, , jobs] = root.children;
+  picker.files = [new File(["raw"], "fixture.png", { type: "image/png" })];
+  picker.onchange();
+  await started;
+  capture.setHidden(true);
+  release({ sha256: "a".repeat(64), noteCommitted: true, pendingRecovery: true });
+  await tick();
+  capture.setHidden(false);
+  assert.match(jobs.children[0].children[1].textContent, /已入库.*恢复/);
+  assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit"]);
 });

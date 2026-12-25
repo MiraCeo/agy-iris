@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
 import { auditStatus, createHealth, filterOperations, logRow, renderSummary, requestLogPage } from "../app/health.mjs";
 import { setLocale, t as translate } from "../app/i18n.mjs";
 import { dom, find } from "./app-fixture.mjs";
@@ -63,7 +64,7 @@ test("activity rows translate diagnostics in the event cell in place and leave l
   }
 });
 
-test("P2-08: the drawer passes the snapshot cursor and never derives an offset from filtered entries", async () => {
+test("P2-08: Health passes the snapshot cursor and never derives an offset from filtered entries", async () => {
   const requests = [];
   const call = async (tool, args) => {
     requests.push([tool, args]);
@@ -120,19 +121,108 @@ test("health events, verification and warning counters follow the selected langu
   assert.equal(auditStatus({ ok: false }).title, "校验未通过");
 });
 
-test("P2-04: disabled health toggle refuses opening or firing epochless health/logs calls", () => {
-  const listeners = new Map(), attrs = new Map();
-  let calls = 0;
-  const toggle = {
-    disabled: true,
-    setAttribute: (k, v) => attrs.set(k, v),
-    addEventListener: (k, fn) => listeners.set(k, fn),
-    removeEventListener: k => listeners.delete(k),
-  };
-  const root = { id: "health", hidden: true, append() {}, replaceChildren() {} };
-  const health = createHealth({ root, toggle, call: async () => { calls++; return {}; } });
-  listeners.get("click")();
+test("Health loads lazily and preserves both scroll positions, filters and log cursor on Back", async t => {
+  const { health: root } = dom(t);
+  const calls = [];
+  let backs = 0;
+  const health = createHealth({
+    root, onBack: () => backs++,
+    async call(name, args) {
+      calls.push([name, args]);
+      if (name === "health") return { warnings: [] };
+      const item = { recordedAt: "2026-01-01T00:00:00.000Z", event: args.cursor ? "crop" : "inspect", ok: true };
+      return { items: [item], total: 2, nextCursor: args.cursor ? null : "snapshot:anchor" };
+    },
+  });
+  health.setCacheClear(true);
+  assert.deepEqual(calls, []);
+  assert.equal(root.children.length, 0);
+  health.show();
+  await tick();
+  const get = name => root.querySelector(".health-" + name);
+  assert.equal(document.activeElement, get("back"));
+  get("event").value = "crop";
+  get("outcome").value = "success";
+  get("event").onchange();
+  assert.match(get("counter").textContent, /匹配 0 条/);
+  get("overview").scrollTop = 135;
+  get("scroll").scrollTop = 345;
+  health.hide();
   assert.equal(root.hidden, true);
-  assert.equal(calls, 0);
+  await get("refresh").onclick();
+  await get("more").onclick();
+  health.show();
+  assert.equal(get("event").value, "crop");
+  assert.equal(get("outcome").value, "success");
+  assert.equal(get("overview").scrollTop, 135);
+  assert.equal(get("scroll").scrollTop, 345);
+  assert.equal(get("more").hidden, false);
+  await get("more").onclick();
+  assert.equal(get("more").hidden, true);
+  assert.match(get("counter").textContent, /匹配 1 条.*2 \/ 2/);
+  assert.deepEqual(calls, [
+    ["health", { mode: "summary" }], ["logs", { limit: 100 }], ["logs", { limit: 100, cursor: "snapshot:anchor" }],
+  ]);
+  get("back").onclick();
+  assert.equal(backs, 1);
+  health.destroy();
+  health.show();
+  assert.equal(root.hidden, true);
+  assert.equal(root.children.length, 0);
+  assert.equal(calls.length, 3);
+});
+
+test("Health retains a single verify or clear task across navigation without scrolling a hidden page", async t => {
+  const { health: root } = dom(t);
+  const calls = [];
+  let release;
+  const health = createHealth({
+    root,
+    async call(name, args) {
+      calls.push(args.mode ?? args.action ?? name);
+      if (name === "logs") return { items: [], total: 0 };
+      if (args.mode === "summary") return { warnings: [] };
+      return new Promise(resolve => { release = resolve; });
+    },
+  });
+  health.setCacheClear(true);
+  health.show({ cache: true });
+  assert.equal(document.activeElement, root.querySelector(".health-maintenance"));
+  await tick();
+  const verify = root.querySelector(".health-verify"), report = root.querySelector(".health-report");
+  const clear = find(root, "btn clear-both");
+  let scrolls = 0;
+  report.scrollIntoView = () => scrolls++;
+  const pending = verify.onclick();
+  assert.equal(scrolls, 1);
+  health.hide();
+  health.show();
+  assert.equal(clear.disabled, true);
+  await verify.onclick();
+  await clear.onclick();
+  health.hide();
+  const other = document.createElement("button");
+  other.focus();
+  release({ ok: true, warnings: [] });
+  await pending;
+  assert.equal(scrolls, 1);
+  assert.equal(document.activeElement, other);
+  assert.deepEqual(calls, ["summary", "logs", "verify"]);
+  assert.equal(report.children[0].dataset.tone, "ok");
+  await clear.onclick();
+  health.show();
+  const clearing = clear.onclick();
+  health.hide();
+  health.show();
+  assert.equal(verify.disabled, true);
+  await clear.onclick();
+  await verify.onclick();
+  health.hide();
+  other.focus();
+  release({ partial: false });
+  await clearing;
+  assert.equal(document.activeElement, other);
+  assert.equal(verify.disabled, false);
+  assert.deepEqual(calls, ["summary", "logs", "verify", "clearCache", "summary", "logs"]);
   health.destroy();
 });

@@ -2,7 +2,7 @@ import { button, el, icon } from "./ui.mjs";
 import { queuePreview } from "./queue-preview.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
 import { bind, msg, setText } from "./i18n.mjs";
-import { formatPillLabel, formatQueueName } from "./pills.mjs";
+import { formatPillLabel, formatPlaceholder, formatQueueName } from "./pills.mjs";
 
 const warmLabels = {
   warming: msg("预热中"), ready: msg("就绪"), cold: msg("冷回退"), direct: msg("直读"),
@@ -62,7 +62,10 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     cover.append(badge);
     const name = el("bdi", "queue-name");
     main.append(cover, name);
-    img.onload = bindPreview(main, item, () => item.title, () => img.complete && { img, located: entry.located });
+    img.onload = bindPreview(main, item, () => formatPlaceholder(item), () => img.complete && {
+      img, located: entry.located,
+      originalName: item.nameKind === "clipboard" || item.nameKind === "screenshot" ? item.title : null,
+    });
     const label = () => formatPillLabel(item);
     const removeLabel = msg("移除 {0}", label);
     const drop = button("x", removeLabel, () => remove(item.key));

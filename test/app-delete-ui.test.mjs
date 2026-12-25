@@ -11,7 +11,7 @@ const sha256 = "012abc345def" + "a".repeat(52), short = sha256.slice(0, 12);
 const valid = {
   ok: true, action: "previewDelete", sha256, shortId: sha256.slice(0, 8), confirmShortId: short,
   width: 2048, height: 1536, bytes: 2100457, userTitle: "设置", aiTitle: "<img>user content",
-  originalNames: ["first.png", "second.png"], projects: ["Group A", "Group B"],
+  originalNames: ["image.png", "Screenshot (1).png"], projects: ["Group A", "Group B"],
   conversationIds: ["123", "x".repeat(4096) + "-tail"], conversationAliases: [null, "Alias <B>"],
   sourceCount: 3, observationCount: 13, protectedCropCount: 0, protectedCropRetryAfterMs: 0,
   noteRev: "b".repeat(64), expiresInMs: 120000,

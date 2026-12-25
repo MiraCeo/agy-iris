@@ -103,6 +103,8 @@ test("symmetric history keeps layout, alternate, pagination, filters and draft i
   n.list.onclick();
   n.client.value = "iris";
   await type(n, "封面");
+  n.sortBy.value = "bytes";
+  await n.sortBy.onchange();
   await n.more.onclick();
   await n.world.onclick();
   await n.more.onclick();
@@ -136,6 +138,15 @@ test("symmetric history keeps layout, alternate, pagination, filters and draft i
   await n.folders.onclick();
   assert.equal(n.images.dataset.layout, "list");
   assert.equal(n.query.value, "封面");
+  assert.equal(n["gallery-scroll"].scrollTop, 273);
+  assert.equal(calls.at(-1).offset, 1);
+  await n["nav-refresh"].onclick();
+  const fresh = calls.at(-1);
+  assert.deepEqual([fresh.nodeId, fresh.refresh, fresh.offset, fresh.snapshotId], ["pc", true, 0, undefined]);
+  assert.deepEqual([fresh.query, fresh.client, fresh.sortBy], ["封面", "iris", "bytes"]);
+  assert.equal(n["gallery-scroll"].scrollTop, 0);
+  assert.equal(n.images.dataset.layout, "list");
+  assert.ok(!n.back.disabled && !n.forward.disabled);
   await n.world.onclick();
   assert.equal(calls.at(-2).snapshotId, "world");
   assert.equal(calls.at(-2).offset, 2);
@@ -692,6 +703,10 @@ test("IME suppresses intermediate requests, local/world retains the query and di
   assert.equal(n.deep.disabled, true);
   n.query.oncompositionstart();
   n.query.value = "xiang";
+  assert.equal(n["nav-refresh"].disabled, true);
+  const count = calls.length;
+  await n["nav-refresh"].onclick();
+  assert.equal(calls.length, count);
   n.query.oninput();
   n.query.onkeydown({ key: "Enter", isComposing: true });
   assert.equal(pending.size, 0);
@@ -700,6 +715,7 @@ test("IME suppresses intermediate requests, local/world retains the query and di
   n.query.oninput();
   assert.equal(pending.size, 1);
   await [...pending][0]();
+  assert.equal(n["nav-refresh"].disabled, false);
   assert.equal(calls.at(-1).nodeId, "pc");
   assert.equal(n.local.textContent, "此对话");
   assert.equal(n.deep.disabled, false);
@@ -780,6 +796,51 @@ test("deep search: stop aborts current read, resume uses its unconsumed offset a
   assert.equal(n.scan.hidden, true);
   assert.equal(n.pages.hidden, true);
   assert.ok(find(n.images, "tile"));
+});
+
+test("address refresh restarts a stopped deep scan without committing IME text; stale completion cannot unlock the new read", async t => {
+  const held = [];
+  const { nodes: n, calls, gallery } = setup(t, a => {
+    if (!a.searchIn) return rows(a.view === "folders" ? [thread] : []);
+    if (!a.offset && !a.refresh) return rows([], { scanned: 2, totalCandidates: 9, nextOffset: 2, snapshotId: "old" });
+    return new Promise(resolve => held.push(resolve));
+  });
+  const button = n["nav-refresh"];
+  await gallery.refresh();
+  await find(n.images, "tile-open").onclick();
+  await type(n, "已提交");
+  n.deep.checked = true;
+  const old = n.deep.onchange();
+  await tick();
+  assert.equal(button.disabled, true);
+  assert.equal(calls.at(-1).offset, 2);
+  n.stop.onclick();
+  assert.equal(button.disabled, false);
+  await n.overview.onclick();
+  await n.folders.onclick();
+  assert.equal(n.stop.textContent, "继续检查");
+  assert.equal(button.disabled, false, "returning to a stopped scan owns no pending read");
+  n.query.oncompositionstart();
+  assert.equal(button.disabled, true);
+  n.query.value = "草稿";
+  n.query.oncompositionend();
+  assert.equal(button.disabled, false);
+  const fresh = button.onclick();
+  const { refresh, offset, snapshotId, query, searchIn } = calls.at(-1);
+  assert.deepEqual([refresh, offset, snapshotId, query, searchIn], [true, 0, undefined, "已提交", "all"]);
+  assert.equal(n.query.value, "草稿");
+  assert.equal(n.stop.textContent, "停止");
+  assert.equal(button.disabled, true);
+  held[0](rows([]));
+  await old;
+  assert.equal(button.disabled, true);
+  const count = calls.length;
+  await button.onclick();
+  assert.equal(calls.length, count);
+  held[1](rows([image], { scanned: 9, totalCandidates: 9, scanComplete: true, snapshotId: "fresh" }));
+  await fresh;
+  assert.equal(button.disabled, false);
+  assert.ok(find(n.images, "tile-open"));
 });
 
 test("a stopped folder scan and unsubmitted text survive up/back/forward, tab switches and scope alternation", async t => {
@@ -893,6 +954,71 @@ test("scope-specific order survives widening, expired snapshots restart once, an
   await n.more.onclick();
   assert.equal(calls.at(-1).snapshotId, "new");
 });
+
+test("address refresh is list-only with a live queue and supersedes a pending top refresh", async t => {
+  const server = { settings: { vaultDir: "/fixture", revision: 1, vaultEpoch: 1, locale: "auto", hoverDwellMs: 400 } };
+  const { n, samples, barriers, reads, updates, lists } = await mountApp(t, { aux: true, server });
+  await n.up.onclick();
+  for (let i = 0; i < 3; i++) await find(n.images, "tile-open").onclick();
+  assert.equal(n.capture.dataset.queued, "true");
+  const effects = () => [samples.length, barriers.settings.length, reads.length, updates.length];
+  const before = effects(), count = lists.length;
+  server.settings.revision++;
+  for (const key of ["F5", "r"]) {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), { key, ctrlKey: key === "r" });
+    document.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+  }
+  await n["nav-refresh"].onclick();
+  assert.deepEqual(effects(), before);
+  assert.equal(lists.length, count + 1);
+  assert.equal(lists.at(-1).nodeId, "pc");
+  assert.equal(lists.at(-1).refresh, true);
+  assert.equal(find(n.images, "tile-open").attributes["aria-pressed"], "true");
+  barriers.holdOpen = true;
+  const top = n.refresh.onclick();
+  await tick();
+  assert.equal(samples.length, before[0] + 1);
+  await n["nav-refresh"].onclick();
+  barriers.release();
+  await top;
+  assert.equal(barriers.settings.length, before[1] + 1, "top refresh still observes changed settings");
+  assert.equal(lists.length, count + 2, "the older top refresh must not refresh the page again");
+});
+
+for (const hidden of [false, true]) {
+  test("address refresh cannot retry a failed host check during a " + (hidden ? "hidden" : "visible") + " scan", async t => {
+    const server = { replyQuery: true };
+    const { n, barriers, change, samples, lists, cancelled } = await mountApp(t, { aux: true, server });
+    await type(n, "详情");
+    n.deep.checked = true;
+    await n.deep.onchange();
+    server.replyQuery = false;
+    const pending = n["nav-refresh"].onclick();
+    await tick();
+    const count = lists.length;
+    if (hidden) {
+      document.hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    barriers.failOpen = true;
+    change("B");
+    await tick();
+    assert.ok(cancelled.includes(barriers.stale.id));
+    barriers.stale.finish();
+    await pending;
+    assert.equal(n["nav-refresh"].disabled, true);
+    await n["nav-refresh"].onclick();
+    assert.deepEqual(samples, ["A", "B"]);
+    assert.equal(lists.length, count);
+    if (hidden) change("B", "visible");
+    else await n.refresh.onclick();
+    await tick();
+    assert.equal(n["nav-refresh"].disabled, false);
+    assert.deepEqual(samples, ["A", "B", "B"]);
+    assert.equal(lists.at(-1).query, undefined, "the old conversation's scan cannot resume");
+  });
+}
 
 test("6.3 P2-01: stop wins over an earlier top refresh waiting for the same host on the same tab", async t => {
   const { n, lists, barriers, cancelled } = await mountApp(t);
@@ -1385,7 +1511,6 @@ test("6.3 P1-01: an unsampled switch invalidates a queued detail and its return 
   assert.equal(n.viewer.hidden, true);
   assert.deepEqual(samples, ["A", "A", "A"]);
   assert.equal(details.length, 0);
-  n.viewer.mutated();
   barriers.reveals.slice(1).forEach(job => job.finish());
   await Promise.all([...reveals, pending]);
   assert.equal(lists.at(-1).view, "folders");
@@ -1550,7 +1675,6 @@ test("P1-01: global A → B → A invalidates pending detail, late responses and
   const first = button.onclick();
   await tick();
   document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
-  n.viewer.mutated();
   await first;
   assert.ok(frames.length, "detail return has not painted yet");
   const second = button.onclick();
@@ -1559,7 +1683,6 @@ test("P1-01: global A → B → A invalidates pending detail, late responses and
   change("B");
   await tick();
   assert.equal(n.viewer.hidden, true);
-  n.viewer.mutated();
   change("A", "tool");
   await tick();
   assert.deepEqual(cancelled, details.map(row => row.id));

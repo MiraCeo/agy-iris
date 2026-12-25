@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import { setLocale } from "../app/i18n.mjs";
+import { setLocale, t as translate } from "../app/i18n.mjs";
 import { find, mountApp } from "./app-fixture.mjs";
 
 const policy = {
@@ -15,37 +15,6 @@ const ok = data => ({ content: [], structuredContent: { ok: true, data } });
 const fail = code => ({ content: [], isError: true, structuredContent: { ok: false, error: { code } } });
 const text = node => [node.textContent, ...(node.children ?? []).map(text)].join(" ").trim();
 const clear = (n, target) => find(n.health, "btn clear-" + target);
-
-// The drawer parses its own trusted HTML lazily. Supply only the selectors
-// actually present in that shell; the real code builds all dynamic controls.
-function drawer(t) {
-  const make = document.createElement;
-  const previous = globalThis.Option;
-  globalThis.Option = function (_, value) { return { ...make(), value }; };
-  t.after(() => { if (previous) globalThis.Option = previous; else delete globalThis.Option; });
-  document.createDocumentFragment = make;
-  document.createElement = tag => {
-    const node = make();
-    if (tag === "dialog") {
-      const fields = new Map();
-      node.showModal = () => { node.open = true; };
-      node.close = () => { node.open = false; };
-      node.querySelector = selector => {
-        if (!node.innerHTML.includes(selector.startsWith(".") ? selector.slice(1) : "<" + selector)) return null;
-        if (!fields.has(selector)) {
-          const field = make();
-          field.className = selector.slice(1);
-          field.add = field.append;
-          field.rows = [];
-          fields.set(selector, field);
-          node.append(field);
-        }
-        return fields.get(selector);
-      };
-    }
-    return node;
-  };
-}
 
 async function mount(t, overrides = {}) {
   const writes = [], reads = [];
@@ -77,7 +46,6 @@ async function mount(t, overrides = {}) {
   };
   const app = await mountApp(t, { server });
   t.after(() => setLocale("zh"));
-  drawer(t);
   async function health() {
     app.n["health-toggle"].onclick();
     await tick();
@@ -111,19 +79,25 @@ test("Health gates cache writes on numeric capability 1 and revokes controls wit
 });
 
 test("Health and Settings show the same bilingual read-only policy, including zero and exact bytes", async t => {
-  const { n, health, reads, writes, settings } = await mount(t);
+  const { n, reads, writes, settings } = await mount(t);
   await n["settings-toggle"].onclick();
+  n["settings-nav-cache"].onclick();
   const budget = find(n["settings-budget"], "cache-policy");
   assert.ok(budget);
   assert.ok(!clear(n, "both"));
-  n["settings-close"].onclick();
-  await health();
+  assert.equal(n["settings-health"].hidden, false);
+  assert.deepEqual(reads, []);
+  n["settings-health"].onclick();
+  await tick();
+  assert.equal(n.health.hidden, false);
+  assert.equal(document.activeElement, n.health.querySelector(".health-maintenance"));
   const summary = find(n.health, "cache-policy");
   assert.ok(summary);
   for (const locale of ["zh", "en"]) {
     setLocale(locale);
     assert.equal(text(summary), text(budget));
-    assert.match(text(n["settings-budget"]), locale === "zh" ? /健康与日志/ : /Health & logs/);
+    assert.doesNotMatch(text(n["settings-budget"]), /请在完整版|full-page app/);
+    assert.equal(translate("前往健康与日志 →"), locale === "zh" ? "前往健康与日志 →" : "Open Health & Log →");
     assert.match(text(summary), locale === "zh" ? /只读.*83.*默认.*\b0\b.*环境变量.*10241 B.*显式/ :
       /read.only.*83.*default.*\b0\b.*env.*10241 B.*explicit/i);
     assert.match(text(n.health), locale === "zh" ? /保护.*11/ : /protected.*11/i);
@@ -287,7 +261,7 @@ test("Settings debounces live path checks, cancels obsolete drafts and never joi
   assert.equal(settings.some(row => row.action === "update"), false);
   dir.value = "/queued";
   dir.oninput();
-  n["settings-close"].onclick();
+  n["settings-back"].onclick();
   assert.equal(timers.size, 0);
 });
 

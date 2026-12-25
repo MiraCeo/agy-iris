@@ -664,6 +664,64 @@ test("cancelling after a project note is parsed and immediately retrying does no
   assert.equal(reads.mock.callCount(), 1);
 });
 
+test("only terse App rows carry bounded name hints; explicit titles, stored order and later meaningful names survive", async t => {
+  const screenshot = "Screenshot 2026-12-25 at 6.30.15 PM.png";
+  const { list, vault, keys, query } = setup(t, [
+    { userTitle: "image.png", originalNames: [screenshot] },
+    { aiTitle: "image.png", originalNames: ["real.png"] },
+    { originalNames: ["image.png", screenshot] },
+    { originalNames: [screenshot, "image.png"] },
+    { originalNames: ["image.png", "payment-error.png"] },
+    {},
+  ]);
+  const before = fs.readFileSync(vault.indexPath);
+  const reads = t.mock.method(IrisVault.prototype, "loadNoteDoc");
+  const full = await list(all);
+  const overview = await list(album("none"));
+  assert.deepEqual(overview.items.map(i => i.pillNameHint), [
+    { title: "image.png", nameKind: "name" },
+    { title: "image.png", nameKind: "name" },
+    { title: "image.png", nameKind: "clipboard" },
+    { title: screenshot, nameKind: "screenshot" },
+    { title: "payment-error.png", nameKind: "name" },
+    { title: keys[5].slice(0, 12), nameKind: "sha" },
+  ]);
+  assert.ok(overview.items.every(i => !("originalNames" in i) && !("userTitle" in i) && !("aiTitle" in i)));
+  assert.ok(full.items.every(i => !("pillNameHint" in i)));
+  assert.equal(reads.mock.callCount(), 0);
+  const model = query({ fields: ["title", "originalNames"] });
+  assert.deepEqual(model.items.map(i => i.title), full.items.map(i => i.title));
+  assert.deepEqual(model.items.map(i => i.title), overview.items.map(i => i.title));
+  assert.deepEqual(model.items.map(i => i.originalNames), full.items.map(i => i.originalNames));
+  assert.ok(model.items.every(i => !("pillNameHint" in i)));
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+});
+
+test("compact directory and overview rows keep name provenance and valid times without leaking the originals", async t => {
+  const epoch = "1970-01-01T00:00:00." + "0".repeat(270000) + "Z";
+  const { list } = setup(t, [
+    { firstSeenAt: epoch, userTitle: "image.png", originalNames: ["meaningful.png"] },
+    { firstSeenAt: "2026-02-30", fileMtime: epoch, originalNames: ["image.png"] },
+  ]);
+  for (const args of [all, album("none")]) {
+    const first = await list(args);
+    assert.equal(first.nextOffset, 1);
+    const second = await list({ ...args, snapshotId: first.snapshotId, offset: first.nextOffset });
+    assert.equal(second.nextOffset, null);
+    const [manual, paste] = [...first.items, ...second.items];
+    for (const item of [manual, paste]) {
+      assert.equal(item.truncated, true);
+      assert.equal(item.title, "image.png");
+      assert.ok(!("originalNames" in item) && !("userTitle" in item));
+    }
+    assert.deepEqual(manual.pillNameHint, { title: "image.png", nameKind: "name" });
+    assert.deepEqual(paste.pillNameHint, { title: "image.png", nameKind: "clipboard" });
+    assert.equal(manual.firstSeenAt, new Date(0).toISOString());
+    assert.equal(paste.firstSeenAt, null);
+    assert.equal(paste.fileMtime, new Date(0).toISOString());
+  }
+});
+
 test("oversized album rows retain distinct stable group identity, title and preview eligibility", async t => {
   const prefix = "项目".repeat(1000);
   const { list } = setup(t, [{ projects: [prefix + "1", prefix + "2"], bitDepth: 8, interlace: 0, exifOrientation: 1,
@@ -678,6 +736,9 @@ test("oversized album rows retain distinct stable group identity, title and prev
     const [item] = page.items;
     assert.equal(item.truncated, true);
     assert.match(item.title, /^相同的超长标题/);
+    assert.deepEqual(item.pillNameHint, { title: item.title, nameKind: "name" });
+    assert.ok(Buffer.byteLength(item.pillNameHint.title) <= 640);
+    assert.match(item.pillNameHint.title, /…$/);
     assert.equal(item.pixelOpsSupported, true);
     assert.equal(typeof item.browserPreviewEligible, "boolean");
     assert.ok(!("projects" in item) && !("summary" in item));

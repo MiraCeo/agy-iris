@@ -70,7 +70,7 @@ async function start() {
 // the new session's bridge or deliver an old ticket to its composer.
 function mount(aux, postNotice = null) {
   const scope = new AbortController();
-  let vaultEpoch, observer, initialSettings, aliases = false, metadata = false, canDelete = false, deleteGen;
+  let vaultEpoch, initialSettings, aliases = false, metadata = false, canDelete = false, deleteGen;
   function reload(notice = null) {
     if (disposed) return;
     dispose();
@@ -109,7 +109,10 @@ function mount(aux, postNotice = null) {
   }
   const loadImage = (args, signal) => readImage(call, args, signal);
   const view = get("viewer"), refresh = get("refresh");
+  const healthToggle = get("health-toggle"), settingsToggle = get("settings-toggle");
   let toastTimer, capture, gallery, viewer, health, active, disposed = false;
+  let page = "gallery", pageRevision = 0, booting = true, refreshing = false;
+  const backStack = [];
   // This value is owned exclusively by iris_app_open. Explorer nodes never
   // participate in queue selection, delivery preflight or consumption checks.
   let hostConversationId, hostEpoch = 0, issued = 0, observed = 0, syncTail;
@@ -127,11 +130,12 @@ function mount(aux, postNotice = null) {
 
   async function copyPath(path, conversation = false) {
     if (disposed) return;
+    const origin = page, revision = pageRevision;
     try {
       await navigator.clipboard.writeText(path);
       notify(msg(conversation ? "会话 ID 已复制" : "原图路径已复制"));
     } catch {
-      if (disposed) return;
+      if (disposed || origin !== page || revision !== pageRevision) return;
       // Clipboard permission may be unavailable inside sandboxed host frames.
       const prompt = el("dialog", "copy-dialog");
       const label = el("label", "", msg(conversation ? "请按 Ctrl+C 复制会话 ID" : "请按 Ctrl+C 复制原图路径"));
@@ -158,15 +162,30 @@ function mount(aux, postNotice = null) {
     capture?.setPrewarm(null);
   }
 
+  function invalidateGalleryReturn() {
+    const frame = backStack.find(entry => entry.page === "gallery");
+    if (frame) {
+      frame.position = { scrollTop: 0 };
+      frame.focus = null;
+    }
+  }
+
+  function retireViewer() {
+    if (!active) return;
+    if (page === "viewer") return back();
+    // A host change or a committed delete can invalidate a suspended
+    // viewer without interrupting the settings draft or the log filters.
+    const index = backStack.findIndex(entry => entry.page === "viewer");
+    if (index !== -1) backStack.splice(index, 1);
+    active = null;
+    viewer.close();
+  }
+
   function retirePages(sha256) {
     dismissPreview();
+    invalidateGalleryReturn();
     gallery?.recordsDeleted(sha256);
-    if (active && (!sha256 || active.sha256 === sha256)) {
-      active = null;
-      viewer.close();
-      capture?.setHidden(false);
-      gallery.setHidden(false);
-    }
+    if (!sha256 || active?.sha256 === sha256) retireViewer();
   }
 
   function onDeleted(sha256) {
@@ -264,13 +283,9 @@ function mount(aux, postNotice = null) {
     // Rebinding the same ID must still retire outstanding pill/receipt tickets.
     if (hostUnconfirmed || capture?.conversationId === hostConversationId) capture?.setConversation(null);
     if (!hostUnconfirmed) capture?.setConversation(hostConversationId);
-    // Invalidate the return target before close queues its mutation.
-    if (active) {
-      active = null;
-      viewer.close();
-      capture?.setHidden(false);
-    }
+    invalidateGalleryReturn();
     gallery?.hostChanged();
+    retireViewer();
   }
 
   function confirmBrowseHost() {
@@ -315,7 +330,117 @@ function mount(aux, postNotice = null) {
     syncTail = Promise.allSettled([syncTail, read]).then(([, latest]) => latest);
     return confirmedHost();
   }
-  const settings = createSettings({ call, blocked: () => !!capture?.busy, reload, hostLocale: () => locale, notify });
+  const settings = createSettings({ aux, call, blocked: () => !!capture?.busy, reload, hostLocale: () => locale, notify,
+    onBack: back, onHealth: () => navigate("health", { cache: true }), onChange: settingsChanged });
+
+  function renderTop() {
+    const locked = disposed || booting || settings.pending;
+    get("dismiss-update").disabled = locked;
+    refresh.disabled = locked || refreshing || (page !== "gallery" && page !== "viewer");
+    settingsToggle.hidden = !settings.enabled;
+    settingsToggle.disabled = locked || !settings.enabled;
+    healthToggle.hidden = aux;
+    healthToggle.disabled = locked || aux;
+    for (const [name, button] of [["settings", settingsToggle], ["health", healthToggle]]) {
+      if (!booting && page === name) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
+  }
+  function settingsChanged() {
+    if (disposed) return;
+    if (!settings.enabled && !settings.pending) {
+      if (page === "settings") return back();
+      const index = backStack.findIndex(entry => entry.page === "settings");
+      if (index !== -1) {
+        backStack.splice(index, 1);
+        settings.hide({ exit: true });
+      }
+    }
+    renderTop();
+  }
+  function resetNavigation() {
+    pageRevision++;
+    backStack.length = 0;
+    active = null;
+    page = "gallery";
+    booting = true;
+    delete document.body.dataset.page;
+    // No previous mount's CSS lock should outlive its scroll controller.
+    document.body.classList.toggle("fixed", false);
+    for (const id of ["capture", "gallery", "viewer", "health", "settings"]) get(id).hidden = true;
+    get("boot").hidden = false;
+    renderTop();
+  }
+
+  // Page frames keep only the return target. The owning components retain
+  // their DOM, cursors, bitmap and drafts until a true exit or vault reset.
+  function renderPage(previous, options = {}) {
+    document.body.dataset.page = page;
+    booting = false;
+    get("boot").hidden = true;
+    for (const id of ["gallery", "viewer", "health", "settings"]) get(id).hidden = page !== id;
+    renderTop();
+    if (page === "gallery") {
+      capture?.setHidden(false);
+      return gallery.setHidden(false, previous);
+    }
+    let result;
+    if (page === "viewer") {
+      if (!previous) {
+        active = { sha256: options.sha256, region: options.region };
+        return viewer.open(active.sha256, active.region);
+      }
+      viewer.resume();
+      window.scrollTo(0, previous.scrollY);
+    } else if (page === "health") result = health.show(options);
+    else result = settings.show();
+    const focus = previous?.focus;
+    if (!options.cache && focus && focus.isConnected !== false) focus.focus({ preventScroll: true });
+    return result;
+  }
+  function navigate(next, options = {}) {
+    if (disposed || booting || settings.pending || page === next ||
+        (next === "health" && !health) || (next === "settings" && !settings.enabled)) return;
+    const index = backStack.findIndex(frame => frame.page === next);
+    let previous, retired = [];
+    if (index !== -1) {
+      [previous, ...retired] = backStack.splice(index);
+    } else {
+      const frame = { page, focus: document.activeElement };
+      if (page === "gallery") frame.position = gallery.saveScroll();
+      if (page === "viewer") frame.scrollY = window.scrollY;
+      backStack.push(frame);
+    }
+    pageRevision++;
+    dismissPreview();
+    for (const skipped of retired) {
+      if (skipped.page === "viewer") {
+        active = null;
+        viewer.close();
+      } else if (skipped.page === "settings") settings.hide({ exit: true });
+    }
+    if (page === "gallery") {
+      capture?.setHidden(true);
+      gallery.setHidden(true);
+      get("gallery").hidden = true;
+    } else if (page === "viewer") {
+      if (previous) {
+        active = null;
+        viewer.close();
+      } else viewer.suspend();
+    } else if (page === "settings") settings.hide({ exit: !!previous });
+    else health.hide();
+    page = next;
+    return renderPage(previous, options);
+  }
+  function back() {
+    const target = backStack.at(-1);
+    if (target) return navigate(target.page);
+  }
+
+  settingsToggle.onclick = () => navigate("settings");
+  healthToggle.onclick = () => navigate("health");
+  resetNavigation();
   const checkHost = event => {
     if (!syncTail || disposed) return;
     if (event?.type === "visibilitychange" && document.hidden) return capture?.checkConsumption();
@@ -325,8 +450,12 @@ function mount(aux, postNotice = null) {
   };
 
   function keydown(event) {
-    if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
-    if (event.key === "Escape" && !view.hidden) viewer.close();
+    if (event.isComposing || event.defaultPrevented || event.repeat || booting || page === "gallery" ||
+        document.querySelector("dialog[open]")) return;
+    if (event.key !== "Escape" && !(event.key === "ArrowLeft" && event.altKey && !event.ctrlKey && !event.metaKey)) return;
+    event.preventDefault();
+    if (settings.pending || (page === "viewer" && viewer.clearRegion())) return;
+    return back();
   }
   function dispose() {
     if (disposed) return;
@@ -337,11 +466,7 @@ function mount(aux, postNotice = null) {
     document.removeEventListener("keydown", keydown);
     clearTimeout(toastTimer);
     get("toast").hidden = true;
-    refresh.disabled = true;
-    const healthToggle = get("health-toggle");
-    if (healthToggle) healthToggle.disabled = true;
-    observer?.disconnect();
-    active = null;
+    resetNavigation();
     scope.abort();
     dismissPreview();
     viewer?.close();
@@ -350,8 +475,6 @@ function mount(aux, postNotice = null) {
     gallery?.destroy();
     settings.destroy();
     for (const dialog of document.querySelectorAll(".copy-dialog")) dialog.remove();
-    get("capture").hidden = get("gallery").hidden = true;
-    get("boot").hidden = false;
     for (const id of ["query", "project", "client", "tag", "noteStatus"]) get(id).value = "";
     get("filters").hidden = true;
     get("filter-toggle").setAttribute("aria-expanded", "false");
@@ -379,10 +502,7 @@ function mount(aux, postNotice = null) {
         },
       });
     } else {
-      const toggle = get("health-toggle");
-      toggle.hidden = false;
-      toggle.disabled = true;
-      health = createHealth({ root: get("health"), toggle, call, notify });
+      health = createHealth({ root: get("health"), call, onBack: back });
     }
     // Register before the explorer so a visibility resume also fences old cursors.
     document.addEventListener("visibilitychange", checkHost);
@@ -390,48 +510,38 @@ function mount(aux, postNotice = null) {
     await syncConversation();
     if (initialSettings) await initialSettings;
     if (disposed) return;
-    capture?.setHidden(false);
-
     viewer = createViewer({
       root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
+      onBack: back,
       fileView: detail => openFileView(app, detail),
       attach: capture?.attach, metadata, canDelete, paneId: paneKey(), onDeleted,
       onMetadataSaved(detail) {
         if (disposed) return;
-        if (active) active.position = { scrollTop: 0 };
+        invalidateGalleryReturn();
         gallery.metadataChanged();
         if (detail.image) capture?.refreshTitle(detail);
       },
     });
 
     async function open(sha256, region = null) {
-      if (disposed) return;
+      if (disposed || page !== "gallery" || booting) return;
       if (hostUnconfirmed) return notify(msg("无法确认当前对话，请刷新重试"));
       get("toast").hidden = true;
-      const entry = active = { sha256, region, focus: document.activeElement, position: gallery.saveScroll() };
-      capture?.setHidden(true);
-      gallery.setHidden(true);
-      await viewer.open(sha256, region);
-      if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
+      const opening = navigate("viewer", { sha256, region });
+      const revision = pageRevision;
+      await opening;
+      if (!disposed && pageRevision === revision && page === "viewer") view.scrollIntoView({ block: "start" });
     }
     gallery = createGallery({ aux, call, loadImage, open, notify, aliases, confirmedHost: confirmBrowseHost,
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
       selection: capture?.selection, toggleFull: capture?.toggleFull });
-    observer = new MutationObserver(() => {
-      if (!view.hidden || !active) return;
-      const previous = active;
-      active = null;
-      capture?.setHidden(false);
-      gallery.setHidden(false, previous);
-    });
-    observer.observe(view, { attributes: true, attributeFilter: ["hidden"] });
-
     document.addEventListener("keydown", keydown);
     refresh.onclick = async () => {
-      const entry = active, epoch = hostEpoch, revision = gallery.revision;
-      const stale = () => disposed || active !== entry || epoch !== hostEpoch || revision !== gallery.revision;
-      refresh.disabled = true;
+      if (disposed || refresh.disabled) return;
+      const entry = active, epoch = hostEpoch, revision = gallery.revision, origin = pageRevision;
+      const stale = () => disposed || origin !== pageRevision || active !== entry || epoch !== hostEpoch || revision !== gallery.revision;
+      refreshing = refresh.disabled = true;
       try {
         await syncConversation();
         if (stale()) return;
@@ -441,13 +551,11 @@ function mount(aux, postNotice = null) {
         }
         if (entry && !view.hidden) await viewer.open(entry.sha256, entry.region);
         if (!stale()) await gallery.refresh(true);
-      } catch { notify(msg("刷新失败，请稍后重试")); }
-      finally { if (!disposed) refresh.disabled = false; }
+      } catch { if (!stale()) notify(msg("刷新失败，请稍后重试")); }
+      finally { refreshing = false; if (!disposed) renderTop(); }
     };
-    get("boot").hidden = true;
+    renderPage();
     setText(get("status"), msg(aux ? "对话辅栏" : "本地资料库"));
-    refresh.disabled = false;
-    if (!aux) get("health-toggle").disabled = false;
     if (postNotice) notify(postNotice);
     await gallery.refresh();
   }

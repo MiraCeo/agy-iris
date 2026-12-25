@@ -24,7 +24,7 @@ export function dismissPreview(anchor) {
   active = null;
 }
 
-function show(anchor, item, title, { img, transform, located }) {
+function show(anchor, item, title, { img, transform, located, originalName }) {
   const { canvas } = previewCanvas(img, transform, null, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT);
   const popup = el("div", "hover-preview");
   popup.setAttribute("aria-hidden", "true");
@@ -34,7 +34,9 @@ function show(anchor, item, title, { img, transform, located }) {
   const detail = region
     ? (located ? t("原图定位 · ") : "") + "(" + region.x + ", " + region.y + ") · " + region.w + " × " + region.h
     : width + " × " + height + " · " + formatBytes(bytes);
-  popup.append(canvas, el("bdi", "", title), el("span", "", detail));
+  const names = [el("bdi", "", title)];
+  if (originalName) names.push(el("bdi", "", originalName));
+  popup.append(canvas, ...names, el("span", "", detail));
   (anchor.closest("dialog[open]") || document.body).append(popup);
   const rect = anchor.getBoundingClientRect();
   const left = rect.left + (rect.width - popup.offsetWidth) / 2;
@@ -84,7 +86,8 @@ export function bindPreview(anchor, item, title, source) {
     }, options);
     document.addEventListener("visibilitychange", cancel, options);
     window.addEventListener("keydown", event => {
-      if (event.key !== "Escape") return;
+      if (event.isComposing || event.defaultPrevented || event.repeat) return;
+      if (event.key !== "Escape" && !(event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft")) return;
       if (active?.popup) {
         event.preventDefault();
         event.stopImmediatePropagation();

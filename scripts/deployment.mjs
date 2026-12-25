@@ -14,7 +14,8 @@ import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "assets", "src", "node_modules"];
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
 const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker",
-  "prewarm", "operation-log", "index-query", "consumption", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"];
+  "prewarm", "operation-log", "index-query", "timestamp", "pill-source", "consumption", "governance", "conversation-aliases",
+  "crop-evidence", "cache-maintenance"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const appTools = [

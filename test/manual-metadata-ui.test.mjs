@@ -20,17 +20,16 @@ function type(n, key, value) {
 }
 async function back(n) {
   find(n.viewer, "viewer-header").children[0].onclick();
-  n.viewer.mutated();
   await tick();
 }
 
 // Run the real app through the SDK. The mock holds authoritative state separately
 // from each delivered detail object, including writes from a second pane.
-async function mount(t, { aux = false } = {}) {
+async function mount(t, { aux = false, fields = {} } = {}) {
   const writes = [], reads = [];
   const note = { ...image, image, userTitle: image.title, aiTitle: "AI title", originalNames: ["原件.bmp"],
     tags: ["Cold"], projects: [project.name], summary: "摘要", summaryOwner: "user",
-    observations: [], sources: [], obsTotal: 0, metadataTruncated: {}, noteRev: "b".repeat(64) };
+    observations: [], sources: [], obsTotal: 0, metadataTruncated: {}, noteRev: "b".repeat(64), ...fields };
   const state = { metadata: 1, missing: [] };
   const server = {
     version: "0.3.2", settings: { vaultDir: "/fixture", locale: "auto", hoverDwellMs: 400, revision: 9, vaultEpoch: 3 },
@@ -51,7 +50,9 @@ async function mount(t, { aux = false } = {}) {
         if (data.nodeMissing || (args.tag && !note.tags.includes(args.tag)) || (args.query && args.view === "folders")) {
           Object.assign(data, { total: 0, items: [], nextOffset: null });
         } else if (args.view === "images") {
-          data.items = [{ ...image, title: note.userTitle || note.aiTitle || note.originalNames[0] || image.sha256.slice(0, 12) }];
+          const { firstSeenAt, userTitle, aiTitle, originalNames } = note;
+          data.items = [{ ...image, firstSeenAt, title: userTitle || aiTitle || originalNames[0] || image.sha256.slice(0, 12),
+            ...(!args.groupBy && { userTitle, aiTitle, originalNames: [...originalNames] }) }];
         }
       }
       if (name !== "iris_app_manage") return result;
@@ -303,6 +304,45 @@ for (const vanished of [false, true]) {
     assert.equal(n.empty.hidden, true);
   });
 }
+
+test("one localized placeholder across Gallery, Viewer, Queue and Pills never replaces provenance or editable metadata", async t => {
+  const firstSeenAt = new Date(2026, 11, 26, 18, 30, 15).toISOString();
+  const originalName = "屏幕截图 (1).png";
+  const { n, updates, writes, reads } = await mount(t, { aux: true, fields: {
+    userTitle: "", aiTitle: "", originalNames: [originalName, "image.png"], firstSeenAt,
+    sources: [{ originalName, path: "/fixture/ignored.png" }, { path: "/fixture/image.png" }],
+  } });
+  await open(n);
+  const smart = "截图 12-26 18:30:15 · 40×20";
+  assert.equal(updates[0].params.content[0]._meta["com.google.antigravity/ui"].label, "🖼 " + smart);
+  assert.equal(reads.length, 0, "attaching a card does not require a detail lookup");
+  await find(n.capture, "queue-open").onclick();
+  edit(n).onclick();
+  for (const [locale, name] of [["zh", smart], ["en", "Screenshot 12-26 18:30:15 · 40×20"], ["zh", smart]]) {
+    setLocale(locale);
+    assert.equal(find(n.images, "tile-title").textContent, name);
+    assert.ok(find(n.images, "tile-open").attributes["aria-label"].includes(name));
+    assert.equal(find(n.capture, "queue-name").textContent, name);
+    assert.ok(find(n.capture, "queue-open").attributes["aria-label"].includes(name));
+    assert.equal(title(n), name);
+    assert.equal(find(n.viewer, "viewer-header").children[1].title, name);
+    assert.equal(find(n.viewer, "viewer-name").textContent, originalName);
+    assert.ok(text(n.viewer).includes("/fixture/image.png"));
+    assert.equal(field(n, "userTitle").value, "");
+  }
+  assert.equal(reads.length, 1);
+  type(n, "userTitle", "image.png");
+  await save(n).onclick();
+  assert.equal(title(n), "image.png");
+  assert.equal(find(n.capture, "queue-name").textContent, "image.png");
+  edit(n).onclick();
+  type(n, "userTitle", "");
+  await save(n).onclick();
+  assert.deepEqual(writes.map(write => write.patch), [{ userTitle: "image.png" }, { userTitle: "" }]);
+  assert.equal(title(n), smart);
+  assert.equal(find(n.capture, "queue-name").textContent, smart);
+  assert.equal(updates.length, 1);
+});
 
 test("aux rename and clear refresh the local queue and gallery without a new model context delivery", async t => {
   const { n, updates, note, change } = await mount(t, { aux: true });
