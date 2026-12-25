@@ -7,6 +7,7 @@
  * - Programmatically blocks AI writes from modifying userTitle
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { once } from "node:events";
@@ -17,18 +18,20 @@ import {
 import { cleanupUploads } from "./app-upload.mjs";
 import { configPathOf, needsAdoption, resolveConfig } from "./config.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
+import { cropEvidence } from "./crop-evidence.mjs";
+import { DeleteTokenStore, readGenerations } from "./governance.mjs";
 import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
-import { cleanUnicode, physicalKey, truncateUtf8Safe } from "./shared.mjs";
+import { cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
 
 export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.3.2",
+  version: "0.4.0",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -127,14 +130,14 @@ export const TOOLS = [
     name: "iris_note",
     description: "Read by ref or append observations with searchable aiTitle and summary on first use. Large verified-1:1 needs region or full:true. Never replay committed writes.",
     inputSchema: {
-      type: "object",
+      type: "object", additionalProperties: false,
       properties: {
         ref,
         action: { type: "string", enum: ["read", "append", "meta"] },
         observations: {
           type: "array", minItems: 1, maxItems: 32,
           description: "Use instead of top-level level/content/region/full.",
-          items: { type: "object", properties: observation, required: ["level", "content"] },
+          items: { type: "object", properties: observation, required: ["level", "content"], additionalProperties: false },
         },
         ...observation,
         aiTitle: { ...string, description: "8–16 Chinese characters." },
@@ -261,7 +264,7 @@ function serializeNoteRead(payload, cap, fullPath) {
     note: { observations: rows.slice(rows.length - n) },
   });
   const latest = rows.at(-1);
-  const minimal = latest && { id: latest.id, level: latest.level, region: latest.region, text: "",
+  const minimal = latest && { id: latest.id, level: latest.level, region: latest.region, cropEvidence: latest.cropEvidence, text: "",
     textTruncated: true, originalTextBytes: Buffer.byteLength(latest.text ?? "") };
   if (!fit({ ...build(0), note: { observations: latest ? [minimal] : [] } }, cap) && typeof sha256 === "string") {
     frame.notePath = "notes/" + sha256.slice(0, 2) + "/" + sha256 + ".json";
@@ -271,9 +274,9 @@ function serializeNoteRead(payload, cap, fullPath) {
   if (!page) return null;
   const result = JSON.parse(page);
   if (rows.length && !result.note.observations.length) {
-    const { id, level, region, text } = latest;
+    const { id, level, region, cropEvidence, text } = latest;
     if (typeof text === "string") {
-      const row = { id, level, region, text };
+      const row = { id, level, region, cropEvidence, text };
       const one = build(0);
       one.omittedObservations--;
       one.note.observations = [row];
@@ -557,11 +560,11 @@ export function serializeIndexPage(page, vault, limits = defaultIndexQueries.sca
 }
 
 // A truncation must never hide that a note is already committed.
-function serializeReceipt(receipt) {
+export function serializeReceipt(receipt) {
   const text = fit(receipt, MAX_INLINE_BYTES);
   if (text) return text;
   const compact = { truncated: true };
-  const fields = ["sha256", "shortId", ...COMMIT_FIELDS, "code", "appended", "firstId",
+  const fields = ["sha256", "shortId", ...COMMIT_FIELDS, "summaryApplied", "cropEvidence", "cropEvidenceByRow", "code", "appended", "firstId",
     "lastId", "noteStatus", "observationId", "levelRecorded", "region", "error", "notePath"];
   for (const key of new Set([...fields, ...Object.keys(receipt)])) includeField(compact, compact, key, receipt[key]);
   return modelJson(compact);
@@ -674,13 +677,14 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
       if (cfgUnlock) {
         return cfgUnlock.then(() => {
           const adopted = adoptAndVerify();
-          return finishModelForVault(name, a, action, page, adopted, new IrisVault(adopted.root), context, queries, allowJoin);
+          const vault = IrisVault.forRequest(adopted.root, context?.configOptions);
+          return finishModelForVault(name, a, action, page, adopted, vault, context, queries, allowJoin);
         });
       }
       config = adoptAndVerify();
     }
   }
-  const vault = new IrisVault(root ?? config.root);
+  const vault = IrisVault.forRequest(root ?? config.root, context?.configOptions);
   if (page?.root && physicalKey(page.root) !== vault.physicalKey) {
     throw new InvalidParamsError("cursor belongs to another vault");
   }
@@ -703,8 +707,12 @@ function finishModelForVault(name, a, action, page, config, vault, context, quer
 
 function runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin) {
   const protectedPaths = context?.batch?.protect(vault);
+  const evidence = context?.evidence;
 
   if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
+    // A batch can yield between rows, during a worker join or on stdout.
+    // Never refresh a replacement cache or pin replacement sources later.
+    if (context.batch) context.deleteGen = readGenerations(vault.root).deleteGen;
     const opts = context?.batch ? { ...a, protectedPaths } : a;
     const onRecoveryLockFailure = status => context?.batch?.observe(vault, status);
     const join = allowJoin ? (item, artifacts) => joinPrewarm(vault, config, item, artifacts) : undefined;
@@ -721,6 +729,19 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
       : prepareOverviewRef(vault, a.ref, opts, {
         client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
       });
+    // Pin the canonical source before a possible worker wait/cache hit.
+    // This is not evidence until output review AND stdout delivery succeed.
+    if (context?.batch) {
+      const { blobRelPath, bytes } = plan.item;
+      try {
+        const file = vault.absPath(blobRelPath);
+        const sourceIdentity = sourceFileIdentity(file, bytes);
+        context.source = { file, identity: sourceIdentity };
+        if (evidence && (name === "iris_crop" || a.layout === "pages")) {
+          evidence.source = { blobRelPath, bytes, sourceIdentity };
+        }
+      } catch { /* Missing or unverifiable source: deliver normally without proof. */ }
+    }
     const pending = join?.(plan.item, plan.artifacts);
     return pending ? pending.then(plan.render).then(finish) : finish(plan.render());
   }
@@ -731,13 +752,18 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
       if (context) context.data = { shortId: res.shortId, ...releaseStatus(res) };
       return res;
     }
+    const coverage = evidence && (({ sha256, sourceIdentity, region }) => evidence.tracker.coverage({
+      sessionKey: evidence.sessionKey, physicalVaultKey: vault.physicalKey,
+      conversationId: evidence.conversationId, sha256, sourceIdentity,
+    }, region));
     const receipt = action === "append"
-      ? vault.appendNote(a.ref, a)
+      ? vault.appendNote(a.ref, a, { coverage })
       : vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
     if (context) context.data = receipt;
     return receipt;
   }
 
+  queries.checkGeneration(page, vault);
   const index = page.root ? null : vault.loadIndex({ forQuery: true });
   if (index) page.recovery = releaseStatus(index);
   if (context && page.recovery.lockReleased === false) context.data = page.recovery;
@@ -745,10 +771,12 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
     if (page.stats) {
       // Only the model projection merges cleaned keys, once per image.
       const stats = vault.indexStats(index, names => new Set(names.map(cleanUnicode)));
+      queries.checkGeneration(page, vault);
       return { text: serializeIndexStats(stats) };
     }
     if (index) queries.freeze(page, vault, index, encodeIndexItem, MAX_INLINE_BYTES);
     const text = serializeIndexPage(page, vault, queries.scan);
+    queries.checkGeneration(page, vault);
     queries.commit(page);
     return { text };
   } catch (err) {
@@ -840,6 +868,8 @@ function logModelResult({ vault, name, started, result, diagnostics }, transport
 // Retain actual absolute paths, not potentially relative/compacted JSON fields.
 class OutputBatch {
   constructor(single = false) { this.single = single; }
+  #reviewed = false;
+  #confirmed = false;
   responses = [];
   events = [];
   reads = [];
@@ -866,7 +896,7 @@ class OutputBatch {
     return this.protectedByVault.get(key);
   }
 
-  record({ vault, data, startedSeq }, { name, arguments: args, _meta }, result) {
+  record({ vault, data, startedSeq, evidence, source, deleteGen }, { name, arguments: args, _meta }, result) {
     if (!vault || !data) return;
     const key = vault.physicalKey;
     if (name === "iris_inspect" || name === "iris_overview" || (name === "iris_crop" && args.boxes)) {
@@ -874,19 +904,34 @@ class OutputBatch {
       const conversation = conversationKey(host === undefined ? args.conversationId : host);
       // Retain references to the rows reviewed in finish(), including full
       // digests that may not fit in a bounded, multi-item inspect receipt.
-      if (conversation) this.reads.push({ key, conversation, startedSeq, name, data, result, boxes: args.boxes });
+      if (conversation) {
+        const sources = new Map();
+        if (name === "iris_inspect") {
+          for (const { sha256, blobPath, bytes } of data) {
+            if (!blobPath) continue;
+            try {
+              const file = vault.absPath(blobPath);
+              sources.set(sha256, { file, identity: sourceFileIdentity(file, bytes) });
+            } catch { /* do not credit this row */ }
+          }
+          try { if (deleteGen !== readGenerations(vault.root).deleteGen) sources.clear(); }
+          catch { sources.clear(); }
+        } else sources.set(data.sha256, source);
+        this.reads.push({ vault, key, conversation, startedSeq, name, data, result, boxes: args.boxes, sources, deleteGen });
+      }
     }
     const paths = outputPaths(data);
     if (!paths.length) return;
     if (!this.pending.has(key)) this.pending.set(key, []);
-    this.pending.get(key).push({ vault, name, data, paths, result });
+    this.pending.get(key).push({ vault, name, data, paths, result, evidence, deleteGen });
   }
 
   finish() {
     const online = new Map();
     for (const [key, requests] of this.pending) {
       if (!this.offline.has(key)) {
-        online.set(key, { vault: requests[0].vault, paths: this.protectedByVault.get(key) });
+        const { vault, deleteGen } = requests[0];
+        online.set(key, { vault, deleteGen, paths: this.protectedByVault.get(key) });
       }
     }
     IrisVault.refreshOutputGroups(online);
@@ -899,6 +944,7 @@ class OutputBatch {
         catch { failReview(request.result, review); }
       }
     }
+    this.#reviewed = true;
     return this.single ? this.responses[0] : this.responses;
   }
 
@@ -907,7 +953,28 @@ class OutputBatch {
   }
 
   confirmDelivery() {
-    for (const { key, conversation, startedSeq, name, data, result, boxes } of this.reads) {
+    if (!this.#reviewed || this.#confirmed) return;
+    this.#confirmed = true;
+    // Consumption intentionally tracks requested boxes only. For evidence use
+    // the reviewed outputs themselves, including grid tiles and auto-splits.
+    for (const [physicalVaultKey, requests] of this.pending) {
+      for (const { vault, name, data, result, evidence, deleteGen } of requests) {
+        if (!evidence?.source || result.isError || needsRecovery(data) ||
+            data.renderCompleted === false || data.noteCommitted === false) continue;
+        try {
+          const regions = name === "iris_crop"
+            ? data.crops.filter(tile => tile.fitsLosslessReadFile === true).map(tile => tile.region)
+            : data.layout === "pages" && data.pixelExact === true ? data.pages.map(page => page.coreRegion) : [];
+          const { blobRelPath, bytes, sourceIdentity } = evidence.source;
+          vault.assertNoDeletePending();
+          if (readGenerations(vault.root).deleteGen !== deleteGen) continue;
+          if (!regions.length || sourceFileIdentity(vault.absPath(blobRelPath), bytes) !== sourceIdentity) continue;
+          evidence.tracker.record({ sessionKey: evidence.sessionKey, physicalVaultKey,
+            conversationId: evidence.conversationId, sha256: data.sha256, sourceIdentity }, regions, evidence.startedSeq);
+        } catch { /* Best effort. Never alter delivery or consumption on a tracker failure. */ }
+      }
+    }
+    for (const { vault, key, conversation, startedSeq, name, data, result, boxes, sources, deleteGen } of this.reads) {
       if (result.isError || needsRecovery(data)) continue;
       try {
         let items;
@@ -920,18 +987,22 @@ class OutputBatch {
           const [width, height] = data.originalSize.split("x").map(Number);
           items = boxes.map(box => ({ sha256: data.sha256, region: intersectBox(box, width, height) }));
         } else items = [data];
-        consumption.record(key, conversation, startedSeq, items);
+        vault.assertNoDeletePending();
+        if (readGenerations(vault.root).deleteGen !== deleteGen) continue;
+        consumption.record(key, conversation, startedSeq, items, sources);
       } catch { /* A best-effort watermark must not affect stdio delivery. */ }
     }
   }
 }
 
 export function createMcpHandler({ queueRead, deliverWait, indexQueries = new IndexQueries(), vaultDir, prewarm = new PrewarmSession(),
-  configOptions = { vaultDir }, launcher } = {}) {
+  configOptions = { vaultDir }, launcher, governanceHandlers, evidenceTracker = cropEvidence, onDeleteStep } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
   let ui = false, antigravity = false;
   const reads = new Map(), waits = new Map();
+  const deleteTokens = new DeleteTokenStore();
+  const sessionKey = randomUUID();
 
   function cancelRead(id) {
     const controller = reads.get(id) ?? waits.get(id);
@@ -1039,12 +1110,22 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
       const binding = queued ? acceptAppRead(params.name, params.arguments, configOptions) : undefined;
       const execute = signal => executeAppTool(params.name, params.arguments, {
         id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal, binding, configOptions, launcher, prewarm,
+        governanceHandlers, deleteTokens, evidenceTracker, onDeleteStep,
       }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
         ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
       return queued || wait ? appRequest(id, execute, wait) : execute();
     }
     const started = performance.now();
     const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
+    if (["iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
+      const host = params._meta?.[conversationField], claimed = params.arguments?.conversationId;
+      const conversationId = conversationKey(host === undefined ? claimed : host);
+      // Never use a malformed host or attest an observation attributed to a
+      // different conversation. Leave note provenance and validation unchanged.
+      if (conversationId && (claimed === undefined || conversationKey(claimed) === conversationId)) {
+        context.evidence = { tracker: evidenceTracker, sessionKey, conversationId, startedSeq: evidenceTracker.start?.() };
+      }
+    }
     const complete = (out, failure) => completeModel(id, params, context, started, out, failure);
     let out;
     try {
@@ -1114,6 +1195,11 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
 
   return {
     handlePayload,
+    close() {
+      deleteTokens.clear();
+      prewarm.close();
+      try { evidenceTracker.clearSession(sessionKey); } catch { /* optional, bounded history */ }
+    },
     closePrewarm() { prewarm.close(); },
     cancelReads() { for (const id of [...reads.keys(), ...waits.keys()]) cancelRead(id); },
     getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
@@ -1141,8 +1227,8 @@ async function* lines(input) {
   if (rest) yield rest;
 }
 
-export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir } = {}) {
-  const handler = createMcpHandler({ queueRead, vaultDir, async deliverWait(response, signal) {
+export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir, governanceHandlers, evidenceTracker } = {}) {
+  const handler = createMcpHandler({ queueRead, vaultDir, governanceHandlers, evidenceTracker, async deliverWait(response, signal) {
     await send(response, signal);
     return null; // already sent; keep this call in the normal eight-request window
   } });
@@ -1153,7 +1239,7 @@ export async function startStdioServer({ input = process.stdin, output = process
   function stop(err) {
     writeFailure ??= err || new Error("MCP output closed");
     abort.abort();
-    handler.closePrewarm();
+    handler.close();
     handler.cancelReads();
     input.destroy();
   }
@@ -1187,7 +1273,8 @@ export async function startStdioServer({ input = process.stdin, output = process
         const drain = accepted ? null : once(output, "drain", { signal: abort.signal });
         // true means below highWaterMark, not delivered. A drain error also
         // must not allow teardown to race the completion callback.
-        await Promise.allSettled([written, drain]);
+        const [, drained] = await Promise.allSettled([written, drain]);
+        if (drained.status === "rejected" && !writeFailure) stop(drained.reason);
         if (!writeFailure) batch?.confirmDelivery();
       } catch (err) {
         stop(err);
@@ -1256,9 +1343,12 @@ export async function startStdioServer({ input = process.stdin, output = process
   } catch (err) {
     stop(err);
   } finally {
+    // EOF stops speculative waits immediately, but an accepted confirmation
+    // can still be waiting for a vault barrier. Drain it before clearing tokens.
     handler.closePrewarm();
     await Promise.all(pending);
     while (reads.size) await Promise.all(reads);
+    handler.close();
     await drainPendingUnlocks();
     // Node invokes the write callback before emitting its matching error.
     if (writeFailure) await new Promise(resolve => setImmediate(resolve));

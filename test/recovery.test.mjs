@@ -411,22 +411,16 @@ test("verify lists interrupted temporary files alongside pending diagnostics wit
   assert.deepEqual(after.temporaryFiles, result.temporaryFiles);
 });
 
-test("verify preserves the primary audit error and the independent unlock recovery fields", t => {
+test("verify reports the primary audit error without acquiring or releasing a filesystem lock", t => {
   const { vault, file } = fixture(t);
   vault.ingestFile(file);
   fs.writeFileSync(vault.indexPath, "{");
-  const rmdir = fs.rmdirSync;
-  const fault = t.mock.method(fs, "rmdirSync", dir => {
-    if (dir === vault.lockPath) throw new Error("verify unlock failure");
-    rmdir(dir);
-  });
+  const lock = t.mock.method(vault, "withLock");
+  const mkdir = t.mock.method(fs, "mkdirSync");
+  const rmdir = t.mock.method(fs, "rmdirSync");
   const result = vault.verify();
-  fault.mock.restore();
   assert.equal(result.ok, false);
   assert.match(result.errors[0], /JSON/);
-  assert.equal(result.lockReleased, false);
-  assert.equal(result.lockRecovery, "offline-lock-recovery");
-  assert.equal(result.retryable, false);
-  assert.equal(result.lockError, "verify unlock failure");
-  offline(vault);
+  for (const spy of [lock, mkdir, rmdir]) assert.equal(spy.mock.callCount(), 0);
+  assert.equal(fs.existsSync(vault.lockPath), false);
 });

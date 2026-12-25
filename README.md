@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.3.2
+# agy-iris v0.4.0
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -53,32 +53,33 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 ## At a glance
 
 - **Immutable Vault v1:** Stores original bytes once in `blobs/` by SHA-256, keeps authoritative provenance and pixel-coordinated notes in `notes/`, and builds a rebuildable `index.json` with separate `thumbs/` and `crops/` cache budgets.
+- **Vault controls in v0.4.0:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes now distinguish delivered 1:1 crop coverage from unverified coverage. Existing v0.3.2 vaults need no conversion.
+- **Delete record** in the viewer shows the full provenance first. Type the displayed 12-character prefix to confirm permanent removal **across every conversation in this vault**. This does not delete your external source file. [Deletion and recovery](docs/guide.md#vault-controls-and-deletion).
 - **IRIS Vault UI (Side Pane & Full Page):** Drop, paste (`Ctrl+V`), or pick images up to 100 MiB; queue up to 8 whole images or Shift-drag regions per conversation; browse by Folders or Overview album groups (date, project, size); inspect originals with pan/zoom/EXIF controls.
 - **Minimal 3-item Settings:** Vault directory (with preview/confirm; switching never moves files), UI language (`Auto / 简体中文 / English`), and hover preview delay (`Off / 200 / 400 / 800 ms`), shared via `~/.agy-iris/config.json`.
-- **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 14 App-only tools (19 total) backed by a single-file `≤512 KiB` HTML bundle.
-- **Observable pre-warming & smart 60-char pill names (new in v0.3.2):** After host confirmation, `iris_app_prewarm` prepares a large image’s default overview or full 1:1 selection in free cache slots and surfaces per-card status badges (**Warming / Ready / Cold fallback / Direct**) with manual retry on cold fallback. Generic pasted screenshots (`image.png`, timestamped OS captures) automatically get readable 60-char composer labels (`#shortId · W×H`) instead of colliding as `image.png`. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable pre-warming.
-- **Read-only Health & zero-privacy log telemetry (new in v0.3.2):** Opening **Health & Logs** and running App verification are strictly zero-write, reporting `crops/` slot occupancy (`used / limit`) and 5-second protection counts alongside four zero-privacy operation-log fields (`ref`, `source`, `cached`, `strategy`).
-- **Zero-crash cross-platform defaults:** Defaults to `~/.agy-iris-vault` (with a one-time Windows check for legacy `D:\agy-iris-vault`), plus cross-platform file reveal (`explorer.exe`, `open -R`, `xdg-open`).
+- **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 15 App-only tools (20 total), including `iris_app_manage`, backed by a single-file `≤512 KiB` HTML bundle.
+- **Observable pre-warming & smart 60-char pill names:** After host confirmation, `iris_app_prewarm` prepares a large image’s default overview or full 1:1 selection in free cache slots and surfaces per-card status badges (**Warming / Ready / Cold fallback / Direct**) with manual retry on cold fallback. Generic pasted screenshots (`image.png`, timestamped OS captures) automatically get readable 60-char composer labels (`#shortId · W×H`) instead of colliding as `image.png`. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable pre-warming.
+- **Read-only Health & zero-privacy log telemetry:** Opening **Health & Logs** and running App verification are strictly zero-write, reporting `crops/` slot occupancy (`used / limit`) and 5-second protection counts alongside four zero-privacy operation-log fields (`ref`, `source`, `cached`, `strategy`).
+- **Cross-platform defaults:** Defaults to `~/.agy-iris-vault` (with a one-time Windows check for the legacy vault), plus cross-platform file reveal (`explorer.exe`, `open -R`, `xdg-open`).
 
 ## Platform Support
 
 **Windows is verified on real Antigravity Desktop hardware.** GitHub Actions CI runs the full test suite, simulated `--target` deployment, and byte-exact `assets/app.html` deterministic build verification across **Windows, macOS, and Linux**; real-world macOS and Linux Desktop testing is welcome via [Issues](https://github.com/MiraCeo/agy-iris/issues) and [PRs](https://github.com/MiraCeo/agy-iris/pulls).
 
-## Guardrails & Non-Goals (v0.3.2)
+## Guardrails & Non-Goals (v0.4.0)
 
 ### Architectural guardrails
 - **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` (`≤512 KiB`) with zero external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.3.2
-- No manual metadata editing or image deletion yet (deferred until full provenance UI and explicit two-step confirmation land).
+### Explicit non-goals in v0.4.0
+- No model or CLI delete command. Clearing a queue or a cache never deletes a record.
 - No detail-view "Jump to IRIS folder", queue drag-to-reorder, or click vs. double-click gesture separation.
-- No host `ConversationService` hooks or native composer pill thumbnails (tracked via upstream host capabilities).
+- No access to private host APIs or replacement of native composer controls.
 
 ## Roadmap (TODO)
 
-- **`v0.4.0` (Vault governance & write controls):** Readable conversation naming, manual metadata editing, explicit two-step confirmed delete (UI-only, never a model tool), soft 1:1 crop-evidence tagging (`cropEvidence: "unverified"`) for `>2000 px` `verified-1:1` notes, and explicit cache / OS folder controls.
 - **`v0.4.1` (8 KB search & clickable provenance):** Tokenized AND + relevance-ranked `iris_index` (plus density optimizations for the 8 KB response budget), and clickable `conversationId` provenance in Details ("Jump to IRIS folder") with anchor copy.
 - **`v0.4.2` (Queue history, Model View & UI polish):** `#capture` Queued / Sent-in-conversation history view (in-process server memory, zero `localStorage`), full "Model View" preview (injected text + ruled overview), queue drag-reorder & click/double-click separation, `<260 px` compact strip, search/filter & onboarding polish.
 - **`v0.5.0` (Fast capture & ecosystem):** Zero-daemon `agy-iris clip` CLI, inline verification cards, cross-client reuse, and SEP-1865 `image` block support when available in host.

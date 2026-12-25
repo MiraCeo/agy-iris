@@ -4,14 +4,15 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { appIndex } from "./app-catalog.mjs";
+import { THUMB_RE, tryThumbLock } from "./cache-maintenance.mjs";
+import { readGenerations } from "./governance.mjs";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { planAppScale, saveCacheBytes, validCache } from "./imaging.mjs";
-import { checkNode } from "./shared.mjs";
+import { checkNode, sourceFileIdentity } from "./shared.mjs";
 
-export { nativePreviewEligible };
+export { nativePreviewEligible, tryThumbLock };
 
 const MAX_CHUNK = 512 * 1024;
-const THUMB = /^[a-f0-9]{64}_th_t1_m320\.png$/;
 const flights = new Map();
 
 function failure(code) {
@@ -225,30 +226,42 @@ export async function probeAppImage(vault, item, signal) {
   const expected = { sha256, blobRelPath, format, mimeType, width, height, bytes, bitDepth, exifOrientation,
     interlace, supportedJPEG, estimatedDecoderBytes };
   const file = vault.absPath(blobRelPath);
-  const key = JSON.stringify(["probe", vault.physicalKey, vault.vaultEpoch, expected]);
-  return coalesce(key, signal, shared => enqueue({ root: vault.root, file, expected, probe: true }, shared));
+  const pin = pinImage(vault, file, bytes);
+  const key = JSON.stringify(["probe", vault.physicalKey, vault.vaultEpoch, expected, pin]);
+  const header = await coalesce(key, signal, shared => enqueue({ root: vault.root, file, expected, probe: true }, shared));
+  checkImage(vault, pin);
+  return header;
 }
 
-function budget(value, fallback) {
-  const n = Number(value);
-  return value?.trim() && Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+function pinImage(vault, file, bytes, acceptedDeleteGen) {
+  const { deleteGen } = readGenerations(vault.root);
+  if (acceptedDeleteGen !== undefined && acceptedDeleteGen !== deleteGen) throw failure("IMAGE_NOT_FOUND");
+  return { file, deleteGen, source: sourceFileIdentity(file, bytes) };
 }
 
-function pruneThumbs(dir, newest) {
-  const count = budget(process.env.AGY_IRIS_MAX_THUMBS, 500);
-  const bytes = budget(process.env.AGY_IRIS_MAX_THUMB_BYTES, 134217728);
+function checkImage(vault, { file, deleteGen, source }) {
+  vault.assertNoDeletePending();
+  const current = readGenerations(vault.root);
+  if (current.deleteGen !== deleteGen || sourceFileIdentity(vault.absPath(file)) !== source) {
+    throw failure("IMAGE_NOT_FOUND");
+  }
+  return current;
+}
+
+function pruneThumbs(dir, newest, { thumbs: { limit: count }, thumbBytes: { limit: bytes } }) {
   const entries = [];
   let total = 0;
   const names = new Set(fs.readdirSync(dir));
   for (const name of names) {
     const file = path.join(dir, name);
-    if (name.endsWith(".sha256") && THUMB.test(name.slice(0, -7))) {
-      if (!names.has(name.slice(0, -7)) && checkNode(file)) fs.unlinkSync(file);
+    if (name.endsWith(".sha256") && THUMB_RE.test(name.slice(0, -7))) {
+      if (!names.has(name.slice(0, -7)) && checkNode(file)?.nlink === 1) fs.unlinkSync(file);
       continue;
     }
-    if (!THUMB.test(name)) continue;
+    if (!THUMB_RE.test(name)) continue;
     const stat = checkNode(file);
     const sidecar = checkNode(file + ".sha256");
+    if (stat?.nlink !== 1 || sidecar?.nlink > 1) continue;
     const size = stat.size + (sidecar?.size ?? 0);
     if (size > bytes || !sidecar) {
       fs.unlinkSync(file);
@@ -267,26 +280,16 @@ function pruneThumbs(dir, newest) {
   }
 }
 
-// Only the lookup/touch and publish/prune transactions use this lock. A
-// busy cache can be bypassed; no lock is held across a worker round trip.
+// Async backoff is only for image reads. Destructive operations use the
+// exported synchronous tryThumbLock directly under the vault lock.
 async function withThumbLock(vault, signal, fn) {
-  signal.throwIfAborted();
-  const dir = vault.directory(vault.thumbsDir, true);
-  const lock = vault.directory(path.join(dir, ".cache.lock"));
   for (let i = 0; i < 10; i++) {
+    signal.throwIfAborted();
     try {
-      fs.mkdirSync(lock);
+      return tryThumbLock(vault, fn);
     } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      vault.directory(lock);
+      if (err.code !== "CACHE_BUSY") throw err;
       await delay(5, undefined, { signal });
-      signal.throwIfAborted();
-      continue;
-    }
-    try {
-      return fn(dir);
-    } finally {
-      fs.rmdirSync(vault.directory(lock));
     }
   }
 }
@@ -294,6 +297,7 @@ async function withThumbLock(vault, signal, fn) {
 async function thumbnail(vault, job, signal) {
   const file = path.join(vault.thumbsDir, job.expected.sha256 + "_th_t1_m320.png");
   const hit = await withThumbLock(vault, signal, dir => {
+    if (checkImage(vault, job).thumbGen !== job.thumbGen) return;
     const { width, height } = job.plan.renderedSize;
     const stat = checkNode(vault.absPath(file));
     if (!stat || stat.size > MAX_CHUNK) return;
@@ -302,7 +306,7 @@ async function thumbnail(vault, job, signal) {
     if (stat.nlink !== 1) throw failure("UNSAFE_CACHE");
     const now = (performance.timeOrigin + performance.now()) / 1000;
     fs.utimesSync(file, now, now);
-    pruneThumbs(dir, file);
+    pruneThumbs(dir, file, vault.cachePolicy);
     return png;
   });
   if (hit) {
@@ -314,8 +318,12 @@ async function thumbnail(vault, job, signal) {
   const { chunk, totalBytes } = await enqueue({ ...job, offset: 0, maxBytes: MAX_CHUNK }, signal);
   if (chunk.length !== totalBytes) throw failure("RENDER_FAILED");
   await withThumbLock(vault, signal, dir => {
-    saveCacheBytes(vault, file, chunk);
-    pruneThumbs(dir, file);
+    // A clear can still allow an inline read; a deleted or replaced source
+    // cannot. Check inside the same lock used by the delete transaction.
+    checkImage(vault, job);
+    if (saveCacheBytes(vault, file, chunk, { thumbGen: job.thumbGen, deleteGen: job.deleteGen })) {
+      pruneThumbs(dir, file, vault.cachePolicy);
+    }
   });
   return chunk;
 }
@@ -350,7 +358,8 @@ function planImage(item, tier, region) {
   return planAppScale(item, tier === "thumb" ? 320 : tier === "preview" ? 2000 : Infinity);
 }
 
-export async function getAppImage(vault, { sha256, tier, region, offset = 0, maxBytes = MAX_CHUNK }, signal) {
+export async function getAppImage(vault, { sha256, tier, region, offset = 0, maxBytes = MAX_CHUNK },
+  signal, acceptedThumbGen, acceptedDeleteGen) {
   signal?.throwIfAborted();
   if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
       !["thumb", "preview", "original", "region"].includes(tier) ||
@@ -361,6 +370,10 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
   const file = vault.absPath(item.blobRelPath);
   const stat = checkNode(file);
   if (!stat || stat.size !== item.bytes) throw failure("IMAGE_CORRUPT");
+  const pin = pinImage(vault, file, item.bytes, acceptedDeleteGen);
+  // Capture before even the legacy probe can yield. A post-clear request
+  // must never coalesce onto a job from the previous thumbnail generation.
+  const thumbGen = tier === "thumb" ? acceptedThumbGen ?? readGenerations(vault.root).thumbGen : undefined;
   if (needsImageProbe(item)) item = { ...item, ...await probeAppImage(vault, item, signal) };
   signal?.throwIfAborted();
   const plan = planImage(item, tier, region);
@@ -378,10 +391,11 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
       } });
     }
     const { width, height, format, bytes } = item;
-    const expected = { sha256, width, height, format, bytes };
-    const job = { root: vault.root, vaultEpoch: vault.vaultEpoch, file, expected, plan, tier, offset, maxBytes };
+    const expected = { sha256, width, height, format, bytes, deleteGen: pin.deleteGen };
+    const job = { root: vault.root, vaultEpoch: vault.vaultEpoch, ...pin, expected, plan, tier, offset, maxBytes };
     if (tier === "thumb") {
-      const key = JSON.stringify([tier, vault.physicalKey, vault.vaultEpoch, expected, stat.ino, stat.mtimeMs, stat.ctimeMs]);
+      job.thumbGen = thumbGen;
+      const key = JSON.stringify([tier, vault.physicalKey, vault.vaultEpoch, thumbGen, expected, pin.source]);
       const png = await coalesce(key, signal, shared => thumbnail(vault, job, shared));
       if (offset > png.length) throw failure("INVALID_PARAMS");
       chunk = png.subarray(offset, offset + maxBytes);
@@ -391,6 +405,7 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
     }
   }
   signal?.throwIfAborted();
+  checkImage(vault, pin);
   const nextOffset = offset + chunk.length;
   return {
     sha256, tier, mimeType: tier === "original" ? item.mimeType : "image/png",

@@ -1,11 +1,13 @@
 import { formatBytes as bytes, icon, el } from "./ui.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { bind, errorLabel, languageTag, msg, setText, t, translateTemplate } from "./i18n.mjs";
+import { cachePolicyBlock, cacheReceipt } from "./governance.mjs";
 
 const operations = {
   inspect: "检查图片", overview: "生成概览", crop: "像素裁切", note: "读写笔记",
   "ingest.commit": "上传入库", "ingest.cancel": "取消上传", reveal: "定位原件",
-  verify: "全库校验", recover: "提交恢复", "rebuild-index": "重建索引",
+  verify: "全库校验", recover: "提交恢复", "rebuild-index": "重建索引", "alias.set": "重命名对话",
+  "metadata.patch": "编辑元数据", "record.delete": "删除记录", "cache.clear": "清理缓存",
 };
 const sources = { mcp: "MCP", cli: "CLI", app: "App", prewarm: "预热" };
 const strategies = { single: "单图", fold: "折叠", pages: "分页", crop: "裁切" };
@@ -94,6 +96,7 @@ export function renderSummary(root, data) {
     alert.append(warning);
   }
   root.replaceChildren(totals, scale, legend, metrics, alert);
+  if (data.cachePolicy) root.append(cachePolicyBlock(data.cachePolicy));
 }
 
 function renderAudit(root, report) {
@@ -164,6 +167,7 @@ function mount({ root, call, close }) {
       <section class="health-overview">
         <h3>资料库概览</h3>
         <div class="health-stats" role="status"></div>
+        <div class="health-maintenance" hidden></div>
         <button type="button" class="btn health-verify">执行全库校验</button>
         <p class="health-hint">只读检查原件、笔记和索引，不自动修复。</p>
         <div class="health-report" role="status"></div>
@@ -275,32 +279,80 @@ function mount({ root, call, close }) {
     if (dialog.open) report.scrollIntoView({ block: "nearest" });
   }
 
+  const maintenance = get(".health-maintenance");
+  const result = el("div", "clear-result");
+  result.setAttribute("role", "status");
+  let permission, buttons = [];
+  function setCacheClear(enabled) {
+    if (enabled === !!permission) return;
+    permission?.abort();
+    permission = null;
+    buttons = [];
+    maintenance.hidden = !enabled;
+    maintenance.replaceChildren();
+    if (!enabled) return;
+    // Retire queued writes as well as their visible controls on revocation.
+    permission = new AbortController();
+    const { signal } = permission;
+    result.replaceChildren();
+    const actions = el("div", "clear-actions");
+    for (const [target, label] of [["crops", "清理切片缓存"], ["thumbs", "清理缩略图缓存"], ["both", "清理全部缓存"]]) {
+      const button = el("button", "btn clear-" + target, msg(label));
+      button.disabled = busy;
+      button.onclick = () => {
+        if (!signal.aborted && dialog.open) return run(button, target, signal);
+      };
+      buttons.push(button);
+      actions.append(button);
+    }
+    maintenance.append(actions, el("p", "health-hint", msg("跳过使用中或近 5 秒内的缓存，保留原件和笔记。")), result);
+  }
+  async function clear(target, signal) {
+    result.dataset.tone = "notice";
+    setText(result, msg("正在清理缓存…"));
+    try {
+      const receipt = await call("manage", { action: "clearCache", target }, signal);
+      if (!signal.aborted) cacheReceipt(result, receipt, target);
+    } catch (err) {
+      if (signal.aborted) return;
+      if (err.details?.crops || err.details?.thumbs) cacheReceipt(result, err.details, target);
+      else {
+        result.dataset.tone = "error";
+        setText(result, () => errorLabel(err.code, "无法清理缓存。"));
+      }
+    }
+    if (!signal.aborted) await Promise.all([summary(), logs(false)]);
+  }
+
   // Retain the in-flight task across collapse/reopen. Only a direct user
   // action can start verification; refreshing the drawer never triggers it.
   let busy = false;
-  async function run(task) {
+  async function run(task, target, signal) {
     if (busy) return;
     busy = true;
     refresh.disabled = verify.disabled = more.disabled = true;
+    for (const button of buttons) button.disabled = true;
     task.setAttribute("aria-busy", "true");
     try {
-      if (task === verify) await audit();
+      if (target) await clear(target, signal);
+      else if (task === verify) await audit();
       else if (task === more) await logs(true);
       else await Promise.all([summary(), logs(false)]);
     } finally {
       task.removeAttribute("aria-busy");
       refresh.disabled = verify.disabled = more.disabled = busy = false;
+      for (const button of buttons) button.disabled = false;
     }
   }
   refresh.onclick = () => run(refresh);
   verify.onclick = () => run(verify);
   more.onclick = () => run(more);
   root.append(dialog);
-  return { dialog, refresh: () => run(refresh) };
+  return { dialog, refresh: () => run(refresh), setCacheClear };
 }
 
 export function createHealth({ root, toggle, call }) {
-  let panel;
+  let panel, cacheClear = false;
   function close() {
     panel?.dialog.close();
     root.hidden = true;
@@ -311,6 +363,7 @@ export function createHealth({ root, toggle, call }) {
     if (panel?.dialog.open) return close();
     dismissPreview();
     panel ??= mount({ root, call, close });
+    panel.setCacheClear(cacheClear);
     root.hidden = false;
     toggle.setAttribute("aria-expanded", "true");
     panel.dialog.showModal();
@@ -322,7 +375,12 @@ export function createHealth({ root, toggle, call }) {
   toggle.addEventListener("click", open);
   return {
     close,
+    setCacheClear(enabled) {
+      cacheClear = enabled === true;
+      panel?.setCacheClear(cacheClear);
+    },
     destroy() {
+      panel?.setCacheClear(false);
       toggle.removeEventListener("click", open);
       close();
       root.replaceChildren();

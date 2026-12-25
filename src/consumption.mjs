@@ -1,5 +1,6 @@
 // Best-effort, process-local watermarks, never a vault record or an operation log.
 import { randomUUID } from "node:crypto";
+import { managedPath, sourceFileIdentity } from "./shared.mjs";
 
 const ttl = 45 * 60 * 1000;
 const limit = 4096;
@@ -15,16 +16,59 @@ function key(vault, conversation, { sha256, region }) {
   return JSON.stringify([vault, conversation, sha256.toLowerCase(), area]);
 }
 
+// Peers do not share sequence fences. A watermark from stdio also carries
+// the original file identity, never the identity of a later re-import.
+function current(vault, source) {
+  if (!source) return false;
+  try { return sourceFileIdentity(managedPath(vault, source.file)) === source.identity; }
+  catch { return false; }
+}
+
+// A delayed stdout callback may arrive after deletion (even after the
+// same bytes are imported again). Keep a per-record start-sequence fence,
+// independent of the LRU of existing credits. On eviction fail closed for
+// old deliveries, rather than allowing a forgotten deletion to be replayed.
+export class DeliveryFence {
+  #seq = 0;
+  #floor = 0;
+  #deleted = new Map();
+
+  get seq() { return this.#seq; }
+  start() { return ++this.#seq; }
+
+  invalidate(vault, sha256) {
+    const id = JSON.stringify([vault, sha256]);
+    this.#deleted.delete(id);
+    this.#deleted.set(id, this.#seq);
+    if (this.#deleted.size > limit) {
+      const [oldest, seq] = this.#deleted.entries().next().value;
+      this.#floor = seq;
+      this.#deleted.delete(oldest);
+    }
+  }
+
+  allows(vault, sha256, startedSeq) {
+    return startedSeq > (this.#deleted.get(JSON.stringify([vault, sha256])) ?? this.#floor);
+  }
+}
+
 export class ConsumptionTracker {
   #epoch = randomUUID();
-  #seq = 0;
+  #fence = new DeliveryFence();
   #recent = new Map();
   #nextExpiry = Infinity;
   #now;
 
   constructor(now = Date.now) { this.#now = now; }
 
-  start() { return ++this.#seq; }
+  start() { return this.#fence.start(); }
+
+  invalidateForSha(vault, sha256) {
+    this.#fence.invalidate(vault, sha256);
+    for (const [id, entry] of this.#recent) {
+      if (entry.vault === vault && entry.sha256 === sha256) this.#recent.delete(id);
+    }
+  }
 
   // Expiry is independent of LRU order. Sweep lazily, only when the first
   // deadline is due, so stale entries cannot evict a younger, less-read item.
@@ -38,16 +82,19 @@ export class ConsumptionTracker {
     }
   }
 
-  record(vault, conversation, startedSeq, items) {
+  record(vault, conversation, startedSeq, items, sources) {
     const consumedAt = this.#now();
     this.#expire(consumedAt);
     for (const item of items) {
       if (!/^[0-9a-f]{64}$/.test(item.sha256)) continue;
+      if (!this.#fence.allows(vault, item.sha256, startedSeq)) continue;
+      const source = sources?.get(item.sha256);
+      if (sources && !current(vault, source)) continue;
       const id = key(vault, conversation, item);
       // A slow, earlier delivery cannot supersede a later start.
       if (this.#recent.get(id)?.startedSeq >= startedSeq) continue;
       this.#recent.delete(id);
-      this.#recent.set(id, { startedSeq, consumedAt });
+      this.#recent.set(id, { vault, sha256: item.sha256, startedSeq, consumedAt, source });
       this.#nextExpiry = Math.min(this.#nextExpiry, consumedAt + ttl);
       if (this.#recent.size > limit) this.#recent.delete(this.#recent.keys().next().value);
     }
@@ -57,13 +104,14 @@ export class ConsumptionTracker {
     if (!conversation) return { epoch: null, seq: 0, consumed: items.map(() => null) };
     // An empty query after the host ACK fences off all earlier starts,
     // including writes still awaiting delivery. Regular polls are read-only.
-    const seq = items.length ? this.#seq : this.start();
+    const seq = items.length ? this.#fence.seq : this.start();
     this.#expire(this.#now());
     const consumed = items.map(item => {
       const id = key(vault, conversation, item);
       const entry = this.#recent.get(id);
       if (!entry) return null;
       this.#recent.delete(id);
+      if (entry.source && !current(vault, entry.source)) return null;
       this.#recent.set(id, entry); // refresh LRU order, not the TTL
       return entry.startedSeq;
     });

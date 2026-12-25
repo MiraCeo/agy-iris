@@ -6,17 +6,28 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { albumGroups, appIndex, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader } from "./app-catalog.mjs";
+import {
+  albumGroups, appAliases, appIndex, folderSorts, imageSorts, invalidateCatalog, listCatalog, matchesAppHeader,
+  resolveConversationNode,
+} from "./app-catalog.mjs";
 import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.mjs";
-import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
+import { beginUpload, cancelUpload, commitUpload, deleteUploadBusy, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
+import { inspectDeleteCache, resolveCachePolicy, tryThumbLock } from "./cache-maintenance.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
+import { cropEvidence } from "./crop-evidence.mjs";
 import {
   configPathOf, needsAdoption, previewVault, readVaultEpoch, resolveConfig, updateConfig, withConfigLock,
 } from "./config.mjs";
+import { ALIASES_FILE, readAliases, setConversationAliasLocked } from "./conversation-aliases.mjs";
+import {
+  DELETE_TOKEN_TTL_MS, DeleteTokenStore, GOVERNANCE_CAPABILITIES, MANAGE_INPUT_SCHEMA, METADATA_LIMITS,
+  governanceError, governanceHandler, governanceReceiptFields,
+  readGenerations, validateGovernanceArgs,
+} from "./governance.mjs";
 import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { droppedEvents, readOperations, recordResult, resultDiagnostics } from "./operation-log.mjs";
-import { pendingUnlockFor, PrewarmSession, revokePrewarm } from "./prewarm.mjs";
-import { checkNode, InvalidParamsError, physicalKey, sha256Buffer } from "./shared.mjs";
+import { cancelSpeculativeForSha, hasForegroundForSha, pendingUnlockFor, PrewarmSession, revokePrewarm } from "./prewarm.mjs";
+import { checkNode, InvalidParamsError, InvalidVaultEntryError, physicalKey, sha256Buffer, sourceFileIdentity, validateAppParameter } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
 export const UI_EXTENSION = "io.modelcontextprotocol/ui";
@@ -53,8 +64,9 @@ const selection = object({ x: offset, y: offset, w: integer(1), h: integer(1) },
 function tool(name, description, inputSchema, readOnlyHint = true) {
   const ui = { visibility: ["app"] };
   if (name === "open") ui.resourceUri = APP_RESOURCE.uri;
-  else inputSchema.properties.vaultEpoch = integer(1);
-  return { name: "iris_app_" + name, description, inputSchema, annotations: { readOnlyHint }, _meta: { ui } };
+  else inputSchema.properties.vaultEpoch ??= integer(1);
+  const annotations = { readOnlyHint, ...(name === "manage" && { destructiveHint: true }) };
+  return { name: "iris_app_" + name, description, inputSchema, annotations, _meta: { ui } };
 }
 
 export const APP_TOOLS = [
@@ -66,6 +78,7 @@ export const APP_TOOLS = [
   }, ["action"]), false),
   tool("consumption", "Check delivered image and selection reads in this conversation.", object({
     vaultDir: { ...string, pattern: "\\S" },
+    checkRecords: { type: "boolean" },
     items: { type: "array", minItems: 0, maxItems: 8, items: object({
       sha256: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
       region: { ...selection, type: ["object", "null"] },
@@ -110,6 +123,7 @@ export const APP_TOOLS = [
       sha256, region: { ...selection, type: ["object", "null"] }, attempt: integer(1),
     }, ["sha256", "region"]) },
   }, ["vaultEpoch", "paneId", "revision", "items"]), false),
+  tool("manage", "Manage the current vault using an enabled App action.", MANAGE_INPUT_SCHEMA, false),
 ];
 
 const schemas = new Map(APP_TOOLS.map(t => [t.name, t.inputSchema]));
@@ -120,35 +134,17 @@ export function negotiatedAppTools(antigravity) {
   return [{ ...open, _meta: { ...open._meta, [AGY_EXTENSION]: { entrypoints } } }, ...rest];
 }
 
-function validate(value, schema, field) {
-  const invalid = () => { throw new InvalidParamsError("Invalid App parameter: " + field); };
-  if (value === null && Array.isArray(schema.type) && schema.type.includes("null")) return;
-  if (schema.type === "array") {
-    if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) invalid();
-    for (const item of value) validate(item, schema.items, field + "[]");
-  } else if (schema.type === "boolean") {
-    if (typeof value !== "boolean" || (schema.enum && !schema.enum.includes(value))) invalid();
-  } else if (schema.type === "integer") {
-    if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum ||
-        (schema.enum && !schema.enum.includes(value))) invalid();
-  } else if (schema.type === "string") {
-    if (typeof value !== "string" || value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity) ||
-        (schema.enum && !schema.enum.includes(value)) || (schema.pattern && !new RegExp(schema.pattern).test(value))) invalid();
-  } else {
-    if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
-    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) invalid();
-    for (const key of Object.keys(value)) {
-      if (!Object.hasOwn(schema.properties ?? {}, key)) invalid();
-      validate(value[key], schema.properties[key], field + "." + key);
-    }
-  }
-}
-
 function errorResult(code, details = {}) {
   return { content: [], isError: true, structuredContent: { ok: false, error: { ...details, code } } };
 }
 
 function appFailure(name, err) {
+  if (name === "iris_app_manage") {
+    // Schema errors are raised before dispatch. Handler exceptions, including
+    // validation failures within a transaction, must not echo free text.
+    const status = { ...governanceReceiptFields(err), ...governanceReceiptFields(err?.details) };
+    return errorResult(status.code ?? "APP_OPERATION_FAILED", status);
+  }
   const status = uploadRecoveryFields(err.details ?? {});
   if (err.details?.recoveryRequired === true) status.recoveryRequired = true;
   if (err.details?.dirSyncFailed === true) status.dirSyncFailed = true;
@@ -166,7 +162,12 @@ function appFailure(name, err) {
 const wireBytes = (id, result) => Buffer.byteLength(JSON.stringify({ jsonrpc: "2.0", id, result }));
 const success = data => ({ content: [], structuredContent: { ok: true, data } });
 const pageBudget = 256 * 1024;
-export function serializeAppResult(name, data, id = null, meta) {
+export function serializeAppResult(name, data, id = null, meta, action) {
+  // Classify by validated request action, never by flags in a preview result.
+  // The closed write projection is small regardless of handler payload or id.
+  if (name === "iris_app_manage" && governanceEvents.has(action)) {
+    return success(governanceReceiptFields(data, action));
+  }
   if (name === "iris_app_ingest_commit") {
     // Also project retained receipts when replayed from session.json.
     const { bytes, blobPath, deduplicated, seenCount, beginConversationId, attachAllowed, reason } = data;
@@ -180,9 +181,11 @@ export function serializeAppResult(name, data, id = null, meta) {
   }
   // An id chosen by the client must never hide a completed side effect
   // (in particular the only uploadId that permits a receipt retry).
-  if (name.startsWith("iris_app_ingest_") || name === "iris_app_reveal" || name === "iris_app_settings") return result;
+  if (name.startsWith("iris_app_ingest_") || name === "iris_app_reveal" ||
+      (name === "iris_app_settings" && action === "update")) return result;
   const cap = name === "iris_app_image" ? 768 * 1024 : pageBudget;
-  return wireBytes(id, result) <= cap ? result : errorResult("RESULT_TOO_LARGE");
+  if (wireBytes(id, result) <= cap) return result;
+  return errorResult(name === "iris_app_manage" && action === "previewDelete" ? "DELETE_PREVIEW_TOO_LARGE" : "RESULT_TOO_LARGE");
 }
 
 // Preserve whole rows whenever possible. An exceptionally large row must not
@@ -218,39 +221,77 @@ function locate(vault, sha) {
 // before even one observation. Preserve the complete image header and a
 // deterministic prefix of every collection and disclose all omitted counts.
 function boundMetadata(data, id) {
+  // Bound each replacement independently, even on a small page. Do not
+  // present a partial array (or a split legacy multiline row) as editable.
+  const flags = data.metadataTruncated = {};
+  const omitted = {};
+  const prefix = (text, n) => text.length <= n ? text : Array.from(text.slice(0, 2 * n)).slice(0, n).join("");
+  for (const [key, { points, maxItems }] of Object.entries(METADATA_LIMITS)) {
+    const value = data[key];
+    if (maxItems) {
+      let length = 0;
+      for (const row of value) {
+        if (length === maxItems || prefix(row, points) !== row || /[\r\n]/.test(row)) break;
+        length++;
+      }
+      if (length < value.length) {
+        omitted[key] = value.length - length;
+        data[key] = value.slice(0, length);
+      }
+    } else data[key] = prefix(value, points);
+    flags[key] = value !== data[key];
+    if (flags[key]) data.truncated = true;
+  }
+  if (Object.keys(omitted).length) data.omitted = omitted;
   if (wireBytes(id, success(data)) <= pageBudget - 16384) return;
   data.truncated = true;
-  data.omitted = {};
-  for (const key of ["sources", "tags", "originalNames", "clients", "projects", "verificationConversationIds"]) {
+  data.omitted = omitted;
+  data.aiTitle = prefix(data.aiTitle, METADATA_LIMITS.userTitle.points);
+  // The two already bounded editable lists fit together in < 34 KiB even
+  // with six-byte JSON escapes. Never budget them away due to large sources.
+  for (const key of ["sources", "originalNames", "clients", "verificationConversationIds"]) {
     const values = data[key];
     let length = 0, room = key === "sources" ? 96 * 1024 : 16 * 1024;
     for (const row of values) {
       room -= Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (key === "verificationConversationIds") room -= Buffer.byteLength(JSON.stringify(data.verificationAliases[length])) + 1;
       if (room < 0) break;
       length++;
     }
     data[key] = values.slice(0, length);
+    if (key === "verificationConversationIds") data.verificationAliases = data.verificationAliases.slice(0, length);
     if (length < values.length) data.omitted[key] = values.length - length;
   }
 }
 
 async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signal) {
   const { item, blobPath } = locate(vault, sha256);
-  const { observations, uploadCommits, ...note } = vault.loadNoteDoc(sha256, { forApp: true });
+  const { note: { observations, uploadCommits, ...note }, noteRev } = vault.loadNoteWithRevision(sha256, { forApp: true });
   if (!matchesAppHeader(note, item)) throw new Error("Inconsistent archive");
   if (needsImageProbe(note.image)) Object.assign(note.image, await probeAppImage(vault, item, signal));
+  const aliases = appAliases(vault);
+  const named = ({ alias: ignored, ...row }) => {
+    const alias = aliases.entries.get(row.conversationId);
+    return alias ? { ...row, alias } : row;
+  };
+  const verificationConversationIds = [...new Set(observations.filter(o => o.level === "verified-1:1" && o.conversationId)
+    .map(o => o.conversationId))];
   const data = {
-    ...note, noteStatus: item.noteStatus, blobPath, blobUri: pathToFileURL(blobPath).href,
+    ...note, noteRev, recordId: recordId(vault, item), noteStatus: item.noteStatus, blobPath, blobUri: pathToFileURL(blobPath).href,
+    aliasRevision: aliases.revision, sources: note.sources.map(named),
     pixelOpsSupported: pixelOpsSupported(note.image), nativePreviewEligible: nativePreviewEligible(note.image),
     browserPreviewEligible: nativePreviewEligible(note.image),
-    verificationConversationIds: [...new Set(observations.filter(o => o.level === "verified-1:1" && o.conversationId)
-      .map(o => o.conversationId))],
+    verificationConversationIds, verificationAliases: verificationConversationIds.map(id => aliases.entries.get(id) ?? null),
     obsOffset, obsTotal: observations.length,
   };
   boundMetadata(data, id);
-  data.nextObsOffset = pageRows(data, "observations", observations, obsOffset, obsLimit, row => row,
-    ({ id, level, recordedAt, region, text }) => ({
-      id, level, recordedAt, region, text: text.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ""),
+  data.nextObsOffset = pageRows(data, "observations", observations, obsOffset, obsLimit, named,
+    ({ id, level, recordedAt, region, text, conversationId, cropEvidence }) => named({
+      id, level, recordedAt, region, ...(cropEvidence && { cropEvidence }),
+      // A legacy ID can itself exceed the page. Never give the user a
+      // truncated value that looks like a copyable exact conversation ID.
+      ...(conversationId && Buffer.byteLength(conversationId) <= 4096 && { conversationId }),
+      text: text.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, ""),
       originalTextBytes: Buffer.byteLength(text),
     }), id);
   return data;
@@ -341,7 +382,7 @@ function summary(vault) {
   if (cropSlots === null) warnings.push("CROPS_UNAVAILABLE");
   return {
     totalItems: rows?.length ?? null, totalBlobBytes: rows ? totalBlobBytes : null, byNoteStatus: rows ? byNoteStatus : null,
-    cropsBytes, cropSlots, thumbsBytes: measure("THUMBS_UNAVAILABLE", () => thumbUsage(vault)),
+    cropsBytes, cropSlots, cachePolicy: vault.cachePolicy, thumbsBytes: measure("THUMBS_UNAVAILABLE", () => thumbUsage(vault)),
     ...uploads, pending, warnings, droppedEvents,
   };
 }
@@ -364,6 +405,7 @@ function auditFiles(vault) {
     visit(vault.notesDir);
     visit(vault.pendingDir);
     visit(vault.indexPath, false);
+    visit(path.join(vault.root, ALIASES_FILE), false);
   } catch { throw fault("VERIFY_BUSY"); } // No reliable snapshot.
   return digest.digest("hex");
 }
@@ -420,13 +462,124 @@ async function verify(vault, state, config, configOptions) {
 const operations = new Map([
   ["iris_app_ingest_commit", "ingest.commit"], ["iris_app_ingest_cancel", "ingest.cancel"], ["iris_app_reveal", "reveal"],
 ]);
+const governanceEvents = new Map([
+  ["setAlias", "alias.set"], ["patchMetadata", "metadata.patch"],
+  ["confirmDelete", "record.delete"], ["clearCache", "cache.clear"],
+]);
 
-function run(vault, name, args, conversationId, id, signal, launcher, state, config, configOptions) {
+// Config -> vault is the same lock order as prewarm publication. Recheck
+// selection under the config lock and hold it through the synchronous write.
+function withSelection(vault, { configOptions, state }, write) {
+  return withConfigLock(current => {
+    if (observe(current) !== state || current.physicalKey !== vault.physicalKey) throw fault("VAULT_CHANGED");
+    return write();
+  }, configOptions);
+}
+
+function previewDelete(vault, { action, vaultEpoch, paneId, sha256 }, { deleteTokens, id, config }) {
+  if (!checkNode(vault.root, "dir")) throw governanceError("IMAGE_NOT_FOUND");
+  const { note, noteRev, blobIdentity } = vault.readDeleteTarget(sha256);
+  const { protectedCropCount, protectedCropRetryAfterMs } = inspectDeleteCache(vault, sha256);
+  const aliases = readAliases(vault.root);
+  if (!aliases.ok) throw governanceError("ALIASES_INVALID");
+  const ids = new Set();
+  for (const rows of [note.sources, note.observations]) {
+    for (const { conversationId } of rows) if (conversationId?.trim()) ids.add(conversationId);
+  }
+  const conversationIds = [...ids];
+  const { bytes, width, height } = note.image;
+  const data = {
+    ok: true, action, sha256, shortId: sha256.slice(0, 8), confirmShortId: sha256.slice(0, 12), bytes, width, height,
+    userTitle: note.userTitle, aiTitle: note.aiTitle, originalNames: note.originalNames, projects: note.projects,
+    conversationIds, conversationAliases: conversationIds.map(key => aliases.entries.get(key) ?? null),
+    sourceCount: note.sources.length, observationCount: note.observations.length, protectedCropCount,
+    protectedCropRetryAfterMs, noteRev, confirmToken: "0".repeat(64), expiresInMs: DELETE_TOKEN_TTL_MS,
+  };
+  // Charge the entire escaped frame, including the real RPC id. Do not even
+  // issue a capability (or evict one) for a preview that cannot be delivered.
+  if (wireBytes(id ?? null, success(data)) > pageBudget) throw governanceError("DELETE_PREVIEW_TOO_LARGE");
+  data.confirmToken = deleteTokens.issue({
+    physicalVaultKey: vault.physicalKey, vaultEpoch, paneId, sha256, noteRev, blobIdentity,
+  }, config.vaultEpoch);
+  return data;
+}
+
+function requireIdle(vault, sha256) {
+  if (hasForegroundForSha(vault.physicalKey, sha256) || deleteUploadBusy(vault, sha256)) {
+    throw governanceError("DELETE_BUSY");
+  }
+}
+
+function confirmDelete(vault, args, context) {
+  const { action, sha256, expectedRev, confirmToken, forceProtectedCrops } = args;
+  const { deleteTokens, config, configOptions, state, evidenceTracker, onDeleteStep } = context;
+  const key = vault.physicalKey;
+  const blobIdentity = deleteTokens.consumeConfirmation(confirmToken, { ...args, physicalVaultKey: key }, config.vaultEpoch);
+  cancelSpeculativeForSha(key, sha256);
+  requireIdle(vault, sha256);
+  if (!checkNode(vault.root, "dir")) throw governanceError("DELETE_CONFLICT");
+  if (checkNode(vault.directory(vault.lockPath), "dir")) throw governanceError("DELETE_BUSY");
+  let bytes;
+  const receipt = withSelection(vault, context, () => vault.withLock(() => tryThumbLock(vault, () => {
+    const current = resolveConfig({ ...configOptions, adopt: false });
+    if (current.physicalKey !== key || current.vaultEpoch !== config.vaultEpoch || observe(current) !== state) {
+      throw governanceError("VAULT_CHANGED");
+    }
+    requireIdle(vault, sha256);
+    return vault.deleteLocked({ sha256, expectedRev, blobIdentity, forceProtectedCrops }, {
+      onStep: onDeleteStep, onChecked: item => { bytes = item.bytes; },
+    });
+  }), { createRoot: false, beforeUnlock: () => onDeleteStep?.("beforeUnlock") }));
+
+  // The blob unlink is final even when a subsequent cleanup or unlock
+  // failed. Fence delayed deliveries synchronously, before yielding to JS.
+  if (receipt.deleteCommitted) {
+    invalidateCatalog(key, { keepNodes: true });
+    deleteTokens.invalidateForSha(key, sha256);
+    consumption.invalidateForSha(key, sha256);
+    cropEvidence.invalidateForSha(key, sha256);
+    if (evidenceTracker && evidenceTracker !== cropEvidence) {
+      try { evidenceTracker.invalidateForSha?.(key, sha256); } catch { /* optional tracker */ }
+    }
+  }
+  return { ...receipt, ok: true, action, sha256, bytes };
+}
+
+const defaultGovernanceHandlers = {
+  previewDelete, confirmDelete,
+  clearCache(vault, { target }, context) {
+    if (!checkNode(vault.root, "dir")) throw fault("VAULT_NOT_FOUND");
+    return withSelection(vault, context, () => vault.clearCache({ target }));
+  },
+  patchMetadata(vault, args, context) {
+    if (!checkNode(vault.root, "dir")) throw fault("IMAGE_NOT_FOUND");
+    return withSelection(vault, context, () => vault.patchMetadataManual(args));
+  },
+  setAlias(vault, { action, nodeId, expectedAliasRevision, label }, context) {
+    if (!checkNode(vault.root, "dir")) throw fault("INVALID_ALIAS_NODE");
+    return withSelection(vault, context, () => vault.withLock(() => {
+      const conversationId = resolveConversationNode(vault, nodeId);
+      const receipt = setConversationAliasLocked(vault.root, { conversationId, expectedAliasRevision, label });
+      return { ok: true, action, nodeId, ...receipt };
+    }, { createRoot: false }));
+  },
+};
+
+function run(vault, name, args, conversationId, id, signal, launcher, { state, config, thumbGen, deleteGen }, configOptions) {
   switch (name) {
-    case "iris_app_list": return listCatalog(vault, args, conversationId, signal,
-      (data, ...params) => pageRows(data, "items", ...params, id));
+    case "iris_app_list": {
+      // Charge witnesses to the same frame as the row. Never stat the
+      // whole library for a page or attach a witness to a directory.
+      const pin = project => row => {
+        const value = project(row);
+        if (row.item) value.recordId = recordId(vault, row.item);
+        return value;
+      };
+      return listCatalog(vault, args, conversationId, signal, (data, rows, start, limit, project, compact) =>
+        pageRows(data, "items", rows, start, limit, pin(project), pin(compact), id));
+    }
     case "iris_app_detail": return detail(vault, args, id, signal);
-    case "iris_app_image": return getAppImage(vault, args, signal);
+    case "iris_app_image": return getAppImage(vault, args, signal, thumbGen, deleteGen);
     case "iris_app_ingest_begin": return beginUpload(vault, args, conversationId);
     case "iris_app_ingest_chunk": return writeChunk(vault, args);
     case "iris_app_ingest_commit": return commitUpload(vault, args, conversationId);
@@ -440,7 +593,7 @@ function run(vault, name, args, conversationId, id, signal, launcher, state, con
 
 function validateRequest(name, args) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
-  validate(args, schemas.get(name), name);
+  validateAppParameter(args, schemas.get(name), name);
   if (name === "iris_app_prewarm" && Buffer.byteLength(JSON.stringify(args)) > 4096) {
     throw new InvalidParamsError("Prewarm request exceeds 4 KiB");
   }
@@ -491,6 +644,11 @@ function bind(args, options, name) {
   if (diagnostic && config.vaultError) checkCropDiagnostic(config);
   const state = observe(config);
   if (args.vaultEpoch !== undefined && args.vaultEpoch !== state.epoch) throw fault("VAULT_CHANGED");
+  // The stdio image queue can outlive a clear before dispatching a worker.
+  if (name === "iris_app_image" || name === "iris_app_detail") {
+    const { thumbGen, deleteGen } = readGenerations(config.root);
+    return { config, state, thumbGen, deleteGen };
+  }
   return { config, state };
 }
 
@@ -548,6 +706,7 @@ function settings(args, options) {
   return {
     revision: result.revision, vaultEpoch: observe(result).epoch,
     vaultDir: result.root, vaultSource: result.source, vaultOverridden: result.overridden,
+    cachePolicy: resolveCachePolicy(options),
     locale: result.locale, hoverDwellMs: result.hoverDwellMs, reloadRequired: !!result.reloadRequired,
     ...(result.vaultError && { vaultError: result.vaultError.code ?? "VAULT_INVALID" }),
     ...(result.lockReleased === false && {
@@ -580,13 +739,46 @@ export function acceptAppRead(name, args = {}, options) {
 }
 
 const defaultPrewarm = new PrewarmSession();
+const defaultDeleteTokens = new DeleteTokenStore();
+
+// Unlike a note revision this witness survives title edits, but not deletion
+// and a fresh import of the same bytes. Never send paths or inode numbers.
+function recordId(vault, item) {
+  if (!item) return null;
+  try {
+    const identity = sourceFileIdentity(vault.absPath(item.blobRelPath), item.bytes);
+    return sha256Buffer(JSON.stringify([vault.physicalKey, item.sha256, identity]));
+  } catch (err) {
+    if (err.code === "ENOENT" || err instanceof InvalidVaultEntryError) return null;
+    throw err;
+  }
+}
+
+function checkRecords(vault, items) {
+  const { deleteGen } = readGenerations(vault.root);
+  const index = appIndex(vault);
+  const recordIds = items.map(({ sha256 }) => recordId(vault, index.items[sha256.toLowerCase()]));
+  vault.assertNoDeletePending();
+  if (deleteGen !== readGenerations(vault.root).deleteGen) throw fault("CATALOG_CHANGED");
+  return { deleteGen, recordIds };
+}
+
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.3.2", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.0", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
-  if (!binding) validateRequest(name, args);
+  const manage = name === "iris_app_manage";
+  if (manage) {
+    args = validateGovernanceArgs(args);
+    // Queued read bindings and externally supplied HTML never grant write authority.
+    binding = undefined;
+    if (process.env.IRIS_APP_HTML) return errorResult("GOVERNANCE_DISABLED");
+  } else if (!binding) validateRequest(name, args);
+  const action = args?.action;
   const raw = meta?.[conversationField];
   const conversationId = conversationKey(raw);
-  const event = name === "iris_app_health" && args.mode === "verify" ? "verify" : operations.get(name);
+  const event = manage ? governanceEvents.get(action) :
+    name === "iris_app_health" && args.mode === "verify" ? "verify" : operations.get(name);
   const started = performance.now();
   let vault, data, failure, reader, state;
   const cancel = () => reader.abort(signal.reason);
@@ -596,10 +788,20 @@ export async function executeAppTool(name, args = {}, {
       const openUnlock = pendingUnlockFor(cfgKey);
       if (openUnlock) await openUnlock;
       const current = bind(args, { ...configOptions, recover: true });
+      // A focus/visibility check in an idle peer should retire its "ready"
+      // badges too, without submitting a new speculative job. This optional
+      // hint must not prevent opening Settings to diagnose an invalid vault.
+      let cropGen, deleteGen;
+      if (!current.config.vaultError) {
+        try { ({ cropGen, deleteGen } = readGenerations(current.config.root)); } catch { /* diagnostic open */ }
+      }
       return serializeAppResult(name, { version, appProtocol: 1,
         surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId,
         vaultEpoch: current.state.epoch, settingsRevision: current.config.revision,
-        capabilities: { settings: true } }, id, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1 });
+        capabilities: { settings: true } }, id, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1,
+        ...(cropGen && { "agy-iris/crop-gen": cropGen }),
+        ...(deleteGen !== undefined && { "agy-iris/delete-gen": deleteGen }),
+        "agy-iris/governance": GOVERNANCE_CAPABILITIES(governanceHandlers) });
     }
     if (name === "iris_app_prewarm") {
       const bound = bind(args, { ...configOptions, adopt: false });
@@ -632,8 +834,12 @@ export async function executeAppTool(name, args = {}, {
       if (isStale(state, binding.config, effectiveOpts)) throw fault("VAULT_CHANGED");
       // Bind the reply to its actual host context, not the context the UI
       // saw before an asynchronous call. Do not expose the vault path.
-      const key = conversationId ? new IrisVault(args.vaultDir ?? binding.config.root).physicalKey : null;
-      return serializeAppResult(name, consumption.query(key, conversationId, args.items), id,
+      const selection = conversationId || args.checkRecords ? new IrisVault(binding.config.root) : null;
+      selection?.assertNoDeletePending();
+      const key = selection?.physicalKey ?? null;
+      const result = consumption.query(key, conversationId, args.items);
+      if (args.checkRecords) Object.assign(result, checkRecords(selection, args.items));
+      return serializeAppResult(name, result, id,
         { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
     }
     if (name === "iris_app_settings") {
@@ -647,14 +853,17 @@ export async function executeAppTool(name, args = {}, {
         if (!wait) break;
         await wait;
       }
-      return serializeAppResult(name, settings(args, configOptions), id);
+      return serializeAppResult(name, settings(args, configOptions), id, undefined, action);
     }
     if (binding?.error) throw binding.error;
     // Capture read-only accepted identity BEFORE awaiting any unlock barrier so
     // requests that omit optional vaultEpoch can never be redirected to a new vault.
     const accepted = binding ?? bind(args, { ...configOptions, adopt: false }, name);
+    const handler = manage && governanceHandler(governanceHandlers, action);
+    if (manage && !handler) return errorResult("UNSUPPORTED_ACTION");
     const acceptedKey = accepted.state.key, acceptedEpoch = accepted.state.epoch;
-    const mustAdopt = !healthRead(name) && (binding ? binding.needsAdopt : needsAdoption(configOptions));
+    const mustAdopt = !healthRead(name) && !(manage && (action === "previewDelete" || action === "confirmDelete")) &&
+      (binding ? binding.needsAdopt : needsAdoption(configOptions));
     for (;;) {
       const wait = pendingUnlockFor(cfgKey, acceptedKey);
       if (!wait) break;
@@ -673,7 +882,8 @@ export async function executeAppTool(name, args = {}, {
     if (state.key !== acceptedKey || state.epoch !== acceptedEpoch || isStale(state, binding.config, configOptions)) {
       throw fault("VAULT_CHANGED");
     }
-    vault = new IrisVault(binding.config.root);
+    if (manage && process.env.IRIS_APP_HTML) return errorResult("GOVERNANCE_DISABLED");
+    vault = IrisVault.forRequest(binding.config.root, configOptions);
     if (vault.physicalKey !== state.key) throw fault("VAULT_CHANGED");
     vault.vaultEpoch = state.epoch;
     if (["iris_app_list", "iris_app_image", "iris_app_detail"].includes(name)) {
@@ -682,8 +892,12 @@ export async function executeAppTool(name, args = {}, {
       state.readers.add(reader);
       signal?.addEventListener("abort", cancel, { once: true });
     }
-    const execute = () => run(vault, name, args, conversationId, id, reader?.signal ?? signal, launcher, state, binding.config, configOptions);
-    if (name === "iris_app_ingest_begin") {
+    const execute = () => run(vault, name, args, conversationId, id, reader?.signal ?? signal, launcher, accepted, configOptions);
+    if (manage) {
+      // Handlers own the synchronous transaction and authoritative revision checks.
+      // No caller-supplied path, conversation metadata or session store.
+      data = await handler(vault, args, { deleteTokens, configOptions, state, config: binding.config, id, onDeleteStep, evidenceTracker });
+    } else if (name === "iris_app_ingest_begin") {
       // Lock order: config -> admission. The durable session then blocks a
       // switch until cancellation, expiration or a completed commit receipt.
       data = withConfigLock(current => {
@@ -695,8 +909,17 @@ export async function executeAppTool(name, args = {}, {
       revokePrewarm(state.key);
     } else data = await execute();
     if (reader && isStale(state, binding.config, configOptions)) throw fault("VAULT_CHANGED");
-    return serializeAppResult(name, data, id);
+    if (reader && accepted.deleteGen !== undefined && readGenerations(vault.root).deleteGen !== accepted.deleteGen) {
+      throw fault("IMAGE_NOT_FOUND");
+    }
+    return serializeAppResult(name, data, id, undefined, action);
   } catch (err) {
+    if (manage && (action === "confirmDelete" || action === "previewDelete")) {
+      if (action === "confirmDelete") deleteTokens.discard(args.confirmToken);
+      if (err instanceof InvalidVaultEntryError || ["CACHE_UNSAFE", "VAULT_INVALID", "ELOOP", "ENOTDIR"].includes(err.code)) {
+        err = governanceError("UNSAFE_VAULT_ENTRY", err.details);
+      } else if (err.code === "CACHE_BUSY") err = governanceError("DELETE_BUSY", err.details);
+    }
     failure = err;
     if (reader && (state.retired || isStale(state, binding?.config, configOptions))) return errorResult("VAULT_CHANGED");
     return appFailure(name, err);

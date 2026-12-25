@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
+import { aliasIdentity, readAliases } from "./conversation-aliases.mjs";
+import { readGenerations } from "./governance.mjs";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { fold, matchesMetadata, skippableNoteError, snippet, timestamp } from "./index-query.mjs";
 import { InvalidParamsError, sha256Buffer, truncateUtf8Safe } from "./shared.mjs";
@@ -24,14 +26,23 @@ const root = { kind: "root", nodeId: "root", nameKey: "library", name: "Image li
 const libraries = new Map();
 const snapshots = new Map();
 
-export function invalidateCatalog(id) {
-  libraries.delete(id);
+export function invalidateCatalog(id, { keepNodes = false } = {}) {
+  const previous = libraries.get(id);
+  // A deletion retires all data and snapshots. Keep only issued navigation
+  // addresses so the next unfiltered membership check can report nodeMissing.
+  if (keepNodes && previous) {
+    const { nodes, ids } = previous;
+    libraries.set(id, { nodes, ids, dirty: new Set(), catalogRev: 0 });
+  } else libraries.delete(id);
   for (const [key, page] of snapshots) if (page.vault === id) snapshots.delete(key);
 }
 
 function library(vault) {
   const id = vault.physicalKey;
+  const { deleteGen } = readGenerations(vault.root);
+  if (libraries.has(id) && libraries.get(id).deleteGen !== deleteGen) invalidateCatalog(id, { keepNodes: true });
   const state = libraries.get(id) ?? { nodes: new Map(), ids: new Map(), dirty: new Set(), catalogRev: 0 };
+  state.deleteGen = deleteGen;
   libraries.delete(id);
   libraries.set(id, state);
   if (libraries.size > 8) {
@@ -61,14 +72,33 @@ function raw(vault, state, version, force) {
 }
 
 export function appIndex(vault) {
-  return raw(vault, library(vault), indexVersion(vault), false);
+  const state = library(vault);
+  vault.assertNoDeletePending();
+  const index = raw(vault, state, indexVersion(vault), false);
+  if (readGenerations(vault.root).deleteGen !== state.deleteGen) fail("CATALOG_CHANGED");
+  return index;
 }
 
 function revision(vault, state) {
-  if (libraries.get(vault.physicalKey) !== state) fail("SNAPSHOT_EXPIRED");
-  const pending = vault.pendingFiles().map(file => path.basename(file, ".json")).sort();
+  if (libraries.get(vault.physicalKey) !== state || readGenerations(vault.root).deleteGen !== state.deleteGen) fail("SNAPSHOT_EXPIRED");
+  const files = vault.pendingFiles();
+  vault.assertNoDeletePending(files);
+  const pending = files.map(file => path.basename(file, ".json")).sort();
   const version = indexVersion(vault);
-  return { pending, version, stamp: [version, ...pending].join("/") };
+  const aliases = aliasIdentity(vault.root);
+  return { pending, version, aliases, stamp: [version, aliases, ...pending].join("/") };
+}
+
+// Keep one parsed Map per physical vault, not per snapshot. An alias change
+// affects titles, ordering and search, never membership, node IDs or covers.
+export function appAliases(vault, identity = aliasIdentity(vault.root)) {
+  const state = library(vault);
+  if (state.aliases?.identity !== identity) {
+    const aliases = readAliases(vault.root);
+    if (aliases.identity !== identity) fail("CATALOG_CHANGED");
+    state.aliases = aliases;
+  }
+  return state.aliases;
 }
 
 const maxBytes = 4 * 1024 * 1024, maxNotes = 128;
@@ -181,7 +211,8 @@ async function build(vault, state, rev, force, signal) {
   }
   signal.throwIfAborted();
   checkRevision();
-  const catalog = { index, links, counts, shortIds: shortenIds(counts.keys()), unresolvedCount, stamp: rev.stamp, catalogRev };
+  const catalog = { index, links, counts, shortIds: shortenIds(counts.keys()), unresolvedCount,
+    stamp: rev.stamp, aliasIdentity: rev.aliases, catalogRev };
   // An older incremental build must not supersede a forced recheck.
   if (state.flight?.controller.signal !== signal) return catalog;
   state.catalog = catalog;
@@ -236,27 +267,50 @@ async function catalogFor(vault, state, force, signal) {
 
 // Tokens carry membership only. A subset's title must never be written to
 // the whole-conversation node, even when issued as a navigation shortcut.
-function issue(state, { kind, project, conversationId, whole }) {
+function issue(state, { kind, project, conversationId, whole }, memberSha) {
   const identity = JSON.stringify([kind, project, conversationId, whole]);
-  if (state.ids.has(identity)) return state.ids.get(identity);
-  const nodeId = key();
-  state.ids.set(identity, nodeId);
-  state.nodes.set(nodeId, { kind, project, conversationId, whole, nodeId });
+  let nodeId = state.ids.get(identity);
+  if (!nodeId) {
+    nodeId = key();
+    state.ids.set(identity, nodeId);
+    state.nodes.set(nodeId, { kind, project, conversationId, whole, nodeId });
+  }
+  if (kind === "conversation" && memberSha) state.nodes.get(nodeId).memberSha = memberSha;
   return nodeId;
 }
 
-function breadcrumbs(state, node, best) {
+// Recheck an actual member under the write lock. A stale token alone (or
+// the host's current conversation) cannot create an orphan alias.
+export function resolveConversationNode(vault, nodeId) {
+  const node = libraries.get(vault.physicalKey)?.nodes.get(nodeId);
+  if (node?.kind !== "conversation" || !node.memberSha) fail("INVALID_ALIAS_NODE");
+  const item = appIndex(vault).items[node.memberSha];
+  if (!item || vault.pendingFiles().some(file => path.basename(file, ".json") === node.memberSha)) fail("INVALID_ALIAS_NODE");
+  try {
+    const note = vault.loadNoteDoc(node.memberSha, { forApp: true });
+    const projects = new Set(note.projects.filter(p => p.trim()));
+    if (matchesAppHeader(note, item) && inNode(node, projects, associations(note))) return node.conversationId;
+  } catch (err) {
+    if (!skippableNoteError(err)) throw err;
+  }
+  fail("INVALID_ALIAS_NODE");
+}
+
+function breadcrumbs(state, node, best, resolveTitle) {
   const path = [root];
   if (node.project && node.kind !== "project") {
     const parent = { kind: "project", project: node.project };
     path.push({ kind: parent.kind, name: label(node.project), nodeId: issue(state, parent) });
   }
-  if (node !== root) path.push({ kind: node.kind, ...nodeName(node, best), nodeId: node.nodeId });
+  if (node !== root) path.push({ kind: node.kind, ...nodeName(node, best, resolveTitle), nodeId: node.nodeId });
   return path;
 }
 
 const label = text => truncateUtf8Safe(text, 512, "…");
-const title = item => item.userTitle.trim() || item.aiTitle.trim() || item.originalNames[0] || item.sha256.slice(0, 12);
+const title = item => item.userTitle.trim() || item.aiTitle.trim() || item.originalNames[0]?.trim() || item.sha256.slice(0, 12);
+// Even the compact fallback can carry all 160 Unicode scalars of a manual
+// title. A huge, unrelated metadata field must not replace it with the SHA.
+const compactTitle = item => truncateUtf8Safe(title(item), 640, "…");
 const orderKey = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const groupRank = { projects: 0, conversations: 1, unlinked: 2 };
 function sortRows(rows, sortBy, order, grouped) {
@@ -332,8 +386,8 @@ function searchNames(descriptor) {
 function nodeName({ kind, project, conversationId }, best, resolveTitle) {
   if (kind === "project") return { name: label(project) };
   if (kind === "unlinked") return { nameKey: "unlinked", name: "Unlinked local images" };
-  const resolved = resolveTitle?.(conversationId)?.trim();
-  if (resolved) return { name: label(resolved) };
+  const alias = resolveTitle?.(conversationId);
+  if (alias) return { name: alias, alias };
   if (best?.text) return { name: best.text };
   if (!Number.isFinite(best?.ms)) return { nameKey: "untitled", name: "Untitled conversation" };
   const date = new Date(best.ms);
@@ -354,8 +408,9 @@ function inNode(node, projects, links) {
   return node.kind === "conversation" ? links?.has(node.conversationId) : links?.size === 0;
 }
 
-function folders(state, catalog, node, args, host) {
+function folders(state, catalog, node, args, host, resolveTitle) {
   const buckets = new Map(), query = fold(args.query?.trim() ?? "");
+  let present = !node.project;
   const add = (kind, project, conversationId, item, activity, visible, whole) => {
     const identity = JSON.stringify([kind, project, conversationId, whole]);
     let row = buckets.get(identity);
@@ -373,6 +428,7 @@ function folders(state, catalog, node, args, host) {
   for (const item of Object.values(catalog.index.items)) {
     const projects = new Set(item.projects.filter(p => p.trim()));
     if (node.project && !projects.has(node.project)) continue;
+    present = true;
     const visible = facets(item, projects, args);
     if (!node.project) {
       for (const p of projects) {
@@ -391,7 +447,7 @@ function folders(state, catalog, node, args, host) {
     if (!members.length) continue;
     members.sort(recentFirst);
     const activity = members[0].ms === -Infinity ? null : members[0].activity;
-    const descriptor = nodeName(row, row.best);
+    const descriptor = nodeName(row, row.best, resolveTitle);
     const { name } = descriptor;
     const matchName = kind === "project" ? [project] : searchNames(descriptor);
     if (query && !matchName.some(candidateName => fold(candidateName).includes(query)) && !fold(conversationId ?? "").includes(query)) continue;
@@ -402,12 +458,12 @@ function folders(state, catalog, node, args, host) {
     }
     const entry = {
       kind, ...descriptor, group: kind === "unlinked" ? kind : kind + "s", activity, count: members.length,
-      nodeId: issue(state, row), covers: chosen.map(cover),
+      nodeId: issue(state, row, row.lead.item.sha256), covers: chosen.map(cover),
       ...(conversationId && { conversationId, shortId: catalog.shortIds.get(conversationId), current: conversationId === host }),
     };
     rows.push({ name, count: entry.count, activity, identity: row.identity, sha256: row.sha256, entry });
   }
-  return rows;
+  return { rows, present };
 }
 
 function images(catalog, node, args, conversation, query, deep) {
@@ -485,7 +541,7 @@ function albumRow(page, row, compact = false) {
       if (fields[k]?.length > 64) fields[k] = new Date(timestamp(fields[k])).toISOString();
     }
   }
-  return { ...fields, title: compact ? label(title(item)) : title(item), groupKey, groupLabel, sortMs,
+  return { ...fields, title: compact ? compactTitle(item) : title(item), groupKey, groupLabel, sortMs,
     ...(hit && { hit: { ...hit } }) };
 }
 
@@ -530,23 +586,38 @@ async function freeze(vault, args, opts, signal) {
     if (args.refresh) invalidate(state);
     const rev = revision(vault, state);
     catalog = rev.version !== "missing" && state.catalog?.stamp === rev.stamp ? state.catalog :
-      { index: raw(vault, state, rev.version, false), stamp: rev.stamp, catalogRev: state.catalogRev };
+      { index: raw(vault, state, rev.version, false), stamp: rev.stamp, aliasIdentity: rev.aliases, catalogRev: state.catalogRev };
   }
   signal?.throwIfAborted();
   page.stamp = catalog.stamp;
   page.catalogRev = catalog.catalogRev;
+  page.aliasIdentity = catalog.aliasIdentity;
+  let resolveTitle;
+  if (folder || node.kind === "conversation") {
+    const aliases = appAliases(vault, catalog.aliasIdentity);
+    data.aliasRevision = aliases.revision;
+    resolveTitle = id => aliases.entries.get(id);
+  }
   if (catalog.links) data.unresolvedCount = catalog.unresolvedCount;
+  // An issued node outlives an edit. Only unfiltered membership may
+  // invalidate a breadcrumb; an empty facet/search result is not proof.
   if (folder) {
     data.breadcrumbs = breadcrumbs(state, node);
-    page.rows = folders(state, catalog, node, args, host);
+    const { rows, present } = folders(state, catalog, node, args, host, resolveTitle);
+    page.rows = rows;
+    if (!present) data.nodeMissing = true;
   } else {
     const { rows, intersection, best } = images(catalog, node, args, conversation, query, deep);
     page.rows = rows;
-    data.breadcrumbs = breadcrumbs(state, node, best);
+    if (node !== root && !intersection) data.nodeMissing = true;
+    // A previously issued folder can stay open while its old lead moves
+    // to another project. Refresh the membership proof with the breadcrumb.
+    if (best) node.memberSha = best.item.sha256;
+    data.breadcrumbs = breadcrumbs(state, node, best, resolveTitle);
     const total = conversation && catalog.counts.get(conversation);
     if (node.project && total > intersection) {
       data.conversationTotal = total;
-      data.conversationNodeId = issue(state, { kind: "conversation", conversationId: conversation, whole: true });
+      data.conversationNodeId = issue(state, { kind: "conversation", conversationId: conversation, whole: true }, best?.item.sha256);
     }
   }
   // Both root and project pages render group headers. Mixed search renders
@@ -571,7 +642,8 @@ function findHit(note, page) {
     const obs = note.observations[i];
     if (page.conversation && obs.conversationId !== page.conversation) continue;
     const text = snippet(obs.text, page.query);
-    if (text !== null) return { id: detached(label(obs.id)), text: detached(text) };
+    if (text !== null) return { id: detached(label(obs.id)), text: detached(text),
+      ...(obs.cropEvidence && { cropEvidence: obs.cropEvidence }) };
   }
 }
 
@@ -667,22 +739,29 @@ export async function listCatalog(vault, args, host, signal, paginate) {
   if (args.snapshotId) {
     if (!page) fail("SNAPSHOT_EXPIRED");
     if (page.vault !== vault.physicalKey || opts.identity !== page.identity) invalid("Snapshot context mismatch");
-    library(vault); // a page hit also touches its node table in the library LRU
+    if (library(vault) !== page.state) fail("SNAPSHOT_EXPIRED");
   } else page = await freeze(vault, args, opts, signal);
 
   const rows = page.deep ? await searchRows(vault, page, offset, limit, signal) : page.rows;
   signal?.throwIfAborted();
+  vault.assertNoDeletePending();
+  if (readGenerations(vault.root).deleteGen !== page.state.deleteGen) fail("SNAPSHOT_EXPIRED");
+  // Ordinary pages intentionally freeze index membership, but must never
+  // replay an obsolete alias or its CAS revision after an external rename.
+  if (page.aliasIdentity !== undefined && page.aliasIdentity !== aliasIdentity(vault.root)) fail("SNAPSHOT_EXPIRED");
   const data = { ...page.data, snapshotId, offset, total: page.matched, nextOffset: null,
     scanned: page.scanned, totalCandidates: page.rows.length, scanComplete: page.scanned === page.rows.length,
     skipped: page.skipped };
   const next = paginate(data, rows, page.deep ? 0 : offset, limit,
     page.folder ? row => row.entry : page.groupBy ? row => albumRow(page, row) : imageRow,
     page.folder ? ({ entry }) => ({ ...entry, covers: [], conversationId: undefined, shortId: undefined }) :
-      page.groupBy ? row => albumRow(page, row, true) : brief);
+      page.groupBy ? row => albumRow(page, row, true) : row => ({ ...brief(row), title: compactTitle(row.item) }));
   if (page.deep) {
     const end = next === null ? page.rows[offset]?.end : rows[next].index;
     data.nextOffset = end < page.rows.length ? end : null;
   } else data.nextOffset = next;
+  // An external deletion can race projection of this page's record IDs.
+  if (readGenerations(vault.root).deleteGen !== page.state.deleteGen) fail("SNAPSHOT_EXPIRED");
   // A running scan can outlive its own snapshot even within the same library.
   if (args.snapshotId && snapshots.get(snapshotId) !== page) fail("SNAPSHOT_EXPIRED");
   retain(snapshotId, page);

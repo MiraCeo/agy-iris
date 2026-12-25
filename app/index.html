@@ -112,18 +112,22 @@
       <button class="btn icon-only" id="settings-close" aria-label="关闭设置" title="关闭设置" autofocus>×</button>
     </header>
     <div class="settings-path">
+      <div><strong>当前资料库</strong><span id="vault-source"></span></div>
+      <p id="vault-active" dir="ltr"></p>
       <label for="vault-dir">资料库目录</label>
       <div>
-        <input id="vault-dir" autocomplete="off" spellcheck="false" dir="ltr">
+        <input id="vault-dir" autocomplete="off" spellcheck="false" dir="ltr" placeholder="输入或粘贴绝对路径" aria-describedby="vault-result vault-canonical">
         <button id="vault-preview" class="btn">预览</button>
       </div>
       <p id="vault-override" hidden>AGY_IRIS_VAULT 已指定资料库，目录只读。</p>
       <p>切换资料库不会移动或复制文件。</p>
       <p id="vault-result" role="status"></p>
+      <p id="vault-canonical" dir="ltr"></p>
       <label id="create-option" hidden><input type="checkbox" id="vault-create">将新建此目录</label>
       <p id="vault-blocked" hidden>先清空待发送队列并等待上传、发送和回执核对完成。</p>
       <button class="btn primary" id="vault-switch" disabled>切换资料库</button>
     </div>
+    <section id="settings-budget" hidden></section>
     <label>语言
       <select id="locale">
         <option value="auto">跟随宿主</option>

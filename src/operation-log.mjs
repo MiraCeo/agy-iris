@@ -3,13 +3,20 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { GOVERNANCE_ERROR_CODES } from "./governance.mjs";
 import { checkNode } from "./shared.mjs";
 
 export const MAX_LOG_BYTES = 1024 * 1024;
 const MAX_EVENT_BYTES = 1024;
 const CURRENT = "iris.jsonl", PREVIOUS = "iris.1.jsonl", LOCK = ".writer.lock";
+const governanceEvents = new Map([
+  ["alias.set", {}],
+  ["metadata.patch", { ref: true }],
+  ["record.delete", { ref: true, bytes: true }],
+  ["cache.clear", { bytes: true }],
+]);
 const events = new Set(["inspect", "overview", "crop", "note", "ingest.commit", "ingest.cancel",
-  "reveal", "verify", "recover", "rebuild-index"]);
+  "reveal", "verify", "recover", "rebuild-index", ...governanceEvents.keys()]);
 const sources = new Set(["mcp", "cli", "app", "prewarm"]);
 const strategies = new Set(["single", "fold", "pages", "crop"]);
 const codes = new Set([
@@ -21,8 +28,8 @@ const codes = new Set([
   "INVALID_UPLOAD_ID", "UNSAFE_UPLOAD_FILE", "INVALID_UPLOAD_SESSION", "UPLOAD_METADATA_LIMIT",
   "UPLOAD_QUOTA", "UPLOAD_EXPIRED", "UPLOAD_COMMITTING", "UPLOAD_OFFSET", "UPLOAD_CHUNK_SIZE",
   "INVALID_UPLOAD_CHUNK", "CHUNK_SHA256_MISMATCH", "UPLOAD_COMPLETED", "UPLOAD_CHUNK_CONFLICT",
-  "UPLOAD_WRITE_FAILED", "UPLOAD_INCOMPLETE", "SHA256_MISMATCH", "UPLOAD_RECEIPT_FAILED",
-  "TRANSPORT_FAILED", "VAULT_BUSY", "UPLOAD_TRUNCATED",
+  "UPLOAD_WRITE_FAILED", "UPLOAD_INCOMPLETE", "SHA256_MISMATCH", "UPLOAD_RECEIPT_FAILED", "UPLOAD_RECEIPT_STALE",
+  "TRANSPORT_FAILED", "VAULT_BUSY", "UPLOAD_TRUNCATED", ...GOVERNANCE_ERROR_CODES,
 ]);
 export let droppedEvents = 0;
 // Neither an App audit nor prewarm may touch logs/. Bound them independently
@@ -36,9 +43,15 @@ function project({ id, recordedAt, event, ok, code, durationMs, bytes, ref, sour
   if (!events.has(event) || typeof ok !== "boolean" || !count(durationMs) ||
       typeof recordedAt !== "string" || !Number.isFinite(Date.parse(recordedAt)) ||
       new Date(recordedAt).toISOString() !== recordedAt) throw new Error("Invalid log event");
-  return { ...(typeof id === "string" && uuid.test(id) && { id }), recordedAt, event, ok, durationMs, ...(count(bytes) && { bytes }),
-    ...(!ok && { code: codes.has(code) ? code : "FAILED" }),
-    ...(typeof ref === "string" && /^[a-f0-9]{8}$/.test(ref) && { ref }),
+  const base = { ...(typeof id === "string" && uuid.test(id) && { id }), recordedAt, event, ok, durationMs,
+    ...(!ok && { code: codes.has(code) ? code : "FAILED" }) };
+  const shortRef = typeof ref === "string" && /^[a-f0-9]{8}$/.test(ref);
+  const governance = governanceEvents.get(event);
+  // App-only receipts: never log a failed caller's digest or rendering diagnostics.
+  if (governance) return { ...base, source: "app",
+    ...(governance.ref && ok && shortRef && { ref }),
+    ...(governance.bytes && count(bytes) && { bytes }) };
+  return { ...base, ...(count(bytes) && { bytes }), ...(shortRef && { ref }),
     ...(sources.has(source) && { source }),
     ...(typeof cached === "boolean" && { cached }),
     ...(strategies.has(strategy) && { strategy }) };
@@ -59,10 +72,14 @@ function cacheStatus(parts) {
 export function resultDiagnostics(event, result) {
   const rows = event === "inspect" ? (Array.isArray(result) ? result : result?.items) : null;
   const item = event === "inspect" ? (rows?.length === 1 ? rows[0] : null) : result;
-  if (!item || item.error || !["inspect", "overview", "crop", "note", "ingest.commit", "reveal"].includes(event)) return {};
+  const governance = governanceEvents.get(event);
+  if (!item || item.error) return {};
+  if (governance) {
+    if (!governance.ref || item.ok === false) return {};
+  } else if (!["inspect", "overview", "crop", "note", "ingest.commit", "reveal"].includes(event)) return {};
   const out = {};
   if (typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256)) out.ref = item.sha256.slice(0, 8);
-  else if (typeof item.shortId === "string" && /^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(item.shortId)) out.ref = item.shortId.slice(0, 8);
+  else if (!governance && typeof item.shortId === "string" && /^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(item.shortId)) out.ref = item.shortId.slice(0, 8);
 
   let cached;
   if (event === "crop") {
@@ -147,11 +164,17 @@ export function recordOperation(vault, event, {
 
 export function recordResult(vault, event, started, result, error, opts = false) {
   if (!events.has(event) || error?.details?.lockReleased === false || result?.lockReleased === false) return;
+  if ((event === "metadata.patch" || event === "alias.set") && !error && result?.changed === false) return; // Zero-write no-op.
   const { source, ref, cached, strategy, defer = false } = typeof opts === "boolean" ? { defer: opts } : opts;
-  const failed = result?.items?.find(item => item.error || item.code);
+  // Governance receipts are not inspect batches. Never traverse an unrelated
+  // items property or derive log fields from it after a write has committed.
+  const batch = governanceEvents.has(event) ? undefined : result;
+  const failed = batch?.items?.find(item => item.error || item.code);
   const ok = !error && !result?.failed && !result?.partial && result?.ok !== false &&
     result?.indexUpdated !== false && !result?.pendingRecovery;
-  const bytes = result?.bytes ?? result?.totalBytes ?? result?.items?.reduce((n, item) => n + (item.bytes ?? 0), 0);
+  const bytes = event === "cache.clear" && result?.action === "clearCache"
+    ? (result.crops?.bytesCleared ?? 0) + (result.thumbs?.bytesCleared ?? 0)
+    : result?.bytes ?? batch?.totalBytes ?? batch?.items?.reduce((n, item) => n + (item.bytes ?? 0), 0);
   const code = error?.details?.code ?? error?.code ?? result?.code ?? failed?.code ??
     (result?.pendingRecovery ? "PENDING_RECOVERY" : result?.partial ? "PARTIAL" : "FAILED");
   recordOperation(vault, event, { started, ok, bytes, code, defer, ref, source, cached, strategy });

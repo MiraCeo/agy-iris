@@ -75,6 +75,26 @@
 .health-metrics > div { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
 .health-notices { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .health-notices span + span::before { content: " · "; }
+.cache-policy {
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line);
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.cache-policy > div {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  gap: 6px; margin-top: 8px; font-size: 12px;
+}
+.cache-policy bdi { text-align: center; font-weight: 600; }
+.cache-policy small, .cache-policy span:last-child { color: var(--muted); text-align: right; }
+.cache-policy small { display: block; font-size: 11px; font-weight: 400; }
+.health-maintenance { margin-bottom: 18px; }
+.clear-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.clear-actions .btn { flex: 1; font-size: 12px; padding-inline: 6px; }
+.clear-result:not(:empty) {
+  margin-top: 10px; padding: 10px; background: var(--soft);
+  border-radius: 8px; font-size: 12px; line-height: 1.55;
+}
+.clear-result p { margin-top: 6px; color: var(--fg); }
+.clear-result small { color: var(--muted); font-size: 12px; }
 .health-overview .health-verify { width: 100%; }
 .health-overview .health-hint { margin-top: 6px; text-align: center; }
 .health-drawer .health-report:not(:empty) {

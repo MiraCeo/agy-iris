@@ -313,6 +313,42 @@ export function uploadStats(vault) {
   return scan(vault, false);
 }
 
+// Called before taking locks and again with admission excluded by the
+// config lock. Never reclaim an expired lease or infer an idle state from
+// a failed scan. Until the digest is known a transfer may target any SHA.
+export function deleteUploadBusy(vault, sha256) {
+  try {
+    if (!checkNode(vault.directory(vault.uploadsDir), "dir")) return false;
+    for (const id of fs.readdirSync(vault.uploadsDir)) {
+      if (!ID.test(id)) return true; // includes an in-progress quota lock
+      const { paths, session } = load(vault, id);
+      const names = fs.readdirSync(paths.dir);
+      if (names.some(name => !["payload.part", "session.json", ".commit.lock"].includes(name))) return true;
+      const payload = checkNode(paths.payload);
+      const lease = checkNode(paths.lease, "dir");
+      if (session.state === "completed") {
+        if (payload || lease || session.ownerPid !== undefined || !session.operationId || !session.sha256 ||
+            session.sha256 !== session.receipt?.sha256 || session.received !== session.bytes ||
+            session.receipt.bytes !== session.bytes || !Number.isSafeInteger(session.receipt.seenCount) ||
+            session.receipt.seenCount < 1 || (session.expectedSha256 && session.expectedSha256 !== session.sha256)) return true;
+        continue;
+      }
+      if (!session.chunks || typeof session.chunks !== "object" || Array.isArray(session.chunks)) return true;
+      if (session.state === "active") {
+        if (lease || session.sha256 || session.ownerPid !== undefined) return true;
+        if (expired(session, Date.now())) continue;
+      } else if (!session.operationId || session.received !== session.bytes) return true;
+      const target = session.sha256 ?? session.expectedSha256;
+      if (!target || target === sha256 || (session.expectedSha256 && session.expectedSha256 !== target) ||
+          payload?.size !== session.received) return true;
+    }
+    return false;
+  } catch (err) {
+    if (err instanceof InvalidVaultEntryError || err.code === "UNSAFE_UPLOAD_FILE") fail("UNSAFE_VAULT_ENTRY");
+    return true;
+  }
+}
+
 export function cleanupUploads(vault) {
   if (!checkNode(vault.directory(vault.uploadsDir), "dir")) return;
   recoverInterrupted(vault);
@@ -607,6 +643,33 @@ function recoverInterrupted(vault, target) {
   }
 }
 
+// The completed ledger outlives a deletion. A retry is read-only with
+// respect to the archive: never replay the upload or complete a draft.
+// Even an intact pair for a re-imported SHA needs this operation's witness.
+function retryDelivery(vault, session, conversationId) {
+  const { sha256, operationId, receipt } = session;
+  if (!sha256 || !operationId || receipt?.sha256 !== sha256 || receipt.bytes !== session.bytes) {
+    fail("INVALID_UPLOAD_SESSION");
+  }
+  const check = () => {
+    vault.assertNoDeletePending();
+    // An offline lock can retain an interrupted create's draft instead of
+    // a note. Preserve its original recovery facts, never allow attachment.
+    const witness = readReceipt(vault, session, receipt.noteCommitted === false
+      ? { interruptedLock: true } : { witnessOnly: true });
+    if (!witness || witness.seenCount !== receipt.seenCount || witness.blobPath !== receipt.blobPath ||
+        (!witness.noteCommitted && receipt.noteCommitted !== false)) fail("UPLOAD_RECEIPT_STALE");
+    const result = delivery(session, conversationId);
+    if (!witness.noteCommitted) result.attachAllowed = false;
+    return result;
+  };
+  if (checkNode(vault.directory(vault.lockPath), "dir")) {
+    if (receipt.lockReleased === false) return check();
+    fail("VAULT_BUSY");
+  }
+  return vault.withLock(check, { createRoot: false, uploadOperation: operationId });
+}
+
 export function commitUpload(vault, { uploadId, expectedSha256 }, conversationId) {
   validateDigest(expectedSha256);
   recoverInterrupted(vault, uploadId);
@@ -616,7 +679,7 @@ export function commitUpload(vault, { uploadId, expectedSha256 }, conversationId
       state = current(vault, uploadId);
       const { session, paths } = state;
       if (session.state === "completed") {
-        if (expectedSha256 && expectedSha256 !== session.receipt.sha256) fail("SHA256_MISMATCH");
+        if (expectedSha256 && expectedSha256 !== session.receipt?.sha256) fail("SHA256_MISMATCH");
         return;
       }
       if (session.received !== session.bytes || checkNode(paths.payload)?.size !== session.bytes) fail("UPLOAD_INCOMPLETE");
@@ -624,7 +687,7 @@ export function commitUpload(vault, { uploadId, expectedSha256 }, conversationId
       claim(vault, state);
     });
     const { session, paths } = state;
-    if (session.state === "completed") return delivery(session, conversationId);
+    if (session.state === "completed") return retryDelivery(vault, session, conversationId);
 
     // Only a new immutable staging copy, never payload.part, can become CAS.
     try {

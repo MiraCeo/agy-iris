@@ -3,7 +3,9 @@
 import path from "node:path";
 import { appIndex, matchesAppHeader } from "./app-catalog.mjs";
 import { enqueuePrewarm } from "./app-images.mjs";
+import { cacheEvents } from "./cache-maintenance.mjs";
 import { readVaultEpoch, tryPrewarmPublish } from "./config.mjs";
+import { readGenerations } from "./governance.mjs";
 import { pixelOpsSupported } from "./headers.mjs";
 import { fitsDirect, planCropArtifacts, planOverviewArtifact, validCache } from "./imaging.mjs";
 import { recordOperation } from "./operation-log.mjs";
@@ -11,13 +13,14 @@ import { checkNode, physicalKey, sourceFileIdentity } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
 const intents = new Set(), flights = new Map(), activeFlights = new Set(), waiters = new Set();
+const foreground = new Set();
 const activeUnlocks = new Set(), unlockBarriers = new Map();
 const lockDiagnostics = [];
 const ttl = 60_000, capacity = 16;
 const enabled = () => process.env.AGY_IRIS_PREWARM !== "0";
 const generation = config => [physicalKey(config.configPath), config.vaultEpoch, config.overridden];
-const keyOf = (config, source, { name, width, height }) =>
-  JSON.stringify([config.physicalKey, ...generation(config), name, width, height, source]);
+const keyOf = (config, source, { name, width, height }, { cropGen, deleteGen }) =>
+  JSON.stringify([config.physicalKey, ...generation(config), cropGen, deleteGen, name, width, height, source]);
 
 function recordLockDiagnostic(flight, lockPath, err) {
   flight.unlockFailed = true;
@@ -123,8 +126,14 @@ function trackUnlock(flight, details) {
   return unlocks;
 }
 
-function current({ state, config, options }) {
-  return enabled() && !state.retired &&
+function matchesGeneration(root, { cropGen, deleteGen }) {
+  const gen = readGenerations(root);
+  return gen.cropGen === cropGen && gen.deleteGen === deleteGen;
+}
+
+function current(intent) {
+  const { state, config, options } = intent;
+  return enabled() && !state.retired && matchesGeneration(config.root, intent) &&
     readVaultEpoch(config.configPath, options).epoch === config.vaultEpoch;
 }
 
@@ -246,9 +255,9 @@ function plan(vault, row, { region }) {
 }
 
 function start(intent, selection) {
-  const { config, options } = intent;
+  const { config, options, cropGen, deleteGen } = intent;
   if (!current(intent)) return;
-  const vault = new IrisVault(config.root, { lockTimeoutMs: 0 });
+  const vault = new IrisVault(config.root, { ...options, lockTimeoutMs: 0 });
   // Classification and existing cache hits don't consume a slot. Keep every
   // other safety gate (pending work, active uploads and locks) in force.
   if (vault.physicalKey !== config.physicalKey || !vault.canPrewarm({ requireSlot: false })) return;
@@ -262,7 +271,7 @@ function start(intent, selection) {
   if (!row) return;
   if (row.direct) {
     intent.outcome = "direct";
-    intent.directCheck = { root: row.root, file: row.file, bytes: row.bytes, source: row.source };
+    intent.directCheck = { root: row.root, file: row.file, bytes: row.bytes, source: row.source, deleteGen };
     return;
   }
   if (typeof row === "string") {
@@ -281,6 +290,7 @@ function start(intent, selection) {
     return true;
   }
   const source = sourceFileIdentity(file, expected.bytes);
+  const artifactKey = a => keyOf(config, source, a, intent);
   const artifactRel = a => path.join("crops", a.name);
   function verifyAndPin(a) {
     const rel = artifactRel(a);
@@ -304,7 +314,7 @@ function start(intent, selection) {
     let allOnDisk = intent.expectedKeys.size > 0 && intent.readyKeys.size === intent.expectedKeys.size;
     if (allOnDisk) {
       for (const a of planned.artifacts) {
-        const key = keyOf(config, source, a);
+        const key = artifactKey(a);
         const entry = intent.verified.get(key) ?? verifyAndPin(a);
         if (!entry || !checkCachedEntry(vault, entry)) {
           allOnDisk = false;
@@ -317,7 +327,7 @@ function start(intent, selection) {
     const code = unlockFailed ? "LOCK_RECOVERY_REQUIRED"
       : !allOnDisk ? (capacityFull ? "CACHE_BUSY" : "RENDER_FAILED") : undefined;
     intent.outcome = code ? "cold" : "ready";
-    intent.readyCheck = !code ? { root: vault.root, file, source, artifacts: checks } : undefined;
+    intent.readyCheck = !code ? { root: vault.root, file, source, cropGen, deleteGen, artifacts: checks } : undefined;
     if (intent.report.logged) return;
     const { kind, plan } = planned.artifacts[0];
     intent.report.logged = true;
@@ -329,7 +339,7 @@ function start(intent, selection) {
   }
   const missing = new Map();
   for (const artifact of planned.artifacts) {
-    const key = keyOf(config, source, artifact);
+    const key = artifactKey(artifact);
     intent.expectedKeys.add(key);
     const flight = flights.get(key);
     if (flight) subscribe(intent, flight);
@@ -365,7 +375,7 @@ function start(intent, selection) {
       if (!live() || !vault.canPrewarm({ requireSlot: false }) ||
           sourceFileIdentity(vault.absPath(file)) !== source || !unchanged()) return false;
       job.artifacts = job.artifacts.filter(a => {
-        const key = keyOf(config, source, a);
+        const key = artifactKey(a);
         if (wanted(key)) {
           const pinned = verifyAndPin(a);
           if (!pinned) return true;
@@ -382,13 +392,14 @@ function start(intent, selection) {
       return job.artifacts.length > 0;
     },
     publish(artifact, png, digest) {
-      const key = keyOf(config, source, artifact);
+      const key = artifactKey(artifact);
       if (flights.get(key) === flight) flights.delete(key);
       try {
         if (!live() || !wanted(key) || !unchanged()) return;
         try {
           const outcome = tryPrewarmPublish(config, options, () => vault.publishCold(artifact, png, digest, () =>
-            stamp() === version && sourceFileIdentity(vault.absPath(file)) === source));
+            matchesGeneration(vault.root, intent) && stamp() === version &&
+            sourceFileIdentity(vault.absPath(file), expected.bytes) === source, cropGen));
           trackUnlock(flight, outcome);
           if (outcome.published === true) {
             // Cryptographically verify & pin after publication (before === after
@@ -413,7 +424,7 @@ function start(intent, selection) {
     nextIndex(fromIndex) {
       if (!live()) return -1;
       for (let i = fromIndex; i < job.artifacts.length; i++) {
-        const key = keyOf(config, source, job.artifacts[i]);
+        const key = artifactKey(job.artifacts[i]);
         if (!wanted(key)) {
           if (flights.get(key) === flight) flights.delete(key);
           continue;
@@ -446,8 +457,12 @@ function start(intent, selection) {
 
 function request(binding, selection, key) {
   if (intents.size >= capacity) return;
+  // Capture at acceptance, not inside the deferred start. A stale pane's
+  // selection key stays stable: only an explicit attempt can rewarm it.
+  let cropGen, deleteGen;
+  try { ({ cropGen, deleteGen } = readGenerations(binding.config.root)); } catch { return; }
   const started = performance.now();
-  const intent = { ...binding, jobs: new Set(), deadline: started + ttl, key, report: {},
+  const intent = { ...binding, cropGen, deleteGen, sha256: selection.sha256, jobs: new Set(), deadline: started + ttl, key, report: {},
     expectedKeys: new Set(), readyKeys: new Set(), generatedKeys: new Set(), verified: new Map(), outcome: "cold" };
   intent.finished = new Promise(resolve => { intent.done = resolve; });
   intents.add(intent);
@@ -468,10 +483,38 @@ export function revokePrewarm(physicalVaultKey) {
   for (const waiter of waiters) {
     if (waiter.vault === physicalVaultKey) waiter.cancel();
   }
+  releaseSelections(physicalVaultKey);
+}
+
+function releaseSelections(physicalVaultKey) {
   for (const intent of intents) {
     if (intent.config.physicalKey === physicalVaultKey) release(intent);
   }
 }
+
+// release() drops pane subscriptions but never cancels a joined model's
+// compute lease. A delete must reject those foreground requests, not evict them.
+export function cancelSpeculativeForSha(physicalVaultKey, sha256) {
+  for (const intent of intents) {
+    if (intent.config.physicalKey === physicalVaultKey && intent.sha256 === sha256) release(intent);
+  }
+}
+
+export function hasForegroundForSha(physicalVaultKey, sha256) {
+  for (const job of foreground) {
+    if (job.vault === physicalVaultKey && job.sha256 === sha256) return true;
+  }
+  return false;
+}
+
+// Release only speculative subscriptions. Unlike a vault switch, clearing
+// must resolve interested panes as cold and leave joined P0 requests alive.
+cacheEvents.on("beforeCropClear", (physicalVaultKey, active) => {
+  for (const job of foreground) {
+    if (job.vault === physicalVaultKey) for (const name of job.names) active.add(name);
+  }
+  releaseSelections(physicalVaultKey);
+});
 
 function safeManagedFileId(vault, relPath, bytes) {
   try { return sourceFileIdentity(vault.absPath(relPath), bytes); } catch { return null; }
@@ -499,17 +542,21 @@ function stillReady(slot) {
   if (!check) return false;
   try {
     const vault = new IrisVault(check.root, { lockTimeoutMs: 0 });
+    vault.assertNoDeletePending();
+    if (!matchesGeneration(vault.root, check)) return false;
     if (sourceFileIdentity(vault.absPath(check.file)) !== check.source) return false;
     return check.artifacts.every(entry => checkCachedEntry(vault, entry));
   } catch { return false; }
 }
 
-function stillDirect(slot) {
+function stillClassified(slot) {
   const check = slot?.check;
   if (!check) return false;
   try {
     const vault = new IrisVault(check.root, { lockTimeoutMs: 0 });
-    return safeManagedFileId(vault, check.file, check.bytes) === check.source;
+    vault.assertNoDeletePending();
+    return readGenerations(vault.root).deleteGen === check.deleteGen &&
+      (slot.outcome === "skip" || safeManagedFileId(vault, check.file, check.bytes) === check.source);
   } catch { return false; }
 }
 
@@ -534,7 +581,7 @@ function waitForPane(pane, vault, order, signal) {
           if (slot.outcome === "ready" && !stillReady(slot)) {
             slot.outcome = "cold";
             slot.check = undefined;
-          } else if (slot.outcome === "direct" && !stillDirect(slot)) {
+          } else if ((slot.outcome === "direct" || slot.outcome === "skip") && !stillClassified(slot)) {
             slot.outcome = "cold";
             slot.check = undefined;
           }
@@ -589,7 +636,8 @@ export class PrewarmSession {
       intent?.finished.then(outcome => {
         // Retain only the terminal enum, tiny read-only check descriptor and retry token.
         slot.outcome = outcome;
-        slot.check = outcome === "ready" ? intent.readyCheck : outcome === "direct" ? intent.directCheck : undefined;
+        slot.check = outcome === "ready" ? intent.readyCheck : outcome === "direct" ? intent.directCheck :
+          outcome === "skip" ? { root: intent.config.root, deleteGen: intent.deleteGen } : undefined;
         slot.intent = undefined;
         this.#panes.get(paneId)?.waiter?.check();
       });
@@ -629,11 +677,12 @@ export function joinPrewarm(vault, config, item, artifacts) {
   const matches = new Map();
   try {
     const source = sourceFileIdentity(vault.absPath(item.blobRelPath), item.bytes);
+    const gen = readGenerations(vault.root);
     const candidates = config ? [config] : new Set([...flights.values()].map(f => f.config));
     for (const bound of candidates) {
       if (bound.physicalKey !== vault.physicalKey) continue;
       for (const artifact of artifacts) {
-        const key = keyOf(bound, source, artifact);
+        const key = keyOf(bound, source, artifact, gen);
         const flight = flights.get(key);
         if (!flight || (!config && readVaultEpoch(bound.configPath).epoch !== bound.vaultEpoch)) continue;
         if (!matches.has(flight)) matches.set(flight, []);
@@ -655,5 +704,8 @@ export function joinPrewarm(vault, config, item, artifacts) {
     }
     flight.promote();
   }
-  return Promise.all(pending);
+  // Include already cached sibling tiles until the whole request resumes.
+  const job = { vault: vault.physicalKey, sha256: item.sha256, names: artifacts.map(a => a.name).filter(Boolean) };
+  foreground.add(job);
+  return Promise.all(pending).finally(() => foreground.delete(job));
 }

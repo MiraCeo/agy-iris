@@ -2,7 +2,7 @@ import { errorLabel, msg, resolveLocale, setLocale, setText, t, translateTemplat
 import { createSettings, versionNotice } from "./settings.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { App } from "@modelcontextprotocol/ext-apps";
-import { applyTheme, createCaller, openFileView, readImage } from "./bridge.mjs";
+import { applyTheme, canRename, createCaller, openFileView, readImage } from "./bridge.mjs";
 import { createCapture } from "./capture.mjs";
 import { createGallery } from "./gallery.mjs";
 import { createHealth } from "./health.mjs";
@@ -20,6 +20,18 @@ let locale, session;
 // One pane and one monotonic revision stream across vault remounts. A final
 // empty replace-set must survive aborting the retiring session's UI requests.
 let paneId, prewarmControl, prewarmRevision = 0;
+function paneKey() {
+  if (paneId) return paneId;
+  const rng = globalThis.crypto;
+  if (rng?.randomUUID) return paneId = rng.randomUUID();
+  // randomUUID is secure-context-only in some embedded hosts.
+  if (!rng?.getRandomValues) return;
+  const bytes = rng.getRandomValues(new Uint8Array(16));
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  return paneId = Array.from(bytes, (b, i) =>
+    ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
+}
 
 function connectionFailed(error) {
   setText(get("status"), msg("连接失败"));
@@ -58,7 +70,7 @@ async function start() {
 // the new session's bridge or deliver an old ticket to its composer.
 function mount(aux, postNotice = null) {
   const scope = new AbortController();
-  let vaultEpoch, observer, initialSettings;
+  let vaultEpoch, observer, initialSettings, aliases = false, metadata = false, canDelete = false, deleteGen;
   function reload(notice = null) {
     if (disposed) return;
     dispose();
@@ -71,7 +83,8 @@ function mount(aux, postNotice = null) {
     const abort = signal ? AbortSignal.any([scope.signal, signal]) : scope.signal;
     try {
       const data = await invoke(name, bound, abort, observe);
-      abort.throwIfAborted();
+      if (name === "manage" && args.action === "confirmDelete") scope.signal.throwIfAborted();
+      else abort.throwIfAborted();
       return data;
     } catch (err) {
       if (guarded && err.code === "VAULT_CHANGED") reload();
@@ -84,7 +97,7 @@ function mount(aux, postNotice = null) {
     const control = prewarmControl;
     if (!control || control.signal.aborted) return;
     try {
-      paneId ??= crypto.randomUUID();
+      if (!paneKey()) return;
       // Only terminal waits have a per-request signal. Empty revokes must
       // survive retiring the mount and still use its original vault epoch.
       const abort = signal ? AbortSignal.any([control.signal, signal]) : control.signal;
@@ -112,16 +125,16 @@ function mount(aux, postNotice = null) {
     toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
   }
 
-  async function copyPath(path) {
+  async function copyPath(path, conversation = false) {
     if (disposed) return;
     try {
       await navigator.clipboard.writeText(path);
-      notify(msg("原图路径已复制"));
+      notify(msg(conversation ? "会话 ID 已复制" : "原图路径已复制"));
     } catch {
       if (disposed) return;
       // Clipboard permission may be unavailable inside sandboxed host frames.
       const prompt = el("dialog", "copy-dialog");
-      const label = el("label", "", msg("请按 Ctrl+C 复制原图路径"));
+      const label = el("label", "", msg(conversation ? "请按 Ctrl+C 复制会话 ID" : "请按 Ctrl+C 复制原图路径"));
       const input = el("textarea");
       input.readOnly = true;
       input.value = path;
@@ -143,6 +156,26 @@ function mount(aux, postNotice = null) {
     prewarmControl?.abort();
     prewarmControl = undefined;
     capture?.setPrewarm(null);
+  }
+
+  function retirePages(sha256) {
+    dismissPreview();
+    gallery?.recordsDeleted(sha256);
+    if (active && (!sha256 || active.sha256 === sha256)) {
+      active = null;
+      viewer.close();
+      capture?.setHidden(false);
+      gallery.setHidden(false);
+    }
+  }
+
+  function onDeleted(sha256) {
+    if (disposed) return;
+    const replacement = capture?.deleteRecord(sha256);
+    retirePages(sha256);
+    // A queued context replacement samples open itself. Without one,
+    // advance the pane before its next selection or visibility check.
+    if (!replacement) syncConversation().catch(() => {});
   }
 
   function observeHost(serial, data, { external, queued, forList, meta }) {
@@ -175,28 +208,52 @@ function mount(aux, postNotice = null) {
     observed = serial;
     showVersionNotice(data);
     const epoch = data.capabilities?.settings === true ? data.vaultEpoch : undefined;
-    const canPrewarm = aux && meta?.["agy-iris/prewarm"] === 1 && Number.isSafeInteger(epoch) && epoch > 0;
+    const bound = Number.isSafeInteger(epoch) && epoch > 0;
+    const canPrewarm = aux && meta?.["agy-iris/prewarm"] === 1 && bound;
     if (serial >= prewarmSerial) {
       prewarmSerial = serial;
       if (!canPrewarm) disablePrewarm(serial);
     }
     if (hostConversationId !== undefined && vaultEpoch !== epoch) return reload();
     vaultEpoch = epoch;
+    const enabled = canRename(meta) && bound;
+    if (enabled !== aliases) {
+      aliases = enabled;
+      gallery?.setAliases(enabled);
+    }
+    const editable = bound && meta?.["agy-iris/governance"]?.metadata === 1;
+    canDelete = bound && meta?.["agy-iris/governance"]?.delete === 1;
+    viewer?.setDelete(canDelete);
+    const next = meta?.["agy-iris/delete-gen"];
+    const generation = Number.isSafeInteger(next) && next >= 0 ? next : undefined;
+    if (generation !== undefined && deleteGen !== generation) {
+      const initial = deleteGen === undefined;
+      deleteGen = generation;
+      if (!initial) retirePages();
+    }
+    health?.setCacheClear(bound && meta?.["agy-iris/governance"]?.cacheClear === 1);
+    if (editable !== metadata) {
+      metadata = editable;
+      viewer?.setMetadata(editable);
+    }
     if (canPrewarm && serial >= prewarmSerial) {
       prewarmControl ??= new AbortController();
-      capture.setPrewarm(sendPrewarm, meta?.["agy-iris/prewarm-result"] === 1);
+      capture.setPrewarm(sendPrewarm, meta?.["agy-iris/prewarm-result"] === 1, meta?.["agy-iris/crop-gen"]);
     }
     const loading = settings.observe(data);
     if (hostConversationId === undefined) initialSettings = loading;
     // An interrupted consumption check may have detached the tray even
     // when the newly confirmed identity is the last known one.
-    if (!recovering && !uncertain && current === hostConversationId && (!capture || capture.conversationId === current)) return;
+    const sameHost = !recovering && !uncertain && current === hostConversationId && (!capture || capture.conversationId === current);
+    const check = capture?.setDeleteGen(generation, sameHost);
+    if (sameHost) return check;
     const first = hostConversationId === undefined;
     hostConversationId = current;
     // The failure already cleared both tabs. Let the navigation that retried
     // open finish its first page rather than resetting it back to CURRENT.
     if (first || (recovering && forList)) capture?.setConversation(current);
     else rebindHost(serial);
+    return check;
   }
 
   function rebindHost(serial) {
@@ -245,9 +302,10 @@ function mount(aux, postNotice = null) {
       pendingHostChecks++;
     }
     pendingOpens++;
+    let check;
     const read = call("open", {}, undefined, (data, queued, meta) => {
-      observeHost(serial, data, { external, queued, meta, forList: source === "list" });
-    }).catch(err => {
+      check = observeHost(serial, data, { external, queued, meta, forList: source === "list" });
+    }).then(() => check).catch(err => {
       if (!disposed && serial > resetThrough) disablePrewarm(serial);
       throw err;
     }).finally(() => {
@@ -337,7 +395,13 @@ function mount(aux, postNotice = null) {
     viewer = createViewer({
       root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
       fileView: detail => openFileView(app, detail),
-      attach: capture?.attach,
+      attach: capture?.attach, metadata, canDelete, paneId: paneKey(), onDeleted,
+      onMetadataSaved(detail) {
+        if (disposed) return;
+        if (active) active.position = { scrollTop: 0 };
+        gallery.metadataChanged();
+        if (detail.image) capture?.refreshTitle(detail);
+      },
     });
 
     async function open(sha256, region = null) {
@@ -350,7 +414,7 @@ function mount(aux, postNotice = null) {
       await viewer.open(sha256, region);
       if (active === entry && !view.hidden) view.scrollIntoView({ block: "start" });
     }
-    gallery = createGallery({ aux, call, loadImage, open, notify, confirmedHost: confirmBrowseHost,
+    gallery = createGallery({ aux, call, loadImage, open, notify, aliases, confirmedHost: confirmBrowseHost,
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
       selection: capture?.selection, toggleFull: capture?.toggleFull });

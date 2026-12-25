@@ -39,5 +39,10 @@ const html = template.replace("/* IRIS_CSS */", () => css).replace("/* IRIS_APP 
 if (Buffer.byteLength(html) > 512 * 1024 || /(?:https?|wss?|ftp):\/\/|sourceMappingURL|localStorage|indexedDB|<link\b|<(?:script|img|iframe)\b[^>]*\bsrc\s*=/i.test(html)) {
   throw new Error("IRIS App exceeds its size, inline-only or storage budget");
 }
-atomicWriteFile(fileURLToPath(new URL("assets/app.html", root)), html);
-console.log(`Built assets/app.html (${Buffer.byteLength(html)} bytes)`);
+// Tests can verify the actual bundler output without rewriting the checkout
+// under concurrent staging / deployment tests.
+const check = process.argv.includes("--check");
+if (check) {
+  if (read("assets/app.html") !== html) throw new Error("Stale assets/app.html; run npm run build:app");
+} else atomicWriteFile(fileURLToPath(new URL("assets/app.html", root)), html);
+console.log(`${check ? "Verified" : "Built"} assets/app.html (${Buffer.byteLength(html)} bytes)`);

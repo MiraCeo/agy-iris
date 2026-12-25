@@ -29,6 +29,7 @@ Usage:
 Options also accept --name=value. Use -- to end options.
 Crop overlap always defaults to 60 px (120 suggested for long strips).
 Grid extends each internal edge by overlap, sharing 2×overlap.
+CLI notes have no MCP delivery history: when 1:1 evidence is required, cropEvidence is "unverified".
 
 Environment:
   AGY_IRIS_CONFIG     Absolute preferences file (default: ~/.agy-iris/config.json)
@@ -178,7 +179,7 @@ function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
   if (!command || flags.help || command === "help") return printHelp();
   if (command === "mcp") return startStdioServer({ vaultDir: flags.vault });
-  const vault = new IrisVault(resolveConfig({ vaultDir: flags.vault }).root);
+  const vault = new IrisVault(resolveConfig({ vaultDir: flags.vault, adopt: command !== "verify" }).root);
   const started = performance.now();
   let result;
   try {

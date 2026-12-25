@@ -1587,7 +1587,7 @@ test("P2-03: empty-queue pendingHost click marks busy, clear ACK releases busy b
   const makeNode = id => {
     const node = {
       id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-      firstChild: null,
+      firstChild: null, dataset: {},
       showModal() { this.open = true; },
       close() { this.open = false; },
     };
@@ -1598,6 +1598,7 @@ test("P2-03: empty-queue pendingHost click marks busy, clear ACK releases busy b
     "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
     "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
     "vault-override", "vault-blocked", "create-option",
+    "vault-active", "vault-source", "settings-budget", "vault-canonical",
   ]) makeNode(id);
   const prevDoc = globalThis.document;
   globalThis.document = {
@@ -1766,7 +1767,7 @@ test("P2-R03 & P2-N02: concurrent failed pendingHost restores idle; settings for
   const makeNode = id => {
     const node = {
       id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-      firstChild: null, showModal() { this.open = true; }, close() { this.open = false; },
+      firstChild: null, dataset: {}, showModal() { this.open = true; }, close() { this.open = false; },
     };
     ids.set(id, node);
     return node;
@@ -1775,6 +1776,7 @@ test("P2-R03 & P2-N02: concurrent failed pendingHost restores idle; settings for
     "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
     "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
     "vault-override", "vault-blocked", "create-option",
+    "vault-active", "vault-source", "settings-budget", "vault-canonical",
   ]) makeNode(id);
   const prevDoc = globalThis.document;
   globalThis.document = {
@@ -1895,7 +1897,7 @@ test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Captur
     const makeNode = id => {
       const node = {
         id, value: "", textContent: "", hidden: false, disabled: false, readOnly: false, checked: false, open: false,
-        firstChild: null, showModal() { this.open = true; }, close() { this.open = false; },
+        firstChild: null, dataset: {}, showModal() { this.open = true; }, close() { this.open = false; },
       };
       ids.set(id, node);
       return node;
@@ -1904,6 +1906,7 @@ test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Captur
       "settings-toggle", "settings", "settings-close", "vault-dir", "vault-preview", "vault-create",
       "vault-switch", "vault-result", "settings-status", "locale", "hover-dwell",
       "vault-override", "vault-blocked", "create-option",
+      "vault-active", "vault-source", "settings-budget", "vault-canonical",
     ]) makeNode(id);
     const prevDoc = globalThis.document;
     globalThis.document = {

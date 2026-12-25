@@ -8,6 +8,34 @@ export class InvalidParamsError extends Error {
   name = "InvalidParamsError";
 }
 
+// The small schema vocabulary shared by the App router and its action protocols.
+// Only descend through declared properties, never through arbitrary input.
+export function validateAppParameter(value, schema, field) {
+  const invalid = () => { throw new InvalidParamsError("Invalid App parameter: " + field); };
+  if (value === null && Array.isArray(schema.type) && schema.type.includes("null")) return;
+  if (schema.type === "array") {
+    if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) invalid();
+    for (const item of value) validateAppParameter(item, schema.items, field + "[]");
+  } else if (schema.type === "boolean") {
+    if (typeof value !== "boolean" || (schema.enum && !schema.enum.includes(value))) invalid();
+  } else if (schema.type === "integer") {
+    if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum ||
+        (schema.enum && !schema.enum.includes(value))) invalid();
+  } else if (schema.type === "string") {
+    if (typeof value !== "string" || value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity) ||
+        (schema.enum && !schema.enum.includes(value)) || (schema.pattern && !new RegExp(schema.pattern).test(value))) invalid();
+  } else {
+    if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) invalid();
+    const keys = Object.keys(value);
+    if (keys.length < (schema.minProperties ?? 0)) invalid();
+    for (const key of keys) {
+      if (!Object.hasOwn(schema.properties ?? {}, key)) invalid();
+      validateAppParameter(value[key], schema.properties[key], field + "." + key);
+    }
+  }
+}
+
 // A malformed entry is local to one record, unlike an OS read failure.
 export class InvalidVaultEntryError extends Error {}
 
@@ -235,6 +263,21 @@ export function managedPath(root, file, { directory = false, create = false } = 
     }
   }
   return path.resolve(root, relative);
+}
+
+// Companion writers are synchronous participants in IrisVault.withLock, not
+// independent lock acquirers. Refuse missing, foreign or contaminated locks.
+export function requireVaultLock(root) {
+  const lock = path.join(root, ".vault.lock");
+  try {
+    managedPath(root, lock, { directory: true });
+    const owners = checkNode(lock, "dir") ? fs.readdirSync(lock) : [];
+    if (owners.length === 1 && owners[0].startsWith(process.pid + "-") &&
+        checkNode(path.join(lock, owners[0]), "dir")) return;
+  } catch {
+    throw Object.assign(new Error("UNSAFE_VAULT_ENTRY"), { code: "UNSAFE_VAULT_ENTRY" });
+  }
+  throw Object.assign(new Error("VAULT_LOCK_REQUIRED"), { code: "VAULT_LOCK_REQUIRED" });
 }
 
 export function syncDirectory(dir) {

@@ -307,11 +307,16 @@ export function folderCard(item, { enter }) {
 }
 
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览", none: "无记录" };
+export function imageTitle(item) {
+  // Compact rows carry only the server's precomputed title.
+  return item.userTitle?.trim() || item.aiTitle?.trim() ||
+    (item.originalNames ? item.originalNames[0]?.trim() : item.title) || item.sha256.slice(0, 12);
+}
 export function imageCard(item, {
   aux, open, call, notify, selection, toggleFull, thumbs, sortBy = "lastSeenAt", album, groupKey = item.groupKey,
 }) {
   const { sha256, format, width, height, noteStatus } = item;
-  const name = item.title || item.userTitle || item.aiTitle || item.originalNames?.[0] || sha256.slice(0, 12);
+  const name = imageTitle(item);
   const tile = el("article", "tile"), main = el("button", "tile-open");
   // A single CAS can occur in multiple projects. Only navigation uses the
   // occurrence key; queue membership and thumbnail sharing stay SHA-based.
@@ -323,7 +328,7 @@ export function imageCard(item, {
   const number = el("span", "tile-number"), regions = el("span", "tile-regions");
   frame.append(cover);
   if (aux) frame.append(number, regions);
-  let preview;
+  let preview, retired = false;
   const ready = bindPreview(main, item, name, () => preview);
   function refreshSelection() {
     const { canAttach, fullIndex, regionCount } = aux ? selection(sha256) : {};
@@ -340,6 +345,7 @@ export function imageCard(item, {
   }
   refreshSelection();
   main.onclick = async () => {
+    if (retired) return;
     if (!aux || !selection(sha256).canAttach) return open(sha256);
     try { await toggleFull(item, preview); }
     catch { notify(t("添加失败，请重试")); }
@@ -365,6 +371,7 @@ export function imageCard(item, {
     bind(control, "aria-label", msg(label));
     control.append(icon(glyph, album ? 14 : 16));
     control.onclick = async () => {
+      if (retired) return;
       control.disabled = true;
       try { await run(); }
       catch (err) { notify(err.code || glyph === "folder" ? errorLabel(err.code || "REVEAL_FAILED") : t("{0}失败，请在详情中重试", t(label))); }
@@ -387,6 +394,12 @@ export function imageCard(item, {
   const card = {
     item, tile, refreshSelection, tier: previewTier(item),
     dismiss: () => dismissPreview(main),
+    retire() {
+      retired = true;
+      dismissPreview(main);
+      preview = undefined;
+      main.onfocus = main.onpointerenter = main.onpointermove = null;
+    },
     show(meta, url, revoke) {
       mountImage(cover, item, meta, url, revoke, card.failed, value => { preview = value; ready(); });
     },
@@ -406,6 +419,7 @@ export function imageCard(item, {
     if (album) bind(play, "aria-label", msg("播放 GIF"));
     play.prepend(icon("play", 13));
     play.onclick = () => {
+      if (retired) return;
       play.remove();
       card.tier = previewTier(item, true);
       thumbs.observe(card, true);

@@ -5,19 +5,22 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { deploymentPaths } from "../src/config.mjs";
+import { ALIASES_FILE } from "../src/conversation-aliases.mjs";
+import { GENERATIONS_FILE, MANAGE_INPUT_SCHEMA } from "../src/governance.mjs";
 import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 
 const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "assets", "src", "node_modules"];
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
 const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker",
-  "prewarm", "operation-log", "index-query", "consumption"];
+  "prewarm", "operation-log", "index-query", "consumption", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const appTools = [
   "iris_app_consumption",
   "iris_app_detail", "iris_app_health", "iris_app_image", "iris_app_ingest_begin", "iris_app_ingest_cancel",
-  "iris_app_ingest_chunk", "iris_app_ingest_commit", "iris_app_list", "iris_app_logs", "iris_app_open",
+  "iris_app_ingest_chunk", "iris_app_ingest_commit", "iris_app_list", "iris_app_logs", "iris_app_manage", "iris_app_open",
   "iris_app_prewarm", "iris_app_reveal", "iris_app_settings",
 ];
 const excluded = new Set([".git", "test", "docs", "scripts", "node_modules", ".bin"]);
@@ -146,7 +149,8 @@ function snapshot(root) {
         conflicts.push("unexpected entry: " + file);
         continue;
       }
-      if (["blobs", "notes", "crops", ".pending", ".uploads", "thumbs", "logs"].includes(lower) || lower.endsWith(".lock")) {
+      if (["blobs", "notes", "crops", ".pending", ".uploads", "thumbs", "logs", GENERATIONS_FILE, ALIASES_FILE].includes(lower) ||
+          lower.endsWith(".lock")) {
         conflicts.push("vault or lock: " + file);
         continue;
       }
@@ -398,7 +402,10 @@ function checkHandshake(run, next, version, ui) {
     return;
   }
   check(replies.get(null)?.error?.code === -32600, "unexpected batch acceptance");
+  const manage = apps.find(t => t.name === "iris_app_manage");
   check(apps[0].name === "iris_app_open" &&
+    manage?.annotations?.readOnlyHint === false && manage.annotations.destructiveHint === true &&
+    isDeepStrictEqual(manage.inputSchema, MANAGE_INPUT_SCHEMA) &&
     apps.find(t => t.name === "iris_app_prewarm")?.annotations?.readOnlyHint === false, "tools/list");
   const entry = apps[0];
   const points = entry._meta[agy]?.entrypoints;
@@ -416,9 +423,12 @@ function checkHandshake(run, next, version, ui) {
     sha(contents[0].text) === sha(fs.readFileSync(path.join(next, "assets/app.html"))), "resources/read");
   const open = replies.get(5).result;
   const data = open?.structuredContent?.data;
+  const governance = open?._meta?.["agy-iris/governance"];
   check(open?.structuredContent?.ok === true && !open.isError && JSON.stringify(open.content) === "[]" &&
     open._meta?.["agy-iris/prewarm"] === 1 &&
     open._meta?.["agy-iris/prewarm-result"] === 1 &&
+    open._meta?.["agy-iris/delete-gen"] === 0 &&
+    isDeepStrictEqual(governance, { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 }) &&
     Buffer.byteLength(JSON.stringify(open.structuredContent)) <= 512 && data?.version === version && data.appProtocol === 1 &&
     data.capabilities?.settings === true && Number.isSafeInteger(data.vaultEpoch) && data.vaultEpoch > 0 &&
     Number.isSafeInteger(data.settingsRevision) && data.settingsRevision >= 0 && !Object.hasOwn(data, "vaultDir") &&

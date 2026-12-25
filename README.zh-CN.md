@@ -1,6 +1,6 @@
 [English](README.md) · 简体中文
 
-# agy-iris v0.3.2
+# agy-iris v0.4.0
 
 面向 **Antigravity（`agy`）** 的本地无损原图资料库与视觉路由插件。**IRIS**（Immutable Raw Image Store，不可变原始图像资料库）按 SHA-256 去重归档无损原图，生成带原图坐标标尺的概览与多列折叠画布，并保存带像素坐标的核验记录，便于跨会话精准复用。
 
@@ -53,32 +53,33 @@ node scripts/install.mjs
 ## 核心功能一览
 
 * **不可变原件库（Vault v1）**：原图按 SHA-256 存入 `blobs/` 永不改写，来源与像素级观察记录存入 `notes/`，支持重建的 `index.json` 负责跨会话秒查，`thumbs/` 与 `crops/` 独立配额。
+* **v0.4.0 资料库管理**：可设置本库对话别名，编辑用户标题、摘要、标签与项目，或仅清理派生缓存。笔记新增 1:1 切片覆盖提示。v0.3.2 资料库无需转换。
+* **删除记录**：在详情中核对完整来源，输入显示的 12 位摘要前缀，才可永久删除**本库所有对话共用的整条记录**。库外源文件不受影响。[操作与恢复说明](docs/guide.zh-CN.md#资料库管理与删除)。
 * **IRIS Vault 辅栏与全页图库**：支持点击、拖拽与 `Ctrl+V` 无损上传（单张 ≤100 MiB），每个对话最多挂载 8 项整图或 Shift 框选区域；提供「文件夹」与「总览」（按日期/项目/大小分组）双视图及平移/缩放/EXIF 检验工作台。
 * **极简 3 项设置**：资料库目录（预览确认、切库绝不搬运存档）、语言（跟随宿主 / 简体中文 / English）、悬停预览延迟（关闭 / 200 / 400 / 800 ms），通过 `~/.agy-iris/config.json` 在 CLI、MCP 与 App 间共享。
-* **5 个模型可见工具 + CLI**：提供 `iris_inspect`、`iris_index`、`iris_overview`（`single` / `fold` / `pages`）、`iris_crop`、`iris_note`；协商 MCP Apps 会话后增加 14 个仅 App 可见工具（共 19 个），前端打包为单个 `≤512 KiB` 自包含 HTML。
-* **可视化后台预热与 60 字智能胶囊名（v0.3.2 增强）**：宿主确认挂载后，`iris_app_prewarm` 利用空闲缓存槽提前生成大图默认概览或完整选区 1:1 切片，并在队列卡片左下角透出 **预热中 / 就绪 / 冷回退 / 直读** 真实终态与独立重试；通用粘贴截图（如 `image.png`、纯时间戳系统截图）自动生成带前置短摘要与尺寸的 60 码点可读胶囊名。在 MCP 服务环境设置 `AGY_IRIS_PREWARM=0` 即可关闭预热。
-* **严格零写入健康体检与零隐私日志观测（v0.3.2 新增）**：打开「健康与日志」及 App 侧手动校验均严格零写入，直观展示 `crops/` 槽位占用比（`已用 / 上限`）与近 5 秒保护计数，并在操作日志增补 4 个零隐私字段（`ref` / `source` / `cached` / `strategy`）。
-* **跨平台零崩溃默认值**：全平台默认 `~/.agy-iris-vault`（Windows 首次运行一次性检查旧库 `D:\agy-iris-vault`），支持跨平台定位原图（Windows `explorer.exe` / macOS `open -R` / Linux `xdg-open`）。
+* **5 个模型可见工具 + CLI**：提供 `iris_inspect`、`iris_index`、`iris_overview`（`single` / `fold` / `pages`）、`iris_crop`、`iris_note`；协商 MCP Apps 会话后增加 15 个仅 App 可见工具（含 `iris_app_manage`，共 20 个），前端打包为单个 `≤512 KiB` 自包含 HTML。
+* **可视化后台预热与 60 字智能胶囊名**：宿主确认挂载后，`iris_app_prewarm` 利用空闲缓存槽提前生成大图默认概览或完整选区 1:1 切片，并在队列卡片左下角透出 **预热中 / 就绪 / 冷回退 / 直读** 真实终态与独立重试；通用粘贴截图（如 `image.png`、纯时间戳系统截图）自动生成带前置短摘要与尺寸的 60 码点可读胶囊名。在 MCP 服务环境设置 `AGY_IRIS_PREWARM=0` 即可关闭预热。
+* **严格零写入健康体检与零隐私日志观测**：打开「健康与日志」及 App 侧手动校验均严格零写入，直观展示 `crops/` 槽位占用比（`已用 / 上限`）与近 5 秒保护计数，并在操作日志增补 4 个零隐私字段（`ref` / `source` / `cached` / `strategy`）。
+* **跨平台默认值**：全平台默认 `~/.agy-iris-vault`（Windows 首次运行一次性检查旧库），支持跨平台定位原图（Windows `explorer.exe` / macOS `open -R` / Linux `xdg-open`）。
 
 ## 平台支持
 
 **Windows 已通过真实 Antigravity Desktop 环境验证。** GitHub Actions CI 已在 **Windows、macOS、Linux** 三端覆盖全量测试、`--target` 模拟部署与 `assets/app.html` 逐字节确定性构建校验；macOS 与 Linux 真机体验欢迎提交 [Issue](https://github.com/MiraCeo/agy-iris/issues) 和 [PR](https://github.com/MiraCeo/agy-iris/pulls)。
 
-## 设计红线与明确不做（v0.3.2）
+## 设计红线与明确不做（v0.4.0）
 
 ### 架构红线
 * **极简运行时边界**：纯 JavaScript，运行时仅依赖 `jpeg-js@0.4.4` 与 `pngjs@^7.0.0`；单个自包含 `assets/app.html`（≤512 KiB），零外部 URL/CDN、零 source map、零 `localStorage` / `IndexedDB`。
 * **纯本地、零侵入**：不启 HTTP 服务、不监听端口、不启后台守护进程或剪贴板常驻、不修改客户端二进制或 DOM、不注册每步阻塞 Hook、不调用云端同步或外部 OCR / 计费 API。
 * **不可变原件**：原图永不改写、不重编码、不静默搬移；遇到损坏资料库或异常配置只报错并引导恢复，绝不静默覆盖。
 
-### 明确不做（v0.3.2）
-* 暂不提供人工编辑元数据或删图功能（待来源展示齐备与 UI 显式二次确认机制完善后纳入）。
+### 明确不做（v0.4.0）
+* 模型与 CLI 均不提供删除命令。清空队列或清理缓存不会删除记录。
 * 暂不提供从详情跳转到 IRIS 文件夹、队列拖拽排序或单击与双击的手势区分。
-* 不接入宿主私有 `ConversationService`，不强行注入聊天框药丸缩略图（等待宿主原生能力支持）。
+* 不访问宿主私有接口，不替换原生输入框控件。
 
 ## 后续计划（TODO）
 
-* **`v0.4.0`（先修底座：图库治理与写控制）**：可读会话命名、人工元数据编辑、UI 显式二次确认删图（绝不暴露模型删图工具）、`>2000 px` `verified-1:1` 切图凭据软核验（`cropEvidence: "unverified"`）、显式缓存控制与目录选择增强。
 * **`v0.4.1`（8 KB 检索提纯与详情溯源）**：`iris_index` 空格分词 AND + 相关性分级与序列化密度优化、详情页可点击会话溯源（跳转到 IRIS 文件夹）与一键复制锚点。
 * **`v0.4.2`（上层交互：队列历史 × 模型视角 × 面板手感）**：顶栏 `#capture`「待发送 / 本对话已发」轻切页（服务进程内存、零 `localStorage`）、完整「模型视角」预览（注入文本 + 带标尺概览）、队列拖拽排序与单击/双击区分、`<260 px` 紧凑窄条、搜索/筛选与初次引导。
 * **`v0.5.0`（快捷采集与生态扩展）**：零常驻 `agy-iris clip` CLI、行内核验卡片、跨客户端复用，以及跟进宿主对 SEP-1865 `image` 块的支持。

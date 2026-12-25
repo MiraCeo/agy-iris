@@ -109,6 +109,29 @@ test("eight attachments use one ordered terminal request; retry only changes the
   assert.equal(calls.length, 2);
 });
 
+test("a clear observed on the next focus check retires ready badges without a retry or host write", async t => {
+  let generation = 0;
+  const server = { ...serverWithSettings(), prewarmResult: 1, reply({ name }, result) {
+    if (name === "iris_app_open" && generation) result._meta["agy-iris/crop-gen"] = generation;
+    return result;
+  } };
+  const clock = debounce(t);
+  const { n, barriers, updates, change } = await mountApp(t, { aux: true, server });
+  barriers.prewarmReply = ({ revision }) => ({ accepted: true, revision, states: ["ready"] });
+  await select(n);
+  await clock.fire();
+  const badge = find(n.capture, "queue-warm");
+  assert.equal(badge.textContent, "就绪");
+  generation = 1;
+  change("A", "focus");
+  await tick();
+  assert.equal(badge.textContent, "冷回退");
+  assert.equal(find(n.capture, "queue-retry-warm").hidden, false);
+  assert.equal(clock.size, 0);
+  assert.equal(barriers.prewarms.filter(r => r.items.length).length, 1);
+  assert.equal(updates.length, 1);
+});
+
 test("same SHA and ROI re-add has a fresh attempt even when the bridge coalesces the empty revoke", async t => {
   const { capture, root, clock, updates } = setup(t);
   const open = barrier(), requests = [];

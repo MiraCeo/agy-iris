@@ -1,6 +1,7 @@
 // The CLI and model share index-level filtering, not response shape or paging.
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { readGenerations } from "./governance.mjs";
 import { InvalidParamsError, InvalidVaultEntryError, cleanUnicode as clean, truncateUtf8Safe } from "./shared.mjs";
 
 export const INDEX_FIELDS = [
@@ -158,6 +159,18 @@ export class IndexQueries {
     const entry = this.#cache.get(key);
     if (entry) this.#bytes -= entry.bytes;
     this.#cache.delete(key);
+  }
+
+  // Bracket the index read and serialization. A fresh page must not bind
+  // pre-delete rows to a post-delete generation during a concurrent rename.
+  checkGeneration(page, vault) {
+    vault.assertNoDeletePending();
+    const { deleteGen } = readGenerations(vault.root);
+    if (page.deleteGen === undefined) page.deleteGen = deleteGen;
+    if (page.deleteGen !== deleteGen) {
+      this.#drop(page.cursor);
+      throw Object.assign(new Error("Cursor unavailable; start a new iris_index query"), { code: "CURSOR_EXPIRED" });
+    }
   }
 
   prepare(args) {

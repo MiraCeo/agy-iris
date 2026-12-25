@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.3.2 — User Guide, CLI & Recovery
+# agy-iris v0.4.0 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
@@ -10,7 +10,20 @@ This document covers day-to-day usage of **IRIS Vault**, settings and vault reso
 - **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Logs** to inspect storage, `crops/` slot occupancy (`used / limit`) and 5-second protection counts, warnings, and recent operations (annotated with zero-privacy `ref`, `source`, `cached`, `strategy` tags); both Health summary and on-demand App verification are strictly zero-write.
 - **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
 
-### Background pre-warming
+## Vault controls and deletion
+
+These controls appear only when the connected server advertises them. Servers before v0.4.0 and sessions using `IRIS_APP_HTML` hide them. The model has no delete tool.
+
+- **Folders → Rename conversation:** set a vault-only alias (up to 80 characters). Clear it to restore automatic naming. The conversation ID and host title stay unchanged.
+- **Image details → Edit:** replace the user title, summary, tags or projects. A saved nonempty summary is protected from model updates until you clear it. Truncated fields are read-only. If another editor saved first, reload and review before saving again.
+- **Full page → Health & logs → Clear cache:** choose crops, thumbnails or both. Check the counts of cleared, protected, active, unsafe and failed entries. This skips recent files and never removes a note or original. Settings and Health show the effective limits and their sources.
+- **Viewer → Delete record:** review the 12-character prefix, dimensions, bytes, both titles, filenames, projects, conversation IDs and aliases, and source and observation counts. Type the prefix exactly, then choose **Delete permanently**. Cancel has initial focus. This removes the archived image, its note and its managed caches for **every conversation in this vault**, not the file you imported from outside the vault. Whole images and regions are removed from all local drafts. If composer sync fails, retry the queue update, not deletion.
+
+The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Oversized previews cannot be confirmed. Wait for the five-second crop protection window, or explicitly check **Force skip 5s crop protection window**. It starts unchecked and never overrides foreground model work, uploads, pending commits or unsafe files. Nothing retries deletion automatically.
+
+The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
+
+## Background pre-warming
 
 Once the host has accepted the attachment and the side pane has recorded its read baseline, the App can prepare the same files the model would request. It waits for uploads and receipt checks to settle. Opening the viewer keeps queued work; removing an item, clearing the queue or switching conversations or vaults withdraws the corresponding requests.
 
@@ -32,7 +45,7 @@ The CLI, MCP server, and App share `~/.agy-iris/config.json`. Set `AGY_IRIS_CONF
 1. Explicit `--vault` CLI flag or model tool `vaultDir`.
 2. `AGY_IRIS_VAULT` environment variable (vault selection becomes read-only in Settings).
 3. Saved `vaultDir` in the config file.
-4. On Windows only, a one-time check for a valid legacy `D:\agy-iris-vault`.
+4. On Windows only, a one-time check for the legacy vault.
 5. `~/.agy-iris-vault` on all platforms.
 
 Temporary overrides are never persisted. On first unoverridden run, Windows records its legacy or home-vault choice even if language preferences already exist. The installer never adopts archives; damaged legacy vaults or unavailable configured vaults are reported instead of silently replaced.
@@ -42,7 +55,7 @@ Temporary overrides are never persisted. On first unoverridden run, Windows reco
 | Model-visible tool | Purpose |
 | --- | --- |
 | `iris_inspect` | Archive local paths (1–20 items) or inspect references. Reuse a verified note before reading pixels. |
-| `iris_index` | Find past images by metadata, `[since, until)` time range, or observation text. Continue with `nextCursor` until `null`. |
+| `iris_index` | Find past images by metadata, `[since, until)` time range, or observation text. Continue with `nextCursor` until `null`. After deletion, restart an expired query (`CURSOR_EXPIRED`). |
 | `iris_overview` | Build a `single` overview, a multi-column `fold` navigation canvas, or ordered `pages` for long images. |
 | `iris_crop` | Read 1:1 native-resolution regions (boxes or grid, max 32 tiles) in unrotated original pixel coordinates. |
 | `iris_note` | Read a note or batch-append 1–32 observations with evidence level (`overview` / `verified-1:1`) and coordinates. |
@@ -59,17 +72,20 @@ Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel
 
 Stop if the overview is legible for the task. A fold is navigation only, never 1:1 evidence. Request `layout:"pages"` for continuous reading or use `iris_crop` for unclear details and required 1:1 checks. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins.
 
+For images that cannot be read losslessly in one pass, a new `verified-1:1` observation carries `cropEvidence`: `covered` means the server delivered matching 1:1 crops or pixel-exact page cores for that area in the same session and conversation within 15 minutes. `unverified` means coverage could not be established. Neither proves that a claim is correct, and missing evidence does not block saving.
+
 ## Local architecture & build
 
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
-- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 14 App-only tools (19 total) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
+- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`≤512 KiB`, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
-- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`).
+- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
 ## Recovery and troubleshooting
 
 - **Version notice or missing Settings:** restart Antigravity Desktop to load the matching MCP server. Older servers still serve the gallery, viewer, and uploads; unsupported Settings stay hidden.
 - **Settings conflict or invalid config:** reopen Settings after a concurrent edit. Back up malformed or newer-schema config files before repairing them. Reconnect disconnected storage or pick the intended vault in Settings.
-- **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish.
+- **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish. `UPLOAD_RECEIPT_STALE` means the old receipt no longer proves that record exists. It cannot reattach a later import.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
-- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`, `v0.3.1`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.
+- **Interrupted deletion:** `DELETE_PENDING` blocks normal reads. Stop all writers, back up the vault, resolve stranded locks offline, then run `node src/cli.mjs verify` → `node src/cli.mjs rebuild-index` → `node src/cli.mjs verify`. Verification is read-only. Rebuild preserves an intact pair or finishes cleanup after the original was removed. If `deleteCommitted:true`, **do not repeat the delete**, even with `pendingRecovery:true`. On `DELETE_RECOVERY_REQUIRED`, preserve the scene and reconcile it with a backup; do not discard the index or intent.
+- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.

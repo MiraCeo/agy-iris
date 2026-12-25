@@ -1,5 +1,7 @@
 import { t } from "./i18n.mjs";
 
+export const canRename = meta => meta?.["agy-iris/governance"]?.aliases === 1;
+
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
 export function createCaller(app) {
@@ -18,7 +20,9 @@ export function createCaller(app) {
       // A cursor may already have passed the explorer's preflight when a
       // new open overtakes it. Keep its FIFO position until all samples
       // have been applied. Waiting consumes no slot and never blocks open.
-      const continuation = name === "list" && args.snapshotId;
+      // A pending open may also revoke the editor's capability or replace the
+      // entire vault. Apply the observation before admitting a queued save.
+      const continuation = (name === "list" && args.snapshotId) || name === "manage";
       if (continuation && sampling) return;
       waiting.delete(job);
       signal?.removeEventListener("abort", job.cancelQueued);
@@ -26,7 +30,11 @@ export function createCaller(app) {
       if (continuation && openError) { reject(openError); continue; }
       active++;
       const warmWait = name === "prewarm" && args.waitForResult === true ? new AbortController() : null;
-      const callSignal = warmWait ? warmWait.signal : signal;
+      // Cancellation can remove a queued confirmation, but cannot undo a
+      // dispatched blob unlink. Keep listening for the commit receipt even
+      // if the user leaves the Viewer before the transport acknowledges it.
+      const confirming = name === "manage" && args.action === "confirmDelete";
+      const callSignal = confirming ? undefined : warmWait ? warmWait.signal : signal;
       const forwardAbort = warmWait ? () => warmWait.abort(signal.reason) : null;
       if (warmWait) {
         activeWarmWait = warmWait;

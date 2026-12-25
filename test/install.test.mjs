@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deployRuntime, runDeployment } from "../scripts/deployment.mjs";
+import { release032 } from "./fixtures/historical-deployment.mjs";
 import { runNode } from "./run-node.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -278,7 +279,7 @@ test("manifest exactly covers staged runtime; missing files heal, local changes 
     });
   }
   const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
-  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.3.2", files });
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.4.0", files });
   assert.equal(files["src/prewarm.mjs"], digest(fs.readFileSync(path.join(root, "src", "prewarm.mjs"))));
   assert.ok(files["node_modules/pngjs/lib/png.js"]);
   fs.unlinkSync(path.join(target, "src", "cli.mjs"));
@@ -325,7 +326,8 @@ function legacyTarget(tmp) {
   deployRuntime(root, target);
   fs.unlinkSync(path.join(target, manifest));
   fs.unlinkSync(path.join(target, "assets", "app.html"));
-  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm", "operation-log", "index-query", "consumption", "config"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm",
+    "operation-log", "index-query", "consumption", "config", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"]) {
     fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
   }
   for (const rel of ["package.json", "plugin.json"]) {
@@ -365,7 +367,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     pkg.scripts.test = "node --test test/*.test.mjs";
     writeJSON(pkgFile, pkg);
     const server = path.join(base, "src", "mcp-server.mjs");
-    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.3.2"', 'version: "0.1.2"'));
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.4.0"', 'version: "0.1.2"'));
   }
   // Actual hidden lock from an offline npm ci of 7e41dea, not the current
   // development node_modules or the root package-lock.json.
@@ -393,11 +395,50 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     assert.equal(fs.existsSync(path.join(target, hidden)), false);
     assert.deepEqual(fs.readFileSync(path.join(result.backupPath, hidden)), fs.readFileSync(path.join(base, hidden)));
     assert.deepEqual(snapshot(result.backupPath), before);
-    assert.equal(readJSON(path.join(target, manifest)).version, "0.3.2");
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.4.0");
     assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
     assert.equal(deployRuntime(root, target).backupPath, undefined);
     assert.deepEqual(snapshot(result.backupPath), before);
   }
+});
+
+test("d63c603 v0.3.2 → v0.4.0: both publish paths roll back byte-for-byte and retry with a complete manifest", async t => {
+  const tmp = temp(t), vault = path.join(tmp, "vault");
+  const history = await release032(t, tmp, vault);
+  if (!history) return;
+  for (const mode of ["atomic", "in-place"]) {
+    const target = path.join(tmp, mode, "plugin");
+    history.old.deployRuntime(history.source, target, vault);
+    const before = snapshot(target);
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.3.2");
+    const rename = fs.renameSync;
+    let fail = true;
+    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+      if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      const publishing = mode === "in-place" ? to === path.join(target, manifest)
+        : to === target && path.basename(from) === "next";
+      if (fail && publishing) {
+        fail = false;
+        throw new Error("publish fault");
+      }
+      rename(from, to);
+    });
+    assert.throws(() => deployRuntime(root, target, vault), /publish fault/);
+    assert.deepEqual(snapshot(target), before);
+    assert.deepEqual(fs.readdirSync(path.dirname(target)), ["plugin"]);
+    const result = deployRuntime(root, target, vault);
+    mock.mock.restore();
+    assert.equal(result.mode, mode);
+    assert.equal(result.published, true);
+    assert.equal(result.version, "0.4.0");
+    const control = readJSON(path.join(target, manifest));
+    assert.equal(control.version, result.version);
+    for (const [rel, hash] of Object.entries(control.files)) {
+      assert.equal(digest(fs.readFileSync(path.join(target, rel))), hash, rel);
+    }
+    assert.deepEqual(fs.readdirSync(path.dirname(target)), ["plugin"]);
+  }
+  assert.equal(fs.existsSync(vault), false);
 });
 
 test("only complete v0.1.2 deployments migrate, retaining a verified backup outside plugins", t => {
@@ -418,7 +459,7 @@ test("only complete v0.1.2 deployments migrate, retaining a verified backup outs
   assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
   assert.deepEqual(snapshot(backupPath), before);
   assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.3.2");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.0");
   assert.equal(deployRuntime(root, target).backupPath, undefined);
   assert.deepEqual(snapshot(backupPath), before);
 });
@@ -442,7 +483,7 @@ test("migration stops on backup integrity failure, then supports a busy Windows 
   const result = deployRuntime(root, target);
   assert.equal(result.mode, "in-place");
   assert.deepEqual(snapshot(result.backupPath), before);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.3.2");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.0");
 });
 
 test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {
@@ -541,6 +582,10 @@ test("staging validates config, dependency resolution, files, CLI and real MCP r
     ["src/headers.mjs", null, /Missing runtime/],
     ["src/cli.mjs", null, /Missing runtime/],
     ["src/config.mjs", null, /Missing runtime/],
+    ["src/governance.mjs", null, /Missing runtime/],
+    ["src/conversation-aliases.mjs", null, /Missing runtime/],
+    ["src/crop-evidence.mjs", null, /Missing runtime/],
+    ["src/cache-maintenance.mjs", null, /Missing runtime/],
     ["src/mcp-entry.mjs", null, /Missing runtime/],
     ["src/shared.mjs", "", /Empty runtime/],
     ["rules/AGENTS.md", null, /Missing runtime/],

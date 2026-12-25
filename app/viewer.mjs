@@ -1,6 +1,9 @@
 import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "./coords.mjs";
-import { icon } from "./ui.mjs";
+import { createMetadataPanel } from "./governance.mjs";
+import { createDeleteControl } from "./delete.mjs";
+import { imageTitle } from "./gallery.mjs";
+import { el, icon } from "./ui.mjs";
 
 const node = (tag, cls, text) => {
   const el = document.createElement(tag);
@@ -76,17 +79,15 @@ function inspectPixels(ctx, detail, box) {
   });
 }
 
-function metadata(detail) {
+function setTitle(heading, detail) {
+  setText(heading, imageTitle(detail));
+  heading.title = heading.textContent;
+}
+
+function metadata(detail, panel, deletion) {
   const { image } = detail;
   const summary = div("section");
-  const label = node("h3", null, msg("图像信息"));
-  label.append(node("small", "sub", msg("只读")));
-  summary.append(label, node("p", "summary", detail.summary || msg("暂无摘要")));
-  if (detail.tags?.length) {
-    const tags = div("tags");
-    for (const text of detail.tags) tags.append(node("span", "tag", text));
-    summary.append(tags);
-  }
+  summary.append(panel);
   const specs = node("dl", "specs");
   const exif = image.exifOrientation || 1;
   const fields = [
@@ -97,12 +98,22 @@ function metadata(detail) {
     ["观察精度", () => level(detail.noteStatus)], ["SHA-256", detail.sha256],
   ];
   for (const [key, value] of fields) specs.append(node("dt", null, msg(key)), node("dd", null, value));
-  summary.append(specs);
-  if (detail.truncated) summary.append(div("sub", msg("元数据较长，仅展示部分内容。")));
+  summary.append(specs, deletion);
   return summary;
 }
 
-function provenance(detail) {
+function conversation(label, { alias, conversationId: id }, copyPath) {
+  if (!alias || !id) return div("sub", msg(label, id || msg("未绑定")));
+  const text = div("sub", msg(label, ""));
+  const copy = el("button", "copy-id");
+  bind(copy, "title", msg("复制会话 ID"));
+  copy.append(el("bdi", "", id), icon("copy", 13));
+  copy.onclick = () => copyPath(id, true);
+  text.append(el("bdi", "thread-alias", alias), copy);
+  return text;
+}
+
+function provenance(detail, copyPath) {
   const group = node("details", "section");
   group.open = true;
   group.append(node("summary", null, msg("来源投递记录 · {0}", detail.sources.length)));
@@ -110,7 +121,7 @@ function provenance(detail) {
   for (const source of detail.sources) {
     const row = div("source");
     row.append(node("strong", null, [source.client, source.via].filter(Boolean).join(" · ")),
-      div("sub", () => date(source.recordedAt)), div("sub", msg("投递会话 · {0}", source.conversationId || msg("未绑定"))));
+      div("sub", () => date(source.recordedAt)), conversation("投递会话 · {0}", source, copyPath));
     if (source.originalName || source.path) row.append(div("name", source.originalName || source.path));
     group.append(row);
   }
@@ -208,13 +219,41 @@ function workspace(ctx, detail, target, initialRegion) {
   const count = node("small", "sub");
   obsTitle.append(count);
   const more = button("更多观察记录", "chevron-down", action(async () => {
+    const base = detail;
     const result = await call("detail", { sha256, obsOffset: next }, signal);
-    if (signal.aborted) return;
+    if (signal.aborted || detail !== base) return;
     next = result.nextObsOffset;
     appendRows(result.observations);
   }));
   observations.append(obsTitle, cards, more);
-  aside.append(metadata(detail), observations, provenance(detail));
+  const deletion = createDeleteControl(ctx, sha256);
+  // Refresh the note in place: a title edit must not reset zoom, ROI or the
+  // decoded bitmap. Subsequent attachments also use the refreshed title.
+  const { panel, setMetadata } = createMetadataPanel(ctx, detail, fresh => {
+    const previous = detail;
+    detail = fresh;
+    setTitle(ctx.heading, detail);
+    if (bitmap) bitmap.img.alt = ctx.heading.textContent;
+    // The concurrent writer behind a conflict may have appended observations
+    // or sources. Keep the user's viewport, but never mix observation pages.
+    if (detail.obsTotal !== previous.obsTotal || detail.aliasRevision !== previous.aliasRevision) {
+      const selectionId = selected?.row.id;
+      selected = hovered = null;
+      entries.length = 0;
+      cards.replaceChildren();
+      next = detail.nextObsOffset;
+      appendRows(detail.observations);
+      if (selectionId) {
+        selected = entries.find(entry => entry.row.id === selectionId);
+        highlight(selected);
+      }
+    }
+    if (detail.sources.length !== previous.sources.length || detail.aliasRevision !== previous.aliasRevision) {
+      aside.replaceChildren(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
+    }
+  });
+  const controls = { refreshSelection, setMetadata, setDelete: deletion.setDelete };
+  aside.append(metadata(detail, panel, deletion.panel), observations, provenance(detail, ctx.copyPath));
   target.append(pane, aside);
 
   function setMode(value) {
@@ -329,22 +368,32 @@ function workspace(ctx, detail, target, initialRegion) {
       const mark = node("button", "mark");
       const entry = { row, card, mark, region };
       entries.push(entry);
-      const label = () => number + " · " + level(row.level);
+      const warning = row.cropEvidence === "unverified" && msg("缺少近期 1:1 覆盖证据");
+      const label = () => number + " · " + (warning ? warning() : level(row.level));
       const line = div("card-title");
-      line.append(node("strong", null, label), node("span", null, () => coords(row.region)));
-      card.append(line, div("text", row.text + (row.truncated ? "…" : "")),
-        div("sub", msg("核验会话 · {0}", row.conversationId || msg("未绑定"))), div("sub", () => date(row.recordedAt)));
+      line.append(node("strong", null, warning ? number + " · 1:1" : label), node("span", null, () => coords(row.region)));
+      if (warning) line.append(node("span", "evidence", warning));
+      const session = conversation("核验会话 · {0}", row, ctx.copyPath);
+      card.append(line, div("text", row.text + (row.truncated ? "…" : "")));
+      if (!row.alias) card.append(session);
+      card.append(div("sub", () => date(row.recordedAt)));
       bind(mark, "aria-label", () => label() + " " + coords(row.region));
       bind(mark, "title", () => label() + " · " + coords(row.region));
       mark.append(node("span", null, number));
       for (const el of [card, mark]) {
         el.type = "button";
         el.dataset.level = row.level;
+        if (warning) el.dataset.evidence = "unverified";
         el.onpointerenter = el.onfocus = () => { if (!drag) highlight(entry); };
         el.onpointerleave = el.onblur = () => { if (hovered === entry) highlight(null); };
         el.onclick = () => choose(entry, el === mark);
       }
-      cards.append(card);
+      if (row.alias) {
+        // The observation itself is a button. Keep the copy action outside it.
+        const review = div("review");
+        review.append(card, session);
+        cards.append(review);
+      } else cards.append(card);
     }
     // Full-image observations go behind small regions so that both remain clickable.
     const sorted = entries.slice().sort((a, b) => b.region.w * b.region.h - a.region.w * a.region.h);
@@ -428,7 +477,7 @@ function workspace(ctx, detail, target, initialRegion) {
     toolbar.hidden = true;
     footer.hidden = !aux;
     setText(state, msg("此原件超出预览范围，可打开原图位置或复制路径。"));
-    return refreshSelection;
+    return controls;
   }
 
   picture(ctx, { sha256, tier: native ? "original" : "preview" }, signal).then(({ img, meta }) => {
@@ -436,7 +485,7 @@ function workspace(ctx, detail, target, initialRegion) {
     const { renderedSize, scale, exifOrientation = 1 } = meta;
     bitmap = { img, exif: exifOrientation };
     transform = { originalSize: image, renderedSize, scale, exifOrientation };
-    bind(img, "alt", detail.userTitle || detail.aiTitle || msg("图片预览"));
+    img.alt = ctx.heading.textContent;
     img.width = renderedSize.width;
     img.height = renderedSize.height;
     stage.prepend(img);
@@ -452,14 +501,15 @@ function workspace(ctx, detail, target, initialRegion) {
   }).catch(() => {
     if (!signal.aborted) setText(state, msg("图片预览失败，可返回后重试或打开原图位置。"));
   });
-  return refreshSelection;
+  return controls;
 }
 
-export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath }) {
-  let current, updateSelection;
+export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath,
+  metadata = false, onMetadataSaved, canDelete = false, paneId, onDeleted }) {
+  let current, controls;
   function close() {
     current?.abort();
-    updateSelection = null;
+    controls = null;
     current = null;
     root.hidden = true;
     root.replaceChildren();
@@ -467,7 +517,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
 
   async function open(sha256, region = null) {
     current?.abort();
-    updateSelection = null;
+    controls = null;
     current = new AbortController();
     const { signal } = current;
     const action = (fn, disabled = () => false) => async e => {
@@ -491,8 +541,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
     try {
       const detail = await call("detail", { sha256 }, signal);
       if (signal.aborted) return;
-      setText(heading, detail.userTitle || detail.aiTitle || detail.originalNames?.[0] || detail.sha256.slice(0, 12));
-      heading.title = heading.textContent;
+      setTitle(heading, detail);
       if (aux) header.append(button("打开原图", "external-link", action(() => fileView(detail)), true));
       header.append(button("打开原图位置", "folder", action(async () => {
         let result;
@@ -501,12 +550,22 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
         if (!signal.aborted) notify(t(result?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
-      updateSelection = workspace({ root, signal, call, loadImage, aux, attach, selection, action }, detail, content, region);
+      controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify,
+        heading, metadata, onMetadataSaved, canDelete, paneId, onDeleted }, detail, content, region);
     } catch (err) {
       if (signal.aborted) return;
       setText(heading, msg("无法读取图片详情"));
       content.append(div("hint", () => errorLabel(err.code, "请确认原件和笔记可用。")), button("重新加载", null, () => open(sha256, region)));
     }
   }
-  return { open, close, refreshSelection() { updateSelection?.(); } };
+  return { open, close, refreshSelection() { controls?.refreshSelection(); },
+    setDelete(enabled) {
+      if (canDelete === enabled) return;
+      canDelete = enabled;
+      controls?.setDelete(enabled);
+    },
+    setMetadata(enabled) {
+      metadata = enabled;
+      controls?.setMetadata(enabled);
+    } };
 }

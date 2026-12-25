@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { uploadStats } from "./app-upload.mjs";
+import { ALIASES_FILE, aliasIdentity } from "./conversation-aliases.mjs";
+import { GENERATIONS_FILE } from "./governance.mjs";
 import { diagnoseLogs } from "./operation-log.mjs";
 import {
   TRANSIENT_FS_CODES, atomicWriteFile, captureOwnedLockId, captureParentId, checkNode, dirIdentityState, physicalKey,
@@ -21,7 +23,7 @@ const MAX_BYTES = 64 * 1024;
 const initial = { schemaVersion: 1, revision: 0, locale: "auto", hoverDwellMs: 400 };
 const keys = new Set([...Object.keys(initial), "vaultDir"]);
 const MANAGED_DIRS = ["blobs", "notes", "crops", "thumbs", ".uploads", "logs", ".pending", ".vault.lock"];
-const MANAGED_ENTRIES = new Set(["index.json", ...MANAGED_DIRS]);
+const MANAGED_ENTRIES = new Set(["index.json", GENERATIONS_FILE, ALIASES_FILE, ...MANAGED_DIRS]);
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const error = (code, message, cause) => Object.assign(new Error(message, { cause }), { code });
@@ -419,6 +421,10 @@ function checkVaultStructure(root) {
   if (indexStat && (indexStat.isSymbolicLink() || !indexStat.isFile())) {
     throw error("VAULT_INVALID", "Corrupt vault index entry.");
   }
+  const generations = lstat(path.join(root, GENERATIONS_FILE));
+  if (generations && (!generations.isFile() || generations.isSymbolicLink() || generations.nlink !== 1)) {
+    throw error("VAULT_INVALID", "Corrupt vault generations entry.");
+  }
 }
 
 function hasAnyFile(dir) {
@@ -452,6 +458,9 @@ function inspect(root, legacy = false) {
   if (!lstat(root)) return "missing";
   const names = new Set(fs.readdirSync(root).map(physicalKey));
   if (!names.size) return "empty";
+  // Reject linked companions on selection only. An already configured vault
+  // must remain available for diagnosis and model reads, which need no aliases.
+  if (names.has(ALIASES_FILE)) aliasIdentity(root);
   const vault = new IrisVault(root);
   if (names.has("index.json")) {
     checkVaultStructure(root);

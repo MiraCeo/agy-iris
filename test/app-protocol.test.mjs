@@ -86,9 +86,10 @@ function setup(t) {
 
 test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-only batches", async t => {
   setup(t);
-  assert.equal(MODEL_TOOLS.length, 5);
+  assert.deepEqual(MODEL_TOOLS.map(t => t.name), ["iris_inspect", "iris_overview", "iris_crop", "iris_note", "iris_index"]);
   assert.throws(() => executeTool("iris_app_list"), /Unknown tool/);
   assert.throws(() => executeTool("iris_app_consumption", { items: [] }), /Unknown tool/);
+  assert.throws(() => executeTool("iris_app_manage", { action: "clearCache" }), /Unknown tool/);
   for (const version of ["2024-11-05", "2025-03-26", "2025-11-25"]) {
     for (const extensions of [{}, { [agy]: {} }, { [ui]: { mimeTypes: mimeType } },
       { [ui]: { mimeTypes: ["text/html"] } }, standard, both]) {
@@ -98,7 +99,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
       assert.equal(handshake.protocolVersion, version);
       assert.equal(!!handshake.capabilities.resources, enabled);
       assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
-      assert.equal(tools.length, enabled ? 19 : 5);
+      assert.equal(tools.length, enabled ? 20 : 5);
       const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
       if (modern) assert.equal(batch.error.code, -32600);
       else {
@@ -113,11 +114,11 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   }
 });
 
-test("P0-01: locked MCP core schema accepts the complete 19-tool wire result and rejects a bare open schema", () => {
+test("P0-01: locked MCP core schema accepts the complete 20-tool wire result and rejects a bare open schema", () => {
   for (const extensions of [standard, both]) {
     const { run } = session(extensions);
     const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
-    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 19);
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 20);
     raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
     assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
   }
@@ -153,11 +154,13 @@ test("the App list schema keeps groupBy and the epoch guard optional, without ch
 test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
   const { run, call, tmp, tools } = setup(t);
   const apps = tools.filter(tool => tool._meta);
-  assert.equal(apps.length, 14);
-  assert.equal(new Set(apps.map(tool => tool.name)).size, 14);
+  assert.equal(apps.length, 15);
+  assert.equal(new Set(apps.map(tool => tool.name)).size, 15);
   assert.equal(apps[0].name, "iris_app_open");
   assert.ok(apps.some(t => t.name === "iris_app_settings"));
-  assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit/.test(t.name)));
+  assert.deepEqual(apps.find(t => t.name === "iris_app_manage").annotations,
+    { readOnlyHint: false, destructiveHint: true });
+  assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit|clear/.test(t.name)));
   for (const t of apps) assert.deepEqual(t._meta.ui.visibility, ["app"]);
   const open = apps.find(t => t.name === "iris_app_open");
   assert.deepEqual(open.inputSchema, { type: "object", properties: {}, required: [], additionalProperties: false });
@@ -168,7 +171,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.3.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -238,9 +241,11 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   t.after(closePrewarm);
   run(init()); run(ready);
   const open = (await run(app("open", {}))).result;
-  assert.deepEqual(open._meta, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1 });
+  assert.deepEqual(open._meta, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1,
+    "agy-iris/delete-gen": 0,
+    "agy-iris/governance": { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 } });
   assert.ok(size(open.structuredContent) <= 512 && !("vaultDir" in open.structuredContent.data));
-  const spec = tools.at(-1);
+  const spec = tools.find(t => t.name === "iris_app_prewarm");
   assert.equal(spec.name, "iris_app_prewarm");
   assert.deepEqual(spec._meta.ui.visibility, ["app"]);
   assert.equal(spec.annotations.readOnlyHint, false);
@@ -685,7 +690,7 @@ test("P1-F02: committed note plus failed vault unlock and receipt write forbids 
   assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "committing");
 });
 
-test("P2-R01: twelve non-entry tools without a request cap round-trip long ids without masking receipts", async t => {
+test("P2-R01: twelve pre-governance tools without a request cap round-trip long ids without masking receipts", async t => {
   const { run } = setup(t);
   const seen = new Set();
   const idPrefix = '长"\\'.repeat(1600);

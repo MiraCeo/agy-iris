@@ -60,10 +60,12 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     if (item.region) cover.append(el("span", "queue-region", msg("区域 {0}", item.number)));
     const badge = el("span", "queue-warm");
     cover.append(badge);
-    main.append(cover, el("bdi", "queue-name", () => formatQueueName(item)));
-    img.onload = bindPreview(main, item, item.title, () => img.complete && { img, located: entry.located });
+    const name = el("bdi", "queue-name");
+    main.append(cover, name);
+    img.onload = bindPreview(main, item, () => item.title, () => img.complete && { img, located: entry.located });
     const label = () => formatPillLabel(item);
-    const drop = button("x", msg("移除 {0}", label), () => remove(item.key));
+    const removeLabel = msg("移除 {0}", label);
+    const drop = button("x", removeLabel, () => remove(item.key));
     drop.className = "queue-remove";
     const retry = el("button", "queue-retry-warm", msg("重试预热"));
     retry.type = "button";
@@ -85,8 +87,14 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
       retry.hidden = state !== "cold";
       retry.disabled = warmPaused;
     }
-    function refresh() {
-      if (order.textContent !== String(entry.index)) {
+    function refresh(renamed = false) {
+      if (renamed) {
+        dismissPreview(main);
+        setText(name, () => formatQueueName(item));
+        bind(drop, "title", removeLabel);
+        bind(drop, "aria-label", removeLabel);
+      }
+      if (renamed || order.textContent !== String(entry.index)) {
         order.textContent = String(entry.index);
         bind(main, "aria-label", msg("查看详情 · {0} · {1}", entry.index, label));
       }
@@ -96,7 +104,7 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
       if (entry.failed) setText(placeholder, msg("暂无预览"));
     }
     img.hidden = true;
-    refresh();
+    refresh(true);
     refreshWarm();
     return { tile, main, refresh, refreshWarm };
   }
@@ -193,10 +201,13 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     items.forEach((item, i) => {
       const entry = entries.get(item.instanceId);
       if (!entry) return add(item, i + 1);
-      if (entry.index === i + 1) return;
+      const renamed = entry.item.title !== item.title || entry.item.nameKind !== item.nameKind;
+      if (!renamed && entry.index === i + 1) return;
+      entry.item.title = item.title;
+      entry.item.nameKind = item.nameKind;
       entry.index = i + 1;
-      entry.compact.refresh();
-      entry.expanded?.refresh();
+      entry.compact.refresh(renamed);
+      entry.expanded?.refresh(renamed);
     });
     if (focusIndex != null && items.length) {
       const entry = entries.get(items[Math.min(focusIndex, items.length - 1)].instanceId);

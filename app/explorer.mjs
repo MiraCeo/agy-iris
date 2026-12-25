@@ -1,5 +1,6 @@
 import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
 import { albumGroup, createThumbnails, folderCard, folderName, imageCard } from "./gallery.mjs";
+import { createAliasEditor } from "./governance.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { scrollState } from "./scroll-state.mjs";
 import { el, icon } from "./ui.mjs";
@@ -8,7 +9,7 @@ const root = { kind: "root", name: "资料库" };
 const CURRENT = { kind: "current", name: "当前对话" };
 // A server-issued conversation (even one marked current) can be a project
 // intersection. Never reinterpret its id or infer a parent for CURRENT.
-const issued = ({ nodeId, name, nameKey, nameMs, kind }) => ({ kind: "issued", type: kind, nodeId, name, nameKey, nameMs });
+const issued = ({ nodeId, name, nameKey, nameMs, kind, alias }) => ({ kind: "issued", type: kind, nodeId, name, nameKey, nameMs, alias });
 const nodeName = node => node.kind === "issued" ? folderName(node) : t(node.name);
 const groups = { projects: "项目", conversations: "对话", unlinked: "未关联对话" };
 const filters = ["project", "client", "tag", "noteStatus"];
@@ -48,6 +49,8 @@ export function createGallery(options) {
   const panel = get("facets"), scan = get("scan"), stop = get("stop"), meter = get("meter");
   const thumbs = createThumbnails(loadImage, { maxConcurrent: 3 });
   const cards = new Map();
+  const editor = createAliasEditor(call, notify, refresh);
+  let aliases = options.aliases;
   const scroll = scrollState(get, cards, positionPanel);
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
@@ -167,6 +170,7 @@ export function createGallery(options) {
       if (i === state.path.length - 1) link.setAttribute("aria-current", "page");
       crumbs.append(link);
     });
+    if (aliases && !world && browseNode.type === "conversation") editor.add(crumbs, browseNode, state.aliasRevision);
   }
 
   function show(target) {
@@ -237,11 +241,12 @@ export function createGallery(options) {
   }
   function clearCards() {
     observer.disconnect();
+    for (const card of cards.values()) card.retire?.();
     thumbs.clear();
     cards.clear();
     images.replaceChildren();
   }
-  function render(items, counts) {
+  function render(items, counts, aliasRevision) {
     const now = Date.now(), cursor = state.pages.images;
     let group, key;
     for (const item of items) {
@@ -263,6 +268,7 @@ export function createGallery(options) {
       }
       const card = item.nodeId ? folderCard(item, { enter })
         : imageCard(item, { ...options, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
+      if (aliases && item.kind === "conversation") editor.add(card.tile, item, aliasRevision);
       cards.set(card.tile, card);
       images.append(card.tile);
       observer.observe(card.tile);
@@ -282,7 +288,7 @@ export function createGallery(options) {
       if (cursor.next != null || cursor.stack.length > 1) title.append(btn);
     }
     images.append(title);
-    render(data.items);
+    render(data.items, null, data.aliasRevision);
   }
 
   function progress(data) {
@@ -346,6 +352,7 @@ export function createGallery(options) {
                data.breadcrumbs?.at(-1)?.nodeId === state.browseNode.nodeId) {
       state.path = [root, ...data.breadcrumbs.slice(1).map(issued)];
       state.browseNode = state.path.at(-1);
+      state.aliasRevision = data.aliasRevision;
       controls();
     }
     if (state.browseNode?.kind === "issued" && data.conversationTotal && data.conversationNodeId && !state.world) {
@@ -365,7 +372,7 @@ export function createGallery(options) {
       renderMatches(matches);
       images.append(el("h3", "group", msg("图片 · {0}", data.total)));
     }
-    render(data.items, type === "folders" && data.groupCounts);
+    render(data.items, type === "folders" && data.groupCounts, data.aliasRevision);
     const { before } = cursor.stack.at(-1);
     const continued = state.deep && !data.scanComplete && cursor.next != null;
     const hasPrevious = cursor.stack.length > 1;
@@ -454,6 +461,13 @@ export function createGallery(options) {
         [data, matches] = await Promise.all([read(type, force, signal), mixed ? read("folders", false, signal) : null]);
       }
       if (signal.aborted) return;
+      // Only unfiltered membership can prove that a folder disappeared.
+      // Walk the issued path, not a project name or a synthesized node id.
+      if (data.nodeMissing && !state.world && state.browseNode?.kind === "issued") {
+        state.path = state.path.slice(0, -1);
+        state.browseNode = state.path.at(-1);
+        return refresh(false, local());
+      }
       results(data, matches);
     } catch (err) {
       if (signal.aborted) return;
@@ -644,7 +658,33 @@ export function createGallery(options) {
       return refresh(force, !force && state.alternate?.stopped);
     },
     saveScroll,
+    recordsDeleted() {
+      editor.close();
+      // Invalidate all occurrences (mosaics and project duplicates), not
+      // just the tile used to open the viewer. load() walks missing nodes.
+      return this.metadataChanged(true);
+    },
+    metadataChanged(keepStopped = false) {
+      // All snapshots freeze membership and ordering, even those tucked
+      // behind Back, the other search scope, or the inactive tab.
+      function rewind(target) {
+        target.pages = pages(!!target.groupBy);
+        target.position = { scrollTop: 0 };
+        if (!keepStopped) target.stopped = false;
+      }
+      for (const target of [overview, folders.current, ...folders.backStack, ...folders.forwardStack]) {
+        rewind(target);
+        if (target.alternate) rewind(target.alternate);
+      }
+      return load();
+    },
+    setAliases(enabled) {
+      aliases = enabled;
+      editor.close();
+      return load(false, saveScroll());
+    },
     hostChanged() {
+      editor.close();
       ({ folders, overview } = tabs(aux));
       linked = false;
       const next = show(folders.current);
@@ -662,6 +702,7 @@ export function createGallery(options) {
       return visibility();
     },
     destroy() {
+      editor.close();
       dismissPreview();
       scroll.destroy();
       cancelRead();

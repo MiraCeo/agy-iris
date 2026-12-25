@@ -105,6 +105,11 @@ export class PillSet {
   #generation = 0;
   #nextInstance = 0;
   #read;
+  #deleteGen;
+  #reconciling;
+  #unverified = false;
+  #lostGeneration = false;
+  #recordIds = new WeakMap();
   #conversationId = null;
   #draft = null;
   #update;
@@ -138,6 +143,100 @@ export class PillSet {
     return Object.freeze({ ...this.ticket(), items: Object.freeze(items) });
   }
   get size() { return this.#draft?.pills.size ?? 0; }
+
+  // Deletion is a desired host edit, not consumption. Retire matching
+  // instances across every draft, including waits not yet in the queue.
+  deleteRecord(sha256) {
+    for (const [key, wait] of this.#waitingAdds) {
+      if (key.startsWith(sha256 + ":")) wait.removals++;
+    }
+    return this.#removeDeleted(item => item.sha256 === sha256, true);
+  }
+
+  #removeDeleted(matches, submit) {
+    let changed = false;
+    for (const draft of this.#drafts.values()) {
+      for (const [key, item] of draft.pills) {
+        if (!matches(item)) continue;
+        draft.pills.delete(key);
+        if (draft === this.#draft) {
+          changed = true;
+          this.#autoPending.delete(key);
+        }
+      }
+      if (!draft.pills.size) draft.nextRegion = 1;
+    }
+    if (!changed) return;
+    if (submit) {
+      this.#draft.removalPending = true;
+      return this.#send();
+    }
+    ++this.#revision;
+    this.#publish("pending");
+  }
+
+  // A SHA alone cannot distinguish deletion followed by re-import. Capture
+  // an opaque witness before the first send, and never re-pin a stale pill.
+  async #checkRecords(items, gen, ticket) {
+    // Only sends need host revalidation. An open must never await a
+    // nested open while reconciling the drafts it just sampled.
+    const result = ticket ? await this.#watermark(ticket, items, [], true) :
+      await this.#read({ checkRecords: true, items: items.map(({ sha256, region }) => ({ sha256, region })) });
+    if (result?.deleteGen !== gen || !Array.isArray(result.recordIds) || result.recordIds.length !== items.length ||
+        !result.recordIds.every(id => id === null || (typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))) {
+      throw new Error(t("无法确认当前对话的图片状态"));
+    }
+    const removed = [];
+    items.forEach((item, i) => {
+      const id = result.recordIds[i], pin = this.#recordIds.get(item);
+      if (!id || (pin.id !== undefined ? pin.id !== id : pin.gen !== gen)) removed.push(item);
+      else pin.id = id;
+    });
+    return removed;
+  }
+
+  setDeleteGen(gen, submit = true) {
+    // A diagnostic open on an unreadable journal isn't proof of deletion.
+    this.#lostGeneration = gen === undefined && this.#deleteGen !== undefined;
+    if (gen === undefined) return;
+    if (this.#deleteGen === gen && (this.#reconciling || !this.#unverified)) return this.#reconciling;
+    this.#deleteGen = gen;
+    this.#unverified = false;
+    this.#reconciling = undefined;
+    for (const wait of this.#waitingAdds.values()) wait.removals++;
+    const items = [...this.#drafts.values()].flatMap(draft => [...draft.pills.values()]);
+    if (!items.length) return;
+    this.#unverified = true;
+    const ticket = this.ticket();
+    // Never await a replacement host write from inside an open/pre-send:
+    // it is serialized behind the very send whose preflight we are doing.
+    const scan = async () => {
+      const removed = new Set();
+      for (let i = 0; i < items.length; i += MAX_PILLS) {
+        if (this.#retired || this.#deleteGen !== gen) return;
+        const group = items.slice(i, i + MAX_PILLS);
+        const stale = await this.#checkRecords(group, gen);
+        for (const item of stale) removed.add(item);
+      }
+      if (this.#retired || this.#deleteGen !== gen || this.#lostGeneration) return;
+      this.#unverified = false;
+      if (removed.size) this.#removeDeleted(item => removed.has(item), submit && !this.blocked(ticket));
+    };
+    const job = scan().finally(() => {
+      if (this.#reconciling === job) this.#reconciling = undefined;
+    });
+    return this.#reconciling = job;
+  }
+  // A title edit is not an attachment. Keep the same instances and delivery
+  // baselines across conversation switches; never schedule a host write.
+  refreshTitle({ sha256, userTitle, aiTitle, originalNames }) {
+    const name = resolvePillName({ sha256, userTitle, aiTitle, originalNames });
+    for (const draft of this.#drafts.values()) for (const item of draft.pills.values()) {
+      if (item.sha256 !== sha256) continue;
+      Object.assign(item, name);
+      item.label = formatPillLabel(item);
+    }
+  }
   get busy() {
     if (this.#pendingEdits || this.#sends || this.#waitingAdds.size) return true;
     for (const draft of this.#drafts.values()) {
@@ -240,6 +339,7 @@ export class PillSet {
     const pending = this.#pendingHost?.();
     // A failed check is a hard stop, not a promise that can be awaited.
     if (pending === true) return "changed";
+    const gen = this.#deleteGen;
     let counted = false;
     if (pending) {
       const wasBusy = this.busy;
@@ -249,7 +349,10 @@ export class PillSet {
     }
     try {
       if (pending) {
+        const wait = this.watchRemoval(item.sha256, region ? "roi:" + [region.x, region.y, region.w, region.h].join(",") : "full");
         try { await pending; } catch { return "failed"; }
+        finally { wait.release(); }
+        if (wait.removed || gen !== this.#deleteGen) return "superseded";
       }
       const reason = this.blocked(ticket, receipt);
       if (reason) return reason;
@@ -275,6 +378,8 @@ export class PillSet {
       }
       const entry = { ...pill, instanceId: ++this.#nextInstance,
         attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
+      // A late upload detail might already describe a different import.
+      this.#recordIds.set(entry, { gen, id: receipt ? undefined : item.recordId });
       pills.set(pill.key, entry);
       if (receipt) this.#autoPending.add(pill.key);
       const sent = this.#send(ticket, receipt);
@@ -356,8 +461,8 @@ export class PillSet {
 
   retry() { return this.#draft ? this.#send() : Promise.resolve("missing"); }
 
-  async #watermark(ticket, items, justAckedAuto = []) {
-    const result = await this.#read({ items: items.map(({ sha256, region }) => ({ sha256, region })) });
+  async #watermark(ticket, items, justAckedAuto = [], checkRecords = false) {
+    const result = await this.#read({ ...(checkRecords && { checkRecords }), items: items.map(({ sha256, region }) => ({ sha256, region })) });
     // A read can be the only evidence of a hidden A → B → A switch. Never
     // adopt B from a delayed response, but invalidate A's outstanding upload
     // tickets before asking open for the latest identity. Transport errors
@@ -470,7 +575,21 @@ export class PillSet {
         // A poll can prune during either await without creating a new revision.
         // A removal is still a host edit if the last survivor was consumed.
         // Retrying a fully consumed draft without such an edit stays local.
-        const items = snapshot.filter(item => this.#draft.pills.get(item.key) === item);
+        let items = snapshot.filter(item => this.#draft.pills.get(item.key) === item);
+        if (items.length && this.#deleteGen !== undefined) {
+          if (this.#lostGeneration) throw new Error(t("无法确认当前对话的图片状态"));
+          const gen = this.#deleteGen;
+          const removed = await this.#checkRecords(items, gen, ticket);
+          const pending = this.#pendingHost?.();
+          if (pending && pending !== true) await pending;
+          if (stale()) return stale();
+          if (gen !== this.#deleteGen || this.#lostGeneration || pending === true) throw new Error(t("无法确认当前对话的图片状态"));
+          if (removed.length) {
+            this.#removeDeleted(item => removed.includes(item), true);
+            return "superseded";
+          }
+          items = items.filter(item => this.#draft.pills.get(item.key) === item);
+        }
         if (!items.length && !this.#draft.removalPending) {
           finishSend();
           this.#publish("idle");

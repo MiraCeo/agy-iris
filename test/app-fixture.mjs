@@ -30,7 +30,10 @@ function dom(t, visible = () => false) {
   }
   const html = readFileSync(new URL("../app/index.html", import.meta.url), "utf8");
   const nodes = Object.fromEntries(Array.from(html.matchAll(/\bid="([^"]+)"/g), m => [m[1], element()]));
-  nodes["health-toggle"].addEventListener = nodes["health-toggle"].removeEventListener = () => {};
+  nodes["health-toggle"].addEventListener = function (key, fn) { this["on" + key] = fn; };
+  nodes["health-toggle"].removeEventListener = function (key, fn) {
+    if (this["on" + key] === fn) delete this["on" + key];
+  };
   nodes.viewer.hidden = nodes.filters.hidden = true;
   nodes["gallery-scroll"].rect = { top: 320, bottom: 720 };
   const doc = Object.assign(new EventTarget(), {
@@ -50,7 +53,7 @@ function dom(t, visible = () => false) {
     disconnect() {}
   }
   const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.3.2" };
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.4.0" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -135,13 +138,13 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
         const pending = params.name === "iris_app_image" ? barriers.images : barriers.reveals;
         pending.push({ id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok({}) }) });
         return;
-      } else if (params.name === "iris_app_detail") {
+      } else if (params.name === "iris_app_detail" && !server.replyDetail) {
         details.push({ id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok(image) }) });
         return;
       } else if (params.name === "iris_app_list") {
         const args = params.arguments;
         lists.push({ host, ...args });
-        if (args.query) {
+        if (args.query && !server.replyQuery) {
           barriers.stale = { id, finish: () => this.onmessage({ jsonrpc: "2.0", id, result: ok(rows([image])) }) };
           return;
         }
@@ -168,6 +171,7 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
         result = { ...ok({ seq: barriers.consumed ?? 11, epoch: "epoch", consumed: items.map(() => barriers.consumed ?? null) }),
           _meta: { "antigravity.google/conversation_id": host, "agy-iris/vault": "v" } };
       } else result = { content: [], isError: true };
+      if (params?.name && server.reply) result = server.reply(params, result);
       queueMicrotask(() => this.onmessage({ jsonrpc: "2.0", id, result }));
     },
   };

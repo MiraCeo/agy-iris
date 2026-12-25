@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deployRuntime } from "../scripts/deployment.mjs";
+import { release032 } from "./fixtures/historical-deployment.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const worker = fileURLToPath(new URL("fixtures/interrupted-install.mjs", import.meta.url));
@@ -22,19 +23,26 @@ function snapshot(dir) {
   }));
 }
 
-function setup(t, legacy = false) {
+function layout(t) {
   const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-deploy-tx-")));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const parent = path.join(tmp, "plugins");
   const target = path.join(parent, "agy-iris");
   const canonical = process.platform === "win32" ? target.toLowerCase() : target;
   const prefix = path.join(parent, ".agy-iris-deploy-" + sha(canonical));
+  return { target, canonical, tmp, lock: prefix + ".lock", tx: prefix + ".tx.json" };
+}
+
+function setup(t, legacy = false) {
+  const state = layout(t);
+  const { target } = state;
   const control = path.join(target, manifest);
   deployRuntime(root, target);
   if (legacy) {
     fs.unlinkSync(control);
     fs.unlinkSync(path.join(target, "assets", "app.html"));
-    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm", "operation-log", "index-query", "consumption", "config"]) {
+    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm",
+      "operation-log", "index-query", "consumption", "config", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"]) {
       fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
     }
     for (const name of ["plugin.json", "package.json"]) {
@@ -53,7 +61,7 @@ function setup(t, legacy = false) {
     }
     save(control, prior);
   }
-  return { target, canonical, tmp, lock: prefix + ".lock", tx: prefix + ".tx.json", before: snapshot(target) };
+  return { ...state, before: snapshot(target) };
 }
 
 function run({ tmp, target }, at) {
@@ -123,6 +131,33 @@ for (const phase of ["unchanged", "partial", "committed"]) {
   });
 }
 
+test("d63c603 v0.3.2 → v0.4.0: interrupted in-place upgrades retain exact historical evidence on either side of manifest publication", async t => {
+  const first = layout(t);
+  const history = await release032(t, first.tmp, path.join(first.tmp, "vault"));
+  if (!history) return;
+  for (const [phase, state] of [["partial", first], ["committed", layout(t)]]) {
+    const { tmp, target, lock, tx } = state;
+    history.old.deployRuntime(history.source, target, path.join(tmp, "vault"));
+    const before = snapshot(target);
+    assert.equal(json(path.join(target, manifest)).version, "0.3.2");
+    assert.equal(before.src["governance.mjs"], undefined);
+    run(state, phase);
+    const record = json(tx);
+    assert.equal(record.oldManifestDigest, before[manifest]);
+    assert.deepEqual(snapshot(record.backupPath), before);
+    const live = snapshot(target);
+    assert.equal(live[manifest], phase === "committed" ? record.newManifestDigest : record.oldManifestDigest);
+    assert.equal(json(path.join(target, manifest)).version, phase === "committed" ? "0.4.0" : "0.3.2");
+    if (phase === "committed") assert.equal(live.src["governance.mjs"], sha(fs.readFileSync(path.join(root, "src/governance.mjs"))));
+    // The fixture process has exited; simulate offline removal of its own lock only.
+    fs.unlinkSync(path.join(lock, "owner"));
+    fs.rmdirSync(lock);
+    diagnose(state, phase);
+    assert.deepEqual(snapshot(record.backupPath), before);
+    assert.equal(fs.existsSync(path.join(tmp, "vault")), false);
+  }
+});
+
 test("completed in-place deployment keeps its receipt, transaction and backup when tx unlink fails", t => {
   const state = setup(t);
   const { target, tx, before } = state;
@@ -154,7 +189,7 @@ test("CLI: migration success survives simultaneous staging cleanup and deploy un
   assert.equal(receipt.published, true);
   assert.equal(receipt.mode, "in-place");
   assert.equal(receipt.targetDir, state.target);
-  assert.equal(receipt.version, "0.3.2");
+  assert.equal(receipt.version, "0.4.0");
   assert.equal(receipt.cleanupCompleted, false);
   assert.equal(receipt.lockReleased, false);
   assert.equal(receipt.retryable, false);

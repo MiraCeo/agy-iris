@@ -478,7 +478,7 @@ test("verified rows after an overview still reject a corrupt blob, for both path
   }
 });
 
-test("verifyReadOnly and CLI verify audit the same raw state, but only CLI holds .vault.lock", t => {
+test("verifyReadOnly and CLI verify audit the same raw state without writing .vault.lock", t => {
   const { vault, img } = sample(t);
   assert.equal(vault.verifyReadOnly().code, "VAULT_NOT_FOUND");
   assert.equal(fs.existsSync(vault.root), false);
@@ -494,8 +494,8 @@ test("verifyReadOnly and CLI verify audit the same raw state, but only CLI holds
   assert.equal(result.ok, true);
   assert.equal(locks.mock.callCount(), 0);
   assert.deepEqual(vault.verify(), result);
-  assert.equal(locks.mock.callCount(), 1);
-  assert.deepEqual(held, [false, true]);
+  assert.equal(locks.mock.callCount(), 0);
+  assert.deepEqual(held, [false, false]);
   assert.equal(fs.existsSync(vault.lockPath), false);
 
   const intent = path.join(vault.pendingDir, sha256 + ".json");
@@ -504,7 +504,7 @@ test("verifyReadOnly and CLI verify audit the same raw state, but only CLI holds
   assert.equal(failed.ok, false);
   assert.match(failed.errors[0], /Pending error/);
   assert.equal(fs.readFileSync(intent, "utf8"), "{}");
-  assert.equal(locks.mock.callCount(), 1);
+  assert.equal(locks.mock.callCount(), 0);
 });
 
 test("a live writer keeps its lock beyond 30s; a timed-out writer can retry after release", (t) => {

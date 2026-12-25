@@ -62,6 +62,18 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const listeners = new AbortController();
   const active = new Set();
   const checks = new Map();
+  const candidates = new Set();
+  let deleteGen;
+  // Ignore late commit and detail replies without cancelling a real commit.
+  function invalidateCandidates(sha256) {
+    for (const ui of candidates) {
+      if (sha256 && ui.sha256 !== sha256) {
+        if (!ui.sha256) ui.deleted.add(sha256);
+        continue;
+      }
+      ui.retire();
+    }
+  }
   const pills = new PillSet({
     updateModelContext, syncConversation, pendingHost, sendQueue, onChange: render,
     readConsumption: args => call("consumption", args, listeners.signal),
@@ -75,7 +87,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // even if a replacement context ACK is still pending. The Viewer hides the
   // tray but does not change its draft, so visibility is deliberately absent.
   let prewarm, timer, attachedGeneration, sent = [], serverDirty = false, needsRecoveryClear = false, prewarmSeq = 0;
-  let withResult = false, waiter, warmGeneration;
+  let withResult = false, waiter, warmGeneration, cropGen = 0;
   const warmStates = new Map();
   // makePill freezes the canonical region and snapshot() retains its identity.
   const sameItem = (a, b) => a.instanceId === b.instanceId && a.sha256 === b.sha256 &&
@@ -101,6 +113,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   }
   async function replacePrewarm(items, retryId) {
     const ticket = pills.ticket();
+    const generation = cropGen;
     clearTimeout(timer);
     timer = undefined;
     const seq = ++prewarmSeq, revision = nextPrewarmRevision?.() ?? seq;
@@ -140,6 +153,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       // A bare ACK (e.g. waiter cap) is not evidence of a hit or miss.
       if (!terminal && warm.state !== "warming") return;
       warm.state = terminal ? states[i] : undefined;
+      if (warm.state === "ready" && generation !== cropGen) warm.state = "cold";
       queue.setWarm(instanceId, warm.state);
     });
   }
@@ -281,12 +295,19 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     meter.max = 1;
     row.append(name, status, action, meter);
     jobs.append(row);
+    const ui = { row, action, progress, finish, deleted: new Set(), retire() {
+      candidates.delete(ui);
+      ui.retired = true;
+      row.remove();
+      if (checks.delete(ui)) render();
+    } };
     function progress(text, fraction, cancellable = true) {
       setText(status, text);
       meter.value = fraction;
       action.hidden = !cancellable;
     }
     function finish(text, error = false, retry = null, label = "重试添加") {
+      if (!retry) candidates.delete(ui);
       row.dataset.error = String(error);
       setText(status, text);
       meter.hidden = true;
@@ -294,36 +315,38 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       setText(action, msg(retry ? label : "关闭"));
       action.onclick = () => {
         if (!retry) return row.remove();
-        if (action.hidden || disposed) return;
+        if (action.hidden || disposed || ui.retired) return;
         action.hidden = true;
         return retry();
       };
     }
-    return { row, action, progress, finish };
+    return ui;
   }
 
   // A receipt is final: attaching it may retry detail/context, never transfer.
   async function attachReceipt(receipt, ticket, ui, originalName, file) {
+    if (ui.retired) return;
     const blocked = pills.blocked(ticket, receipt);
     if (blocked) return ui.finish(msg(blocked === "missing" ? "已入库 · 当前无对话" : labels[blocked]));
     ui.progress(msg("已入库 · 正在添加"), 1, false);
     const wait = pills.watchRemoval(receipt.sha256);
     try {
       const detail = await call("detail", { sha256: receipt.sha256, obsLimit: 1 });
-      if (disposed) return;
-      if (wait.removed) return ui.row.remove();
+      if (disposed || ui.retired) return;
+      if (wait.removed) return ui.retire();
       if (detail.sha256 !== receipt.sha256) throw new Error(t("图片回执不匹配"));
       const result = await attach({ ...detail, originalName }, null, file && { file }, ticket, receipt);
+      if (ui.retired) return;
       if (["attached", "failed", "duplicate", "superseded"].includes(result)) {
         // ACK and retry status now belong to the tray, not the upload.
-        ui.row.remove();
+        ui.retire();
         if (result === "duplicate") notify(t("已入库 · {0}", msg(labels.duplicate)));
         if (result === "attached") notify(t(labels.attached));
       } else {
         ui.finish(msg(labels[result]));
       }
     } catch {
-      if (wait.removed) return ui.row.remove();
+      if (wait.removed || ui.retired) return ui.retire();
       ui.finish(msg("已入库 · 未能读取图片信息"), true, () => attachReceipt(receipt, ticket, ui, originalName));
     } finally {
       wait.release();
@@ -346,6 +369,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // A retry can only repeat commit with its original arguments. Keep the
   // enqueue ticket across checks so switching or clearing still blocks attach.
   function offerCheck(commitArgs, ticket, ui, originalName, error) {
+    if (ui.retired) return;
     checks.set(ui, ticket);
     render();
     const message = error.code === "VAULT_BUSY" ? "资料库忙，请稍后核对" :
@@ -356,7 +380,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       try {
         receipt = await call("ingest_commit", commitArgs);
       } catch (err) {
-        if (disposed || needsRecovery(ui, err.details)) return;
+        if (disposed || ui.retired || needsRecovery(ui, err.details)) return;
         const info = err.details;
         const code = info?.code ?? err.code;
         const committedOrPending = Boolean(info?.blobPublished || info?.noteCommitted ||
@@ -391,9 +415,16 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       // next file of an earlier batch against a different conversation.
       const current = await syncConversation();
       if (current !== ticket.conversationId) return ui.finish(msg("对话已切换 · 尚未上传"));
-      receipt = await uploadFile(file, via, { call, signal, progress: ui.progress, translate: msg });
+      const transferCall = (name, args, ...rest) => {
+        if (name === "ingest_commit") {
+          ui.sha256 = args.expectedSha256;
+          candidates.add(ui);
+        }
+        return call(name, args, ...rest);
+      };
+      receipt = await uploadFile(file, via, { call: transferCall, signal, progress: ui.progress, translate: msg });
     } catch (err) {
-      if (disposed) return;
+      if (disposed || ui.retired) return;
       const info = err.details;
       const ensureRow = () => { if ("parentNode" in ui.row && !ui.row.parentNode) jobs.append(ui.row); };
       const preCommitLock = !err.commitArgs && !info?.noteCommitted && !info?.blobPublished && !info?.pendingRecovery &&
@@ -423,7 +454,9 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   }
 
   async function complete(receipt, ticket, ui, originalName, file) {
-    if (disposed || needsRecovery(ui, receipt)) return;
+    if (disposed || ui.retired || needsRecovery(ui, receipt)) return;
+    ui.sha256 = receipt.sha256;
+    if (ui.deleted.has(receipt.sha256)) return ui.retire();
     // A denied commit may be the first evidence of a silent host switch.
     // Rebind the tray even when we won't be sending a context update.
     if (!receipt.attachAllowed || receipt.beginConversationId !== ticket.conversationId) {
@@ -525,11 +558,36 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   render();
   return {
     attach, toggleFull, close: queue.close,
+    deleteRecord(sha256) {
+      invalidateCandidates(sha256);
+      return pills.deleteRecord(sha256);
+    },
+    setDeleteGen(gen, submit) {
+      if (gen !== deleteGen) {
+        if (deleteGen !== undefined) invalidateCandidates();
+        deleteGen = gen;
+      }
+      return pills.setDeleteGen(gen, submit);
+    },
+    refreshTitle(detail) {
+      pills.refreshTitle(detail);
+      queue.render(pills.items);
+    },
     get busy() { return !!(active.size || checks.size || pills.busy); },
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
-    setPrewarm(send, results = false) {
+    setPrewarm(send, results = false, generation) {
+      // A different pane cleared crops. Retire just cache-backed hits,
+      // preserving direct reads, attachment tickets and explicit attempts.
+      if (Number.isSafeInteger(generation) && generation > cropGen) {
+        cropGen = generation;
+        for (const [id, warm] of warmStates) {
+          if (warm.state !== "ready") continue;
+          warm.state = "cold";
+          queue.setWarm(id, "cold");
+        }
+      }
       if (prewarm === send && withResult === results) return;
       clearTimeout(timer);
       timer = undefined;
@@ -561,6 +619,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       queue.destroy();
       listeners.abort();
       pills.retire();
+      candidates.clear();
       checks.clear();
       waiting.clear();
       for (const controller of active) controller.abort();

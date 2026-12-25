@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { deployRuntime } from "../scripts/deployment.mjs";
+import { appRuntime, catalogRuntime, historicalInstaller, release032Files, release032Rev } from "./fixtures/historical-deployment.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const manifest = ".agy-iris-manifest.json";
@@ -21,7 +21,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.3.2");
+    assert.equal(descriptor.version, "0.4.0");
   }
   assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
   const homepage = "https://github.com/MiraCeo/agy-iris";
@@ -86,7 +86,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
           hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: { locale: "en-US" },
         } : params.name === "iris_app_open" ? {
           content: [], structuredContent: { ok: true, data: {
-            conversationId: "A", version: settings ? "0.3.2" : "0.2.5",
+            conversationId: "A", version: settings ? "0.4.0" : "0.2.5",
             ...(settings && { vaultEpoch: 3, settingsRevision: 4, capabilities: { settings: true } }),
           } },
         } : params.name === "iris_app_settings" ? {
@@ -124,7 +124,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized",
       "tools/call", ...(settings ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.3.2");
+    assert.equal(calls[0].params.appInfo.version, "0.4.0");
     assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(nodes["settings-toggle"].hidden, !settings);
     assert.equal(nodes["update-notice"].hidden, settings);
@@ -162,7 +162,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.3.2");
+  assert.equal(lock.version, "0.4.0");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -183,7 +183,8 @@ test("production staging copies only explicitly listed packages, modules and the
   const { files } = json(target, manifest);
   assert.equal(files["assets/app.html"], htmlSha);
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
-  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm", "operation-log", "index-query", "consumption", "config"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm",
+    "operation-log", "index-query", "consumption", "config", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -201,12 +202,19 @@ test("dual handshake rejects broken ordinary and App replies before publication"
     ["if (Array.isArray(r)) r.pop()", /legacy batch/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.pop()", /2025-11-25: tools\/list/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_prewarm').annotations.readOnlyHint = true", /2025-11-25: tools\/list/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_manage').annotations.destructiveHint = false", /2025-11-25: tools\/list/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_manage').inputSchema.oneOf.pop()", /2025-11-25: tools\/list/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_manage')._meta.ui.visibility.push('model')", /2025-11-25: tools\/list/],
     ["if (r.id === 4 && r.result) r.result.contents[0].text += '!'", /resources\/read/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_open').inputSchema = {}", /app entrypoints/],
     ["if (r.id === 5 && r.result) r.result.structuredContent.extra = 'x'.repeat(512)", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result.structuredContent.data.capabilities", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/prewarm']", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/prewarm-result']", /iris_app_open/],
+    ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/governance']", /iris_app_open/],
+    ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/delete-gen']", /iris_app_open/],
+    ...["aliases", "metadata", "delete", "cacheClear"].map(key =>
+      ["if (r.id === 5 && r.result) r.result._meta['agy-iris/governance']." + key + " = 0", /iris_app_open/]),
     ["if (r.id === 5 && r.result) r.result.structuredContent.data.vaultDir = 'leak'", /iris_app_open/],
   ]) {
     fs.writeFileSync(path.join(source, "src/mcp-entry.mjs"), `
@@ -223,7 +231,7 @@ test("dual handshake rejects broken ordinary and App replies before publication"
   }
 });
 
-test("deployment protects auxiliary vault directories even when nested or empty", t => {
+test("deployment protects auxiliary vault entries even when nested or empty", t => {
   const { target, vault } = fixture(t);
   deployRuntime(root, target, vault);
   for (const marker of [".uploads", "thumbs", "logs"]) {
@@ -232,44 +240,14 @@ test("deployment protects auxiliary vault directories even when nested or empty"
     assert.throws(() => deployRuntime(root, target, vault), /vault or lock/);
     fs.rmdirSync(dir);
   }
+  for (const marker of [".iris-generations.json", "conversation-aliases.json"]) {
+    const file = path.join(target, "src", marker);
+    fs.writeFileSync(file, "{}");
+    assert.throws(() => deployRuntime(root, target, vault), /vault or lock/);
+    assert.equal(fs.readFileSync(file, "utf8"), "{}");
+    fs.unlinkSync(file);
+  }
 });
-
-async function historicalInstaller(t, tmp, vault, rev, extraFiles = []) {
-  const git = (args, stdio) => spawnSync("git", args, {
-    cwd: root, windowsHide: true, stdio, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", AGY_IRIS_VAULT: vault },
-  });
-  if (git(["cat-file", "-e", rev + ":scripts/deployment.mjs"], "ignore").status !== 0) {
-    t.skip("Historical checkout unavailable: " + rev);
-    return;
-  }
-  const source = path.join(tmp, rev);
-  for (const rel of ["scripts/deployment.mjs", "package.json", "package-lock.json", "plugin.json", "mcp_config.json", "assets/logo.svg",
-    "rules/AGENTS.md", "src/cli.mjs", "src/headers.mjs", "src/imaging.mjs", "src/mcp-entry.mjs",
-    "src/mcp-server.mjs", "src/shared.mjs", "src/vault.mjs", ...extraFiles]) {
-    const dest = path.join(source, rel);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const fd = fs.openSync(dest, "wx");
-    try {
-      const result = git(["show", rev + ":" + rel], ["ignore", fd, "inherit"]);
-      assert.ifError(result.error);
-      assert.equal(result.status, 0, rel);
-    } finally { fs.closeSync(fd); }
-  }
-  for (const dep of ["jpeg-js", "pngjs"]) {
-    fs.cpSync(path.join(root, "node_modules", dep), path.join(source, "node_modules", dep), { recursive: true });
-  }
-  // npm's installed-tree lock was included by the old recursive copier.
-  const hiddenLock = "node_modules/.package-lock.json";
-  if (rev.startsWith("7e41dea")) {
-    fs.copyFileSync(new URL("./fixtures/npm-0.1.2-installed.json", import.meta.url), path.join(source, hiddenLock));
-  } else {
-    const installed = json(source, "package-lock.json");
-    delete installed.packages[""];
-    fs.writeFileSync(path.join(source, hiddenLock), JSON.stringify(installed, null, 2) + "\n");
-  }
-  const old = await import(pathToFileURL(path.join(source, "scripts", "deployment.mjs")));
-  return { source, hiddenLock, old };
-}
 
 test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock exception and rollback", async t => {
   const { tmp, vault } = fixture(t);
@@ -307,12 +285,9 @@ test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.3.2");
+  assert.equal(json(target, manifest).version, "0.4.0");
 });
 
-const appRuntime = ["assets/app.html", "src/app-router.mjs", "src/app-upload.mjs", "src/app-images.mjs",
-  "src/image-worker.mjs", "src/operation-log.mjs"];
-const catalogRuntime = [...appRuntime, "src/index-query.mjs", "src/consumption.mjs", "src/app-catalog.mjs"];
 for (const [version, rev, extras] of [
   ["0.1.3", "1a9d9dc70cf0ddc34628ba05502309028675a194", []],
   ["0.2.0", "ef8de66c1bb7fad31113d5ee9d5bdd5737c5f055", appRuntime],
@@ -323,6 +298,7 @@ for (const [version, rev, extras] of [
   ["0.2.5", "25c1c50988de15d5cd5aaa64a4487d2481bd4636", catalogRuntime],
   ["0.3.0", "1fd3685ddcbd1cadc67a0f1432637c09d5fb7f8b", [...catalogRuntime, "src/config.mjs"]],
   ["0.3.1", "3fab1da65a3d3910eb7c1fe81d71865dd362f7e9", [...catalogRuntime, "src/config.mjs", "src/prewarm.mjs"]],
+  ["0.3.2", release032Rev, release032Files],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -341,6 +317,8 @@ for (const [version, rev, extras] of [
       assert.equal(Boolean(previous.files["src/app-catalog.mjs"]), extras.includes("src/app-catalog.mjs"));
       assert.equal(Boolean(previous.files["src/config.mjs"]), extras.includes("src/config.mjs"));
       assert.equal(Boolean(previous.files["src/prewarm.mjs"]), extras.includes("src/prewarm.mjs"));
+      assert.equal(previous.files["src/governance.mjs"], undefined);
+      if (rev === release032Rev) assert.notEqual(previous.files["assets/app.html"], htmlSha);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
         if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
@@ -349,10 +327,18 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.3.2");
+      assert.equal(result.version, "0.4.0");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files, version: installed } = json(target, manifest);
       assert.equal(installed, result.version);
+      assert.ok(files["src/crop-evidence.mjs"]);
+      assert.ok(files["src/cache-maintenance.mjs"]);
+      assert.equal(read(target, "src/cache-maintenance.mjs"), read(root, "src/cache-maintenance.mjs"));
+      assert.equal(read(target, "src/crop-evidence.mjs"), read(root, "src/crop-evidence.mjs"));
+      assert.ok(files["src/conversation-aliases.mjs"]);
+      assert.equal(read(target, "src/conversation-aliases.mjs"), read(root, "src/conversation-aliases.mjs"));
+      assert.ok(files["src/governance.mjs"]);
+      assert.equal(read(target, "src/governance.mjs"), read(root, "src/governance.mjs"));
       assert.ok(files["src/prewarm.mjs"]);
       assert.equal(read(target, "src/prewarm.mjs"), read(root, "src/prewarm.mjs"));
       assert.ok(files["src/config.mjs"]);
