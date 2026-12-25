@@ -245,6 +245,99 @@ test("verification blocks switching before its first yield; preference-only edit
   assert.equal((await call("settings", change(b, 2))).vaultEpoch, 2);
 });
 
+// Final directory snapshots alone miss a lock or lease created and deleted in one call.
+async function assertZeroWrites(t, run) {
+  const calls = [], spies = [];
+  const { O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND } = fs.constants;
+  const writes = flags => typeof flags === "number"
+    ? flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)
+    : /[wa+]/.test(flags);
+  for (const method of ["mkdir", "writeFile", "appendFile", "rename", "unlink", "rmdir", "rm", "truncate",
+    "ftruncate", "utimes", "futimes", "link", "symlink", "copyFile", "write", "open"]) {
+    for (const [api, key] of [[fs, method + "Sync"], [fs, method], [fs.promises, method]]) {
+      const original = api[key];
+      if (!original) continue;
+      spies.push(t.mock.method(api, key, function(...args) {
+        if (method !== "open" || writes(args[1])) calls.push([key, args[0]]);
+        return original.apply(this, args);
+      }));
+    }
+  }
+  try { await run(); }
+  finally {
+    for (const spy of spies) spy.mock.restore();
+    assert.deepEqual(calls, []);
+  }
+}
+
+test("Health summary, logs and verify never adopt, lock, repair a torn log or replay an intent", async t => {
+  const { home, a, opts, ingest } = fixture(t);
+  const { sha256 } = ingest(3);
+  const vault = new IrisVault(a);
+  const log = path.join(vault.directory(vault.logsDir, true), "iris.jsonl");
+  fs.writeFileSync(log, "torn");
+  fs.writeFileSync(path.join(vault.cropsDir, sha256 + "_c_v4_active.png"), "invalid");
+  fs.writeFileSync(path.join(vault.cropsDir, sha256 + "_ov_v3_orphan.png.sha256"), "orphan");
+  const configPath = path.join(home, "unadopted", "config.json");
+  const { call, expect } = connect({ ...opts, configPath, legacyDir: a, platform: "win32" });
+  const check = async pending => {
+    const report = await call("health", { mode: "summary" });
+    assert.equal(report.totalItems, 1);
+    assert.equal(report.pending, pending);
+    assert.equal(report.cropSlots.used, 1);
+    assert.equal(report.cropsBytes, 13);
+    assert.equal((await call("logs", {})).invalid, 1);
+    const first = call("health", { mode: "verify" });
+    await expect("health", { mode: "verify" }, "VERIFY_BUSY");
+    const audit = await first;
+    assert.equal(audit.ok, !pending);
+    assert.equal(audit.checkedNotes, pending ? 0 : 1);
+    if (pending) assert.match(audit.errors[0], /Pending reindex/);
+    assert.ok(!("leaseReleased" in audit) && !("lockReleased" in audit));
+    assert.equal((await call("logs", {})).total, 0);
+  };
+  await assertZeroWrites(t, () => check(0));
+  assert.equal(fs.existsSync(path.dirname(configPath)), false);
+  const intent = path.join(vault.pendingDir, sha256 + ".json");
+  fs.writeFileSync(intent, JSON.stringify({ schemaVersion: 1, kind: "reindex", operationId: "pending", sha256 }));
+  const leases = configPath + ".verify";
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(path.join(leases, "old.json"), JSON.stringify({ pid: -1, vaultKey: vault.physicalKey }));
+  await assertZeroWrites(t, () => check(1));
+  assert.deepEqual(fs.readdirSync(leases), ["old.json"]);
+  assert.equal(fs.existsSync(configPath), false);
+  assert.equal(fs.existsSync(intent), true);
+  assert.equal(fs.readFileSync(log, "utf8"), "torn");
+});
+
+test("Health on first run leaves the default vault and preferences absent, even with a config lock", async t => {
+  const { home, opts } = fixture(t);
+  const configPath = path.join(home, "prefs", "new.json");
+  fs.mkdirSync(configPath + ".lock");
+  const { call } = connect({ ...opts, configPath, platform: "win32", lockTimeoutMs: 0 });
+  await assertZeroWrites(t, async () => {
+    assert.equal((await call("health", {})).cropSlots.used, 0);
+    assert.equal((await call("logs", {})).total, 0);
+    assert.equal((await call("health", { mode: "verify" })).code, "VAULT_NOT_FOUND");
+  });
+  assert.equal(fs.existsSync(path.join(home, ".agy-iris-vault")), false);
+  assert.equal(fs.existsSync(configPath), false);
+});
+
+test("Health reports unknown crop slots in a configured vault without following a junction", async t => {
+  const { a, b, call, expect } = fixture(t);
+  fs.mkdirSync(b);
+  fs.writeFileSync(path.join(b, "private.png"), "outside");
+  fs.symlinkSync(b, path.join(a, "crops"), "junction");
+  await assertZeroWrites(t, async () => {
+    const summary = await call("health", {});
+    assert.equal(summary.cropSlots, null);
+    assert.equal(summary.cropsBytes, null);
+    assert.ok(summary.warnings.includes("CROPS_UNAVAILABLE"));
+    await expect("list", list, "VAULT_INVALID");
+  });
+});
+
 test("Settings repairs an unavailable configured path but preserves malformed configuration", async t => {
   const { a, b, file, call, expect } = fixture(t);
   fs.rmdirSync(a);
@@ -319,19 +412,38 @@ test("P1-02: cross-process A -> B -> A retires already queued older-epoch list r
   assert.equal(fresh.vaultEpoch, 3);
 });
 
-test("P1-03: cross-process verify lease registered before yield blocks concurrent vault switch", async t => {
-  const { opts, a, b, ingest } = fixture(t);
+test("App verify rejects an external switch and an A → B → A round trip without leasing the config", async t => {
+  const { opts, a, b, ingest, expect, call } = fixture(t);
   ingest(2);
-  const routerA = connect(opts);
-  const routerB = connect(opts);
-  const audit = routerA.call("health", { mode: "verify" });
-  // Immediately before verify yields to acquire .vault.lock, another instance switches.
-  await routerB.expect("settings", change(b), "VAULT_BUSY");
-  const report = await audit;
-  assert.equal(report.ok, true);
-  const switched = await routerB.call("settings", change(b));
-  assert.equal(switched.vaultDir, b);
-  assert.equal(switched.reloadRequired, true);
+  // Like another server, publish directly, outside the router's local beforeSwitch.
+  const switched = expect("health", { mode: "verify" }, "VAULT_CHANGED");
+  updateConfig({ expectedRevision: 1, vaultDir: b, createIfMissing: true }, opts);
+  await switched;
+  updateConfig({ expectedRevision: 2, vaultDir: a }, opts);
+  const roundTrip = expect("health", { mode: "verify", vaultEpoch: 3 }, "VAULT_CHANGED");
+  updateConfig({ expectedRevision: 3, vaultDir: b }, opts);
+  updateConfig({ expectedRevision: 4, vaultDir: a }, opts);
+  await roundTrip;
+  assert.equal((await call("health", { mode: "verify", vaultEpoch: 5 })).checkedNotes, 1);
+});
+
+test("App verify rechecks the physical root, selection and persisted epoch after the audit", async t => {
+  const { a, b, file, expect } = fixture(t);
+  const audit = IrisVault.prototype.verifyReadOnly;
+  let replace = () => {
+    fs.renameSync(a, b);
+    fs.mkdirSync(a); // Same pathname and identical empty contents, different directory.
+  };
+  t.mock.method(IrisVault.prototype, "verifyReadOnly", function() {
+    const result = audit.call(this);
+    replace();
+    return result;
+  });
+  await expect("health", { mode: "verify" }, "VAULT_CHANGED");
+  replace = () => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), vaultDir: b }));
+  await expect("health", { mode: "verify" }, "VAULT_CHANGED");
+  replace = () => fs.writeFileSync(file + ".vault-epoch", JSON.stringify({ revision: 1, epoch: 2, previousEpoch: 1 }));
+  await expect("health", { mode: "verify" }, "VAULT_CHANGED");
 });
 
 test("P1-04 & P1-05: ingest_begin preserves uploadId on config unlock EIO; unreadable session blocks switch", async t => {
@@ -400,8 +512,8 @@ test("P1-R01: production default configOptions honors process.env.AGY_IRIS_CONFI
   assert.equal(okList.data.items.length, 1);
 });
 
-test("P1-R02, P2-R01 & P2-N01: corrupt image returns INVALID_IMAGE, malformed sessions do not block switch, and verify lease EIO recovers", async t => {
-  const { opts, a, b, file, call, expect, ingest } = fixture(t);
+test("P1-R02 & P2-R01: corrupt image returns INVALID_IMAGE and malformed sessions do not block switch", async t => {
+  const { a, b, call, expect, ingest } = fixture(t);
   ingest(2);
   const badBytes = Buffer.from("not-a-real-png");
   const began = await call("ingest_begin", { originalName: "sample.png", bytes: badBytes.length, via: "app-picker" });
@@ -422,20 +534,6 @@ test("P1-R02, P2-R01 & P2-N01: corrupt image returns INVALID_IMAGE, malformed se
   }
   fs.rmSync(badDir, { recursive: true, force: true });
 
-  // Verify lease unlink failure discloses leaseReleased:false and cleans up on subsequent switch.
-  const unlink = fs.unlinkSync;
-  let injected = false;
-  const mockUnlink = t.mock.method(fs, "unlinkSync", p => {
-    if (!injected && String(p).startsWith(file + ".verify")) {
-      injected = true;
-      throw Object.assign(new Error("lease unlink EIO"), { code: "EIO" });
-    }
-    return unlink(p);
-  });
-  const report = await call("health", { mode: "verify" });
-  assert.equal(report.ok, true);
-  assert.equal(report.leaseReleased, false);
-  mockUnlink.mock.restore();
   const switched = await call("settings", change(b));
   assert.equal(switched.vaultDir, b);
   assert.equal(switched.reloadRequired, true);

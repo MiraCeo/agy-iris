@@ -47,6 +47,23 @@
   width: 22px; height: 22px; border-radius: 50%;
 }
 .queue-region { right: 6px; bottom: 6px; font-size: 11px; padding: 1px 6px; border-radius: 5px; }
+.queue-warm {
+  position: absolute; bottom: 6px; left: 6px; padding: 2px 4px; border-radius: 5px;
+  font-size: 10px; line-height: 12px; font-weight: 600;
+  background: var(--panel); color: var(--fg); box-shadow: 0 1px 4px #0004;
+}
+.queue-warm[data-state=warming] { color: var(--accent); }
+.queue-warm[data-state=ready] { color: var(--green); }
+/* Reserve opposite halves for the two labels, even for "Cold fallback". */
+.queue-region + .queue-warm, .queue-region:has(+ .queue-warm:not([hidden])) {
+  max-width: calc(50% - 8px); padding-inline: 3px; line-height: 12px;
+}
+.queue-retry-warm {
+  position: absolute; top: calc(var(--frame-h) / 2 - 14px); left: 50%; transform: translateX(-50%);
+  height: 24px; padding: 0 7px; white-space: nowrap; border-radius: 6px; font-size: 11px; font-weight: 600;
+  background: var(--panel); color: var(--accent); box-shadow: 0 1px 5px #0005;
+}
+.queue-retry-warm:hover { text-decoration: underline; }
 .queue-remove { top: 4px; right: 4px; width: 26px; height: 26px; }
 .queue-remove:hover { color: var(--red); }
 .queue-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 17px; }

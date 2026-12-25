@@ -79,11 +79,35 @@ function fixture(t, maxCrops = 120) {
   };
   const replace = (items, revision = 1, pane = paneId, vaultEpoch = 1) =>
     app("prewarm", { vaultEpoch, paneId: pane, revision, items });
+  const watch = (items, revision = 1, pane = paneId) =>
+    app("prewarm", { vaultEpoch: 1, paneId: pane, revision, items, waitForResult: true });
   const files = () => fs.readdirSync(vault.cropsDir).filter(name => name.endsWith(".png"));
   const read = items => consumption.query(vault.physicalKey, "A", items);
-  return { a, b, file, options, blobPath, configPath, vault, run, app, sha256, paneId, item, replace, files, read,
+  return { a, b, file, options, blobPath, configPath, vault, run, app, sha256, paneId, item, replace, watch, files, read,
     idle: () => prewarm.whenIdle() };
 }
+
+test("3.2-2: replacement settles the old waiter immediately; peers and a P0 join reuse one flight", async t => {
+  const f = fixture(t), { entered, posts } = gate(t);
+  const peer = randomUUID(), item = f.item();
+  const obsolete = f.watch([item]);
+  const held = await entered;
+  const next = f.watch([item, item], 2);
+  assert.deepEqual(await obsolete, { accepted: true });
+  const other = f.watch([item], 1, peer);
+  await tick();
+  const model = f.run(rpc("overview", { ref: f.sha256 }));
+  assert.ok(model instanceof Promise);
+  assert.deepEqual(await f.replace([], 2, peer), { accepted: true });
+  assert.deepEqual(await other, { accepted: true });
+  const decode = t.mock.method(PNG.sync, "read");
+  held.resume();
+  assert.deepEqual(await next, { accepted: true, revision: 2, states: ["ready", "ready"] });
+  assert.equal(JSON.parse((await model).result.content[0].text).cached, true);
+  assert.equal(decode.mock.callCount(), 0);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(f.read([item]).consumed, [null]);
+});
 
 for (const name of ["inspect", "overview", "crop"]) {
   test("P0: exact " + name + " joins once across panes, survives revoke and only consumes at delivery", async t => {
@@ -250,7 +274,7 @@ test("a failed worker releases a P0 path join to foreground without replaying re
 
 test("P1 preempts pure P3, waits for exit and ignores stale replies; queued P2 precedes P3", async t => {
   const f = fixture(t), { entered, posts } = gate(t);
-  await f.replace([f.item(), f.item(box(2, 10))]);
+  const result = f.watch([f.item(), f.item(box(2, 10)), f.item()]);
   const held = await entered;
   await tick();
   let exited = false;
@@ -264,6 +288,7 @@ test("P1 preempts pure P3, waits for exit and ignores stale replies; queued P2 p
   assert.equal((await preview).tier, "preview");
   assert.equal(exited, true);
   await thumb;
+  assert.deepEqual(await result, { accepted: true, revision: 1, states: ["cold", "ready", "cold"] });
   await f.idle();
   assert.deepEqual(posts.map(p => p.jobType), ["prewarm", "preview", "thumb", "prewarm"]);
   assert.ok(posts[1].workerGeneration > posts[0].workerGeneration);
@@ -365,13 +390,14 @@ for (const blocker of ["vault", "config", "upload", "pending", "source", "epoch"
 
 test("Settings retires old pure jobs immediately; stale A→B→A requests cannot revive them", async t => {
   const f = fixture(t), { entered } = gate(t);
-  await f.replace([f.item()]);
+  const waiting = f.watch([f.item()]);
   const held = await entered;
   const exit = once(held.thread, "exit");
   const change = (vaultDir, expectedRevision) => f.app("settings", {
     action: "update", vaultDir, expectedRevision, createIfMissing: true, vaultEpoch: expectedRevision,
   });
   assert.equal((await change(f.b, 1)).vaultEpoch, 2);
+  assert.deepEqual(await waiting, { accepted: true });
   assert.equal((await change(f.a, 2)).vaultEpoch, 3);
   await exit;
   const { result } = await f.run(rpc("app_prewarm", {
@@ -398,21 +424,126 @@ test("a joined read keeps its accepted root after Settings changes defaults", as
   assert.deepEqual(fs.readdirSync(f.b), []);
 });
 
-function stdio(f, write) {
+function stdio(f, write, waitForResult = false) {
   const input = new PassThrough(), output = new EventEmitter();
   output.write = (line, cb) => write(JSON.parse(line), cb);
   const finished = startStdioServer({ input, output, vaultDir: f.a });
   const send = msg => input.write(JSON.stringify(msg) + "\n");
   send(init); send(ready);
-  const request = (items, revision) => send(rpc("app_prewarm", { vaultEpoch: 1, paneId: f.paneId, revision, items }));
-  request([f.item()], 1);
-  return { input, output, finished, send, request };
+  const request = (items, revision) => {
+    const msg = rpc("app_prewarm", { vaultEpoch: 1, paneId: f.paneId, revision, items, ...(waitForResult && { waitForResult }) });
+    send(msg);
+    return msg;
+  };
+  const initial = request([f.item()], 1);
+  return { input, output, finished, send, request, initial };
 }
+
+test("3.2-2: cancelling a stdio result waiter suppresses only the response, not the subscription", async t => {
+  const f = fixture(t), { entered } = gate(t), ping = barrier(), replies = [];
+  const server = stdio(f, (reply, cb) => {
+    replies.push(reply.id);
+    if (reply.id === "alive") ping.release();
+    queueMicrotask(cb);
+    return true;
+  }, true);
+  const held = await entered;
+  server.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: server.initial.id } });
+  server.send({ jsonrpc: "2.0", id: "alive", method: "ping" });
+  await ping.promise;
+  held.resume();
+  await f.idle();
+  await tick();
+  server.input.end();
+  await server.finished;
+  assert.deepEqual(replies, [1, "alive"]);
+  assert.equal(f.files().length, 1);
+});
+
+test("3.2-2: two process-wide waiters leave stdio open for overflow ACKs, open, revoke, settings and model reads",
+  { timeout: 10_000 }, async t => {
+    const f = fixture(t), { entered } = gate(t), received = barrier(), replies = new Map();
+    const first = f.watch([f.item()], 1, randomUUID());
+    const held = await entered;
+    const overflow = Array.from({ length: 9 }, () => rpc("app_prewarm", {
+      vaultEpoch: 1, paneId: randomUUID(), revision: 1, items: [f.item()], waitForResult: true,
+    }));
+    const open = rpc("app_open", {}), settings = rpc("app_settings", { action: "get" });
+    const inspect = rpc("inspect", { paths: [f.sha256], overview: false });
+    const revoke = rpc("app_prewarm", { ...overflow[0].params.arguments, items: [], revision: 2 });
+    const requests = [...overflow, open, revoke, settings, inspect];
+    const server = stdio(f, (reply, cb) => {
+      replies.set(reply.id, reply.result);
+      if (requests.every(msg => replies.has(msg.id))) received.release();
+      queueMicrotask(cb);
+      return true;
+    }, true);
+    for (const request of requests) server.send(request);
+    await received.promise;
+    assert.equal(replies.has(server.initial.id), false);
+    for (const msg of [...overflow, revoke]) {
+      assert.deepEqual(replies.get(msg.id).structuredContent.data, { accepted: true });
+    }
+    for (const msg of [open, settings]) assert.equal(replies.get(msg.id).structuredContent.ok, true);
+    assert.equal(JSON.parse(replies.get(inspect.id).content[0].text).succeeded, 1);
+    server.input.end();
+    await server.finished;
+    assert.deepEqual(replies.get(server.initial.id).structuredContent.data, { accepted: true });
+    held.resume();
+    assert.deepEqual(await first, { accepted: true, revision: 1, states: ["ready"] });
+  });
+
+test("P1-02: cross-process A→B→A switch drops old-epoch terminal states before returning", async t => {
+  const f = fixture(t), { entered } = gate(t);
+  const secondPath = path.join(path.dirname(f.file), "second.png");
+  fs.writeFileSync(secondPath, PNG.sync.write(new PNG({ width: 2002, height: 9 })));
+  const second = f.vault.ingestFile(secondPath);
+  await f.run(rpc("overview", { ref: f.sha256 }));
+  const waiting = f.watch([f.item(), { sha256: second.sha256, region: null }], 1);
+  const held = await entered;
+  updateConfig({ expectedRevision: 1, vaultDir: f.b, createIfMissing: true }, f.options);
+  updateConfig({ expectedRevision: 2, vaultDir: f.a }, f.options);
+  held.resume();
+  assert.deepEqual(await waiting, { accepted: true });
+  const { result } = await f.run(rpc("app_prewarm", {
+    paneId: f.paneId, revision: 2, vaultEpoch: 1, items: [f.item()],
+  }));
+  assert.equal(result.structuredContent.error.code, "VAULT_CHANGED");
+});
+
+test("P1-03: notifications/cancelled still unblocks an 8th terminal waiter when all 8 stdio pending slots are full",
+  { timeout: 10_000 }, async t => {
+    const f = fixture(t), { entered } = gate(t), ping = barrier(), replies = [];
+    const server = stdio(f, (reply, cb) => {
+      replies.push(reply);
+      if (reply.id === "alive") ping.release();
+      queueMicrotask(cb);
+      return true;
+    }, true);
+    const held = await entered;
+    const joins = Array.from({ length: 6 }, () => rpc("overview", { ref: f.sha256 }));
+    for (const msg of joins) server.send(msg);
+    const eighth = rpc("app_prewarm", {
+      vaultEpoch: 1, paneId: randomUUID(), revision: 1, items: [f.item()], waitForResult: true,
+    });
+    server.send(eighth);
+    server.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: eighth.id } });
+    server.send({ jsonrpc: "2.0", id: "alive", method: "ping" });
+    await ping.promise;
+    assert.equal(replies.some(r => r.id === eighth.id), false);
+    held.resume();
+    await f.idle();
+    await tick();
+    server.input.end();
+    await server.finished;
+    assert.equal(replies.some(r => r.id === eighth.id), false);
+    assert.equal(replies.some(r => r.id === "alive"), true);
+  });
 
 for (const close of ["EOF", "stdout"]) {
   test(close + " aborts P3 without waiting for a worker response", async t => {
     const f = fixture(t), { entered } = gate(t);
-    const server = stdio(f, (_, cb) => { queueMicrotask(cb); return true; });
+    const server = stdio(f, (_, cb) => { queueMicrotask(cb); return true; }, true);
     const held = await entered;
     const exit = once(held.thread, "exit");
     if (close === "EOF") {
@@ -475,7 +606,9 @@ for (const lockTarget of ["vault", "config"]) {
       }
       return realRmdir(p, ...rest);
     });
-    await f.replace([f.item()], 1, f.paneId, 1);
+    const result = await f.watch([f.item()]);
+    assert.deepEqual(result, { accepted: true, revision: 1, states: ["ready"] });
+    assert.equal(fs.existsSync(f.vault.lockPath) || fs.existsSync(f.options.configPath + ".lock"), false);
     await f.idle();
     mock.mock.restore();
     assert.equal(remaining, 0);

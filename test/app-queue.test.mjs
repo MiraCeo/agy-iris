@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { File } from "node:buffer";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { setHoverDwellMs } from "../app/hover-preview.mjs";
+import { setLocale } from "../app/i18n.mjs";
 import { createQueue } from "../app/queue.mjs";
 import { previewPlan, queuePreview } from "../app/queue-preview.mjs";
 import { makePill } from "../app/pills.mjs";
@@ -104,7 +106,9 @@ function fixture(t) {
       showModal() { this.open = true; }, close() { this.open = false; this.onclose(); },
     };
   }
-  const document = Object.assign(new EventTarget(), { body: element(), createElement: element, createElementNS: element });
+  const document = Object.assign(new EventTarget(), {
+    body: element(), documentElement: element(), createElement: element, createElementNS: element,
+  });
   const window = Object.assign(new EventTarget(), { innerWidth: 680, innerHeight: 720 });
   const createImageBitmap = async blob => {
     decoded.push(blob);
@@ -179,6 +183,7 @@ test("queue: huge Files stay on the thumbnail path and only a matching v1 PNG hi
 
 test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, modal actions and shared URL lifecycle", async t => {
   const { root, urls, revoked } = fixture(t);
+  setHoverDwellMs(400); // Don't inherit the App fixture's disabled hover setting.
   const opened = [], removed = [];
   const queue = createQueue({ root, open: (...args) => opened.push(args), remove: key => removed.push(key) });
   const [rail, left, right] = root.children;
@@ -259,13 +264,175 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(document.body.children.length, 0);
 });
 
-test("queue: preview retains the original title and byte size independently of the compact host label", () => {
+test("queue: placeholder names and accessible labels follow locale and order in both live views", async t => {
+  const { root, urls } = fixture(t);
+  document.body.append(root);
+  t.after(() => setLocale("zh"));
+  const queue = createQueue({ root });
+  const source = { ...transform.originalSize, sha256: "a83f21cd".repeat(8), originalName: "image.png" };
+  const preview = { img: {}, transform };
+  const whole = { ...makePill(source), instanceId: 1, preview };
+  const crop = { ...makePill(source, { x: 3, y: 7, w: 680, h: 420 }, 3), instanceId: 2, preview };
+  queue.render([whole, crop]);
+  queue.expand();
+  await tick();
+  const views = [root.children[0], document.body.children[1].children[1]];
+  const crops = views.map(view => view.children[1]);
+  for (const locale of ["zh", "en", "zh"]) {
+    setLocale(locale);
+    const zh = locale === "zh";
+    const stem = zh ? "图片 #a83f21cd · " : "Image #a83f21cd · ";
+    const names = [stem + "1001×601", stem + "680×420"];
+    const labels = ["🖼 " + names[0], "▣ " + names[1] + (zh ? " · 区域3" : " · Region 3")];
+    for (const view of views) {
+      view.children.forEach((tile, i) => {
+        const [main, remove] = tile.children;
+        assert.equal(main.children[1].className, "queue-name");
+        assert.equal(main.children[1].textContent, names[i]);
+        assert.equal(main["aria-label"], (zh ? "查看详情 · " : "View details · ") + (i + 1) + " · " + labels[i]);
+        assert.equal(remove["aria-label"], (zh ? "移除 " : "Remove ") + labels[i]);
+        assert.equal(remove.title, remove["aria-label"]);
+      });
+    }
+  }
+  queue.render([crop]);
+  setLocale("en");
+  views.forEach((view, i) => {
+    assert.equal(view.children[0], crops[i]);
+    assert.equal(crops[i].children[0]["aria-label"], "View details · 1 · ▣ Image #a83f21cd · 680×420 · Region 3");
+  });
+  assert.equal(urls.length, 2);
+  queue.destroy();
+});
+
+test("queue: prewarm badges bind both live views without replacing cards, thumbnails, focus or scroll", async t => {
+  const { root, urls, revoked } = fixture(t);
+  document.body.append(root);
+  t.after(() => setLocale("zh"));
+  const retries = [], loads = [];
+  const queue = createQueue({ root, retryWarm: id => retries.push(id), loadImage: ({ tier }) => {
+    loads.push(tier);
+    return { tier, blob: new Blob(), ...transform };
+  } });
+  const [rail] = root.children;
+  queue.render([item, { ...roi, attachedSeq: 0 }]);
+  queue.setWarm(roi.instanceId, "warming");
+  queue.expand(); // Created after the first status, but before preview delivery.
+  const dialog = document.body.children[1], grid = dialog.children[1];
+  const views = [rail, grid].map(parent => {
+    const tile = parent.children[1], [main, remove, retry] = tile.children;
+    const cover = main.children[0], [, img, order, region, badge] = cover.children;
+    const otherCover = parent.children[0].children[0].children[0];
+    assert.equal(badge.textContent, "预热中");
+    assert.equal(retry.hidden, true);
+    return { parent, tile, main, remove, retry, cover, img, order, region, badge, otherCover };
+  });
+  await tick();
+  const url = views[0].img.src;
+  assert.ok(url);
+  rail.scrollLeft = 31;
+  dialog.scrollTop = 47;
+  views[1].remove.focus();
+  for (const [state, zh, en] of [
+    ["warming", "预热中", "Warming"], ["ready", "就绪", "Ready"], ["cold", "冷回退", "Cold fallback"],
+    ["direct", "直读", "Direct"], ["skip", "", ""], [undefined, "", ""],
+  ]) {
+    queue.setWarm(roi.instanceId, state);
+    for (const [locale, text] of [["zh", zh], ["en", en]]) {
+      setLocale(locale);
+      for (const { parent, tile, main, retry, cover, img, order, region, badge, otherCover } of views) {
+        assert.equal(parent.children[1], tile);
+        assert.equal(tile.children[0], main);
+        assert.equal(tile.children[2], retry);
+        assert.equal(main.children[0], cover);
+        assert.equal(cover.children[1], img);
+        assert.equal(cover.children[4], badge);
+        assert.equal(img.src, url);
+        assert.equal(order.textContent, "2");
+        assert.equal(region.textContent, locale === "zh" ? "区域 7" : "Region 7");
+        assert.equal(badge.hidden, !text);
+        assert.equal(badge.textContent, text);
+        assert.equal(main["aria-description"], text);
+        assert.equal(main.title, "");
+        assert.equal(retry.hidden, state !== "cold");
+        assert.equal(retry.textContent, locale === "zh" ? "重试预热" : "Retry prewarm");
+        assert.equal(otherCover.children.at(-1).hidden, true, "same SHA, other instance");
+      }
+    }
+    assert.equal(document.activeElement, views[1].remove);
+    assert.equal(rail.scrollLeft, 31);
+    assert.equal(dialog.scrollTop, 47);
+    views[1].retry.onclick(); // Only cold is actionable, never the card's open/remove handlers.
+    assert.ok(dialog.open);
+  }
+  assert.deepEqual(retries, [roi.instanceId]);
+  assert.deepEqual(loads, ["thumb", "thumb"]);
+  assert.equal(urls.length, 2);
+  assert.deepEqual(revoked, []);
+  queue.close();
+  queue.setWarm(roi.instanceId, "cold");
+  views[0].retry.focus();
+  views[0].retry.onclick();
+  queue.setWarm(roi.instanceId, "warming");
+  assert.equal(document.activeElement, views[0].main, "hiding the focused retry keeps focus on its own card");
+  assert.equal(rail.scrollLeft, 31);
+  queue.setWarm(roi.instanceId, "cold");
+  queue.render([item]);
+  views[0].retry.onclick();
+  queue.setWarm(roi.instanceId, "ready");
+  assert.deepEqual(retries, [roi.instanceId, roi.instanceId], "detached controls are inert");
+  queue.destroy();
+  assert.equal(revoked.length, 2);
+});
+
+test("queue: skip only marks explicitly unsupported whole images, not verified or unknown ones", t => {
+  const { root } = fixture(t);
+  document.body.append(root);
+  t.after(() => setLocale("zh"));
+  const queue = createQueue({ root });
+  const items = [true, false, null, undefined].map((pixelOpsSupported, i) => ({
+    ...item, instanceId: i + 1, pixelOpsSupported, preview: { img: {}, transform },
+  }));
+  queue.render(items);
+  for (const { instanceId } of items) queue.setWarm(instanceId, "skip");
+  queue.expand();
+  const views = [root.children[0], document.body.children[1].children[1]];
+  for (const [locale, hint] of [["zh", "此图片不支持预热"], ["en", "Prewarm is not supported for this image."]]) {
+    setLocale(locale);
+    for (const view of views) {
+      items.forEach(({ pixelOpsSupported }, i) => {
+        const main = view.children[i].children[0];
+        assert.equal(main.title, pixelOpsSupported === false ? hint : "");
+        assert.equal(main["aria-description"], main.title);
+      });
+    }
+  }
+  queue.setWarm(items[1].instanceId, undefined);
+  setLocale("zh");
+  for (const view of views) assert.equal(view.children[1].children[0].title, "");
+  queue.destroy();
+});
+
+test("queue: preview retains the original title and byte size independently of the compact host label", async t => {
+  const { root } = fixture(t);
+  setHoverDwellMs(400);
   const userTitle = "未裁剪标题".repeat(20);
   const pill = makePill({ ...item, userTitle, image: { ...transform.originalSize, bytes: 12345 } });
   assert.equal(pill.title, userTitle);
   assert.equal(pill.bytes, 12345);
-  assert.equal([...pill.label].length, 48);
+  assert.equal([...pill.label].length, 60);
   assert.ok(!pill.text.includes(userTitle));
+  const queue = createQueue({ root });
+  queue.render([{ ...pill, instanceId: 1, preview: { img: {}, transform } }]);
+  await tick();
+  const main = root.children[0].children[0].children[0];
+  assert.equal(main["aria-label"], "查看详情 · 1 · " + pill.label);
+  let fire;
+  t.mock.method(globalThis, "setTimeout", fn => { fire = fn; });
+  main.focus();
+  fire();
+  assert.equal(document.body.children[0].children[1].textContent, userTitle);
+  queue.destroy();
 });
 
 test("queue: a late thumbnail cannot claim a new instance of the same SHA or leak a URL", async t => {

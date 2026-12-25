@@ -3,6 +3,7 @@ import { t } from "./i18n.mjs";
 // A host context update replaces the entire previous set. Keep the desired
 // draft separate from its delivery status. A retry never repeats an upload.
 export const MAX_PILLS = 8;
+export const MAX_LABEL_POINTS = 60;
 const pillKey = (sha256, regionKey = "full") => sha256 + ":" + regionKey;
 
 function clean(value) {
@@ -11,21 +12,59 @@ function clean(value) {
     : "";
 }
 
-function pillTitle(item) {
-  return [item.userTitle, item.aiTitle, item.originalName, item.originalNames?.[0], item.title, item.shortId]
-    .map(clean).find(Boolean) || item.sha256.slice(0, 12);
+// Match the entire filename, never just a prefix like "screenshot-".
+function placeholderFilename(name) {
+  const stem = name.replace(/\.(?:png|jpe?g|webp|gif|bmp|heic|heif|tiff?|avif)$/i, "");
+  if (stem === name) return false;
+  return /^(?:image|pasted|clipboard|screenshot)(?: \(\d+\)|-\d+)?$/i.test(stem) ||
+    /^(?:image_\d+|屏幕截图 ?\(\d+\))$/i.test(stem) ||
+    /^pasted image \d{14}$/i.test(stem) ||
+    /^screenshot_\d{8}_\d{6}$/i.test(stem) ||
+    /^(?:screenshot|屏幕截图) \d{4}-\d{2}-\d{2} \d{6}$/i.test(stem) ||
+    /^screenshot \d{4}-\d{2}-\d{2} at \d{1,2}\.\d{2}\.\d{2}(?: [ap]m)?$/i.test(stem) ||
+    /^截屏\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}$/.test(stem);
 }
 
-function compactLabel(title, number) {
+export function resolvePillName(item) {
+  const explicit = clean(item.userTitle) || clean(item.aiTitle);
+  if (explicit) return { title: explicit, nameKind: "name" };
+  const originals = Array.isArray(item.originalNames) ? item.originalNames : [];
+  let placeholder;
+  for (const value of [item.originalName, ...originals, item.title]) {
+    const title = clean(value);
+    if (!title) continue;
+    if (!placeholderFilename(title)) return { title, nameKind: "name" };
+    placeholder ??= title;
+  }
+  // Keep the original, unabridged name for hover, not a localized label.
+  return placeholder ? { title: placeholder, nameKind: "placeholder" }
+    : { title: item.sha256.slice(0, 12), nameKind: "sha" };
+}
+
+function labelParts(item, number) {
+  // Drafts already resolved the name. An explicit title may itself be "image.png".
+  const { title, nameKind } = item.nameKind ? item : resolvePillName(item);
   const prefix = number ? "▣ " : "🖼 ";
   const suffix = number ? t(" · 区域{0}", number) : "";
-  const available = 48 - [...prefix, ...suffix].length;
-  const chars = Array.from(title);
-  return prefix + (chars.length > available ? chars.slice(0, available - 1).join("") + "…" : title) + suffix;
+  const { width, height } = item.image ?? item;
+  const body = nameKind === "placeholder"
+    ? t("图片 #{0} · {1}×{2}", item.sha256.slice(0, 8), item.region?.w ?? width, item.region?.h ?? height)
+    : title;
+  const available = MAX_LABEL_POINTS - Array.from(prefix + suffix).length;
+  const points = Array.from(body);
+  const name = points.length > available ? points.slice(0, available - 1).join("") + "…" : body;
+  return { prefix, name, suffix };
 }
 
-export function pillLabel(item, number = 0) {
-  return compactLabel(pillTitle(item), number);
+export function formatPillLabel(item, number = item.number ?? 0) {
+  const { prefix, name, suffix } = labelParts(item, number);
+  return prefix + name + suffix;
+}
+export { formatPillLabel as pillLabel };
+
+// The card already has its own region badge.
+export function formatQueueName(item) {
+  return labelParts(item, item.number).name;
 }
 
 export function makePill(item, region = null, number = 1) {
@@ -40,19 +79,19 @@ export function makePill(item, region = null, number = 1) {
         x + w > width || y + h > height) throw new Error(t("区域超出原图"));
     box = { x, y, w, h }; // canonical field order, regardless of caller
   }
-  const title = pillTitle(item);
-  const label = compactLabel(title, box ? number : 0);
   const text = box
     ? "[agy-iris] Original 0-based unrotated pixels.\nref=" + sha256 + "\niris_crop boxes=" + JSON.stringify([box])
     : "[agy-iris] Original image " + width + "×" + height + '.\nref=' + sha256 + '\nUse iris_inspect; use layout:"pages" for full reading.';
   const regionKey = box ? "roi:" + [box.x, box.y, box.w, box.h].join(",") : "full";
-  return {
+  const pill = {
     key: pillKey(sha256, regionKey), regionKey, sha256, region: box && Object.freeze(box),
     number: box ? number : 0, width, height, format: (item.image ?? item).format,
-    title, bytes: item.bytes ?? item.image?.bytes,
+    ...resolvePillName(item), bytes: item.bytes ?? item.image?.bytes,
     browserPreviewEligible: item.browserPreviewEligible ?? item.nativePreviewEligible,
-    pixelOpsSupported: item.pixelOpsSupported, label, text,
+    pixelOpsSupported: item.pixelOpsSupported, text,
   };
+  pill.label = formatPillLabel(pill);
+  return pill;
 }
 
 export class PillSet {
@@ -232,7 +271,7 @@ export class PillSet {
       if (region) {
         // Another ROI may have been added during the capacity check.
         pill.number = this.#draft.nextRegion++;
-        if (pill.number !== nextRegion) pill.label = compactLabel(pill.title, pill.number);
+        if (pill.number !== nextRegion) pill.label = formatPillLabel(pill);
       }
       const entry = { ...pill, instanceId: ++this.#nextInstance,
         attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
@@ -437,8 +476,8 @@ export class PillSet {
           this.#publish("idle");
           return "idle";
         }
-        const content = items.map(({ text, title, number }) => ({
-          type: "text", text, _meta: { "com.google.antigravity/ui": { label: compactLabel(title, number) } },
+        const content = items.map(item => ({
+          type: "text", text: item.text, _meta: { "com.google.antigravity/ui": { label: formatPillLabel(item) } },
         }));
         const reply = await this.#update({ content });
         if (!reply?.isError && !this.#retired && !this.blocked(ticket, receipt)) {

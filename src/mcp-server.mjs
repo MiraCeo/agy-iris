@@ -19,7 +19,7 @@ import { configPathOf, needsAdoption, resolveConfig } from "./config.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
-import { recordResult } from "./operation-log.mjs";
+import { recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
 import { cleanUnicode, physicalKey, truncateUtf8Safe } from "./shared.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
@@ -28,7 +28,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.3.1",
+  version: "0.3.2",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -618,6 +618,10 @@ function validateNote(a) {
 }
 
 function renderResult(name, vault, data) {
+  if (name === "iris_index") return data; // already bounded atomically with the cursor commit
+  if (name === "iris_note") {
+    return { text: data.note ? serializeBoundedJson(data, MAX_INLINE_BYTES, data.notePath) : serializeReceipt(data) };
+  }
   if (name === "iris_inspect") {
     const report = inspectReport(vault, data);
     return { text: serializeInspect(report), isError: report.succeeded === 0 };
@@ -628,7 +632,9 @@ function renderResult(name, vault, data) {
 const defaultIndexQueries = new IndexQueries();
 
 export function executeTool(name, args = {}, context = null, queries = defaultIndexQueries) {
-  return executeModel(name, args, context, queries, false);
+  context ??= {};
+  const data = executeModel(name, args, context, queries, false);
+  return renderResult(name, context.vault, data);
 }
 
 function executeModel(name, args = {}, context, queries, allowJoin) {
@@ -704,7 +710,7 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
     const join = allowJoin ? (item, artifacts) => joinPrewarm(vault, config, item, artifacts) : undefined;
     const finish = data => {
       if (context) context.data = data;
-      return renderResult(name, vault, data);
+      return data;
     };
     if (name === "iris_inspect") {
       const data = vault.inspect(a.paths, opts, join);
@@ -722,14 +728,14 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
   if (name === "iris_note") {
     if (action === "read") {
       const res = vault.readNote(a.ref);
-      if (context && res.lockReleased === false) context.data = res;
-      return { text: serializeBoundedJson(res, MAX_INLINE_BYTES, res.notePath) };
+      if (context) context.data = { shortId: res.shortId, ...releaseStatus(res) };
+      return res;
     }
     const receipt = action === "append"
       ? vault.appendNote(a.ref, a)
       : vault.updateMeta(a.ref, { ...a, client: a.client || "agy" });
     if (context) context.data = receipt;
-    return { text: serializeReceipt(receipt) };
+    return receipt;
   }
 
   const index = page.root ? null : vault.loadIndex({ forQuery: true });
@@ -816,13 +822,16 @@ function failReview(result, review) {
 
 // Use the final, bounded receipt as the source of truth. A successful render
 // can still fail delivery; logging it before review would report false success.
-function logModelResult({ vault, name, started, result }, transportFailed) {
+function logModelResult({ vault, name, started, result, diagnostics }, transportFailed) {
   if (!vault) return;
   try {
     const data = JSON.parse(result.content[0].text);
     if (result.isError) data.ok = false;
     if (data.items?.some(item => item.code === "OUTPUT_EXPIRED")) data.code = "OUTPUT_EXPIRED";
-    recordResult(vault, name.slice(5), started, data, transportFailed ? { code: "TRANSPORT_FAILED" } : undefined);
+    const error = transportFailed ? { code: "TRANSPORT_FAILED" } : undefined;
+    const failedDelivery = transportFailed || data.code === "OUTPUT_EXPIRED" || data.code === "TRANSPORT_FAILED";
+    recordResult(vault, name.slice(5), started, data, error,
+      failedDelivery ? { ...diagnostics, cached: undefined } : diagnostics);
   } catch { /* diagnostics must never affect the model receipt */ }
 }
 
@@ -917,37 +926,40 @@ class OutputBatch {
   }
 }
 
-export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(), vaultDir, prewarm = new PrewarmSession(),
+export function createMcpHandler({ queueRead, deliverWait, indexQueries = new IndexQueries(), vaultDir, prewarm = new PrewarmSession(),
   configOptions = { vaultDir }, launcher } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
   let ui = false, antigravity = false;
-  const reads = new Map();
+  const reads = new Map(), waits = new Map();
 
   function cancelRead(id) {
-    const controller = reads.get(id);
+    const controller = reads.get(id) ?? waits.get(id);
     reads.delete(id);
+    waits.delete(id);
     controller?.abort();
   }
 
-  // Register before waiting for a stdio slot. A cancellation must reach
-  // both the outer queue and any outstanding worker subscription.
-  function readRequest(id, execute) {
-    if (reads.has(id)) return rpcError(id, -32600, "Duplicate App read request id");
-    if (reads.size >= 100) return rpcError(id, -32000, "IMAGE_BUSY");
+  // Remain cancellable through stdout delivery. Prewarm result waiters use
+  // their own admission limit and never enter the list/image queue.
+  function appRequest(id, execute, wait) {
+    if (reads.has(id) || waits.has(id)) return rpcError(id, -32600, "Duplicate App read request id");
+    if (!wait && reads.size >= 100) return rpcError(id, -32000, "IMAGE_BUSY");
+    const registry = wait ? waits : reads;
     const controller = new AbortController();
     const { signal } = controller;
-    reads.set(id, controller);
-    async function run(deliver) {
+    registry.set(id, controller);
+    async function run(deliver = response => response) {
       try {
         if (signal.aborted) return null;
         const response = await execute(signal);
         return signal.aborted ? null : await deliver(response, signal);
       } finally {
-        if (reads.get(id) === controller) reads.delete(id);
+        if (registry.get(id) === controller) registry.delete(id);
       }
     }
-    if (!queueRead) return run(response => response);
+    if (wait) return run(deliverWait);
+    if (!queueRead) return run();
     queueRead(run, signal);
     return null;
   }
@@ -1022,12 +1034,14 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
         return rpcError(id, -32602, "Prewarm request exceeds 4 KiB");
       }
       const queued = params.name === "iris_app_image" || params.name === "iris_app_list";
+      const wait = params.name === "iris_app_prewarm" && params.arguments?.waitForResult === true &&
+        Array.isArray(params.arguments.items) && params.arguments.items.length > 0;
       const binding = queued ? acceptAppRead(params.name, params.arguments, configOptions) : undefined;
       const execute = signal => executeAppTool(params.name, params.arguments, {
         id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal, binding, configOptions, launcher, prewarm,
       }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
         ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
-      return queued ? readRequest(id, execute) : execute();
+      return queued || wait ? appRequest(id, execute, wait) : execute();
     }
     const started = performance.now();
     const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
@@ -1044,6 +1058,14 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
     // Even a protocol-level InvalidParamsError can come from inside a
     // vault lock. Register the failed release before any early RPC return.
     batch?.observe(context.vault, context.data);
+    // Keep only the small projection alongside the receipt: bounded manifests
+    // may omit tile/preview cache flags, and final review can mutate the rows.
+    const diagnostics = { source: "mcp" };
+    if (!failure && params.name !== "iris_index") {
+      Object.assign(diagnostics, resultDiagnostics(params.name.slice(5), context.data));
+      try { out = renderResult(params.name, context.vault, out); }
+      catch (err) { failure = err; }
+    }
     if (failure) {
       batch?.observe(context.vault, failure.details);
       if (failure instanceof UnknownToolError || (failure instanceof InvalidParamsError && !failure.details?.archiveCommitted)) {
@@ -1055,7 +1077,7 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
     const result = { content: [{ type: "text", text: out.text }], isError: out.isError ?? false };
     batch?.record(context, params, result);
     if (params.name !== "iris_index") {
-      const event = { name: params.name, started, result, vault: context.vault };
+      const event = { name: params.name, started, result, vault: context.vault, diagnostics };
       if (batch) batch.events.push(event);
       else logModelResult(event);
     }
@@ -1093,7 +1115,7 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
   return {
     handlePayload,
     closePrewarm() { prewarm.close(); },
-    cancelReads() { for (const id of reads.keys()) cancelRead(id); },
+    cancelReads() { for (const id of [...reads.keys(), ...waits.keys()]) cancelRead(id); },
     getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
   };
 }
@@ -1120,7 +1142,10 @@ async function* lines(input) {
 }
 
 export async function startStdioServer({ input = process.stdin, output = process.stdout, vaultDir } = {}) {
-  const handler = createMcpHandler({ queueRead, vaultDir });
+  const handler = createMcpHandler({ queueRead, vaultDir, async deliverWait(response, signal) {
+    await send(response, signal);
+    return null; // already sent; keep this call in the normal eight-request window
+  } });
   try { cleanupUploads(new IrisVault(vaultDir)); } catch { /* an optional directory cannot disable MCP */ }
   const pending = new Set(), reads = new Set(), waiting = new Set();
   let tail = Promise.resolve(), writeFailure, releaseWrite;
@@ -1205,17 +1230,27 @@ export async function startStdioServer({ input = process.stdin, output = process
   }
   try {
     for await (const line of lines(input)) {
-      // Each slot is released at delivery, not at the end of rendering.
-      if (pending.size >= 8) await Promise.race(pending);
       if (writeFailure) break;
       const trimmed = line.trim();
       if (!trimmed) continue;
       let msg;
       try { msg = JSON.parse(trimmed); }
       catch (err) {
+        if (pending.size >= 8) await Promise.race(pending);
+        if (writeFailure) break;
         track(pending, send(rpcError(null, -32700, "Parse error: " + err.message)));
         continue;
       }
+      // Process response-less cancellation notifications immediately even when
+      // all eight request slots are occupied, so waiters can unblock promptly.
+      if (msg && typeof msg === "object" && !Array.isArray(msg) && !Object.hasOwn(msg, "id") &&
+          msg.jsonrpc === "2.0" && msg.method === "notifications/cancelled") {
+        handler.handlePayload(msg, { deferBatch: true });
+        continue;
+      }
+      // Each slot is released at delivery, not at the end of rendering.
+      if (pending.size >= 8) await Promise.race(pending);
+      if (writeFailure) break;
       track(pending, dispatch(msg, msg?.params?.name === "iris_app_prewarm" ? Buffer.byteLength(line) : undefined));
     }
   } catch (err) {

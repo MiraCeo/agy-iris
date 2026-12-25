@@ -537,3 +537,48 @@ test("R3-P2-04: mixed legacy root with desktop.ini and logs/.writer.lock blocks 
   assert.throws(() => resolveConfig(nestedOpts), { code: "CONFIG_INVALID" });
   assert.equal(fs.existsSync(nested), false);
 });
+
+test("R8-P2-01: read-only resolveConfig checks only selected root while writes keep full boundary precheck", t => {
+  const { home, opts } = fixture(t, "linux");
+  const defaultDir = path.join(home, ".agy-iris-vault");
+  const vaultA = path.join(home, "vault-a");
+  const nestedInDefault = path.join(defaultDir, "nested");
+  const nestedConfig = path.join(nestedInDefault, "config.json");
+  const overrideOpts = { ...opts, configPath: nestedConfig, vaultDir: vaultA };
+
+  const resolved = resolveConfig(overrideOpts);
+  assert.equal(resolved.root, path.resolve(vaultA));
+  assert.equal(resolved.overridden, true);
+  assert.equal(fs.existsSync(nestedInDefault), false);
+
+  // Selected root overlapping configPath must still be rejected on read-only path.
+  assert.throws(() => resolveConfig({ ...opts, configPath: path.join(vaultA, "config.json"), vaultDir: vaultA }),
+    { code: "CONFIG_INVALID" });
+  // Write paths must still enforce full boundary precheck (defaultDir overlap) before mkdir.
+  assert.throws(() => updateConfig({ expectedRevision: 0, locale: "en" }, overrideOpts), { code: "CONFIG_INVALID" });
+  assert.equal(fs.existsSync(nestedInDefault), false);
+});
+
+test("R8-P2-01: read-only resolveConfig(adopt:false) preserves CONFIG_INVALID over damaged legacy root", t => {
+  const { home, legacyDir, opts } = fixture(t, "win32");
+  fs.mkdirSync(path.join(legacyDir, "logs", ".writer.lock"), { recursive: true });
+  const nested = path.join(legacyDir, "nested");
+  const nestedOpts = { ...opts, adopt: false, configPath: path.join(nested, "config.json") };
+  assert.throws(() => resolveConfig(nestedOpts), { code: "CONFIG_INVALID" });
+  assert.equal(fs.existsSync(nested), false);
+
+  // A junction legacy directory must never be followed to config; it still reports VAULT_INVALID.
+  const target = path.join(home, "junction-target");
+  const junctionLegacy = path.join(home, "legacy-junction");
+  fs.mkdirSync(target, { recursive: true });
+  fs.symlinkSync(target, junctionLegacy, "junction");
+  assert.throws(() => resolveConfig({ ...opts, adopt: false, legacyDir: junctionLegacy, configPath: path.join(target, "config.json") }),
+    { code: "VAULT_INVALID", details: { recoveryRequired: true } });
+});
+
+test("P2-05: saved vaultDir pointing directly at existing config file reports CONFIG_INVALID on read-only resolve", t => {
+  const { file, opts, write } = fixture(t, "linux");
+  write({ schemaVersion: 1, revision: 1, vaultDir: file, locale: "auto", hoverDwellMs: 400 });
+  assert.throws(() => resolveConfig({ ...opts, adopt: false }), { code: "CONFIG_INVALID" });
+  assert.throws(() => resolveConfig({ ...opts, adopt: false, recover: true }), { code: "CONFIG_INVALID" });
+});

@@ -58,7 +58,7 @@ export function monitorConsumption(pills, visible, clock = globalThis) {
 }
 
 export function createCapture({ root, call, loadImage, open, updateModelContext, syncConversation, pendingHost,
-  sendQueue, refresh, notify, onSelection = () => {} }) {
+  sendQueue, refresh, notify, nextPrewarmRevision, onSelection = () => {} }) {
   const listeners = new AbortController();
   const active = new Set();
   const checks = new Map();
@@ -75,16 +75,82 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // even if a replacement context ACK is still pending. The Viewer hides the
   // tray but does not change its draft, so visibility is deliberately absent.
   let prewarm, timer, attachedGeneration, sent = [], serverDirty = false, needsRecoveryClear = false, prewarmSeq = 0;
-  function replacePrewarm(items) {
+  let withResult = false, waiter, warmGeneration;
+  const warmStates = new Map();
+  // makePill freezes the canonical region and snapshot() retains its identity.
+  const sameItem = (a, b) => a.instanceId === b.instanceId && a.sha256 === b.sha256 &&
+    a.region === b.region && a.serverEpoch === b.serverEpoch;
+  function forgetWarm(id) {
+    warmStates.delete(id);
+    queue.setWarm(id, undefined);
+  }
+  function pruneWarm(liveItems, generation) {
+    if (warmGeneration !== generation) {
+      warmGeneration = generation;
+      for (const id of [...warmStates.keys()]) forgetWarm(id);
+      return;
+    }
+    for (const id of [...warmStates.keys()]) {
+      if (!liveItems.some(item => item.instanceId === id)) forgetWarm(id);
+    }
+  }
+  function clearWarming() {
+    for (const [id, entry] of warmStates) {
+      if (entry.state === "warming") forgetWarm(id);
+    }
+  }
+  async function replacePrewarm(items, retryId) {
+    const ticket = pills.ticket();
+    clearTimeout(timer);
+    timer = undefined;
+    const seq = ++prewarmSeq, revision = nextPrewarmRevision?.() ?? seq;
+    waiter?.abort();
+    const request = waiter = withResult && items.length ? new AbortController() : undefined;
     sent = items;
-    const seq = ++prewarmSeq;
     if (items.length > 0) serverDirty = true;
     needsRecoveryClear = false;
+    const wire = items.map(({ instanceId, sha256, region }) => {
+      if (!request) return { sha256, region };
+      // A new instance or explicit retry gets a fresh attempt even if a
+      // queued empty replace was coalesced. Neighbours keep their attempts.
+      if (!warmStates.has(instanceId) || instanceId === retryId) {
+        warmStates.set(instanceId, { attempt: revision, state: "warming" });
+        queue.setWarm(instanceId, "warming");
+      }
+      return { sha256, region, attempt: warmStates.get(instanceId).attempt };
+    });
+    let reply;
+    try { reply = await prewarm(wire, { revision, signal: request?.signal }); }
+    catch { /* no error surface or implicit retries */ }
+    if (seq !== prewarmSeq) return;
+    waiter = undefined;
     // Only clear serverDirty after a matching empty-set revoke actually ACKs;
     // an explicit capability drop while dirty re-arms needsRecoveryClear.
-    Promise.resolve(prewarm(items.map(({ sha256, region }) => ({ sha256, region })))).then(acked => {
-      if (acked !== false && !items.length && seq === prewarmSeq) serverDirty = false;
-    }, () => {});
+    if (!items.length && reply?.accepted === true) serverDirty = false;
+    if (!request || request.signal.aborted || disposed || pills.blocked(ticket)) return;
+    const current = pills.snapshot().items;
+    if (!items.every(item => current.some(now => sameItem(item, now)))) return;
+    const states = reply?.states;
+    const terminal = reply?.accepted === true && reply.revision === revision &&
+      Array.isArray(states) && states.length === items.length &&
+      states.every(value => ["ready", "cold", "direct", "skip"].includes(value));
+    items.forEach(({ instanceId }, i) => {
+      const warm = warmStates.get(instanceId);
+      if (!warm) return;
+      // A bare ACK (e.g. waiter cap) is not evidence of a hit or miss.
+      if (!terminal && warm.state !== "warming") return;
+      warm.state = terminal ? states[i] : undefined;
+      queue.setWarm(instanceId, warm.state);
+    });
+  }
+  function retryWarm(instanceId) {
+    if (disposed || !withResult || active.size || checks.size || warmStates.get(instanceId)?.state !== "cold") return;
+    const snapshot = pills.snapshot();
+    if (attachedGeneration !== snapshot.generation) return;
+    const live = snapshot.items.filter(item => item.attachedSeq !== null && item.serverEpoch);
+    if (!live.some(item => item.instanceId === instanceId)) return;
+    const next = live.filter(item => item.instanceId === instanceId || warmStates.get(item.instanceId)?.state !== "cold");
+    replacePrewarm(next, instanceId);
   }
   function reconcilePrewarm() {
     if (!prewarm) return;
@@ -94,13 +160,27 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     // A restored A draft after A → B → A has an old baseline, but is not
     // attached in the new generation until the host accepts it again.
     if (pills.status === "attached") attachedGeneration = snapshot.generation;
-    const items = disposed || active.size || checks.size || attachedGeneration !== snapshot.generation ? []
+    const live = disposed || attachedGeneration !== snapshot.generation ? []
       : snapshot.items.filter(item => item.attachedSeq !== null && item.serverEpoch);
-    const retained = items.filter(item => sent.some(old => old.instanceId === item.instanceId));
+    pruneWarm(live, snapshot.generation);
+    const paused = active.size > 0 || checks.size > 0;
+    queue.setWarmPaused(paused);
+    if (paused) clearWarming();
+    // Preserve terminal "cold" entries across unrelated upload pauses so
+    // resuming never auto-retries failed items without explicit user action.
+    const items = paused ? [] : live.filter(item => warmStates.get(item.instanceId)?.state !== "cold");
+    const retained = items.filter(item => sent.some(old => sameItem(item, old)));
+    // Supersede a terminal wait immediately, even if the SDK host ignores
+    // cancellation. The server can retain compute for overlapping items.
+    if (waiter && (retained.length !== sent.length || retained.length !== items.length)) {
+      replacePrewarm(items);
+      return;
+    }
     if (retained.length !== sent.length || (needsRecoveryClear && !items.length)) replacePrewarm(retained);
     if (retained.length === items.length) return;
+    const armedSeq = prewarmSeq;
     const pending = timer = setTimeout(() => {
-      if (timer !== pending || disposed || active.size || checks.size || pills.blocked(snapshot)) return;
+      if (timer !== pending || prewarmSeq !== armedSeq || disposed || active.size || checks.size || pills.blocked(snapshot)) return;
       timer = undefined;
       replacePrewarm(items);
     }, 200);
@@ -142,7 +222,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   bind(note, "aria-label", prompt);
   note.onclick = () => notify(note.title);
   const film = el("div", "capture-film");
-  const queue = createQueue({ root: film, open, loadImage, remove: key => pills.remove(key) });
+  const queue = createQueue({ root: film, open, loadImage, retryWarm, remove: key => pills.remove(key) });
   const expand = el("button", "capture-action", msg("展开全部"));
   expand.setAttribute("aria-haspopup", "dialog");
   expand.onclick = queue.expand;
@@ -449,13 +529,18 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
-    setPrewarm(send) {
-      if (prewarm === send) return;
+    setPrewarm(send, results = false) {
+      if (prewarm === send && withResult === results) return;
       clearTimeout(timer);
       timer = undefined;
+      ++prewarmSeq;
+      waiter?.abort();
+      waiter = undefined;
+      for (const id of warmStates.keys()) forgetWarm(id);
       sent = [];
-      if (!send && serverDirty) needsRecoveryClear = true;
+      if (serverDirty) needsRecoveryClear = true;
       prewarm = send;
+      withResult = results;
       reconcilePrewarm();
     },
     setHidden(hidden) {

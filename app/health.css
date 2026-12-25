@@ -73,7 +73,7 @@
   gap: 7px;
 }
 .health-metrics > div { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
-.health-notices { font-size: 12px; }
+.health-notices { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .health-notices span + span::before { content: " · "; }
 .health-overview .health-verify { width: 100%; }
 .health-overview .health-hint { margin-top: 6px; text-align: center; }
@@ -128,6 +128,7 @@
 .health-scroll tr:hover td { background: var(--hover); }
 .health-scroll time, .health-scroll small { color: var(--muted); }
 .health-scroll small { display: block; margin-top: 3px; font-size: 11px; user-select: text; }
+.health-log-detail { white-space: normal; overflow-wrap: anywhere; font-weight: 400; }
 .health-result {
   display: inline-block;
   font-size: 11px;

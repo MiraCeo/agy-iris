@@ -54,6 +54,21 @@ const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
 const CROP_GRACE_MS = 5000;
 const DELIVERY_LOCK_TIMEOUT_MS = 1000;
 
+// Capacity depends on the managed PNG itself, not whether its companion or
+// contents are valid. Share the same no-follow stat with byte and LRU accounting.
+function* cropFiles(vault, { candidatesOnly = false } = {}) {
+  const dir = vault.directory(vault.cropsDir, false);
+  if (!checkNode(dir, "dir")) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const candidate = MANAGED_CROP_RE.test(entry.name);
+    if (candidatesOnly && !candidate) continue;
+    const fp = path.join(dir, entry.name);
+    const stat = checkNode(fp, entry.isDirectory() ? "dir" : "file");
+    if (!stat?.isFile()) continue;
+    yield { fp, name: entry.name, stat, managed: candidate && stat.nlink === 1 };
+  }
+}
+
 export function resolveVaultDir(explicitDir) {
   // A request-bound vault (also the read-only adoption probe) must never
   // consult mutable preferences again, even after a queue or worker delay.
@@ -627,8 +642,11 @@ export class IrisVault {
     for (const dir of [this.blobsDir, this.notesDir, this.cropsDir, this.pendingDir]) this.directory(dir, true);
   }
 
-  checkLayout() {
-    for (const dir of [this.blobsDir, this.notesDir, this.cropsDir, this.pendingDir, this.lockPath]) this.directory(dir);
+  checkLayout({ checkCrops = true } = {}) {
+    const dirs = checkCrops
+      ? [this.blobsDir, this.notesDir, this.cropsDir, this.pendingDir, this.lockPath]
+      : [this.blobsDir, this.notesDir, this.pendingDir, this.lockPath];
+    for (const dir of dirs) this.directory(dir);
     this.absPath("index.json");
   }
 
@@ -787,7 +805,7 @@ export class IrisVault {
   }
 
   loadIndexRaw(options) {
-    this.checkLayout();
+    this.checkLayout(options);
     if (!fs.existsSync(this.indexPath)) {
       if (hasAnyFilesRecursive(this.blobsDir) || hasAnyFilesRecursive(this.notesDir)) {
         throw new Error(
@@ -1730,18 +1748,35 @@ export class IrisVault {
     }
   }
 
+  readCropUsage(nowMs = Date.now()) {
+    let cropsBytes = 0;
+    const cropSlots = { used: 0, limit: this.maxCrops, protected: 0, graceMs: CROP_GRACE_MS };
+    try {
+      for (const { stat, managed } of cropFiles(this)) {
+        cropsBytes += stat.size;
+        if (!managed) continue;
+        cropSlots.used++;
+        if (nowMs - stat.mtimeMs < CROP_GRACE_MS) cropSlots.protected++;
+      }
+      return { cropsBytes, cropSlots };
+    } catch {
+      return { cropsBytes: null, cropSlots: null };
+    }
+  }
+
   // Speculation has no recovery or pruning authority. This check is also
   // repeated after acquiring the config and vault locks, in that order.
-  canPrewarm() {
+  canPrewarm({ requireSlot = true } = {}) {
     this.checkLayout();
     if ((!this._lockDepth && checkNode(this.lockPath, "dir")) || this.pendingFiles().length ||
         checkNode(this.directory(path.join(this.uploadsDir, ".upload.lock")), "dir")) return false;
     const uploads = uploadStats(this);
     if (uploads.activeUploads || uploads.invalidUploads || uploads.unreadableUploads) return false;
-    if (!checkNode(this.cropsDir, "dir")) return true;
+    // A read-only hit needs no free slot. Cold publication always checks capacity.
+    if (!requireSlot) return true;
     let count = 0;
-    for (const name of fs.readdirSync(this.cropsDir)) {
-      if (MANAGED_CROP_RE.test(name) && ++count >= this.maxCrops) return false;
+    for (const { managed } of cropFiles(this)) {
+      if (managed && ++count >= this.maxCrops) return false;
     }
     return true;
   }
@@ -1749,9 +1784,10 @@ export class IrisVault {
   publishCold({ name, width, height }, png, digest, stillCurrent) {
     if (!MANAGED_CROP_RE.test(name) || this.lockTimeoutMs !== 0) return { published: false };
     return this.withLock(() => {
-      if (!this.canPrewarm() || !stillCurrent()) return { published: false };
+      if (!this.canPrewarm({ requireSlot: false }) || !stillCurrent()) return { published: false };
       const output = path.join(this.cropsDir, name);
       if (validCache(this, output, width, height)) return { published: false };
+      if (!this.canPrewarm()) return { published: false, reason: "CACHE_BUSY" };
       if (checkNode(output)?.nlink > 1 || checkNode(output + ".sha256")?.nlink > 1) return { published: false };
       this.directory(this.cropsDir, true);
       saveCacheBytes(this, output, png, { digest, mtime: new Date(Date.now() - 60_000) });
@@ -1769,26 +1805,23 @@ export class IrisVault {
           details: { code: "CACHE_BUSY" },
         });
       }
-      this.directory(this.cropsDir);
-      if (!fs.existsSync(this.cropsDir)) return 0;
       const now = new Date();
       const evictable = [];
       let count = planned.size;
-      for (const ent of fs.readdirSync(this.cropsDir, { withFileTypes: true })) {
-        const fp = path.join(this.cropsDir, ent.name);
-        checkNode(fp, ent.isDirectory() ? "dir" : "file");
-        if (!ent.isFile()) continue;
-        if (ent.name.endsWith(".sha256") && MANAGED_CROP_RE.test(ent.name.slice(0, -7))) {
-          if (!checkNode(fp.slice(0, -7))) fs.rmSync(fp, { force: true });
+      for (const { fp, name, stat, managed } of cropFiles(this)) {
+        if (name.endsWith(".sha256") && MANAGED_CROP_RE.test(name.slice(0, -7))) {
+          // Only a missing PNG makes an orphan. A directory with that name
+          // occupies no slot and is not permission to remove its companion.
+          if (!fs.lstatSync(fp.slice(0, -7), { throwIfNoEntry: false })) fs.rmSync(fp, { force: true });
           continue;
         }
-        if (!MANAGED_CROP_RE.test(ent.name)) continue;
+        if (!managed) continue;
         try {
           if (planned.has(fp)) {
             if (touch) fs.utimesSync(fp, now, now);
             continue;
           }
-          const { mtimeMs } = fs.statSync(fp);
+          const { mtimeMs } = stat;
           count++;
           if (now.getTime() - mtimeMs >= CROP_GRACE_MS) evictable.push({ fp, mtimeMs });
         } catch (err) {
@@ -1854,6 +1887,15 @@ export class IrisVault {
   }
 
   verify() {
+    return this.#verify(audit => this.withLock(audit, { createRoot: false }));
+  }
+
+  // The App checks for concurrent changes around this raw, non-recovering audit.
+  verifyReadOnly() {
+    return this.#verify(audit => audit());
+  }
+
+  #verify(run) {
     const result = {
       vaultDir: this.root, warnings: [], temporaryFiles: [], checkedBlobs: 0, checkedNotes: 0, totalBytes: 0,
     };
@@ -1861,7 +1903,7 @@ export class IrisVault {
       if (!checkNode(this.root, "dir")) {
         return { ...result, ok: false, code: "VAULT_NOT_FOUND", errors: [`Vault does not exist: ${this.root}`] };
       }
-      return this.withLock(() => {
+      return run(() => {
         this.#diagnoseOptional(result.warnings);
         const onTemp = (file, bytes) => {
           result.temporaryFiles.push({ path: file, bytes });
@@ -1878,7 +1920,7 @@ export class IrisVault {
         }
         const { errors, checkedBlobs, checkedNotes, totalBytes } = this.audit(this.loadIndexRaw(), false, inventory);
         return { ...result, checkedBlobs, checkedNotes, totalBytes, errors, ok: !errors.length };
-      }, { createRoot: false });
+      });
     } catch (err) {
       return { ...result, ...err.details, errors: [err.message], ok: false };
     }

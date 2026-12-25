@@ -3,7 +3,7 @@ import { t } from "./i18n.mjs";
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
 export function createCaller(app) {
-  let active = 0, sampling = 0, latestOpen = 0, openError, warming = false;
+  let active = 0, sampling = 0, latestOpen = 0, openError, warming = false, activeWarmWait;
   // Every host notification is a separate identity sample. Admit those
   // first, preserving FIFO order within each class and the same four slots.
   const priority = new Set(), normal = new Set(), control = new Set();
@@ -25,6 +25,13 @@ export function createCaller(app) {
       if (signal?.aborted) { reject(signal.reason); continue; }
       if (continuation && openError) { reject(openError); continue; }
       active++;
+      const warmWait = name === "prewarm" && args.waitForResult === true ? new AbortController() : null;
+      const callSignal = warmWait ? warmWait.signal : signal;
+      const forwardAbort = warmWait ? () => warmWait.abort(signal.reason) : null;
+      if (warmWait) {
+        activeWarmWait = warmWait;
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+      }
       if (name === "prewarm") warming = true;
       if (name === "open") {
         job.sequence = ++latestOpen;
@@ -32,9 +39,12 @@ export function createCaller(app) {
       }
       const run = async () => {
         const result = await app.callServerTool({ name: "iris_app_" + name, arguments: args }, {
-          signal, ...(name === "health" && args.mode === "verify" && { timeout: 600000 }),
+          signal: callSignal, ...(name === "health" && args.mode === "verify" && { timeout: 600000 }),
+          // Let the server's 60 s intent deadline settle first. Replacement
+          // still releases this slot immediately via the request signal.
+          ...(name === "prewarm" && args.waitForResult && { timeout: 65000 }),
         });
-        signal?.throwIfAborted();
+        callSignal?.throwIfAborted();
         const body = result.structuredContent;
         if (result.isError || !body?.ok) {
           const code = body?.error?.code || "APP_OPERATION_FAILED";
@@ -51,11 +61,13 @@ export function createCaller(app) {
       // SDK cancellation is propagated to the transport. Also free our
       // own slot if a host ignores cancellation and replies much later.
       let done = false;
-      const abort = () => settle(reject, signal.reason);
+      const abort = () => settle(reject, callSignal.reason);
       function settle(callback, value) {
         if (done) return;
         done = true;
-        signal?.removeEventListener("abort", abort);
+        callSignal?.removeEventListener("abort", abort);
+        if (forwardAbort) signal?.removeEventListener("abort", forwardAbort);
+        if (warmWait && activeWarmWait === warmWait) activeWarmWait = undefined;
         if (name === "prewarm") warming = false;
         if (name === "open") {
           // Apply the observation before releasing the slot. A .then on
@@ -69,10 +81,10 @@ export function createCaller(app) {
         callback(value);
         // Allow the SDK to post notifications/cancelled before admitting
         // a replacement request to the view's four-call window.
-        if (signal?.aborted) queueMicrotask(pump);
+        if (callSignal?.aborted) queueMicrotask(pump);
         else pump();
       }
-      signal?.addEventListener("abort", abort, { once: true });
+      callSignal?.addEventListener("abort", abort, { once: true });
       run().then(data => settle(resolve, data), err => settle(reject, err));
     }
   }
@@ -94,6 +106,8 @@ export function createCaller(app) {
     };
     signal?.addEventListener("abort", job.cancelQueued, { once: true });
     waiting.add(job);
+    // Yield a low-priority terminal prewarm wait when high-priority open arrives at saturation.
+    if (waiting === priority && active >= 4 && activeWarmWait) activeWarmWait.abort();
     pump();
   });
 }

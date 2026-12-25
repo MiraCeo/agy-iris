@@ -13,7 +13,7 @@ const region = { x: 5, y: 0, w: 1900, h: 900 };
 const roi = { sha256: image.sha256, region };
 const watermark = items => ({ conversationId: "A", epoch: "E", vaultKey: "V", seq: 0, consumed: items.map(() => null) });
 const serverWithSettings = () => ({
-  version: "0.3.1", prewarm: 1,
+  version: "0.3.2", prewarm: 1,
   settings: { vaultDir: "/fixture", vaultEpoch: 3, revision: 1, locale: "zh", hoverDwellMs: 0 },
 });
 
@@ -61,6 +61,129 @@ function setup(t, overrides) {
   capture.setConversation("A");
   return { root, capture, sets, updates, clock };
 }
+
+function terminalSetup(t, overrides) {
+  const session = setup(t, overrides);
+  const calls = [];
+  session.capture.setPrewarm((items, { revision, signal }) => {
+    const { promise, release } = barrier();
+    calls.push({ items, revision, signal, finish: states => release({ accepted: true, revision, states }) });
+    return items.length ? promise : { accepted: true };
+  }, true);
+  return { ...session, calls, cards: find(session.root, "queue-rail").children };
+}
+
+test("eight attachments use one ordered terminal request; retry only changes the cold item's attempt", async t => {
+  let renders = 0, reads = 0;
+  const { capture, cards, clock, calls, updates } = terminalSetup(t, {
+    onSelection() { renders++; },
+    async call(name, { items }) { reads++; return watermark(items); },
+  });
+  for (let i = 0; i < 8; i++) await capture.attach({ ...detail, sha256: String(i).repeat(64) }, i % 2 ? region : null);
+  assert.equal(calls.length, 0);
+  const before = [renders, reads, updates.length];
+  await clock.fire();
+  const [first] = calls;
+  assert.equal(first.items.length, 8);
+  assert.ok(first.items.every(({ attempt }) => Number.isSafeInteger(attempt) && attempt > 0));
+  const labels = () => cards.map(card => find(card, "queue-warm").textContent);
+  assert.deepEqual(labels(), Array(8).fill("预热中"));
+  capture.setHidden(true); // Viewer visibility is not a subscription change.
+  assert.equal(first.signal.aborted, false);
+  first.finish(["direct", "cold", "skip", "ready", "direct", "ready", "direct", "ready"]);
+  await tick();
+  assert.deepEqual(labels(), ["直读", "冷回退", "", "就绪", "直读", "就绪", "直读", "就绪"]);
+  assert.equal(calls.length, 1);
+  assert.equal(clock.size, 0);
+  find(cards[1], "queue-retry-warm").onclick();
+  assert.equal(calls.length, 2);
+  const retry = calls[1];
+  assert.ok(retry.items[1].attempt > first.items[1].attempt);
+  assert.deepEqual(retry.items, first.items.map((item, i) => i === 1 ? { ...item, attempt: retry.items[1].attempt } : item));
+  assert.deepEqual(labels().slice(0, 4), ["直读", "预热中", "", "就绪"]);
+  retry.finish(["direct", "ready", "skip", "ready", "direct", "ready", "direct", "ready"]);
+  await tick();
+  assert.equal(labels()[1], "就绪");
+  assert.equal(clock.size, 0);
+  assert.deepEqual([renders, reads, updates.length], before);
+  assert.equal(calls.length, 2);
+});
+
+test("same SHA and ROI re-add has a fresh attempt even when the bridge coalesces the empty revoke", async t => {
+  const { capture, root, clock, updates } = setup(t);
+  const open = barrier(), requests = [];
+  const invoke = createCaller({ callServerTool({ name, arguments: args }, { signal }) {
+    if (name === "iris_app_open") return open.promise;
+    const { promise, release } = barrier();
+    requests.push({ args, signal, finish: state => release({ structuredContent: {
+      ok: true, data: { accepted: true, revision: args.revision, states: [state] },
+    } }) });
+    return promise; // Host deliberately ignores abort.
+  } });
+  capture.setPrewarm((items, { signal, revision }) => invoke("prewarm", { items, revision, ...(signal && { waitForResult: true }) }, signal), true);
+  await capture.attach(detail, region);
+  await clock.fire();
+  const pending = invoke("open");
+  await find(root, "queue-remove").onclick();
+  assert.equal(requests[0].signal.aborted, true);
+  await capture.attach(detail, region);
+  await clock.fire();
+  assert.equal(requests.length, 1);
+  open.release({ structuredContent: { ok: true, data: {} } });
+  await pending;
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  assert.equal(second.args.revision, first.args.revision + 2);
+  assert.ok(second.args.items[0].attempt > first.args.items[0].attempt);
+  const badge = find(find(root, "queue-rail").children.at(-1), "queue-warm");
+  first.finish("ready");
+  await tick();
+  assert.equal(badge.textContent, "预热中");
+  second.finish("cold");
+  await tick();
+  assert.equal(badge.textContent, "冷回退");
+  assert.equal(updates.length, 3);
+});
+
+test("A → B → A with the same restored instance rejects the previous generation's late status", async t => {
+  const { capture, root, cards, calls, clock, updates } = terminalSetup(t);
+  await capture.attach(detail, region);
+  await clock.fire();
+  capture.setConversation("B");
+  capture.setConversation("A");
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(calls[1].items, []);
+  assert.equal(calls[1].signal, undefined);
+  assert.equal(clock.size, 0);
+  await find(root, "capture-action capture-retry").onclick();
+  await clock.fire();
+  assert.ok(calls[2].items[0].attempt > calls[0].items[0].attempt);
+  calls[2].finish(["cold"]);
+  await tick();
+  calls[0].finish(["ready"]);
+  await tick();
+  assert.equal(find(cards.at(-1), "queue-warm").textContent, "冷回退");
+  assert.equal(updates.length, 2);
+});
+
+test("an added attachment immediately replaces a held waiter and retains the overlapping attempt", async t => {
+  const { capture, cards, calls, clock } = terminalSetup(t);
+  await capture.attach(detail);
+  await clock.fire();
+  await capture.attach(detail, region);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(calls[1].items[0], calls[0].items[0]);
+  assert.equal(clock.size, 0);
+  calls[0].finish(["ready"]);
+  await tick();
+  assert.equal(find(cards[0], "queue-warm").textContent, "预热中");
+  capture.destroy();
+  assert.equal(calls[1].signal.aborted, true);
+  assert.deepEqual(calls[2].items, []);
+  calls[1].finish(["ready", "ready"]);
+  await tick();
+  assert.equal(calls.length, 3);
+});
 
 test("pill snapshot contains only frozen attachment identities, not composer text or paths", async () => {
   const pills = new PillSet({ updateModelContext: async () => ({}), readConsumption: async ({ items }) => watermark(items) });
@@ -187,6 +310,118 @@ test("bridge: four shared slots, open > normal > replaceable prewarm, at most on
 async function select(n) {
   await n.overview.onclick();
   await find(n.images, "tile-open").onclick();
+}
+
+test("real SDK: terminal opt-in is independent, strictly negotiated and withdrawn on downgrade", async t => {
+  const server = { ...serverWithSettings(), prewarmResult: "1" }, clock = debounce(t);
+  const { n, barriers, change, cancelled, updates } = await mountApp(t, { aux: true, server });
+  await select(n);
+  const badge = find(n.capture, "queue-warm");
+  await clock.fire();
+  assert.deepEqual(barriers.prewarms[0].items, [full]);
+  assert.equal(barriers.prewarms[0].waitForResult, undefined);
+  assert.equal(badge.hidden, true);
+  server.prewarmResult = 1;
+  change("A");
+  await tick();
+  barriers.prewarmReply = ({ revision }) => ({ accepted: true, revision, states: ["ready"] });
+  barriers.holdPrewarm = true;
+  await clock.fire();
+  const request = barriers.prewarms[1];
+  assert.equal(request.waitForResult, true);
+  assert.ok(request.items[0].attempt > 0);
+  assert.equal(badge.textContent, "预热中");
+  delete server.prewarmResult;
+  change("A");
+  await tick();
+  assert.ok(cancelled.includes(barriers.heldPrewarmId));
+  assert.equal(badge.hidden, true);
+  barriers.releasePrewarm();
+  await clock.fire();
+  assert.deepEqual(barriers.prewarms[2].items, [full]);
+  assert.equal(barriers.prewarms[2].waitForResult, undefined);
+  assert.equal(badge.hidden, true);
+  assert.equal(updates.length, 1);
+});
+
+test("real SDK: consumption cancels a terminal wait and sends a non-waiting revoke before its late reply", async t => {
+  const server = { ...serverWithSettings(), prewarmResult: 1 }, clock = debounce(t);
+  const { n, barriers, change, cancelled, updates } = await mountApp(t, { aux: true, server });
+  await select(n);
+  barriers.holdPrewarm = true;
+  await clock.fire();
+  barriers.consumed = 12;
+  change("A");
+  await tick();
+  assert.ok(cancelled.includes(barriers.heldPrewarmId));
+  assert.equal(n.capture.dataset.queued, "false");
+  assert.deepEqual(barriers.prewarms.map(r => [r.waitForResult, r.items.length]), [[true, 1], [undefined, 0]]);
+  barriers.releasePrewarm();
+  await tick();
+  assert.equal(updates.length, 1);
+  assert.equal(clock.size, 0);
+});
+
+test("real SDK: vault remount isolates late states; retry sends a new attempt, never a composer update", async t => {
+  const server = { ...serverWithSettings(), prewarmResult: 1 }, clock = debounce(t);
+  const { n, barriers, change, cancelled, updates, reads } = await mountApp(t, { aux: true, server });
+  let state = "ready";
+  barriers.prewarmReply = ({ revision, items }) => items.length ? { accepted: true, revision, states: [state] } : { accepted: true };
+  barriers.holdPrewarm = true;
+  await select(n);
+  await clock.fire();
+  server.settings.vaultEpoch++;
+  change("A");
+  await tick();
+  assert.ok(cancelled.includes(barriers.heldPrewarmId));
+  state = "cold";
+  await select(n);
+  await clock.fire();
+  const badge = find(n.capture, "queue-warm"), retry = find(n.capture, "queue-retry-warm");
+  assert.equal(badge.textContent, "冷回退");
+  assert.equal(retry.hidden, false);
+  barriers.releasePrewarm();
+  await tick();
+  assert.equal(badge.textContent, "冷回退");
+  state = "ready";
+  const before = reads.length;
+  retry.onclick();
+  assert.equal(badge.textContent, "预热中");
+  await tick();
+  assert.equal(badge.textContent, "就绪");
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(barriers.prewarms.map(r => [r.vaultEpoch, r.revision, r.items.length]),
+    [[3, 1, 1], [3, 2, 0], [4, 3, 1], [4, 4, 1]]);
+  const attempts = barriers.prewarms.flatMap(r => r.items.map(i => i.attempt));
+  assert.equal(new Set(attempts).size, 3);
+  assert.equal(reads.length, before);
+  assert.equal(updates.length, 2);
+  assert.equal(clock.size, 0);
+});
+
+for (const mode of ["ack", "stale", "length", "unknown", "VAULT_CHANGED", "APP_OPERATION_FAILED"]) {
+  test("real SDK: terminal wait ignores " + mode + " without a badge, reload, toast, consumption or poll", async t => {
+    const server = { ...serverWithSettings(), prewarmResult: 1 }, clock = debounce(t);
+    const { n, barriers, updates, reads, lists } = await mountApp(t, { aux: true, server });
+    await select(n);
+    const before = lists.length;
+    n.toast.hidden = true;
+    if (mode.includes("_")) barriers.prewarmError = mode;
+    if (mode !== "ack") barriers.prewarmReply = ({ revision }) => ({
+      accepted: true, revision: mode === "stale" ? revision - 1 : revision,
+      states: mode === "length" ? ["ready", "ready"] : [mode === "unknown" ? "hot" : "ready"],
+    });
+    await clock.fire();
+    assert.equal(barriers.prewarms.length, 1);
+    assert.equal(barriers.prewarms[0].waitForResult, true);
+    assert.equal(find(n.capture, "queue-warm").hidden, true);
+    assert.equal(find(n.capture, "capture-state").dataset.status, "attached");
+    assert.equal(clock.size, 0);
+    assert.equal(n.toast.hidden, true);
+    assert.equal(lists.length, before);
+    assert.equal(updates.length, 1);
+    assert.deepEqual(reads, [{ host: "A", items: [] }]);
+  });
 }
 
 test("real SDK: version alone never enables prewarm; hot-upgrade negotiates _meta and downgrade cancels queued sends", async t => {
@@ -368,4 +603,104 @@ test("R4-P2-05: failed empty revoke on APP_OPERATION_FAILED never auto-retries o
   change("A");
   await tick();
   assert.deepEqual(barriers.prewarms.map(r => r.items.length), [1, 0]);
+});
+
+test("P1-04: unrelated failed upload pauses prewarm without auto-retrying a previously cold item", async t => {
+  const { capture, root, cards, calls, clock } = terminalSetup(t, {
+    call(name, args) {
+      if (name === "ingest_begin") return Promise.reject(Object.assign(new Error("UPLOAD_SIZE"), { code: "UPLOAD_SIZE" }));
+      return Promise.resolve(watermark(args.items));
+    },
+  });
+  await capture.attach(detail);
+  await clock.fire();
+  assert.equal(calls.length, 1);
+  calls[0].finish(["cold"]);
+  await tick();
+  assert.equal(find(cards[0], "queue-warm").textContent, "冷回退");
+  const file = new File([new Uint8Array([137, 80, 78, 71])], "other.png", { type: "image/png" });
+  const [input] = root.children;
+  input.files = [file];
+  await input.onchange();
+  await tick();
+  assert.equal(clock.size, 0);
+  // Only the empty revoke during upload; no automatic re-submission of the cold item.
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].items, []);
+  assert.equal(find(cards[0], "queue-warm").textContent, "冷回退");
+  // Explicit manual retry still works with a fresh attempt.
+  find(cards[0], "queue-retry-warm").onclick();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].items.length, 1);
+  assert.ok(calls[2].items[0].attempt > calls[0].items[0].attempt);
+  capture.destroy();
+});
+
+test("R2-P1-02 & R2-P2-03: manual retry cancels pending 200ms debounce timer; upload pause disables retry button", async t => {
+  const begin = barrier();
+  const { capture, root, cards, calls, clock } = terminalSetup(t, {
+    call(name, args) {
+      if (name === "ingest_begin") return begin.promise;
+      return Promise.resolve(watermark(args.items));
+    },
+  });
+  const second = { ...detail, sha256: "2".repeat(64) };
+  await capture.attach(detail);
+  await clock.fire();
+  calls[0].finish(["cold"]);
+  await tick();
+  // Attach B -> arms 200ms debounce timer for [B] only (excluding cold A).
+  await capture.attach(second);
+  assert.equal(clock.size, 1);
+  const staleCallback = clock.current;
+  // Click retry on A within 200ms: cancels debounce timer and submits [A, B].
+  find(cards[0], "queue-retry-warm").onclick();
+  assert.equal(clock.size, 0);
+  const retryIdx = calls.length - 1;
+  assert.equal(calls[retryIdx].items.length, 2);
+  // Even if an already-queued timer callback fires late, it must not clobber the retry.
+  staleCallback();
+  await tick();
+  assert.equal(calls.length, retryIdx + 1);
+  assert.equal(calls[retryIdx].signal.aborted, false);
+  calls[retryIdx].finish(["cold", "ready"]);
+  await tick();
+  // During an active upload, the retry button is disabled and ignores clicks; re-enables after failure.
+  const retryBtn = find(cards[0], "queue-retry-warm");
+  assert.equal(retryBtn.disabled, false);
+  const [input] = root.children;
+  input.files = [new File([new Uint8Array([137, 80, 78, 71])], "p.png", { type: "image/png" })];
+  const uploading = input.onchange();
+  await tick();
+  assert.equal(retryBtn.disabled, true);
+  retryBtn.onclick();
+  assert.equal(calls.length, retryIdx + 2); // only the pause revoke
+  begin.release(Promise.reject(Object.assign(new Error("UPLOAD_SIZE"), { code: "UPLOAD_SIZE" })));
+  await uploading;
+  await tick();
+  assert.equal(retryBtn.disabled, false);
+  capture.destroy();
+});
+
+test("P2-01: high-priority open preempts a low-priority terminal prewarm wait when 4 bridge slots are full", async () => {
+  const active = [], openStarted = barrier();
+  const invoke = createCaller({ callServerTool({ name }, { signal }) {
+    if (name === "iris_app_open") {
+      openStarted.release();
+      return Promise.resolve({ structuredContent: { ok: true, data: { conversationId: "A" } } });
+    }
+    const slot = { name, signal, done: barrier() };
+    active.push(slot);
+    return slot.done.promise;
+  } });
+  const prewarm = invoke("prewarm", { items: [full], revision: 1, waitForResult: true });
+  const imgs = [1, 2, 3].map(i => invoke("image", { sha256: full.sha256, tier: "thumb", i }));
+  assert.equal(active.length, 4);
+  const open = invoke("open");
+  await openStarted.promise;
+  assert.equal(active[0].signal.aborted, true);
+  await assert.rejects(prewarm);
+  assert.deepEqual(await open, { conversationId: "A" });
+  for (const slot of active.slice(1)) slot.done.release({ structuredContent: { ok: true, data: {} } });
+  await Promise.all(imgs);
 });

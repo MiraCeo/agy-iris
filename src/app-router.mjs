@@ -1,6 +1,7 @@
 // Only selected after negotiating the Apps extension. No model-tool argument
 // inheritance, filesystem refs, queryIndex fallback, or text copies of payloads.
 import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -10,11 +11,10 @@ import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import {
-  acquireVerifyLease, configPathOf, needsAdoption, previewVault, readVaultEpoch, releaseVerifyLease, resolveConfig,
-  updateConfig, withConfigLock,
+  configPathOf, needsAdoption, previewVault, readVaultEpoch, resolveConfig, updateConfig, withConfigLock,
 } from "./config.mjs";
 import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
-import { droppedEvents, readOperations, recordResult } from "./operation-log.mjs";
+import { droppedEvents, readOperations, recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { pendingUnlockFor, PrewarmSession, revokePrewarm } from "./prewarm.mjs";
 import { checkNode, InvalidParamsError, physicalKey, sha256Buffer } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
@@ -105,9 +105,9 @@ export const APP_TOOLS = [
   })),
   tool("prewarm", "Replace this pane's speculative image cache requests.", object({
     paneId: { type: "string", pattern: "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$" },
-    revision: integer(1),
+    revision: integer(1), waitForResult: { type: "boolean", enum: [true] },
     items: { type: "array", minItems: 0, maxItems: 8, items: object({
-      sha256, region: { ...selection, type: ["object", "null"] },
+      sha256, region: { ...selection, type: ["object", "null"] }, attempt: integer(1),
     }, ["sha256", "region"]) },
   }, ["vaultEpoch", "paneId", "revision", "items"]), false),
 ];
@@ -127,7 +127,7 @@ function validate(value, schema, field) {
     if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) invalid();
     for (const item of value) validate(item, schema.items, field + "[]");
   } else if (schema.type === "boolean") {
-    if (typeof value !== "boolean") invalid();
+    if (typeof value !== "boolean" || (schema.enum && !schema.enum.includes(value))) invalid();
   } else if (schema.type === "integer") {
     if (!Number.isSafeInteger(value) || value < schema.minimum || value > schema.maximum ||
         (schema.enum && !schema.enum.includes(value))) invalid();
@@ -260,7 +260,7 @@ async function detail(vault, { sha256, obsOffset = 0, obsLimit = 48 }, id, signa
 function ignoreLateLauncherError() {}
 
 function reveal(vault, { sha256 }, { platform = process.platform, spawn = childProcess.spawn, timeoutMs = 3000 } = {}) {
-  const { blobPath } = locate(vault, sha256);
+  const { item, blobPath } = locate(vault, sha256);
   if (checkNode(blobPath)?.nlink !== 1) throw Object.assign(new Error(), { code: "REVEAL_FAILED" });
   const windows = platform === "win32", mac = platform === "darwin";
   const mode = windows || mac ? "select" : "folder";
@@ -278,7 +278,7 @@ function reveal(vault, { sha256 }, { platform = process.platform, spawn = childP
         child.off("error", onError);
         child.on("error", ignoreLateLauncherError);
       }
-      if (ok) resolve({ sha256, revealed: true, mode });
+      if (ok) resolve({ sha256: item.sha256, revealed: true, mode });
       else reject(Object.assign(new Error(), { code: "REVEAL_FAILED" }));
     }
     function onError() { finish(false); }
@@ -305,7 +305,8 @@ function reveal(vault, { sha256 }, { platform = process.platform, spawn = childP
   });
 }
 
-function usage(vault, dir) {
+function thumbUsage(vault) {
+  const dir = vault.thumbsDir;
   let bytes = 0;
   if (checkNode(vault.directory(dir), "dir")) {
     for (const name of fs.readdirSync(dir)) {
@@ -327,7 +328,7 @@ function summary(vault) {
     ["THUMB_LOCK", path.join(vault.thumbsDir, ".cache.lock")], ["LOG_LOCK", path.join(vault.logsDir, ".writer.lock")]]) {
     if (measure(name, () => checkNode(vault.directory(dir), "dir"))) warnings.push(name);
   }
-  const rows = measure("INDEX_UNAVAILABLE", () => Object.values(vault.loadIndexRaw().items));
+  const rows = measure("INDEX_UNAVAILABLE", () => Object.values(vault.loadIndexRaw({ checkCrops: false }).items));
   const byNoteStatus = { none: 0, overview: 0, "verified-1:1": 0 };
   let totalBlobBytes = 0;
   for (const item of rows ?? []) {
@@ -336,44 +337,83 @@ function summary(vault) {
   }
   const uploads = measure("UPLOADS_UNAVAILABLE", () => uploadStats(vault), { activeUploads: null });
   if (uploads.expiredUploads || uploads.invalidUploads) warnings.push("UPLOADS_NEED_ATTENTION");
+  const { cropsBytes, cropSlots } = vault.readCropUsage();
+  if (cropSlots === null) warnings.push("CROPS_UNAVAILABLE");
   return {
     totalItems: rows?.length ?? null, totalBlobBytes: rows ? totalBlobBytes : null, byNoteStatus: rows ? byNoteStatus : null,
-    cropsBytes: measure("CROPS_UNAVAILABLE", () => usage(vault, vault.cropsDir)),
-    thumbsBytes: measure("THUMBS_UNAVAILABLE", () => usage(vault, vault.thumbsDir)),
+    cropsBytes, cropSlots, thumbsBytes: measure("THUMBS_UNAVAILABLE", () => thumbUsage(vault)),
     ...uploads, pending, warnings, droppedEvents,
   };
 }
 
+// Include unindexed pairs and pending intents, even malformed ones. Hash only
+// metadata (never atime) in stable order; the audit itself reads the contents.
+const auditStat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+function auditFiles(vault) {
+  const digest = createHash("sha256");
+  function visit(file, descend = true) {
+    const s = auditStat(file);
+    digest.update(JSON.stringify([file, s && [s.dev, s.ino, s.mode, s.nlink, s.size, s.mtimeNs, s.ctimeNs].join(":")]));
+    if (!descend || !s?.isDirectory() || s.isSymbolicLink()) return;
+    for (const name of fs.readdirSync(vault.directory(file)).sort()) {
+      visit(path.join(file, name), file !== vault.pendingDir);
+    }
+  }
+  try {
+    visit(vault.blobsDir);
+    visit(vault.notesDir);
+    visit(vault.pendingDir);
+    visit(vault.indexPath, false);
+  } catch { throw fault("VERIFY_BUSY"); } // No reliable snapshot.
+  return digest.digest("hex");
+}
+
+function auditRoot(vault, initial) {
+  let root;
+  try { root = auditStat(vault.directory(vault.root)); }
+  catch { throw fault("VAULT_CHANGED"); }
+  // A replacement directory can have the same canonical path. A missing
+  // root is also a stable state: the core will report VAULT_NOT_FOUND.
+  const id = root && [root.dev, root.ino].join(":");
+  if (initial && initial.id !== id) throw fault("VAULT_CHANGED");
+  const stamp = root && [root.mtimeNs, root.ctimeNs].join(":");
+  // Root timestamps also catch a lock created and removed between probes.
+  if (auditStat(vault.lockPath) || (initial && initial.stamp !== stamp)) throw fault("VERIFY_BUSY");
+  return { id, stamp };
+}
+
+function checkAuditSelection(state, config, options) {
+  let active;
+  try { active = resolveConfig({ ...options, adopt: false, recover: true }); }
+  catch { throw fault("VAULT_CHANGED"); }
+  if (state.retired || active.physicalKey !== state.key || active.vaultEpoch !== config.vaultEpoch ||
+      physicalKey(active.configPath) !== physicalKey(config.configPath)) throw fault("VAULT_CHANGED");
+}
+
 const verifying = new Set();
 async function verify(vault, state, config, configOptions) {
-  if (verifying.has(vault.physicalKey) || checkNode(vault.directory(vault.lockPath), "dir")) {
-    throw Object.assign(new Error(), { code: "VERIFY_BUSY" });
-  }
-  const lease = acquireVerifyLease(vault.physicalKey, {
-    ...configOptions,
-    ...(config && !config.overridden && { expectedEpoch: state.diskEpoch }),
-  });
-  let released = { leaseReleased: true };
+  if (verifying.has(vault.physicalKey)) throw fault("VERIFY_BUSY");
+  const root = auditRoot(vault);
   verifying.add(vault.physicalKey);
   try {
+    const before = auditFiles(vault);
     await yieldTurn();
-    // verify() audits raw state under the ordinary cross-process lock. It
-    // never calls loadIndex(), which would automatically recover a pending intent.
-    vault.lockTimeoutMs = 0;
-    const result = vault.verify();
-    released = releaseVerifyLease(lease);
+    checkAuditSelection(state, config, configOptions);
+    auditRoot(vault, root);
+    const result = vault.verifyReadOnly();
+    auditRoot(vault, root);
+    if (auditFiles(vault) !== before) throw fault("VERIFY_BUSY");
     const { errors, warnings, temporaryFiles, ...stats } = result;
     return {
       ...stats, errors: errors.slice(0, 100), warnings: warnings.slice(0, 100),
       errorCount: errors.length, warningCount: warnings.length, temporaryFileCount: temporaryFiles.length,
-      ...(lease?.lockReleased === false && {
-        lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
-      }),
-      ...(released.leaseReleased === false && { leaseReleased: false }),
     };
   } finally {
     verifying.delete(vault.physicalKey);
-    if (released.leaseReleased !== false) releaseVerifyLease(lease);
+    // Fence even a failed audit: a simultaneous switch takes precedence
+    // over a busy or inconsistent result from the previously selected vault.
+    checkAuditSelection(state, config, configOptions);
+    auditRoot(vault, root);
   }
 }
 
@@ -445,8 +485,10 @@ function observe(config) {
   return state;
 }
 
-function bind(args, options) {
-  const config = resolveConfig(options);
+function bind(args, options, name) {
+  const diagnostic = name === "iris_app_health" && args.mode !== "verify";
+  const config = resolveConfig(diagnostic ? { ...options, recover: true } : options);
+  if (diagnostic && config.vaultError) checkCropDiagnostic(config);
   const state = observe(config);
   if (args.vaultEpoch !== undefined && args.vaultEpoch !== state.epoch) throw fault("VAULT_CHANGED");
   return { config, state };
@@ -515,18 +557,31 @@ function settings(args, options) {
   };
 }
 
+const healthRead = name => name === "iris_app_health" || name === "iris_app_logs";
+
+// Config normally rejects unsafe managed directories. Allow summary to
+// diagnose crops/ only after root and config boundary checks succeeded.
+function checkCropDiagnostic({ root, vaultError }) {
+  const cause = vaultError.cause ?? vaultError;
+  const crops = path.join(root, "crops");
+  if (cause.path === crops) return; // lstat of crops/ itself failed.
+  if (cause.code !== "VAULT_INVALID") throw vaultError;
+  const stat = fs.lstatSync(crops, { throwIfNoEntry: false });
+  if (!stat || (stat.isDirectory() && !stat.isSymbolicLink())) throw vaultError;
+}
+
 // Capture the identity before the stdio queue. Delay *only* the work, including
 // reporting any binding failure (a cancelled job may never get a slot).
 export function acceptAppRead(name, args = {}, options) {
   try {
     validateRequest(name, args);
-    return { ...bind(args, { ...options, adopt: false }), needsAdopt: needsAdoption(options) };
+    return { ...bind(args, { ...options, adopt: false }, name), needsAdopt: !healthRead(name) && needsAdoption(options) };
   } catch (error) { return { error }; }
 }
 
 const defaultPrewarm = new PrewarmSession();
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.3.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.3.2", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
 } = {}) {
   if (!binding) validateRequest(name, args);
   const raw = meta?.[conversationField];
@@ -544,11 +599,29 @@ export async function executeAppTool(name, args = {}, {
       return serializeAppResult(name, { version, appProtocol: 1,
         surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId,
         vaultEpoch: current.state.epoch, settingsRevision: current.config.revision,
-        capabilities: { settings: true } }, id, { "agy-iris/prewarm": 1 });
+        capabilities: { settings: true } }, id, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1 });
     }
     if (name === "iris_app_prewarm") {
       const bound = bind(args, { ...configOptions, adopt: false });
-      prewarm.replace({ ...bound, options: configOptions }, args);
+      const pending = prewarm.replace({ ...bound, options: configOptions }, args, signal);
+      if (pending && args.waitForResult && args.items.length) {
+        const result = await pending;
+        // Re-verify bound physical root and persisted epoch before returning
+        // states so cross-process A→B→A switches never leak old-epoch results.
+        let valid = !isStale(bound.state, bound.config, configOptions);
+        if (valid) {
+          try {
+            const fresh = resolveConfig({ ...configOptions, adopt: false });
+            valid = fresh.physicalKey === bound.config.physicalKey && observe(fresh) === bound.state;
+          } catch { valid = false; }
+        }
+        // Project by position only: never expose worker or cache diagnostics.
+        if (valid && result?.revision === args.revision && Array.isArray(result.states) &&
+            result.states.length === args.items.length &&
+            result.states.every(state => ["ready", "cold", "direct", "skip"].includes(state))) {
+          return success({ accepted: true, revision: args.revision, states: result.states });
+        }
+      }
       return success({ accepted: true });
     }
     if (name === "iris_app_consumption") {
@@ -579,9 +652,9 @@ export async function executeAppTool(name, args = {}, {
     if (binding?.error) throw binding.error;
     // Capture read-only accepted identity BEFORE awaiting any unlock barrier so
     // requests that omit optional vaultEpoch can never be redirected to a new vault.
-    const accepted = binding ?? bind(args, { ...configOptions, adopt: false });
+    const accepted = binding ?? bind(args, { ...configOptions, adopt: false }, name);
     const acceptedKey = accepted.state.key, acceptedEpoch = accepted.state.epoch;
-    const mustAdopt = binding ? binding.needsAdopt : needsAdoption(configOptions);
+    const mustAdopt = !healthRead(name) && (binding ? binding.needsAdopt : needsAdoption(configOptions));
     for (;;) {
       const wait = pendingUnlockFor(cfgKey, acceptedKey);
       if (!wait) break;
@@ -632,6 +705,8 @@ export async function executeAppTool(name, args = {}, {
       signal?.removeEventListener("abort", cancel);
       state.readers.delete(reader);
     }
-    if (event && vault) recordResult(vault, event, started, data, failure, event === "verify");
+    if (event && vault) recordResult(vault, event, started, data, failure, {
+      source: "app", defer: event === "verify", ...resultDiagnostics(event, data),
+    });
   }
 }

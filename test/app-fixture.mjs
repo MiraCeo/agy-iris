@@ -50,7 +50,7 @@ function dom(t, visible = () => false) {
     disconnect() {}
   }
   const globals = { window: win, document: doc, ResizeObserver: Observer, MutationObserver,
-    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.3.1" };
+    IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), IRIS_APP_VERSION: "0.3.2" };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -94,6 +94,7 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
           ...(server.settings && { capabilities: { settings: true }, vaultEpoch: server.settings.vaultEpoch,
             settingsRevision: server.settings.revision }) });
         if (server.prewarm !== undefined) result._meta = { "agy-iris/prewarm": server.prewarm };
+        if (server.prewarmResult !== undefined) (result._meta ??= {})["agy-iris/prewarm-result"] = server.prewarmResult;
         barriers.incompleteOpen = false;
         if (barriers.failOpen) {
           barriers.failOpen = false;
@@ -108,9 +109,10 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
         barriers.prewarms.push(params.arguments);
         result = barriers.prewarmError
           ? { content: [], isError: true, structuredContent: { ok: false, error: { code: barriers.prewarmError } } }
-          : ok({ accepted: true });
+          : ok(barriers.prewarmReply?.(params.arguments) ?? { accepted: true });
         if (barriers.holdPrewarm) {
           barriers.holdPrewarm = false;
+          barriers.heldPrewarmId = id;
           barriers.releasePrewarm = () => this.onmessage({ jsonrpc: "2.0", id, result });
           return;
         }

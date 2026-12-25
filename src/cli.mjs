@@ -8,7 +8,7 @@ import { cropRef, overviewRef, layoutOptions } from "./imaging.mjs";
 import { resolveConfig } from "./config.mjs";
 import { SERVER_INFO, inspectReport, isDirectExecution, needsRecovery, resolveNoteAction, startStdioServer, toolError } from "./mcp-server.mjs";
 import { IrisVault } from "./vault.mjs";
-import { recordResult } from "./operation-log.mjs";
+import { recordResult, resultDiagnostics } from "./operation-log.mjs";
 
 function printHelp() {
   console.log(`agy-iris v${SERVER_INFO.version} — Immutable Raw Image Store for Antigravity (CLI & Stdio MCP)
@@ -184,10 +184,12 @@ function main() {
   try {
     result = runCommand(vault, command, rest, flags);
   } catch (err) {
-    if (command !== "verify") recordResult(vault, command, started, null, err);
+    if (command !== "verify") recordResult(vault, command, started, null, err, { source: "cli" });
     throw err;
   }
-  if (command !== "verify") recordResult(vault, command, started, result);
+  if (command !== "verify") recordResult(vault, command, started, result, undefined, {
+    source: "cli", ...resultDiagnostics(command, result),
+  });
   console.log(JSON.stringify(result, null, 2));
   if (result.ok === false || result.failed || result.partial || needsRecovery(result)) process.exitCode = 1;
 }

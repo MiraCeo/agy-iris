@@ -168,7 +168,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.3.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.3.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -238,13 +238,16 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   t.after(closePrewarm);
   run(init()); run(ready);
   const open = (await run(app("open", {}))).result;
-  assert.deepEqual(open._meta, { "agy-iris/prewarm": 1 });
+  assert.deepEqual(open._meta, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1 });
   assert.ok(size(open.structuredContent) <= 512 && !("vaultDir" in open.structuredContent.data));
   const spec = tools.at(-1);
   assert.equal(spec.name, "iris_app_prewarm");
   assert.deepEqual(spec._meta.ui.visibility, ["app"]);
   assert.equal(spec.annotations.readOnlyHint, false);
   assert.deepEqual(spec.inputSchema.required, ["vaultEpoch", "paneId", "revision", "items"]);
+  assert.deepEqual(spec.inputSchema.properties.waitForResult, { type: "boolean", enum: [true] });
+  assert.deepEqual(spec.inputSchema.properties.items.items.required, ["sha256", "region"]);
+  assert.equal(spec.inputSchema.properties.items.items.properties.attempt.minimum, 1);
   const whole = { sha256: "a".repeat(64), region: null };
   const region = { x: 2, y: 3, w: 1900, h: 900 };
   const args = { vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision: 1,
@@ -253,7 +256,9 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
     ...Object.keys(args).map(key => Object.fromEntries(Object.entries(args).filter(([k]) => k !== key))),
     ...[{ paneId: "../x" }, { vaultEpoch: 0 }, { revision: 1.5 }, { revision: 2 ** 53 },
       { items: Array(9).fill(whole) }, { vaultDir: vault.root }, { filename: "out.png" }, { conversationId: "A" },
-      { maxSide: 10 }, { layout: "auto" }].map(patch => ({ ...args, ...patch })),
+      { maxSide: 10 }, { layout: "auto" }, { waitForResult: 1 }, { waitForResult: false },
+      { waitForResult: "true" }, { attempt: 1 }].map(patch => ({ ...args, ...patch })),
+    ...[0, -1, 1.5, 2 ** 53, "1", null].map(attempt => ({ ...args, items: [{ ...whole, attempt }] })),
     ...[{ sha256: whole.sha256 }, { ...whole, sha256: whole.sha256.toUpperCase() }, { ...whole, path: "x" },
       { ...whole, region: { ...region, x: -1 } }, { ...whole, region: { ...region, label: "x" } }]
       .map(item => ({ ...args, items: [item] })),
@@ -261,7 +266,7 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   assert.equal((await run(tool("x".repeat(4096), spec.name, args))).error.code, -32602);
   const stale = await run(app("prewarm", { ...args, vaultEpoch: 2 }));
   assert.equal(stale.result.structuredContent.error.code, "VAULT_CHANGED");
-  for (const snapshot of [args, { ...args, items: [], revision: 2 }]) {
+  for (const snapshot of [args, { ...args, items: [], revision: 2 }, { ...args, items: [], revision: 3, waitForResult: true }]) {
     const { result } = await run(app("prewarm", snapshot));
     assert.deepEqual(result, { content: [], structuredContent: { ok: true, data: { accepted: true } } });
     assert.ok(size(result.structuredContent) <= 256);
@@ -269,10 +274,38 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   assert.equal(fs.existsSync(vault.root), false);
 });
 
+test("3.2-2: prewarm returns only positional terminal states for eight entries including duplicates", async t => {
+  const { vault, ingest } = setup(t);
+  const old = process.env.AGY_IRIS_PREWARM;
+  process.env.AGY_IRIS_PREWARM = "1";
+  t.after(() => { if (old === undefined) delete process.env.AGY_IRIS_PREWARM; else process.env.AGY_IRIS_PREWARM = old; });
+  const { handlePayload: run, closePrewarm } = createMcpHandler({ queueRead: () => assert.fail("read slot") });
+  t.after(closePrewarm);
+  run(init()); run(ready);
+  const small = { sha256: ingest(1).sha256, region: null };
+  const verified = { sha256: ingest(2).sha256, region: null };
+  vault.appendNote(verified.sha256, { level: "verified-1:1", content: "private", full: true });
+  const missing = { sha256: "a".repeat(64), region: null };
+  const crop = { ...small, region: { x: 1, y: 1, w: 4, h: 4 }, attempt: Number.MAX_SAFE_INTEGER };
+  const revision = Number.MAX_SAFE_INTEGER;
+  const request = app("prewarm", {
+    vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision, waitForResult: true,
+    items: [small, crop, missing, verified, missing, crop, verified, small],
+  });
+  const { result } = await run(request);
+  assert.deepEqual(result, { content: [], structuredContent: { ok: true, data: {
+    accepted: true, revision, states: ["direct", "ready", "cold", "skip", "cold", "ready", "skip", "direct"],
+  } } });
+  assert.ok(size(request) <= 4096);
+  assert.ok(size(result.structuredContent) <= 256);
+  assert.equal(CallToolResultSchema.safeParse(result).success, true);
+});
+
 test("prewarm stdio request budget includes the original UTF-8 envelope and whitespace", async t => {
   const { vault } = setup(t);
   const request = JSON.stringify(app("prewarm", {
-    vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision: 1, items: [],
+    vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision: 1, waitForResult: true,
+    items: [{ sha256: "a".repeat(64), region: null, attempt: 1 }],
   }, "中文"));
   const exact = request + " ".repeat(4096 - Buffer.byteLength(request));
   const input = Readable.from([[JSON.stringify(init()), JSON.stringify(ready), exact, exact + " "].join("\n") + "\n"]);
@@ -777,6 +810,82 @@ test("P1-04: committed App receipt and replay preserve both projection and lock 
   assert.doesNotMatch(JSON.stringify(sanitized), /private|indexError|lockError|uploadId/);
   assert.deepEqual(await call("ingest_commit", { uploadId }, "host-bound"), data);
   assert.equal(vault.loadNoteDoc(sha256).seenCount, 1);
+});
+
+test("Health wire summary uses one crop scan for bytes and slots, and never reports an unsafe cache as empty", async t => {
+  const { vault, call, tmp } = setup(t);
+  const empty = { used: 0, limit: vault.maxCrops, protected: 0, graceMs: 5000 };
+  assert.deepEqual((await call("health", {})).cropSlots, empty);
+  vault.ensureLayout();
+  const base = path.join(vault.cropsDir, "b".repeat(64));
+  const cold = base + "_ov_v3_1.png", hot = base + "_c_v4_0_0_2x2.png";
+  fs.writeFileSync(cold, "old");
+  fs.utimesSync(cold, 0, 0);
+  fs.writeFileSync(cold + ".sha256", "bad");
+  fs.writeFileSync(hot, "hot");
+  fs.writeFileSync(hot + ".tmp", "tmp");
+  fs.mkdirSync(base + "_ov_v4_dir.png");
+  const scan = t.mock.method(fs, "readdirSync");
+  const summary = await call("health", { mode: "summary" });
+  scan.mock.restore();
+  assert.equal(scan.mock.calls.filter(c => c.arguments[0] === vault.cropsDir).length, 1);
+  assert.equal(summary.cropsBytes, 12);
+  assert.deepEqual(summary.cropSlots, { ...empty, used: 2, protected: 1 });
+  assert.ok(!summary.warnings.includes("CROPS_UNAVAILABLE"));
+  fs.renameSync(vault.cropsDir, path.join(tmp, "saved"));
+  fs.writeFileSync(vault.cropsDir, "not a directory");
+  const unknown = await call("health", {});
+  assert.equal(unknown.cropSlots, null);
+  assert.equal(unknown.cropsBytes, null);
+  assert.ok(unknown.warnings.includes("CROPS_UNAVAILABLE"));
+});
+
+test("App verify rejects locks and mutations across the yield and after the raw audit", async t => {
+  const { vault, run, call, ingest } = setup(t);
+  const { sha256, blobPath } = ingest(3);
+  const note = vault.absPath(vault.noteRelPath(sha256));
+  const intent = path.join(vault.pendingDir, sha256 + ".json");
+  const verify = () => run(app("health", { mode: "verify" }));
+  const busy = async frame => assert.equal((await frame).result.structuredContent.error?.code, "VERIFY_BUSY");
+  fs.mkdirSync(vault.lockPath);
+  await busy(verify());
+  fs.rmdirSync(vault.lockPath);
+  const inFlight = verify();
+  fs.mkdirSync(vault.lockPath);
+  await busy(inFlight);
+  fs.rmdirSync(vault.lockPath);
+
+  const audit = IrisVault.prototype.verifyReadOnly;
+  let mutate;
+  t.mock.method(IrisVault.prototype, "verifyReadOnly", function() {
+    const result = audit.call(this);
+    mutate?.();
+    return result;
+  });
+  mutate = () => fs.mkdirSync(vault.lockPath);
+  await busy(verify());
+  fs.rmdirSync(vault.lockPath);
+  for (const file of [vault.indexPath, blobPath, note]) {
+    // In-place edits don't change the parent directory or start a writer lock.
+    mutate = () => fs.utimesSync(file, 2, 2);
+    await busy(verify());
+    // Identical size, bytes and mtime; only a physical file snapshot sees replacement.
+    fs.utimesSync(file, 1, 1);
+    mutate = () => {
+      fs.copyFileSync(file, file + ".new");
+      fs.utimesSync(file + ".new", 1, 1);
+      fs.renameSync(file + ".new", file);
+    };
+    await busy(verify());
+  }
+  mutate = () => fs.writeFileSync(intent, "{}");
+  await busy(verify());
+  mutate = () => fs.appendFileSync(intent, " ");
+  await busy(verify());
+  mutate = undefined;
+  assert.match((await call("health", { mode: "verify" })).errors[0], /Pending error/);
+  fs.unlinkSync(intent);
+  assert.equal((await call("health", { mode: "verify" })).ok, true);
 });
 
 test("P2-02 / P2-04 / P2-09: wire timestamps, replay digest mismatch and truncated upload summary", async t => {

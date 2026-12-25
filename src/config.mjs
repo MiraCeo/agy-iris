@@ -506,13 +506,6 @@ function legacyError(dir, cause) {
     { details: { recoveryRequired: true } });
 }
 
-function legacyExists(dir) {
-  try {
-    if (!lstat(dir)) return false;
-    return inspect(safeDirectory(dir), true) === "existing";
-  } catch (e) { throw legacyError(dir, e); }
-}
-
 function metadata(ctx, { doc, epoch }, root, source, vaultError) {
   return {
     root, physicalKey: physicalKey(root), source, overridden: !!ctx.override,
@@ -528,11 +521,27 @@ function resolveState(ctx, state, adopt) {
   let source = ctx.overrideSource || (doc.vaultDir ? "config" : "default");
   let root;
   try {
-    if (shouldAdopt(ctx, doc) && legacyExists(ctx.legacyDir)) {
-      selected = ctx.legacyDir;
-      source = "legacy";
+    if (shouldAdopt(ctx, doc)) {
+      let candidate;
+      try {
+        if (lstat(ctx.legacyDir)) {
+          candidate = safeDirectory(ctx.legacyDir);
+          if (inspect(candidate, true) === "existing") {
+            selected = candidate;
+            source = "legacy";
+          }
+        }
+      } catch (e) {
+        if (candidate) assertConfigBoundary(ctx, candidate);
+        throw legacyError(ctx.legacyDir, e);
+      }
     }
-    root = ctx.override ? physicalRoot(selected) : safeDirectory(selected);
+    try {
+      root = ctx.override ? physicalRoot(selected) : safeDirectory(selected);
+    } catch (e) {
+      if (source !== "legacy") assertConfigBoundary(ctx, path.resolve(selected));
+      throw e;
+    }
     assertConfigBoundary(ctx, root);
     // The default may be lazily initialized by the first write. A manually
     // selected, unavailable archive is not a request to create a new one.
@@ -566,7 +575,6 @@ export function resolveConfig(options) {
   if (options?.adopt !== false && shouldAdopt(ctx, state.doc)) {
     return locked(ctx, fresh => resolveState(ctx, fresh, true));
   }
-  precheckBoundaries(ctx);
   return resolveState(ctx, state, false);
 }
 

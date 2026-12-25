@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { parseArgs } from "../src/cli.mjs";
 import { createMcpHandler, executeTool } from "../src/mcp-server.mjs";
+import { readOperations } from "../src/operation-log.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -116,6 +117,11 @@ test("overview CLI: explicit layouts, overlap units, precision and structured pa
   const single = await overview("--layout", "single", "--no-ruler");
   assert.equal(single.layout, "single");
   assert.equal(single.pixelExact, false);
+  const rows = readOperations(new IrisVault(vault)).items;
+  assert.deepEqual(rows.map(r => [r.source, r.strategy, r.cached]), [
+    ["cli", "single", false], ["cli", "fold", false], ["cli", "pages", false],
+  ]);
+  assert.ok(rows.every(row => row.ref === pages.sha256.slice(0, 8)));
 });
 
 test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project meta), index, verify, rebuild-index", async () => {
@@ -147,6 +153,9 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
     assert.ok(fs.existsSync(forced.items[0].overviewPath));
     const skipped = await runCli(["inspect", sha, "--no-overview", "--vault", vaultDir]);
     assert.equal(skipped.items[0].overviewPath, undefined);
+    await runCli(["inspect", sha, imgPath, "--overview", "--vault", vaultDir]);
+    const direct = await runCli(["overview", sha, "--no-ruler", "--vault", vaultDir]);
+    assert.equal(direct.strategy, "direct-blob");
 
     // CLI note --project only executes meta (matching MCP resolveNoteAction, P2-30)
     const meta1 = await runCli(["note", sha, "--project", "extra-proj", "--vault", vaultDir]);
@@ -198,7 +207,22 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
     assert.equal(idx.items[0].shortId, sha.slice(0, 12));
     assert.equal(idx.items[0].aiTitle, "AI CLI Title");
 
+    const logFile = path.join(vaultDir, "logs", "iris.jsonl");
+    const log = fs.readFileSync(logFile, "utf8");
+    const ref = sha.slice(0, 8);
+    const rows = log.trimEnd().split("\n").map(line => JSON.parse(line));
+    assert.ok(rows.every(row => row.source === "cli" && row.ok));
+    assert.deepEqual(rows.map(r => [r.event, r.ref, r.strategy, r.cached]), [
+      ["inspect", ref, undefined, undefined], ["inspect", ref, "single", false],
+      ["inspect", ref, undefined, undefined], ["inspect", undefined, undefined, undefined],
+      ["overview", ref, undefined, undefined], ["note", ref, undefined, undefined],
+      ["note", ref, undefined, undefined], ["inspect", ref, undefined, undefined],
+      ["overview", ref, "single", true], ["crop", ref, "crop", false],
+      ["note", ref, undefined, undefined],
+    ]);
+    for (const secret of [sha, "shot.png", "CLI verified text", "Manual Title", "cid-cli-1"]) assert.ok(!log.includes(secret));
     const ver = await runCli(["verify", "--vault", vaultDir]);
+    assert.equal(fs.readFileSync(logFile, "utf8"), log);
     assert.equal(ver.ok, true);
     assert.equal(ver.checkedBlobs, 1);
     assert.equal(ver.checkedNotes, 1);
@@ -209,6 +233,8 @@ test("CLI end-to-end: inspect, overview, crop, note (--user-title & --project me
     assert.equal(reb.ok, true);
     assert.equal(reb.rebuiltItems, 1);
     assert.equal((await runCli(["verify", "--vault", vaultDir])).ok, true);
+    const [latest] = readOperations(new IrisVault(vaultDir)).items;
+    assert.deepEqual([latest.event, latest.source], ["rebuild-index", "cli"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -317,7 +343,7 @@ test("CLI rejects missing values, write/read ambiguity and extra positionals bef
 });
 
 test("CLI preserves path whitespace, full JSON and nonzero exits on partial archive or render failures", t => {
-  const { spawn, png } = commandFixture(t);
+  const { spawn, png, vaultDir } = commandFixture(t);
   png(" with-leading-space", 115);
   png("with-leading-space", 225);
   const overview = spawn("overview", " with-leading-space.png", "--layout=single", "--no-ruler");
@@ -346,6 +372,15 @@ test("CLI preserves path whitespace, full JSON and nonzero exits on partial arch
   assert.equal(direct.err.archiveCommitted, true);
   assert.equal(direct.err.renderCompleted, false);
   assert.equal(direct.err.retryAfterMs, undefined);
+
+  for (const unknown of ["deadbeef", "badc0ffe-private.png", "cafe1234".repeat(8)]) {
+    assert.equal(spawn("note", unknown, "--read").status, 1);
+  }
+  const failures = readOperations(new IrisVault(vaultDir)).items.slice(0, 4);
+  assert.deepEqual(failures.map(r => r.event), ["note", "note", "note", "overview"]);
+  assert.ok(failures.every(r => !r.ok && r.source === "cli" && !("ref" in r) && !("cached" in r)));
+  assert.doesNotMatch(fs.readFileSync(path.join(vaultDir, "logs", "iris.jsonl"), "utf8"),
+    /deadbeef|badc0ffe|cafe1234|missing\.png|private\.png/);
 });
 
 test("CLI and MCP expose identical late CACHE_BUSY diagnostics; retry by SHA never re-ingests", t => {

@@ -418,6 +418,7 @@ function checkHandshake(run, next, version, ui) {
   const data = open?.structuredContent?.data;
   check(open?.structuredContent?.ok === true && !open.isError && JSON.stringify(open.content) === "[]" &&
     open._meta?.["agy-iris/prewarm"] === 1 &&
+    open._meta?.["agy-iris/prewarm-result"] === 1 &&
     Buffer.byteLength(JSON.stringify(open.structuredContent)) <= 512 && data?.version === version && data.appProtocol === 1 &&
     data.capabilities?.settings === true && Number.isSafeInteger(data.vaultEpoch) && data.vaultEpoch > 0 &&
     Number.isSafeInteger(data.settingsRevision) && data.settingsRevision >= 0 && !Object.hasOwn(data, "vaultDir") &&

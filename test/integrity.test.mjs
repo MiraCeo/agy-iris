@@ -75,6 +75,56 @@ test("decode checks the very buffer passed to pngjs; a matching header alone can
   assert.equal(decode.mock.callCount(), 0);
 });
 
+test("prewarm, LRU and telemetry agree on managed regular files, excluding disguised directories and links", t => {
+  const { vault, tmp, sha256 } = setup(t, 1);
+  const file = suffix => path.join(vault.cropsDir, sha256 + suffix);
+  const disguised = file("_ov_v4_dir.png");
+  const linked = file("_c_v4_link.png");
+  const source = path.join(tmp, "outside.png");
+  fs.mkdirSync(disguised);
+  fs.writeFileSync(sidecar(disguised), "leftover");
+  fs.writeFileSync(source, "not a slot");
+  fs.linkSync(source, linked);
+  fs.utimesSync(linked, 0, 0);
+  assert.equal(vault.canPrewarm(), true);
+  assert.equal(vault.readCropUsage().cropSlots.used, 0);
+
+  const cold = file("_c_v3_a.png");
+  fs.writeFileSync(cold, "broken");
+  fs.utimesSync(cold, 1, 1);
+  assert.equal(vault.canPrewarm(), false);
+  assert.deepEqual(vault.readCropUsage().cropSlots, { used: 1, limit: 1, protected: 0, graceMs: 5000 });
+  assert.equal(vault.pruneCrops(new Set([file("_ov_v4_next.png")])), 1);
+  assert.equal(fs.existsSync(cold), false);
+  assert.equal(fs.statSync(disguised).isDirectory(), true);
+  assert.equal(fs.readFileSync(sidecar(disguised), "utf8"), "leftover");
+  assert.equal(fs.statSync(linked).nlink, 2);
+  assert.equal(vault.canPrewarm(), true);
+  assert.equal(vault.readCropUsage().cropSlots.used, 0);
+});
+
+test("readCropUsage treats missing crops as empty but refuses unsafe or unreadable directories", t => {
+  const { vault, tmp } = setup(t);
+  const unknown = { cropsBytes: null, cropSlots: null };
+  const read = fs.readdirSync;
+  const denied = t.mock.method(fs, "readdirSync", (dir, ...args) => {
+    if (dir === vault.cropsDir) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return read(dir, ...args);
+  });
+  assert.deepEqual(vault.readCropUsage(), unknown);
+  denied.mock.restore();
+  fs.rmdirSync(vault.cropsDir);
+  assert.equal(vault.readCropUsage().cropSlots.used, 0);
+  assert.equal(fs.existsSync(vault.cropsDir), false);
+  fs.writeFileSync(vault.cropsDir, "not a directory");
+  assert.deepEqual(vault.readCropUsage(), unknown);
+  fs.unlinkSync(vault.cropsDir);
+  const outside = path.join(tmp, "outside");
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, vault.cropsDir, "junction");
+  assert.deepEqual(vault.readCropUsage(), unknown);
+});
+
 test("logical LRU handles legacy v3 PNGs, stale companions, quota failures and grace separately", t => {
   const { vault, file, sha256 } = setup(t, 1);
   const legacy = path.join(vault.cropsDir, sha256 + "_c_v3_2_2_3x3.png");

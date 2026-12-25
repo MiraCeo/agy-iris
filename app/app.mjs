@@ -78,18 +78,21 @@ function mount(aux, postNotice = null) {
       throw err;
     }
   }
-  async function sendPrewarm(items) {
+  async function sendPrewarm(items, { revision, signal }) {
     // Never use call(): even VAULT_CHANGED on a speculative request must
     // not reload the App, touch delivery/consumption or surface an error.
     const control = prewarmControl;
-    if (!control || control.signal.aborted) return false;
+    if (!control || control.signal.aborted) return;
     try {
       paneId ??= crypto.randomUUID();
-      const res = await invoke("prewarm", { vaultEpoch, paneId, revision: ++prewarmRevision, items }, control.signal);
-      return !control.signal.aborted && res?.accepted === true;
-    } catch {
-      return false;
-    }
+      // Only terminal waits have a per-request signal. Empty revokes must
+      // survive retiring the mount and still use its original vault epoch.
+      const abort = signal ? AbortSignal.any([control.signal, signal]) : control.signal;
+      const res = await invoke("prewarm", {
+        vaultEpoch, paneId, revision, items, ...(signal && { waitForResult: true }),
+      }, abort);
+      if (!abort.aborted) return res;
+    } catch { /* speculation is independent of delivery */ }
   }
   const loadImage = (args, signal) => readImage(call, args, signal);
   const view = get("viewer"), refresh = get("refresh");
@@ -181,7 +184,7 @@ function mount(aux, postNotice = null) {
     vaultEpoch = epoch;
     if (canPrewarm && serial >= prewarmSerial) {
       prewarmControl ??= new AbortController();
-      capture.setPrewarm(sendPrewarm);
+      capture.setPrewarm(sendPrewarm, meta?.["agy-iris/prewarm-result"] === 1);
     }
     const loading = settings.observe(data);
     if (hostConversationId === undefined) initialSettings = loading;
@@ -304,6 +307,7 @@ function mount(aux, postNotice = null) {
     if (aux) {
       capture = createCapture({
         root: get("capture"), call, loadImage, open, sendQueue: hostSendQueue,
+        nextPrewarmRevision: () => ++prewarmRevision,
         updateModelContext: params => {
           if (disposed || scope.signal.aborted) throw Object.assign(new Error("VAULT_CHANGED"), { code: "VAULT_CHANGED" });
           return app.updateModelContext(params);

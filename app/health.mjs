@@ -7,6 +7,8 @@ const operations = {
   "ingest.commit": "上传入库", "ingest.cancel": "取消上传", reveal: "定位原件",
   verify: "全库校验", recover: "提交恢复", "rebuild-index": "重建索引",
 };
+const sources = { mcp: "MCP", cli: "CLI", app: "App", prewarm: "预热" };
+const strategies = { single: "单图", fold: "折叠", pages: "分页", crop: "裁切" };
 
 const notices = {
   VAULT_LOCK: "资料库锁占用", UPLOAD_LOCK: "上传锁占用", THUMB_LOCK: "缩略图锁占用",
@@ -52,8 +54,8 @@ function metric(label, value, exactBytes) {
   return item;
 }
 
-function renderSummary(root, data) {
-  const { byNoteStatus: counts, totalItems, totalBlobBytes, warnings } = data;
+export function renderSummary(root, data) {
+  const { byNoteStatus: counts, totalItems, totalBlobBytes, warnings, cropSlots: slots } = data;
   const totals = el("dl", "health-totals");
   totals.append(metric("图片总数", number(totalItems)), metric("原件占用", bytes(totalBlobBytes), totalBlobBytes));
   const scale = el("div", "health-scale");
@@ -68,6 +70,8 @@ function renderSummary(root, data) {
   const metrics = el("dl", "health-metrics");
   metrics.append(
     metric("裁切缓存", bytes(data.cropsBytes), data.cropsBytes),
+    metric("缓存槽位", slots ? `${number(slots.used)} / ${number(slots.limit)}` : msg("未知")),
+    metric("近 5 秒保护", slots ? number(slots.protected) : msg("未知")),
     metric("缩略图缓存", bytes(data.thumbsBytes), data.thumbsBytes),
     metric("活动上传", number(data.activeUploads)),
     metric("预留空间", bytes(data.reservedBytes), data.reservedBytes),
@@ -78,8 +82,12 @@ function renderSummary(root, data) {
     metric("丢弃日志", number(data.droppedEvents)),
   );
   const alert = el("div", "health-notices");
-  alert.dataset.tone = warnings.length ? "notice" : "ok";
-  if (!warnings.length) setText(alert, msg("无待处理告警"));
+  const slotWarning = slots && (slots.protected >= slots.limit
+    ? "受保护的槽位已达上限，生成新概览或裁切图时可能遇到 CACHE_BUSY。"
+    : slots.used >= slots.limit ? "无空闲预热槽位，冷缓存仍可淘汰。" : null);
+  alert.dataset.tone = warnings.length || slotWarning ? "notice" : "ok";
+  if (slotWarning) alert.append(el("span", "", msg(slotWarning)));
+  else if (!warnings.length) setText(alert, msg("无待处理告警"));
   for (const code of warnings) {
     const warning = el("span", "", notices[code] ? msg(notices[code]) : code);
     warning.title = code;
@@ -112,7 +120,7 @@ function renderAudit(root, report) {
   }
 }
 
-function logRow(item) {
+export function logRow(item) {
   const row = el("tr");
   const date = new Date(item.recordedAt);
   const time = el("time", "", clock(date));
@@ -120,6 +128,13 @@ function logRow(item) {
   bind(time, "title", () => date.toLocaleString(languageTag()));
   const event = el("td", "", operations[item.event] ? msg(operations[item.event]) : item.event);
   event.title = item.event;
+  const source = sources[item.source], strategy = strategies[item.strategy];
+  const cache = typeof item.cached === "boolean" && (item.cached ? "缓存命中" : "新生成");
+  if (source || strategy || item.ref || cache) {
+    event.append(el("small", "health-log-detail", () => [
+      source && t(source), strategy && t(strategy), item.ref && "#" + item.ref, cache && t(cache),
+    ].filter(Boolean).join(" · ")));
+  }
   const status = el("span", "health-result", msg(item.ok ? "成功" : "失败"));
   status.dataset.tone = item.ok ? "ok" : "error";
   const outcome = el("td");
@@ -129,8 +144,9 @@ function logRow(item) {
     bind(code, "title", () => errorLabel(item.code, item.code));
     outcome.append(code);
   }
-  row.insertCell().append(time);
-  row.append(event, outcome, el("td", "", number(item.durationMs) + " ms"), el("td", "", bytes(item.bytes)));
+  const timestamp = el("td");
+  timestamp.append(time);
+  row.append(timestamp, event, outcome, el("td", "", number(item.durationMs) + " ms"), el("td", "", bytes(item.bytes)));
   return row;
 }
 

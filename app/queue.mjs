@@ -2,11 +2,15 @@ import { button, el, icon } from "./ui.mjs";
 import { queuePreview } from "./queue-preview.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
 import { bind, msg, setText } from "./i18n.mjs";
-import { pillLabel } from "./pills.mjs";
+import { formatPillLabel, formatQueueName } from "./pills.mjs";
+
+const warmLabels = {
+  warming: msg("预热中"), ready: msg("就绪"), cold: msg("冷回退"), direct: msg("直读"),
+};
 
 // The strip and dialog share a single small URL per live instance. The
 // gallery and viewer may release their own URLs independently at any time.
-export function createQueue({ root, loadImage, remove, open }) {
+export function createQueue({ root, loadImage, remove, open, retryWarm }) {
   const entries = new Map();
   const rail = el("div", "queue-rail");
   const left = button("chevron-left", msg("向左滚动待发送图片"), () => scroll(-1));
@@ -15,7 +19,7 @@ export function createQueue({ root, loadImage, remove, open }) {
   right.className = "queue-arrow queue-right";
   left.hidden = right.hidden = true;
   root.append(rail, left, right);
-  let revealLast = false, dialog, grid;
+  let revealLast = false, dialog, grid, warmPaused = false;
 
   function edges() {
     if (!rail.clientWidth) return;
@@ -54,13 +58,33 @@ export function createQueue({ root, loadImage, remove, open }) {
     const order = el("span", "queue-order");
     cover.append(placeholder, img, order);
     if (item.region) cover.append(el("span", "queue-region", msg("区域 {0}", item.number)));
-    main.append(cover, el("bdi", "queue-name", item.title));
+    const badge = el("span", "queue-warm");
+    cover.append(badge);
+    main.append(cover, el("bdi", "queue-name", () => formatQueueName(item)));
     img.onload = bindPreview(main, item, item.title, () => img.complete && { img, located: entry.located });
-    const label = () => pillLabel(item, item.number);
+    const label = () => formatPillLabel(item);
     const drop = button("x", msg("移除 {0}", label), () => remove(item.key));
     drop.className = "queue-remove";
-    tile.append(main, drop);
+    const retry = el("button", "queue-retry-warm", msg("重试预热"));
+    retry.type = "button";
+    retry.onclick = () => {
+      if (!warmPaused && entry.warm === "cold" && entries.get(item.instanceId) === entry) return retryWarm?.(item.instanceId);
+    };
+    tile.append(main, drop, retry);
     parent.append(tile);
+    function refreshWarm() {
+      const state = entry.warm;
+      const text = warmLabels[state];
+      badge.hidden = !text;
+      badge.setAttribute("data-state", state ?? "");
+      setText(badge, text ?? "");
+      const hint = state === "skip" && item.pixelOpsSupported === false ? msg("此图片不支持预热") : "";
+      bind(main, "title", hint);
+      bind(main, "aria-description", text ?? hint);
+      if ((state !== "cold" || warmPaused) && document.activeElement === retry) main.focus({ preventScroll: true });
+      retry.hidden = state !== "cold";
+      retry.disabled = warmPaused;
+    }
     function refresh() {
       if (order.textContent !== String(entry.index)) {
         order.textContent = String(entry.index);
@@ -73,7 +97,29 @@ export function createQueue({ root, loadImage, remove, open }) {
     }
     img.hidden = true;
     refresh();
-    return { tile, main, refresh };
+    refreshWarm();
+    return { tile, main, refresh, refreshWarm };
+  }
+
+  // Keep only the current presentation on the live entry so a dialog
+  // opened after delivery starts with the same state as the strip.
+  function setWarm(instanceId, state) {
+    const entry = entries.get(instanceId);
+    if (state !== "skip" && !Object.hasOwn(warmLabels, state)) state = undefined;
+    if (!entry || entry.warm === state) return;
+    entry.warm = state;
+    entry.compact.refreshWarm();
+    entry.expanded?.refreshWarm();
+  }
+
+  function setWarmPaused(paused) {
+    const next = Boolean(paused);
+    if (warmPaused === next) return;
+    warmPaused = next;
+    for (const entry of entries.values()) {
+      entry.compact.refreshWarm();
+      entry.expanded?.refreshWarm();
+    }
   }
 
   function expand() {
@@ -164,5 +210,5 @@ export function createQueue({ root, loadImage, remove, open }) {
     dialog?.remove();
     root.replaceChildren();
   }
-  return { render, expand, close, destroy };
+  return { render, setWarm, setWarmPaused, expand, close, destroy };
 }

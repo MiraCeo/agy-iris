@@ -1,7 +1,67 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { auditStatus, createHealth, filterOperations, requestLogPage } from "../app/health.mjs";
+import { auditStatus, createHealth, filterOperations, logRow, renderSummary, requestLogPage } from "../app/health.mjs";
 import { setLocale, t as translate } from "../app/i18n.mjs";
+import { dom, find } from "./app-fixture.mjs";
+
+test("health renders live bilingual crop slots and distinguishes prewarm capacity from CACHE_BUSY", t => {
+  dom(t);
+  t.after(() => setLocale("zh"));
+  const slots = (used, protectedCount) => ({ used, limit: 120, protected: protectedCount, graceMs: 5000 });
+  function check(cropSlots, warnings, zh, en) {
+    renderSummary(document.body, { cropSlots, warnings, cropsBytes: cropSlots ? 1024 : null });
+    const metrics = find(document.body, "health-metrics"), alert = find(document.body, "health-notices");
+    for (const [locale, slotLabel, protectedLabel, unknown, expected] of [
+      ["zh", "缓存槽位", "近 5 秒保护", "未知", zh],
+      ["en", "Cache slots", "Protected (5s)", "Unknown", en],
+    ]) {
+      setLocale(locale);
+      const values = Object.fromEntries(metrics.children.map(row => row.children.map(node => node.textContent)));
+      assert.equal(values[slotLabel], cropSlots ? `${cropSlots.used} / 120` : unknown);
+      assert.equal(values[protectedLabel], cropSlots ? String(cropSlots.protected) : unknown);
+      assert.equal(alert.dataset.tone, expected.length ? "notice" : "ok");
+      assert.deepEqual(alert.children.map(node => node.textContent), expected);
+      if (!expected.length) assert.equal(alert.textContent, locale === "zh" ? "无待处理告警" : "No outstanding warnings");
+    }
+  }
+  check(slots(117, 0), [], [], []);
+  check(slots(120, 119), [], ["无空闲预热槽位，冷缓存仍可淘汰。"], ["No free prewarm slots. Cold files can still be evicted."]);
+  check(slots(121, 120), ["VAULT_LOCK"], ["受保护的槽位已达上限，生成新概览或裁切图时可能遇到 CACHE_BUSY。", "资料库锁占用"],
+    ["Protected slots have reached the limit. New overviews or crops may hit CACHE_BUSY.", "Vault locked"]);
+  check(null, ["CROPS_UNAVAILABLE"], ["无法统计裁切缓存"], ["Cannot measure crop cache"]);
+});
+
+test("activity rows translate diagnostics in the event cell in place and leave legacy rows alone", t => {
+  dom(t);
+  t.after(() => setLocale("zh"));
+  const ref = "a83f21cd";
+  const samples = [
+    [{ event: "overview", source: "prewarm", strategy: "fold", ref, cached: false },
+      "预热 · 折叠 · #a83f21cd · 新生成", "Prewarm · Fold · #a83f21cd · Generated"],
+    [{ event: "crop", source: "mcp", strategy: "crop", ref, cached: true },
+      "MCP · 裁切 · #a83f21cd · 缓存命中", "MCP · Crop · #a83f21cd · Cache hit"],
+    [{ event: "inspect", source: "cli", strategy: "single" }, "CLI · 单图", "CLI · Single"],
+    [{ event: "overview", strategy: "pages" }, "分页", "Pages"],
+    [{ event: "verify", source: "app" }, "App", "App"],
+    [{ event: "note", ref }, "#a83f21cd", "#a83f21cd"],
+    [{ event: "crop", cached: false }, "新生成", "Generated"],
+    [{ event: "reveal" }],
+  ];
+  for (const [item, zh, en] of samples) {
+    setLocale("zh");
+    const row = logRow({ recordedAt: "2026-01-01T00:00:00.000Z", ok: true, durationMs: 1, ...item });
+    document.body.replaceChildren(row);
+    assert.equal(row.children.length, 5);
+    const cell = row.children[1];
+    assert.equal(cell.title, item.event);
+    assert.equal(cell.children.length, zh ? 1 : 0);
+    for (const [locale, expected] of [["zh", zh], ["en", en], ["zh", zh]]) {
+      setLocale(locale);
+      assert.equal(find(cell, "health-log-detail")?.textContent, expected);
+      if (!expected) assert.equal(cell.textContent, locale === "zh" ? "定位原件" : "Reveal original");
+    }
+  }
+});
 
 test("P2-08: the drawer passes the snapshot cursor and never derives an offset from filtered entries", async () => {
   const requests = [];

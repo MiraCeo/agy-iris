@@ -478,6 +478,35 @@ test("verified rows after an overview still reject a corrupt blob, for both path
   }
 });
 
+test("verifyReadOnly and CLI verify audit the same raw state, but only CLI holds .vault.lock", t => {
+  const { vault, img } = sample(t);
+  assert.equal(vault.verifyReadOnly().code, "VAULT_NOT_FOUND");
+  assert.equal(fs.existsSync(vault.root), false);
+  const { sha256 } = vault.ingestFile(img);
+  const locks = t.mock.method(vault, "withLock");
+  const held = [];
+  const audit = vault.audit.bind(vault);
+  t.mock.method(vault, "audit", (...args) => {
+    held.push(fs.existsSync(vault.lockPath));
+    return audit(...args);
+  });
+  const result = vault.verifyReadOnly();
+  assert.equal(result.ok, true);
+  assert.equal(locks.mock.callCount(), 0);
+  assert.deepEqual(vault.verify(), result);
+  assert.equal(locks.mock.callCount(), 1);
+  assert.deepEqual(held, [false, true]);
+  assert.equal(fs.existsSync(vault.lockPath), false);
+
+  const intent = path.join(vault.pendingDir, sha256 + ".json");
+  fs.writeFileSync(intent, "{}");
+  const failed = vault.verifyReadOnly();
+  assert.equal(failed.ok, false);
+  assert.match(failed.errors[0], /Pending error/);
+  assert.equal(fs.readFileSync(intent, "utf8"), "{}");
+  assert.equal(locks.mock.callCount(), 1);
+});
+
 test("a live writer keeps its lock beyond 30s; a timed-out writer can retry after release", (t) => {
   const { vault, img } = sample(t);
   const { sha256 } = vault.ingestFile(img);
@@ -567,6 +596,45 @@ test("cross-process concurrent writes preserve all observations under vault lock
   }
 });
 
+test("readCropUsage counts top-level bytes and managed slots in one pass with a strict 5s grace", t => {
+  const { vault } = sample(t);
+  const empty = { used: 0, limit: vault.maxCrops, protected: 0, graceMs: 5000 };
+  assert.deepEqual(vault.readCropUsage(), { cropsBytes: 0, cropSlots: empty });
+  assert.equal(fs.existsSync(vault.root), false);
+  vault.ensureLayout();
+  const sha = "a".repeat(64);
+  const dir = vault.cropsDir;
+  const now = 1_700_000_005_000;
+  let bytes = 0;
+  const add = (name, age) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, name);
+    bytes += name.length;
+    const ts = new Date(now - age);
+    fs.utimesSync(file, ts, ts);
+  };
+  const nested = path.join(dir, sha + "_c_v4_folder.png");
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, sha + "_ov_v4_nested.png"), "ignored");
+  for (const name of ["manual.png", sha + "_ov_v4_X.png.sha256", ".temp.tmp",
+    sha + "_c_v4_.png", sha + "_c_v4_bad-name.png", sha.toUpperCase() + "_ov_v3_X.png"]) add(name, 1);
+  assert.deepEqual(vault.readCropUsage(now), { cropsBytes: bytes, cropSlots: empty });
+
+  for (const [name, age, used, protectedCount] of [
+    ["_c_v3_1_2_3x4.png", 4999, 1, 1], // corrupt, no companion
+    ["_ov_v4_X.png", 5000, 2, 1],
+    ["_ov_v4_cold.png", 60_000, 3, 1],
+    ["_c_v4_future.png", -1000, 4, 2],
+  ]) {
+    add(sha + name, age);
+    const scan = t.mock.method(fs, "readdirSync");
+    const result = vault.readCropUsage(now);
+    scan.mock.restore();
+    assert.equal(scan.mock.callCount(), 1);
+    assert.deepEqual(result, { cropsBytes: bytes, cropSlots: { ...empty, used, protected: protectedCount } });
+  }
+});
+
 test("pruneCrops tolerates concurrent removal and protects the active batch and unmanaged files", (t) => {
   const tmp = makeTempDir();
   try {
@@ -588,8 +656,8 @@ test("pruneCrops tolerates concurrent removal and protects the active batch and 
     // A second client cleaned one file after readdir but before stat.
     const vanished = path.join(vault.cropsDir, `${sha}_c_v1_4_0_10x10.png`);
     fs.writeFileSync(vanished, "stale");
-    const stat = fs.statSync;
-    t.mock.method(fs, "statSync", (p, ...args) => {
+    const stat = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", (p, ...args) => {
       if (p === vanished && fs.existsSync(p)) fs.unlinkSync(p);
       return stat(p, ...args);
     });
@@ -603,6 +671,31 @@ test("pruneCrops tolerates concurrent removal and protects the active batch and 
     assert.equal(fs.existsSync(managed[3]), true);
     assert.equal(fs.existsSync(managed[1]), false);
     assert.equal(fs.existsSync(managed[2]), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P2-03 & P2-04: crops/ symlink fails canPrewarm consistently, and corrupt crops/ does not break checkCrops:false index read", () => {
+  const tmp = makeTempDir();
+  try {
+    const vault = new IrisVault(path.join(tmp, "vault"));
+    vault.ensureLayout();
+    const target = path.join(tmp, "outside.txt");
+    fs.writeFileSync(target, "x");
+    const link = path.join(vault.cropsDir, "other.tmp");
+    let linked = true;
+    try { fs.symlinkSync(target, link, "file"); }
+    catch { linked = false; }
+    if (linked) {
+      assert.equal(vault.readCropUsage().cropSlots, null);
+      assert.throws(() => vault.canPrewarm(), /Unsafe vault node/);
+      fs.unlinkSync(link);
+    }
+    fs.rmSync(vault.cropsDir, { recursive: true, force: true });
+    fs.writeFileSync(vault.cropsDir, "not a directory");
+    assert.deepEqual(vault.loadIndexRaw({ checkCrops: false }).items, {});
+    assert.equal(vault.readCropUsage().cropSlots, null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

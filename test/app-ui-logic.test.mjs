@@ -3,7 +3,7 @@ import { File } from "node:buffer";
 import { createHash, randomBytes, webcrypto } from "node:crypto";
 import test from "node:test";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "../app/coords.mjs";
-import { makePill, pillLabel, PillSet } from "../app/pills.mjs";
+import { formatPillLabel, formatQueueName, makePill, MAX_LABEL_POINTS, pillLabel, PillSet } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
 import { createCapture, monitorConsumption } from "../app/capture.mjs";
 import { createViewer } from "../app/viewer.mjs";
@@ -98,16 +98,129 @@ function drafts(updateModelContext, options = {}) {
   return pills;
 }
 
-test("pills: human labels use sanitized title precedence and truncate without splitting Unicode", () => {
-  const input = { ...sourcePill, userTitle: " \n  文\u202e本\u0000\t ", aiTitle: "AI", originalName: "上传.png" };
-  assert.equal(pillLabel(input), "🖼 文 本");
+const screenshot = {
+  sha256: "a83f21cd439e".padEnd(64, "0"), image: { width: 1920, height: 1080 },
+  originalName: "image.png", pixelOpsSupported: true,
+};
+const hostLabel = block => block._meta["com.google.antigravity/ui"].label;
+
+test("pills: sanitize titles before ranking, but never demote explicit filename-like user or AI titles", () => {
+  const input = { ...sourcePill, userTitle: " \n 文\u202e本\u0000\t A\u2028B\u2029C ", aiTitle: "AI", originalName: "上传.png" };
+  assert.equal(pillLabel(input), "🖼 文 本 A B C");
   assert.equal(pillLabel({ ...input, userTitle: "\0\u009F" }, 1), "▣ AI · 区域1");
-  assert.equal(pillLabel({ ...sourcePill, originalName: "原名" }), "🖼 原名");
-  assert.equal(pillLabel(sourcePill), "🖼 图像.png");
-  assert.equal(pillLabel({ ...sourcePill, originalNames: [] }), "🖼 111111111111");
-  const long = pillLabel({ ...input, userTitle: "📸".repeat(100) }, 2);
-  assert.equal([...long].length, 48);
-  assert.match(long, /^▣ 📸+… · 区域2$/u);
+  assert.equal(pillLabel({ ...input, userTitle: " \n\t ", aiTitle: "\u2066 " }), "🖼 上传.png");
+  for (const [fields, title] of [
+    [{ userTitle: "\t image.png\n", aiTitle: "AI" }, "image.png"],
+    [{ userTitle: "\u200b", aiTitle: " \nScreenshot\u202e(1).png " }, "Screenshot (1).png"],
+  ]) {
+    const pill = makePill({ ...sourcePill, ...fields }, pixelBox, 2);
+    assert.equal(pill.label, "▣ " + title + " · 区域2");
+    assert.equal(formatPillLabel(pill), pill.label);
+    assert.equal(formatQueueName(pill), title);
+  }
+});
+
+test("pills: search all original names before title, then distinguish placeholders from no name", () => {
+  const row = { ...screenshot, originalNames: ["clipboard.png", "  payment-error.png ", "third.png"], title: "other" };
+  assert.equal(pillLabel({ ...row, originalName: "first.png" }), "🖼 first.png");
+  assert.equal(pillLabel(row), "🖼 payment-error.png");
+  assert.equal(pillLabel({ ...row, originalNames: ["\n", "pasted.gif"] }), "🖼 other");
+  assert.equal(pillLabel({ ...row, originalNames: [], title: "screenshot.png" }), "🖼 图片 #a83f21cd · 1920×1080");
+  const missing = { ...screenshot, originalName: " ", originalNames: [null, "\t"], title: "\u202e", shortId: "ignored" };
+  assert.equal(pillLabel(missing), "🖼 a83f21cd439e");
+  assert.equal(makePill(missing, pixelBox, 4).label, "▣ a83f21cd439e · 区域4");
+});
+
+test("pills: only exact image placeholders and timestamp-only OS screenshots get a smart name", () => {
+  for (const originalName of [
+    "image.png", "IMAGE (1).JPG", "image-2.jpeg", "image_3.WebP", "pasted.gif", "pasted (1).bmp", "pasted-2.heic",
+    "clipboard.heif", "clipboard (1).tif", "clipboard-2.tiff", "screenshot.avif", "Screenshot (1).PNG", "screenshot-2.png",
+    "Screenshot 2026-12-25 183015.png", "Screenshot_20261225_183015.png", "Screenshot 2026-12-25 at 18.30.15.png",
+    "Screenshot 2026-12-25 at 6.30.15 PM.png", "Pasted image 20261225183015.png",
+    "屏幕截图 2026-12-25 183015.png", "屏幕截图(1).png", "屏幕截图 (1).png", "截屏2026-12-25 18.30.15.png",
+  ]) {
+    const pill = makePill({ ...screenshot, originalName });
+    assert.equal(pill.title, originalName);
+    assert.equal(pill.label, "🖼 图片 #a83f21cd · 1920×1080", originalName);
+  }
+  for (const title of [
+    "screenshot-payment-error.png", "image-processing-pipeline.png", "clipboard-history-design.jpg",
+    "Screenshot_登录失败_20261225.png", "IMG_4821.jpg", "图像.png", "payment-error.png",
+    "image", "screenshot.svg", "image.png.txt", "Screenshot 2026-12-25 183015 draft.png", "my-image.png",
+  ]) assert.equal(pillLabel({ ...screenshot, title }), "🖼 " + title);
+});
+
+test("pills: 59/60/61 Unicode points include the icon, spaces, ellipsis and localized multi-digit suffix", t => {
+  t.after(() => setLocale("zh"));
+  assert.equal(MAX_LABEL_POINTS, 60);
+  for (const locale of ["zh", "en"]) {
+    setLocale(locale);
+    for (const [region, prefix, suffix] of [
+      [null, "🖼 ", ""], [pixelBox, "▣ ", locale === "zh" ? " · 区域12" : " · Region 12"],
+    ]) {
+      const fixed = Array.from(prefix + suffix).length;
+      for (const length of [59, 60, 61]) {
+        const title = "📸".repeat(length - fixed);
+        const pill = makePill({ ...sourcePill, userTitle: "\n" + title + "\u202e" }, region, 12);
+        const body = length > 60 ? "📸".repeat(59 - fixed) + "…" : title;
+        assert.equal(pill.title, title);
+        assert.equal(pill.label, prefix + body + suffix);
+        assert.equal(Array.from(pill.label).length, Math.min(length, 60));
+        assert.equal(formatQueueName(pill), body);
+      }
+    }
+  }
+});
+
+test("pills: eight consecutive image.png uploads of the same size differ before their resolution", async () => {
+  const sent = [], names = [];
+  const pills = drafts(({ content }) => sent.push(content));
+  for (let i = 0; i < 8; i++) {
+    const id = "a83f21c" + i;
+    names.push("图片 #" + id + " · 1920×1080");
+    assert.equal(await pills.add({ ...screenshot, sha256: id.padEnd(64, "0") }), "attached");
+  }
+  assert.deepEqual(pills.items.map(formatQueueName), names);
+  assert.deepEqual(sent.at(-1).map(hostLabel), names.map(name => "🖼 " + name));
+});
+
+test("pills: locale changes stay local until the next edit; re-adding a region changes only display metadata", async t => {
+  t.after(() => setLocale("zh"));
+  const calls = [], box = { x: 10, y: 20, w: 680, h: 420 };
+  const pills = drafts(({ content }) => calls.push(content));
+  await pills.add(screenshot);
+  await pills.add(screenshot, box);
+  const [whole, crop] = pills.items;
+  assert.deepEqual(calls.at(-1).map(hostLabel), ["🖼 图片 #a83f21cd · 1920×1080", "▣ 图片 #a83f21cd · 680×420 · 区域1"]);
+  setLocale("en");
+  await tick();
+  assert.equal(calls.length, 2);
+  await pills.add({ ...screenshot, aiTitle: "image.png" }, pixelBox);
+  assert.deepEqual(calls.at(-1).map(hostLabel),
+    ["🖼 Image #a83f21cd · 1920×1080", "▣ Image #a83f21cd · 680×420 · Region 1", "▣ image.png · Region 2"]);
+  await pills.remove(crop.key);
+  await pills.add(screenshot, box);
+  assert.notEqual(pills.items.at(-1).instanceId, crop.instanceId);
+  assert.equal(hostLabel(calls.at(-1).at(-1)), "▣ Image #a83f21cd · 680×420 · Region 3");
+  assert.equal(calls.at(-1)[0].text, whole.text);
+  assert.equal(calls.at(-1).at(-1).text, crop.text);
+  assert.equal(crop.text, "[agy-iris] Original 0-based unrotated pixels.\nref=" + screenshot.sha256 +
+    '\niris_crop boxes=[{"x":10,"y":20,"w":680,"h":420}]');
+});
+
+test("pills: an intervening ROI during duplicate preflight renumbers the original box, not a preview tile", async () => {
+  const sent = [], server = watermarks();
+  const pills = drafts(({ content }) => sent.push(content), { readConsumption: server.read });
+  const source = { ...sourcePill, originalNames: ["image.png"] };
+  const box = { x: 0, y: 0, w: 8100, h: 400 };
+  await pills.add(source, box);
+  server.delivered.set(pills.items[0].key, server.start());
+  const readd = pills.add(source, box);
+  const other = pills.add(source, pixelBox);
+  await Promise.all([readd, other]);
+  const expected = ["▣ 图片 #11111111 · 99×15 · 区域2", "▣ 图片 #11111111 · 8100×400 · 区域3"];
+  assert.deepEqual(pills.items.map(item => item.label), expected);
+  assert.deepEqual(sent.at(-1).map(hostLabel), expected);
 });
 
 test("pills: model text is exact; only the SHA and validated original coordinates reach the body", () => {

@@ -10,6 +10,8 @@ const MAX_EVENT_BYTES = 1024;
 const CURRENT = "iris.jsonl", PREVIOUS = "iris.1.jsonl", LOCK = ".writer.lock";
 const events = new Set(["inspect", "overview", "crop", "note", "ingest.commit", "ingest.cancel",
   "reveal", "verify", "recover", "rebuild-index"]);
+const sources = new Set(["mcp", "cli", "app", "prewarm"]);
+const strategies = new Set(["single", "fold", "pages", "crop"]);
 const codes = new Set([
   "ENOENT", "EACCES", "EPERM", "EBUSY", "ENOSPC", "EINVAL", "EIO", "FAILED", "INVALID_PARAMS",
   "LOCK_RECOVERY_REQUIRED", "OUTPUT_EXPIRED", "INSPECT_FAILED", "RENDER_FAILED", "PARTIAL", "PENDING_RECOVERY",
@@ -23,18 +25,59 @@ const codes = new Set([
   "TRANSPORT_FAILED", "VAULT_BUSY", "UPLOAD_TRUNCATED",
 ]);
 export let droppedEvents = 0;
-// An App health audit must not even repair a torn log line. Queue its small
-// event until the next regular writer in the same physical vault.
-const deferred = [];
+// Neither an App audit nor prewarm may touch logs/. Bound them independently
+// so speculative work cannot crowd out audits; preserve their enqueue order.
+const deferredVerify = [], deferredPrewarm = [];
+let sequence = 0;
 const count = n => Number.isSafeInteger(n) && n >= 0;
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-function project({ id, recordedAt, event, ok, code, durationMs, bytes }) {
+function project({ id, recordedAt, event, ok, code, durationMs, bytes, ref, source, cached, strategy }) {
   if (!events.has(event) || typeof ok !== "boolean" || !count(durationMs) ||
       typeof recordedAt !== "string" || !Number.isFinite(Date.parse(recordedAt)) ||
       new Date(recordedAt).toISOString() !== recordedAt) throw new Error("Invalid log event");
   return { ...(typeof id === "string" && uuid.test(id) && { id }), recordedAt, event, ok, durationMs, ...(count(bytes) && { bytes }),
-    ...(!ok && { code: codes.has(code) ? code : "FAILED" }) };
+    ...(!ok && { code: codes.has(code) ? code : "FAILED" }),
+    ...(typeof ref === "string" && /^[a-f0-9]{8}$/.test(ref) && { ref }),
+    ...(sources.has(source) && { source }),
+    ...(typeof cached === "boolean" && { cached }),
+    ...(strategies.has(strategy) && { strategy }) };
+}
+
+function cacheStatus(parts) {
+  if (!Array.isArray(parts) || !parts.length) return;
+  let hit = true;
+  for (const part of parts) {
+    if (typeof part?.cached !== "boolean") return;
+    if (!part.cached) hit = false;
+  }
+  return hit;
+}
+
+// Only call with resolved business results, never arguments or exceptions.
+// MCP has raw inspect rows here; CLI has the unabridged inspect report.
+export function resultDiagnostics(event, result) {
+  const rows = event === "inspect" ? (Array.isArray(result) ? result : result?.items) : null;
+  const item = event === "inspect" ? (rows?.length === 1 ? rows[0] : null) : result;
+  if (!item || item.error || !["inspect", "overview", "crop", "note", "ingest.commit", "reveal"].includes(event)) return {};
+  const out = {};
+  if (typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256)) out.ref = item.sha256.slice(0, 8);
+  else if (typeof item.shortId === "string" && /^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(item.shortId)) out.ref = item.shortId.slice(0, 8);
+
+  let cached;
+  if (event === "crop") {
+    out.strategy = "crop";
+    cached = cacheStatus(item.crops);
+  } else if (event === "overview" || event === "inspect") {
+    const inspect = event === "inspect";
+    if ((inspect ? item.overviewStrategy : item.strategy) === "direct-blob") return out;
+    const layout = inspect ? item.overviewLayout : item.layout;
+    if (layout !== "single" && layout !== "fold" && layout !== "pages") return out;
+    out.strategy = layout;
+    cached = inspect ? item.overviewCached : layout === "pages" ? cacheStatus(item.pages) : item.cached;
+  }
+  if (typeof cached === "boolean") out.cached = cached;
+  return out;
 }
 
 function logFile(vault, name) {
@@ -60,7 +103,9 @@ function repairTail(file, size) {
   }
 }
 
-export function recordOperation(vault, event, { started, finished, ok = true, code, bytes, defer = false } = {}) {
+export function recordOperation(vault, event, {
+  started, finished, ok = true, code, bytes, defer = false, ref, source, cached, strategy,
+} = {}) {
   if (!events.has(event)) return;
   try {
     // Failed reads and verification of a nonexistent vault must not initialize it.
@@ -68,12 +113,13 @@ export function recordOperation(vault, event, { started, finished, ok = true, co
         (!checkNode(vault.directory(vault.blobsDir), "dir") && !checkNode(vault.directory(vault.uploadsDir), "dir"))) return;
     const durationMs = started === undefined ? 0 : Math.max(0, Math.round((finished ?? performance.now()) - started));
     const line = JSON.stringify(project({
-      id: randomUUID(), recordedAt: new Date().toISOString(), event, ok, code, durationMs, bytes,
+      id: randomUUID(), recordedAt: new Date().toISOString(), event, ok, code, durationMs, bytes, ref, source, cached, strategy,
     })) + "\n";
     if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error("Log event too large");
-    if (defer) {
-      if (deferred.length >= 32) { deferred.shift(); droppedEvents++; }
-      deferred.push({ key: vault.physicalKey, line });
+    if (defer || source === "prewarm") {
+      const queue = source === "prewarm" ? deferredPrewarm : deferredVerify;
+      if (queue.length >= 32) { queue.shift(); droppedEvents++; }
+      queue.push({ key: vault.physicalKey, line, order: sequence++ });
       return;
     }
     const dir = vault.directory(vault.logsDir, true);
@@ -82,11 +128,14 @@ export function recordOperation(vault, event, { started, finished, ok = true, co
     try {
       const current = logFile(vault, CURRENT), previous = logFile(vault, PREVIOUS);
       const size = repairTail(current.file, current.size);
-      const lines = deferred.filter(row => row.key === vault.physicalKey).map(row => row.line).join("") + line;
+      const lines = [...deferredVerify, ...deferredPrewarm].filter(row => row.key === vault.physicalKey)
+        .sort((a, b) => a.order - b.order).map(row => row.line).join("") + line;
       if (size + Buffer.byteLength(lines) > MAX_LOG_BYTES) fs.renameSync(current.file, previous.file);
       fs.appendFileSync(current.file, lines);
-      for (let i = deferred.length - 1; i >= 0; i--) {
-        if (deferred[i].key === vault.physicalKey) deferred.splice(i, 1);
+      for (const queue of [deferredVerify, deferredPrewarm]) {
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (queue[i].key === vault.physicalKey) queue.splice(i, 1);
+        }
       }
     } finally {
       fs.rmdirSync(vault.directory(lock));
@@ -96,15 +145,16 @@ export function recordOperation(vault, event, { started, finished, ok = true, co
   }
 }
 
-export function recordResult(vault, event, started, result, error, defer = false) {
+export function recordResult(vault, event, started, result, error, opts = false) {
   if (!events.has(event) || error?.details?.lockReleased === false || result?.lockReleased === false) return;
+  const { source, ref, cached, strategy, defer = false } = typeof opts === "boolean" ? { defer: opts } : opts;
   const failed = result?.items?.find(item => item.error || item.code);
   const ok = !error && !result?.failed && !result?.partial && result?.ok !== false &&
     result?.indexUpdated !== false && !result?.pendingRecovery;
   const bytes = result?.bytes ?? result?.totalBytes ?? result?.items?.reduce((n, item) => n + (item.bytes ?? 0), 0);
   const code = error?.details?.code ?? error?.code ?? result?.code ?? failed?.code ??
     (result?.pendingRecovery ? "PENDING_RECOVERY" : result?.partial ? "PARTIAL" : "FAILED");
-  recordOperation(vault, event, { started, ok, bytes, code, defer });
+  recordOperation(vault, event, { started, ok, bytes, code, defer, ref, source, cached, strategy });
 }
 
 // A concurrent rotation can otherwise make current appear again as previous.
