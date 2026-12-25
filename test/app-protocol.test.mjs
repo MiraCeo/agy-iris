@@ -98,7 +98,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
       assert.equal(handshake.protocolVersion, version);
       assert.equal(!!handshake.capabilities.resources, enabled);
       assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
-      assert.equal(tools.length, enabled ? 18 : 5);
+      assert.equal(tools.length, enabled ? 19 : 5);
       const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
       if (modern) assert.equal(batch.error.code, -32600);
       else {
@@ -113,11 +113,11 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   }
 });
 
-test("P0-01: locked MCP core schema accepts the complete 18-tool wire result and rejects a bare open schema", () => {
+test("P0-01: locked MCP core schema accepts the complete 19-tool wire result and rejects a bare open schema", () => {
   for (const extensions of [standard, both]) {
     const { run } = session(extensions);
     const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
-    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 18);
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 19);
     raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
     assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
   }
@@ -153,8 +153,8 @@ test("the App list schema keeps groupBy and the epoch guard optional, without ch
 test("entrypoints do not leak between clients, resource is exact bundled text or explicit hot override", async t => {
   const { run, call, tmp, tools } = setup(t);
   const apps = tools.filter(tool => tool._meta);
-  assert.equal(apps.length, 13);
-  assert.equal(new Set(apps.map(tool => tool.name)).size, 13);
+  assert.equal(apps.length, 14);
+  assert.equal(new Set(apps.map(tool => tool.name)).size, 14);
   assert.equal(apps[0].name, "iris_app_open");
   assert.ok(apps.some(t => t.name === "iris_app_settings"));
   assert.ok(apps.every(t => t.name.startsWith("iris_app_") && !/delete|edit/.test(t.name)));
@@ -168,7 +168,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.3.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.3.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -230,6 +230,58 @@ test("P2-05: strict App schemas reject forged arguments and never fall back to C
   // Positive control: the same session's model route must trip this spy.
   assert.equal(run(tool(4, "iris_index", { query: "sample" })).result.isError, false);
   assert.equal(modelSearch.mock.callCount(), 1);
+});
+
+test("dedicated prewarm control is gated, strict, bounded and never takes a queued read slot", async t => {
+  const { vault, tools } = setup(t);
+  const { handlePayload: run, closePrewarm } = createMcpHandler({ queueRead: () => assert.fail("read slot") });
+  t.after(closePrewarm);
+  run(init()); run(ready);
+  const open = (await run(app("open", {}))).result;
+  assert.deepEqual(open._meta, { "agy-iris/prewarm": 1 });
+  assert.ok(size(open.structuredContent) <= 512 && !("vaultDir" in open.structuredContent.data));
+  const spec = tools.at(-1);
+  assert.equal(spec.name, "iris_app_prewarm");
+  assert.deepEqual(spec._meta.ui.visibility, ["app"]);
+  assert.equal(spec.annotations.readOnlyHint, false);
+  assert.deepEqual(spec.inputSchema.required, ["vaultEpoch", "paneId", "revision", "items"]);
+  const whole = { sha256: "a".repeat(64), region: null };
+  const region = { x: 2, y: 3, w: 1900, h: 900 };
+  const args = { vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision: 1,
+    items: Array(4).fill([whole, { ...whole, region }]).flat() };
+  for (const bad of [
+    ...Object.keys(args).map(key => Object.fromEntries(Object.entries(args).filter(([k]) => k !== key))),
+    ...[{ paneId: "../x" }, { vaultEpoch: 0 }, { revision: 1.5 }, { revision: 2 ** 53 },
+      { items: Array(9).fill(whole) }, { vaultDir: vault.root }, { filename: "out.png" }, { conversationId: "A" },
+      { maxSide: 10 }, { layout: "auto" }].map(patch => ({ ...args, ...patch })),
+    ...[{ sha256: whole.sha256 }, { ...whole, sha256: whole.sha256.toUpperCase() }, { ...whole, path: "x" },
+      { ...whole, region: { ...region, x: -1 } }, { ...whole, region: { ...region, label: "x" } }]
+      .map(item => ({ ...args, items: [item] })),
+  ]) assert.equal((await run(app("prewarm", bad))).error.code, -32602);
+  assert.equal((await run(tool("x".repeat(4096), spec.name, args))).error.code, -32602);
+  const stale = await run(app("prewarm", { ...args, vaultEpoch: 2 }));
+  assert.equal(stale.result.structuredContent.error.code, "VAULT_CHANGED");
+  for (const snapshot of [args, { ...args, items: [], revision: 2 }]) {
+    const { result } = await run(app("prewarm", snapshot));
+    assert.deepEqual(result, { content: [], structuredContent: { ok: true, data: { accepted: true } } });
+    assert.ok(size(result.structuredContent) <= 256);
+  }
+  assert.equal(fs.existsSync(vault.root), false);
+});
+
+test("prewarm stdio request budget includes the original UTF-8 envelope and whitespace", async t => {
+  const { vault } = setup(t);
+  const request = JSON.stringify(app("prewarm", {
+    vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision: 1, items: [],
+  }, "中文"));
+  const exact = request + " ".repeat(4096 - Buffer.byteLength(request));
+  const input = Readable.from([[JSON.stringify(init()), JSON.stringify(ready), exact, exact + " "].join("\n") + "\n"]);
+  const output = new Writable({ write(chunk, _, done) { replies.push(JSON.parse(chunk.toString())); done(); } });
+  const replies = [];
+  await startStdioServer({ input, output, vaultDir: vault.root });
+  assert.ok(replies.some(reply => reply.result?.structuredContent?.data.accepted));
+  assert.ok(replies.some(reply => reply.error?.code === -32602));
+  assert.equal(fs.existsSync(vault.root), false);
 });
 
 test("consumption validates an exact 0..8 item projection and binds the host without touching the archive", async t => {
@@ -600,7 +652,7 @@ test("P1-F02: committed note plus failed vault unlock and receipt write forbids 
   assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "committing");
 });
 
-test("P2-R01: all twelve non-entry App tools round-trip long escaped ids without masking upload receipts", async t => {
+test("P2-R01: twelve non-entry tools without a request cap round-trip long ids without masking receipts", async t => {
   const { run } = setup(t);
   const seen = new Set();
   const idPrefix = '长"\\'.repeat(1600);

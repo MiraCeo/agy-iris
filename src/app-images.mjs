@@ -21,75 +21,173 @@ function failure(code) {
 // A single process-wide cold lane. Queue metadata only, not blobs, and keep
 // the worker referenced until the last outstanding response has arrived.
 const queue = [];
-let worker, idleTimer, retiring = false;
+let worker, idleTimer, running, retiring = false, generation = 0, sequence = 0;
 
 function retire() {
-  // Don't create the next worker until this one really exits. New arrivals
-  // during terminate() stay queued, and are not failures of the old worker.
+  if (retiring) return;
   retiring = true;
-  void worker.terminate();
+  clearTimeout(idleTimer);
+  void worker.terminate(); // Only exit may dispatch the replacement.
 }
 
 function startWorker() {
   const thread = new Worker(new URL("./image-worker.mjs", import.meta.url), { execArgv: [] });
-  thread.once("error", () => { /* exit follows; settle exactly once there */ });
+  generation++;
+  thread.once("error", () => { /* exit settles the job */ });
   thread.once("exit", () => {
+    if (worker !== thread) return;
     clearTimeout(idleTimer);
     worker = undefined;
-    if (!retiring) queue.shift()?.reject(failure("RENDER_FAILED"));
+    running?.reject(failure("RENDER_FAILED"));
+    running = undefined;
     retiring = false;
-    if (queue.length) dispatch();
+    dispatch();
   });
-  thread.on("message", ({ chunk, totalBytes, header, error }) => {
-    const pending = queue.shift();
-    if (error) pending.reject(failure(error));
-    else if (header) pending.resolve(header);
-    else pending.resolve({ chunk: Buffer.from(chunk.buffer), totalBytes });
-    if (queue.length) return dispatch();
-    thread.unref();
-    idleTimer = setTimeout(() => {
-      if (!queue.length && worker === thread && !retiring) retire();
-    }, 30_000).unref();
+  thread.on("message", message => {
+    const entry = running;
+    if (!entry || retiring || worker !== thread || message.workerGeneration !== generation ||
+        message.jobId !== entry.jobId || message.jobType !== entry.jobType) return;
+    const { chunk, totalBytes, header, error, index, digest } = message;
+    try {
+      if (error) entry.reject(failure(error));
+      else if (entry.jobType === "prewarm") {
+        if (index !== entry.index) throw failure("RENDER_FAILED");
+        // One PNG crosses the worker boundary at a time. No new tile is
+        // allocated until this one's synchronous publish has returned.
+        entry.publishing = true;
+        try {
+          entry.publish(entry.job.artifacts[index], Buffer.from(chunk.buffer), digest);
+        } finally {
+          entry.publishing = false;
+        }
+        if (running !== entry || retiring) return;
+        const workerStillHolding = entry.index + 1 < entry.job.artifacts.length;
+        const next = entry.nextIndex ? entry.nextIndex(entry.index + 1) : entry.index + 1;
+        if (next >= 0 && next < entry.job.artifacts.length) {
+          if (entry.signal?.aborted && entry.priority === 3) {
+            if (workerStillHolding) {
+              thread.postMessage({ workerGeneration: generation, jobId: entry.jobId,
+                jobType: entry.jobType, cancel: true });
+            }
+            entry.reject(entry.signal.reason);
+          } else if (entry.priority === 3 && queue.some(e => e.priority < 3)) {
+            if (workerStillHolding) {
+              thread.postMessage({ workerGeneration: generation, jobId: entry.jobId,
+                jobType: entry.jobType, cancel: true });
+            }
+            entry.reject(failure("PREEMPTED"));
+          } else {
+            entry.index = next;
+            thread.postMessage({ workerGeneration: generation, jobId: entry.jobId,
+              jobType: entry.jobType, next });
+            return;
+          }
+        } else {
+          if (workerStillHolding) {
+            thread.postMessage({ workerGeneration: generation, jobId: entry.jobId,
+              jobType: entry.jobType, cancel: true });
+          }
+          entry.resolve();
+        }
+      } else if (header) entry.resolve(header);
+      else entry.resolve({ chunk: Buffer.from(chunk.buffer), totalBytes });
+    } catch (err) {
+      entry.reject(err);
+      retire(); // discard any held decode as well as unacknowledged tiles
+      return;
+    }
+    running = undefined;
+    dispatch();
   });
   return thread;
 }
 
 function dispatch() {
+  if (retiring || running) return;
   clearTimeout(idleTimer);
-  try {
-    worker ??= startWorker();
-    worker.ref();
-    if (retiring) return;
-    queue[0].sent = true;
-    worker.postMessage(queue[0].job);
-  } catch {
-    queue.shift().reject(failure("RENDER_FAILED"));
-    if (worker) retire();
-    else if (queue.length) dispatch();
+  while (queue.length) {
+    // Stable within each tier. A model can promote an already queued job.
+    queue.sort((a, b) => a.priority - b.priority);
+    const entry = queue.shift();
+    try {
+      if (entry.beforeStart && !entry.beforeStart()) {
+        entry.resolve();
+        continue;
+      }
+      if (entry.signal?.aborted && entry.priority === 3) {
+        entry.reject(entry.signal.reason);
+        continue;
+      }
+      // If beforeStart() demoted this entry (e.g. its joined slice was already
+      // cached externally), yield to any higher-priority work now waiting.
+      if (queue.some(other => other.priority < entry.priority)) {
+        queue.push(entry);
+        continue;
+      }
+      worker ??= startWorker();
+      worker.ref();
+      running = entry;
+      worker.postMessage({ ...entry.job, workerGeneration: generation,
+        jobId: entry.jobId, jobType: entry.jobType });
+      return;
+    } catch (err) {
+      entry.reject(err);
+      if (running) return retire();
+    }
+  }
+  if (worker) {
+    worker.unref();
+    idleTimer = setTimeout(() => {
+      if (worker && !running && !queue.length) retire();
+    }, 30_000).unref();
   }
 }
 
-async function enqueue(job, signal) {
+function schedule(job, signal, priority, hooks) {
   signal?.throwIfAborted();
-  if (queue.length >= 100) throw failure("IMAGE_BUSY");
-  let cancel;
-  try {
-    return await new Promise((resolve, reject) => {
-      const entry = { job, resolve, reject, sent: false };
-      cancel = () => {
-        // A running job still owns the next worker message. Leave its slot
-        // in place, but discard the reply instead of resolving another job.
-        const index = queue.indexOf(entry);
-        if (index >= 0 && !entry.sent) queue.splice(index, 1);
-        reject(signal.reason);
-      };
-      signal?.addEventListener("abort", cancel, { once: true });
-      queue.push(entry);
-      if (queue.length === 1) dispatch();
+  const basePriority = priority;
+  const jobType = hooks ? "prewarm" : job.probe ? "probe" : job.tier;
+  const entry = { job, signal, priority, jobType, jobId: ++sequence, index: 0, publishing: false, ...hooks };
+  const promise = new Promise((resolve, reject) => Object.assign(entry, { resolve, reject }));
+  const cancel = () => {
+    if (entry.priority === 0) return;
+    const index = queue.indexOf(entry);
+    if (index >= 0) queue.splice(index, 1);
+    if (entry.publishing) return;
+    // Non-speculative responses still own their slot after cancellation.
+    if (running === entry && entry.priority === 3) retire();
+    entry.reject(signal.reason);
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
+  queue.push(entry);
+  const promote = () => {
+    entry.priority = 0;
+    // One crop request may join several jobs in reverse queue order.
+    // Promote every match before deciding whether to preempt the runner.
+    queueMicrotask(() => {
+      if (queue.includes(entry) && running?.priority === 3) retire();
     });
-  } finally {
-    signal?.removeEventListener("abort", cancel);
-  }
+  };
+  const demote = () => {
+    if (entry.priority !== 0) return;
+    entry.priority = basePriority;
+    if (entry.publishing) return;
+    if (signal?.aborted) return cancel();
+    if (running === entry && queue.some(e => e.priority < entry.priority)) retire();
+  };
+  if (priority === 1 && running?.priority === 3) retire();
+  dispatch();
+  return { promise: promise.finally(() => signal?.removeEventListener("abort", cancel)), promote, demote };
+}
+
+export function enqueuePrewarm(job, signal, hooks) {
+  return schedule(job, signal, 3, hooks);
+}
+
+async function enqueue(job, signal) {
+  // Background jobs have their own, smaller bound; preserve all App slots.
+  if (queue.filter(e => !e.publish).length + Number(!!running && !running.publish) >= 100) throw failure("IMAGE_BUSY");
+  return schedule(job, signal, job.tier === "thumb" ? 2 : 1).promise;
 }
 
 function coalesce(key, signal, start) {

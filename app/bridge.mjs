@@ -3,13 +3,16 @@ import { t } from "./i18n.mjs";
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
 export function createCaller(app) {
-  let active = 0, sampling = 0, latestOpen = 0, openError;
+  let active = 0, sampling = 0, latestOpen = 0, openError, warming = false;
   // Every host notification is a separate identity sample. Admit those
   // first, preserving FIFO order within each class and the same four slots.
-  const priority = new Set(), normal = new Set();
+  const priority = new Set(), normal = new Set(), control = new Set();
   function pump() {
-    while (active < 4 && (priority.size || normal.size)) {
-      const waiting = priority.size ? priority : normal;
+    while (active < 4 && (priority.size || normal.size || control.size)) {
+      const waiting = priority.size ? priority : normal.size ? normal : control;
+      // Apply all pending identity/capability observations first. The
+      // control slot is replaceable, not a fifth concurrent tools/call.
+      if (waiting === control && (warming || sampling)) return;
       const job = waiting.values().next().value;
       const { name, args, signal, resolve, reject } = job;
       // A cursor may already have passed the explorer's preflight when a
@@ -22,6 +25,7 @@ export function createCaller(app) {
       if (signal?.aborted) { reject(signal.reason); continue; }
       if (continuation && openError) { reject(openError); continue; }
       active++;
+      if (name === "prewarm") warming = true;
       if (name === "open") {
         job.sequence = ++latestOpen;
         sampling++;
@@ -36,6 +40,7 @@ export function createCaller(app) {
           const code = body?.error?.code || "APP_OPERATION_FAILED";
           throw Object.assign(new Error(code), { code, details: body?.error });
         }
+        if (name === "open") job.meta = result._meta;
         if (name === "consumption") return {
           ...body.data,
           conversationId: result._meta?.["antigravity.google/conversation_id"] ?? null,
@@ -51,10 +56,11 @@ export function createCaller(app) {
         if (done) return;
         done = true;
         signal?.removeEventListener("abort", abort);
+        if (name === "prewarm") warming = false;
         if (name === "open") {
           // Apply the observation before releasing the slot. A .then on
           // the caller's promise would run *after* the next pump.
-          try { job.observe?.(callback === resolve ? value : undefined, job.queued); }
+          try { job.observe?.(callback === resolve ? value : undefined, job.queued, job.meta); }
           catch (error) { callback = reject; value = error; }
           sampling--;
           if (latestOpen === job.sequence) openError = callback === reject ? value : null;
@@ -72,13 +78,19 @@ export function createCaller(app) {
   }
   return (name, args = {}, signal, observe) => new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
-    const waiting = name === "open" ? priority : normal;
+    const waiting = name === "open" ? priority : name === "prewarm" ? control : normal;
+    if (waiting === control && control.size) {
+      const previous = control.values().next().value;
+      control.delete(previous);
+      previous.signal?.removeEventListener("abort", previous.cancelQueued);
+      previous.resolve();
+    }
     const job = { name, args, signal, resolve, reject, observe, queued: active === 4 };
     job.cancelQueued = () => {
       waiting.delete(job);
       reject(signal.reason);
       // A gated continuation may have been the head with spare capacity.
-      if (active < 4 && waiting.size) queueMicrotask(pump);
+      if (active < 4 && (waiting.size || control.size)) queueMicrotask(pump);
     };
     signal?.addEventListener("abort", job.cancelQueued, { once: true });
     waiting.add(job);

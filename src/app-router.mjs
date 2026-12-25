@@ -10,10 +10,12 @@ import { getAppImage, nativePreviewEligible, probeAppImage } from "./app-images.
 import { beginUpload, cancelUpload, commitUpload, uploadRecoveryFields, uploadStats, writeChunk } from "./app-upload.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import {
-  acquireVerifyLease, previewVault, readVaultEpoch, releaseVerifyLease, resolveConfig, updateConfig, withConfigLock,
+  acquireVerifyLease, configPathOf, needsAdoption, previewVault, readVaultEpoch, releaseVerifyLease, resolveConfig,
+  updateConfig, withConfigLock,
 } from "./config.mjs";
 import { needsImageProbe, pixelOpsSupported } from "./headers.mjs";
 import { droppedEvents, readOperations, recordResult } from "./operation-log.mjs";
+import { pendingUnlockFor, PrewarmSession, revokePrewarm } from "./prewarm.mjs";
 import { checkNode, InvalidParamsError, physicalKey, sha256Buffer } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
@@ -101,6 +103,13 @@ export const APP_TOOLS = [
     cursor: { type: "string", pattern: "^[a-f0-9-]{36}:[a-f0-9-]{36}$" },
     offset, limit: { ...integer(1, 200), default: 100 },
   })),
+  tool("prewarm", "Replace this pane's speculative image cache requests.", object({
+    paneId: { type: "string", pattern: "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$" },
+    revision: integer(1),
+    items: { type: "array", minItems: 0, maxItems: 8, items: object({
+      sha256, region: { ...selection, type: ["object", "null"] },
+    }, ["sha256", "region"]) },
+  }, ["vaultEpoch", "paneId", "revision", "items"]), false),
 ];
 
 const schemas = new Map(APP_TOOLS.map(t => [t.name, t.inputSchema]));
@@ -392,6 +401,9 @@ function run(vault, name, args, conversationId, id, signal, launcher, state, con
 function validateRequest(name, args) {
   if (!schemas.has(name)) throw new InvalidParamsError("Unknown App tool");
   validate(args, schemas.get(name), name);
+  if (name === "iris_app_prewarm" && Buffer.byteLength(JSON.stringify(args)) > 4096) {
+    throw new InvalidParamsError("Prewarm request exceeds 4 KiB");
+  }
   if (name === "iris_app_settings") {
     const { action, vaultEpoch, ...values } = args;
     const hasDir = Object.hasOwn(values, "vaultDir");
@@ -421,6 +433,7 @@ function observe(config) {
   let state = generations.get(scope);
   if (state && (state.key !== key || (!overridden && state.diskEpoch !== vaultEpoch))) {
     state.retired = true;
+    revokePrewarm(state.key);
     invalidateCatalog(state.key);
     for (const controller of state.readers) controller.abort(fault("VAULT_CHANGED"));
   }
@@ -446,6 +459,7 @@ function isStale(state, config, configOptions) {
   try { disk = readVaultEpoch(config.configPath, configOptions); } catch { return true; }
   if (disk.epoch !== state.diskEpoch) {
     state.retired = true;
+    revokePrewarm(state.key);
     invalidateCatalog(state.key);
     for (const controller of state.readers) controller.abort(fault("VAULT_CHANGED"));
     return true;
@@ -454,6 +468,7 @@ function isStale(state, config, configOptions) {
 }
 
 function beforeSwitch(current) {
+  revokePrewarm(current.physicalKey);
   if (verifying.has(current.physicalKey)) throw fault("VAULT_BUSY");
   let rootStat;
   try { rootStat = fs.lstatSync(current.root, { throwIfNoEntry: false }); }
@@ -505,12 +520,13 @@ function settings(args, options) {
 export function acceptAppRead(name, args = {}, options) {
   try {
     validateRequest(name, args);
-    return bind(args, options);
+    return { ...bind(args, { ...options, adopt: false }), needsAdopt: needsAdoption(options) };
   } catch (error) { return { error }; }
 }
 
+const defaultPrewarm = new PrewarmSession();
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.3.0", signal, binding, configOptions, launcher,
+  meta, id, antigravity, version = "0.3.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
 } = {}) {
   if (!binding) validateRequest(name, args);
   const raw = meta?.[conversationField];
@@ -520,18 +536,25 @@ export async function executeAppTool(name, args = {}, {
   let vault, data, failure, reader, state;
   const cancel = () => reader.abort(signal.reason);
   try {
+    const cfgKey = physicalKey(configPathOf(configOptions));
     if (name === "iris_app_open") {
+      const openUnlock = pendingUnlockFor(cfgKey);
+      if (openUnlock) await openUnlock;
       const current = bind(args, { ...configOptions, recover: true });
       return serializeAppResult(name, { version, appProtocol: 1,
         surfaceHints: antigravity ? entrypoints.map(e => e.type) : [], conversationId,
         vaultEpoch: current.state.epoch, settingsRevision: current.config.revision,
-        capabilities: { settings: true } }, id);
+        capabilities: { settings: true } }, id, { "agy-iris/prewarm": 1 });
     }
-    if (name === "iris_app_settings") return serializeAppResult(name, settings(args, configOptions), id);
+    if (name === "iris_app_prewarm") {
+      const bound = bind(args, { ...configOptions, adopt: false });
+      prewarm.replace({ ...bound, options: configOptions }, args);
+      return success({ accepted: true });
+    }
     if (name === "iris_app_consumption") {
       if (binding?.error) throw binding.error;
       const effectiveOpts = args.vaultDir !== undefined ? { ...configOptions, vaultDir: args.vaultDir } : configOptions;
-      binding ??= bind(args, effectiveOpts);
+      binding ??= bind(args, { ...effectiveOpts, adopt: false });
       state = binding.state;
       if (isStale(state, binding.config, effectiveOpts)) throw fault("VAULT_CHANGED");
       // Bind the reply to its actual host context, not the context the UI
@@ -540,10 +563,43 @@ export async function executeAppTool(name, args = {}, {
       return serializeAppResult(name, consumption.query(key, conversationId, args.items), id,
         { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
     }
+    if (name === "iris_app_settings") {
+      // Jointly drain both config and active vault unlock barriers in a loop
+      // so interleaved dual-lock retries never fall into synchronous Atomics.wait.
+      for (;;) {
+        let vaultKey = null, probeFailed = false;
+        try { vaultKey = resolveConfig({ ...configOptions, adopt: false, recover: true })?.physicalKey ?? null; }
+        catch { probeFailed = true; }
+        const wait = probeFailed ? pendingUnlockFor() : pendingUnlockFor(cfgKey, vaultKey);
+        if (!wait) break;
+        await wait;
+      }
+      return serializeAppResult(name, settings(args, configOptions), id);
+    }
     if (binding?.error) throw binding.error;
-    binding ??= bind(args, configOptions);
+    // Capture read-only accepted identity BEFORE awaiting any unlock barrier so
+    // requests that omit optional vaultEpoch can never be redirected to a new vault.
+    const accepted = binding ?? bind(args, { ...configOptions, adopt: false });
+    const acceptedKey = accepted.state.key, acceptedEpoch = accepted.state.epoch;
+    const mustAdopt = binding ? binding.needsAdopt : needsAdoption(configOptions);
+    for (;;) {
+      const wait = pendingUnlockFor(cfgKey, acceptedKey);
+      if (!wait) break;
+      await wait;
+    }
+    binding = mustAdopt ? bind(args, configOptions) : accepted;
     state = binding.state;
-    if (isStale(state, binding.config, configOptions)) throw fault("VAULT_CHANGED");
+    if (state.key !== acceptedKey || state.epoch !== acceptedEpoch || isStale(state, binding.config, configOptions)) {
+      throw fault("VAULT_CHANGED");
+    }
+    for (;;) {
+      const bothWait = pendingUnlockFor(cfgKey, state.key);
+      if (!bothWait) break;
+      await bothWait;
+    }
+    if (state.key !== acceptedKey || state.epoch !== acceptedEpoch || isStale(state, binding.config, configOptions)) {
+      throw fault("VAULT_CHANGED");
+    }
     vault = new IrisVault(binding.config.root);
     if (vault.physicalKey !== state.key) throw fault("VAULT_CHANGED");
     vault.vaultEpoch = state.epoch;
@@ -561,6 +617,9 @@ export async function executeAppTool(name, args = {}, {
         if (observe(current) !== state) throw fault("VAULT_CHANGED");
         return execute();
       }, configOptions);
+      // Preempt pure-prewarm computations on this vault immediately so uploads
+      // never compete for CPU/disk, while preserving P0 model-joined flights.
+      revokePrewarm(state.key);
     } else data = await execute();
     if (reader && isStale(state, binding.config, configOptions)) throw fault("VAULT_CHANGED");
     return serializeAppResult(name, data, id);

@@ -15,11 +15,12 @@ import {
   AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, acceptAppRead, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
-import { resolveConfig } from "./config.mjs";
+import { configPathOf, needsAdoption, resolveConfig } from "./config.mjs";
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
-import { cropRef, intersectBox, overviewRef } from "./imaging.mjs";
+import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { recordResult } from "./operation-log.mjs";
+import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
 import { cleanUnicode, physicalKey, truncateUtf8Safe } from "./shared.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
 
@@ -27,7 +28,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.3.0",
+  version: "0.3.1",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -92,7 +93,7 @@ export const TOOLS = [
   },
   {
     name: "iris_crop",
-    description: "Read 1:1 boxes OR a grid, max 32 tiles. Overlap defaults to 60 px; 120 is a long-strip suggestion. Grid expands both sides (2×overlap shared). Read outputPath or join cropsDir and file.",
+    description: "Read 1:1 boxes OR a grid, max 32 tiles. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Overlap defaults to 60 px (120 for strips suggested). Grid expands both sides (2×overlap shared). Read outputPath or cropsDir/file.",
     inputSchema: {
       type: "object",
       properties: {
@@ -627,6 +628,10 @@ function renderResult(name, vault, data) {
 const defaultIndexQueries = new IndexQueries();
 
 export function executeTool(name, args = {}, context = null, queries = defaultIndexQueries) {
+  return executeModel(name, args, context, queries, false);
+}
+
+function executeModel(name, args = {}, context, queries, allowJoin) {
   const schema = TOOL_SCHEMAS.get(name);
   if (!schema) throw new UnknownToolError(name);
   validateArg(args, schema, name);
@@ -640,24 +645,78 @@ export function executeTool(name, args = {}, context = null, queries = defaultIn
   const page = name === "iris_index" ? queries.prepare(a) : null;
   // Cursor ownership survives a default switch. Never consult the new
   // default for a continuation, or for a tool with its own explicit root.
-  const vault = new IrisVault(a.vaultDir ?? page?.root ?? resolveConfig(context?.configOptions).root);
+  const root = a.vaultDir ?? page?.root;
+  let config = null;
+  if (!root) {
+    // Bind any valid config snapshot that does not need first-run adoption
+    // read-only before awaiting any lock barrier. Never swallow config read
+    // errors and re-select a different default after an async wait.
+    const preview = resolveConfig({ ...context?.configOptions, adopt: false });
+    if (!needsAdoption(context?.configOptions)) {
+      config = preview;
+    } else {
+      const adoptAndVerify = () => {
+        const adopted = resolveConfig(context?.configOptions);
+        if (adopted.physicalKey !== preview.physicalKey || adopted.vaultEpoch !== preview.vaultEpoch) {
+          throw Object.assign(new Error("IRIS vault changed while waiting for configuration unlock"), {
+            details: { code: "VAULT_CHANGED" },
+          });
+        }
+        return adopted;
+      };
+      const cfgUnlock = allowJoin ? pendingUnlockFor(physicalKey(configPathOf(context?.configOptions)), preview.physicalKey) : null;
+      if (cfgUnlock) {
+        return cfgUnlock.then(() => {
+          const adopted = adoptAndVerify();
+          return finishModelForVault(name, a, action, page, adopted, new IrisVault(adopted.root), context, queries, allowJoin);
+        });
+      }
+      config = adoptAndVerify();
+    }
+  }
+  const vault = new IrisVault(root ?? config.root);
   if (page?.root && physicalKey(page.root) !== vault.physicalKey) {
     throw new InvalidParamsError("cursor belongs to another vault");
   }
+  return finishModelForVault(name, a, action, page, config, vault, context, queries, allowJoin);
+}
+
+function finishModelForVault(name, a, action, page, config, vault, context, queries, allowJoin) {
   if (context) context.vault = vault;
+  // Cursor continuations read an already-frozen snapshot and never acquire
+  // .vault.lock; run them synchronously so one-time cursors stay atomic.
+  const vaultUnlock = allowJoin && !page?.root ? pendingUnlockFor(vault.physicalKey) : null;
+  if (vaultUnlock) {
+    return vaultUnlock.then(() => {
+      const freshPage = name === "iris_index" ? queries.prepare(a) : page;
+      return runBoundModel(name, a, action, freshPage, config, vault, context, queries, allowJoin);
+    });
+  }
+  return runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin);
+}
+
+function runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin) {
   const protectedPaths = context?.batch?.protect(vault);
 
   if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
     const opts = context?.batch ? { ...a, protectedPaths } : a;
     const onRecoveryLockFailure = status => context?.batch?.observe(vault, status);
-    let data;
-    if (name === "iris_inspect") data = vault.inspect(a.paths, opts);
-    else if (name === "iris_crop") data = cropRef(vault, a.ref, opts, { client: "agy", onRecoveryLockFailure });
-    else data = overviewRef(vault, a.ref, opts, {
-      client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
-    });
-    if (context) context.data = data;
-    return renderResult(name, vault, data);
+    const join = allowJoin ? (item, artifacts) => joinPrewarm(vault, config, item, artifacts) : undefined;
+    const finish = data => {
+      if (context) context.data = data;
+      return renderResult(name, vault, data);
+    };
+    if (name === "iris_inspect") {
+      const data = vault.inspect(a.paths, opts, join);
+      return data instanceof Promise ? data.then(finish) : finish(data);
+    }
+    const plan = name === "iris_crop"
+      ? prepareCropRef(vault, a.ref, opts, { client: "agy", onRecoveryLockFailure })
+      : prepareOverviewRef(vault, a.ref, opts, {
+        client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
+      });
+    const pending = join?.(plan.item, plan.artifacts);
+    return pending ? pending.then(plan.render).then(finish) : finish(plan.render());
   }
 
   if (name === "iris_note") {
@@ -858,7 +917,7 @@ class OutputBatch {
   }
 }
 
-export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(), vaultDir,
+export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(), vaultDir, prewarm = new PrewarmSession(),
   configOptions = { vaultDir }, launcher } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
@@ -893,7 +952,7 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
     return null;
   }
 
-  function handleSingle(msg, batch = null) {
+  function handleSingle(msg, batch = null, requestBytes) {
     if (!isPlainObject(msg)) return rpcError(null, -32600, "Invalid Request");
     const { id, method, params } = msg;
     const hasId = Object.hasOwn(msg, "id");
@@ -959,20 +1018,29 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
       if (Object.keys(params).some(key => !["name", "arguments", "_meta"].includes(key))) {
         return rpcError(id, -32602, "Invalid App tool parameters");
       }
+      if (params.name === "iris_app_prewarm" && (requestBytes ?? Buffer.byteLength(JSON.stringify(msg))) > 4096) {
+        return rpcError(id, -32602, "Prewarm request exceeds 4 KiB");
+      }
       const queued = params.name === "iris_app_image" || params.name === "iris_app_list";
       const binding = queued ? acceptAppRead(params.name, params.arguments, configOptions) : undefined;
       const execute = signal => executeAppTool(params.name, params.arguments, {
-        id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal, binding, configOptions, launcher,
+        id, meta: params._meta, antigravity, version: SERVER_INFO.version, signal, binding, configOptions, launcher, prewarm,
       }).then(result => ({ jsonrpc: "2.0", id, result }), err => err instanceof InvalidParamsError
         ? rpcError(id, -32602, err.message) : rpcError(id, -32603, "App tool failed"));
       return queued ? readRequest(id, execute) : execute();
     }
     const started = performance.now();
-    let out, failure;
     const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
+    const complete = (out, failure) => completeModel(id, params, context, started, out, failure);
+    let out;
     try {
-      out = executeTool(params.name, params.arguments, context, indexQueries);
-    } catch (err) { failure = err; }
+      out = executeModel(params.name, params.arguments, context, indexQueries, negotiatedVersion === "2025-11-25");
+    } catch (err) { return complete(null, err); }
+    return out instanceof Promise ? out.then(complete, err => complete(null, err)) : complete(out);
+  }
+
+  function completeModel(id, params, context, started, out, failure) {
+    const { batch } = context;
     // Even a protocol-level InvalidParamsError can come from inside a
     // vault lock. Register the failed release before any early RPC return.
     batch?.observe(context.vault, context.data);
@@ -994,16 +1062,19 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
     return { jsonrpc: "2.0", id, result };
   }
 
-  function handlePayload(parsed, { deferBatch = false } = {}) {
+  function handlePayload(parsed, { deferBatch = false, requestBytes } = {}) {
     if (!Array.isArray(parsed)) {
       if (!deferBatch || parsed?.method !== "tools/call" || !TOOL_SCHEMAS.has(parsed.params?.name)) {
-        return handleSingle(parsed);
+        return handleSingle(parsed, null, requestBytes);
       }
       const delivery = new OutputBatch(true);
       const response = handleSingle(parsed, delivery);
-      if (response === null) return null;
-      delivery.responses.push(response);
-      return delivery;
+      const collect = result => {
+        if (result === null) return null;
+        delivery.responses.push(result);
+        return delivery;
+      };
+      return response instanceof Promise ? response.then(collect) : collect(response);
     }
     if (negotiatedVersion === "2025-11-25") return rpcError(null, -32600, "Batch requests are not supported");
     if (!parsed.length) return rpcError(null, -32600, "Invalid Request: empty batch");
@@ -1021,6 +1092,7 @@ export function createMcpHandler({ queueRead, indexQueries = new IndexQueries(),
 
   return {
     handlePayload,
+    closePrewarm() { prewarm.close(); },
     cancelReads() { for (const id of reads.keys()) cancelRead(id); },
     getState: () => ({ phase, initialized: phase === "ready", negotiatedVersion }),
   };
@@ -1056,6 +1128,7 @@ export async function startStdioServer({ input = process.stdin, output = process
   function stop(err) {
     writeFailure ??= err || new Error("MCP output closed");
     abort.abort();
+    handler.closePrewarm();
     handler.cancelReads();
     input.destroy();
   }
@@ -1072,6 +1145,11 @@ export async function startStdioServer({ input = process.stdin, output = process
       if (signal?.aborted) return;
       try {
         if (writeFailure) return;
+        if (batch?.pending?.size) {
+          const unlock = pendingUnlockFor(...batch.pending.keys());
+          if (unlock) await unlock;
+          if (signal?.aborted || writeFailure) return;
+        }
         // Recheck only when previous callbacks and drains have settled.
         // No vault lock is held during the write or the delivery wait.
         const line = JSON.stringify(batch ? batch.finish() : response) + "\n";
@@ -1112,10 +1190,10 @@ export async function startStdioServer({ input = process.stdin, output = process
       task.then(() => { reads.delete(task); pumpReads(); });
     }
   }
-  async function dispatch(msg) {
+  async function dispatch(msg, requestBytes) {
     if (writeFailure) return;
     try {
-      const response = handler.handlePayload(msg, { deferBatch: true });
+      const response = handler.handlePayload(msg, { deferBatch: true, requestBytes });
       return send(response instanceof Promise ? await response : response);
     } catch {
       return send(rpcError(msg?.id ?? null, -32603, "Internal error"));
@@ -1138,13 +1216,15 @@ export async function startStdioServer({ input = process.stdin, output = process
         track(pending, send(rpcError(null, -32700, "Parse error: " + err.message)));
         continue;
       }
-      track(pending, dispatch(msg));
+      track(pending, dispatch(msg, msg?.params?.name === "iris_app_prewarm" ? Buffer.byteLength(line) : undefined));
     }
   } catch (err) {
     stop(err);
   } finally {
+    handler.closePrewarm();
     await Promise.all(pending);
     while (reads.size) await Promise.all(reads);
+    await drainPendingUnlocks();
     // Node invokes the write callback before emitting its matching error.
     if (writeFailure) await new Promise(resolve => setImmediate(resolve));
     output.off("error", stop);

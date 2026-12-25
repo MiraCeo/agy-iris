@@ -8,7 +8,7 @@
  * - 1:1 native pixel lossless PNG cropping with strict non-empty intersection & overlap tiling
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
@@ -17,7 +17,10 @@ import {
   MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsReason, pixelOpsSupported,
   readDecodeBuffer, assertPngStructure,
 } from "./headers.mjs";
-import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, checkNode, sha256Buffer } from "./shared.mjs";
+import {
+  ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, checkNode, retryTransient,
+  sha256Buffer, sourceFileIdentity, writeTemp,
+} from "./shared.mjs";
 
 export { MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS };
 export const ALGO_VERSION = "v4";
@@ -635,12 +638,58 @@ function saveCache(vault, file, image) {
   saveCacheBytes(vault, file, encodePng(image));
 }
 
-export function saveCacheBytes(vault, file, png) {
-  const digest = cacheHash(file).update(png).digest("hex");
+export function cacheDigest(name, png) {
+  return cacheHash(name).update(png).digest("hex");
+}
+
+export function saveCacheBytes(vault, file, png, { mtime, digest = cacheDigest(file, png) } = {}) {
   const target = vault.absPath(file);
   const sidecar = vault.absPath(file + ".sha256");
-  atomicWriteFile(target, png, { durable: false });
-  atomicWriteFile(sidecar, digest, { durable: false });
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true });
+  const token = `${process.pid}.${randomBytes(6).toString("hex")}`;
+  const pngTmp = path.join(dir, `.${path.basename(target)}.${token}.tmp`);
+  const shaTmp = path.join(dir, `.${path.basename(sidecar)}.${token}.tmp`);
+  const rename = (from, to) => mtime !== undefined ? fs.renameSync(from, to) : retryTransient(() => fs.renameSync(from, to));
+  const hadTarget = Boolean(checkNode(target));
+  let shaKey = null, sidecarPublished = false;
+  try {
+    writeTemp(pngTmp, png, false);
+    writeTemp(shaTmp, digest, false);
+    if (mtime !== undefined) {
+      fs.utimesSync(pngTmp, mtime, mtime);
+      fs.utimesSync(shaTmp, mtime, mtime);
+    }
+    // Capture stable pre-rename identity from shaTmp (immune to post-rename
+    // replacement races and ctime updates) before publishing the sidecar.
+    if (!hadTarget) {
+      try {
+        const st = fs.lstatSync(shaTmp, { bigint: true });
+        if (!st.isSymbolicLink() && st.isFile()) shaKey = `${st.dev}:${st.ino}:${st.size}`;
+      } catch { /* ignore */ }
+    }
+    // Publish the sidecar before the slot-counting PNG so a sidecar rename
+    // failure never leaves an orphan PNG occupying cache capacity.
+    rename(shaTmp, sidecar);
+    sidecarPublished = true;
+    rename(pngTmp, target);
+    sidecarPublished = false;
+  } catch (err) {
+    if (sidecarPublished && shaKey) {
+      try {
+        const cur = fs.lstatSync(sidecar, { bigint: true });
+        if (!cur.isSymbolicLink() && cur.isFile() && `${cur.dev}:${cur.ino}:${cur.size}` === shaKey &&
+            fs.readFileSync(sidecar, "utf8") === digest) {
+          fs.unlinkSync(sidecar);
+        }
+      } catch { /* best-effort rollback */ }
+    }
+    throw err;
+  } finally {
+    for (const tmp of [pngTmp, shaTmp]) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    }
+  }
 }
 
 // Only successful reservations become promises to later requests in a batch.
@@ -648,9 +697,10 @@ function withCacheBatch(vault, paths, protectedPaths, render) {
   const reserved = new Set([...(protectedPaths ?? []), ...paths]);
   const result = vault.withLock(() => {
     vault.directory(vault.cropsDir, true);
-    vault.pruneCrops(reserved);
+    // Precheck capacity without warming cold entries before render/verify succeeds.
+    vault.pruneCrops(reserved, { touch: false });
     const result = render();
-    vault.pruneCrops(reserved);
+    vault.pruneCrops(reserved, { touch: true });
     return result;
   });
   for (const file of paths) protectedPaths?.add(file);
@@ -659,7 +709,7 @@ function withCacheBatch(vault, paths, protectedPaths, render) {
 
 // Planning is side-effect free. A late cache failure, unlike a planning
 // failure, can follow a completed archive write and must not invite replay.
-function renderRef(item, prepare, render) {
+function prepareRef(item, prepare, render) {
   const status = {};
   for (const key of ["archiveCommitted", "deduplicated", "noteCommitted", "indexUpdated", "pendingRecovery",
     "pendingError", "indexError", "recovery", "lockReleased", "lockRecovery", "lockError", "retryable"]) {
@@ -667,19 +717,29 @@ function renderRef(item, prepare, render) {
   }
   // SHA planning follows resolution (and possibly recovery). Keep the
   // original parameter error and its details, not a render/retry error.
-  let plan;
+  let artifacts;
   try {
-    plan = prepare();
+    artifacts = prepare();
   } catch (err) {
     if (item.lockReleased === false) err.details = { ...err.details, ...status };
     throw err;
   }
+  // Return a synchronous continuation, not a promise under the vault lock.
+  // Only healthy, cache-backed outputs can join an existing computation.
+  const healthy = item.indexUpdated !== false && item.lockReleased !== false;
+  return {
+    item, artifacts: healthy ? artifacts.filter(a => a.name) : [],
+    render: () => renderRef(item, status, () => render(artifacts)),
+  };
+}
+
+function renderRef(item, status, render) {
   try {
     if (item.indexUpdated === false || item.lockReleased === false) {
       const code = item.indexUpdated === false ? "INDEX_RECOVERY_REQUIRED" : "LOCK_RECOVERY_REQUIRED";
       throw Object.assign(new Error(code), { details: { code } });
     }
-    return { ...status, ...render(plan) };
+    return { ...status, ...render() };
   } catch (err) {
     err.details = {
       code: "RENDER_FAILED", sha256: item.sha256, archiveCommitted: false, renderCompleted: false,
@@ -743,18 +803,43 @@ function renderPages(vault, item, plan, filePrefix, protectedPaths) {
   });
 }
 
-function renderOverview(vault, item, options, plan, protectedPaths) {
+// Transferable plans contain only source geometry and canonical basenames.
+// Direct reads and pages have no single PNG to share with pre-warm.
+function overviewArtifact(item, options, maxCrops) {
+  const plan = selectLayout(item, options, maxCrops);
+  const { maxSide, overlap, mode } = options;
+  const tag = `m${maxSide}_o${overlap}_${mode === "integer" ? "i" : "a"}`;
+  const prefix = `${item.sha256}_ov_${ALGO_VERSION}_`;
+  if (plan.layout === "pages") {
+    return { kind: "overview", plan, name: null, filePrefix: `${prefix}${PAGES_VERSION}_${tag}_` };
+  }
+  const key = plan.layout === "fold" ? `${FOLD_VERSION}_${tag}_k${plan.foldCount}`
+    : `${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${maxSide}_r${plan.ruler ? 1 : 0}`;
+  return {
+    kind: "overview", plan, name: plan.directBlob ? null : prefix + key + ".png",
+    width: plan.finalWidth, height: plan.finalHeight,
+  };
+}
+
+export function planOverviewArtifact(item, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
+  return overviewArtifact(item, layoutOptions(opts), maxCrops);
+}
+
+export function renderOverviewPixels(src, { plan }) {
+  if (plan.directBlob || plan.layout === "pages") throw new InvalidParamsError("Expected a single or folded PNG");
+  return plan.layout === "fold" ? renderFold(src, plan) : renderSingle(src, plan);
+}
+
+function renderOverview(vault, item, artifact, protectedPaths) {
+  const { plan } = artifact;
   const { sha256, width, height, exifOrientation = 1 } = item;
   const identity = { sha256, shortId: sha256.slice(0, 12), exifOrientation };
   if (exifOrientation !== 1) {
     identity.orientationNote = `JPEG has EXIF Orientation=${exifOrientation}; coordinates refer to raw decoded pixel matrix.`;
   }
 
-  const { maxSide, overlap, mode } = options;
-  const tag = `m${maxSide}_o${overlap}_${mode === "integer" ? "i" : "a"}`;
-  const prefix = `${sha256}_ov_${ALGO_VERSION}_`;
   if (plan.layout === "pages") {
-    return { ...identity, ...renderPages(vault, item, plan, `${prefix}${PAGES_VERSION}_${tag}_`, protectedPaths) };
+    return { ...identity, ...renderPages(vault, item, plan, artifact.filePrefix, protectedPaths) };
   }
 
   const originalSize = `${width}x${height}`;
@@ -768,22 +853,18 @@ function renderOverview(vault, item, options, plan, protectedPaths) {
     };
   }
 
-  const folded = plan.layout === "fold";
-  const key = folded ? `${FOLD_VERSION}_${tag}_k${plan.foldCount}`
-    : `${plan.strategy.replace(/[^a-z0-9]/gi, "_")}_m${maxSide}_r${plan.ruler ? 1 : 0}`;
-  const outputPath = path.join(vault.cropsDir, prefix + key + ".png");
+  const outputPath = path.join(vault.cropsDir, artifact.name);
   const cache = withCacheBatch(vault, [outputPath], protectedPaths, () => {
-    if (validCache(vault, outputPath, plan.finalWidth, plan.finalHeight)) return { cached: true };
+    if (validCache(vault, outputPath, artifact.width, artifact.height)) return { cached: true };
     const src = decodeImageFile(vault.absPath(blobPath), item.format, item);
-    const image = folded ? renderFold(src, plan) : renderSingle(src, plan);
-    saveCache(vault, outputPath, image);
+    saveCache(vault, outputPath, renderOverviewPixels(src, artifact));
     return { cached: false };
   });
   const result = {
     ...identity, originalSize, outputSize: `${plan.finalWidth}x${plan.finalHeight}`,
     outputPath, ...cache, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
   };
-  if (folded) {
+  if (plan.layout === "fold") {
     return {
       ...result, ...plan,
       rulerNote: "Ticks are absolute original 0-based pixels. Crop strips.src or readingBands, never mosaic coordinates. For one crop of a reading band with fitsSingleCrop:true and long edge 1801–2000 px, set autoTile: false.",
@@ -796,26 +877,33 @@ function renderOverview(vault, item, options, plan, protectedPaths) {
   };
 }
 
+export function prepareOverview(vault, item, opts = {}) {
+  const artifact = planOverviewArtifact(item, opts, vault.maxCrops);
+  return { artifacts: [artifact], render: () => renderOverview(vault, item, artifact, opts.protectedPaths) };
+}
+
 export function generateOverview(vault, item, opts = {}) {
-  const options = layoutOptions(opts);
-  const plan = selectLayout(item, options, vault.maxCrops);
-  return renderOverview(vault, item, options, plan, opts.protectedPaths);
+  return prepareOverview(vault, item, opts).render();
 }
 
 /** Preflight the same snapshot that resolveRef will archive, including the page quota. */
-export function overviewRef(vault, ref, opts = {}, meta = {}) {
+export function prepareOverviewRef(vault, ref, opts = {}, meta = {}) {
   const options = layoutOptions(opts);
-  let plan;
+  let artifact;
   const item = vault.resolveRef(ref, {
     ...meta, autoIngest: true,
     decode: options.ruler || options.layout === "pages" ||
       (header => Math.max(header.width, header.height) > options.maxSide),
     beforeIngest(snapshot) {
-      plan = selectLayout(snapshot, options, vault.maxCrops);
+      artifact = overviewArtifact(snapshot, options, vault.maxCrops);
     },
   });
-  return renderRef(item, () => plan ?? selectLayout(item, options, vault.maxCrops),
-    selected => renderOverview(vault, item, options, selected, opts.protectedPaths));
+  return prepareRef(item, () => [artifact ?? overviewArtifact(item, options, vault.maxCrops)],
+    ([selected]) => renderOverview(vault, item, selected, opts.protectedPaths));
+}
+
+export function overviewRef(vault, ref, opts = {}, meta = {}) {
+  return prepareOverviewRef(vault, ref, opts, meta).render();
 }
 
 /**
@@ -982,36 +1070,50 @@ function cropKey({ x, y, w, h }) {
   return `${x}_${y}_${w}x${h}`;
 }
 
+export function planCropArtifacts(item, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
+  return planCrops(item, opts, maxCrops).map(box => ({
+    kind: "crop", name: `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`,
+    width: box.w, height: box.h, box,
+  }));
+}
+
+export function renderCropPixels(src, { box: { x, y, w, h } }) {
+  return cropRgba(src, x, y, w, h);
+}
+
 /** For local paths, validate the crop against the actual snapshot before publishing it. */
-export function cropRef(vault, ref, opts = {}, meta = {}) {
-  let boxes;
+export function prepareCropRef(vault, ref, opts = {}, meta = {}) {
+  let artifacts;
   const item = vault.resolveRef(ref, {
     ...meta,
     autoIngest: true, decode: true,
     beforeIngest(snapshot) {
-      boxes = planCrops(snapshot, opts, vault.maxCrops);
+      artifacts = planCropArtifacts(snapshot, opts, vault.maxCrops);
     },
   });
-  return renderRef(item, () => boxes ?? planCrops(item, opts, vault.maxCrops),
+  return prepareRef(item, () => artifacts ?? planCropArtifacts(item, opts, vault.maxCrops),
     selected => renderCrops(vault, item, selected, opts.protectedPaths));
 }
 
-export function generateCrops(vault, item, opts = {}) {
-  return renderCrops(vault, item, planCrops(item, opts, vault.maxCrops), opts.protectedPaths);
+export function cropRef(vault, ref, opts = {}, meta = {}) {
+  return prepareCropRef(vault, ref, opts, meta).render();
 }
 
-function renderCrops(vault, item, boxes, protectedPaths) {
-  const paths = boxes.map((box) =>
-    path.join(vault.cropsDir, `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`),
-  );
+export function generateCrops(vault, item, opts = {}) {
+  return renderCrops(vault, item, planCropArtifacts(item, opts, vault.maxCrops), opts.protectedPaths);
+}
+
+function renderCrops(vault, item, artifacts, protectedPaths) {
+  const paths = artifacts.map(({ name }) => path.join(vault.cropsDir, name));
   const batch = withCacheBatch(vault, paths, protectedPaths, () => {
     let src;
-    const crops = boxes.map(({ x, y, w, h, label }, i) => {
+    const crops = artifacts.map((artifact, i) => {
+      const { x, y, w, h, label } = artifact.box;
       const outputPath = paths[i];
       const cached = validCache(vault, outputPath, w, h);
       if (!cached) {
         src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
-        saveCache(vault, outputPath, cropRgba(src, x, y, w, h));
+        saveCache(vault, outputPath, renderCropPixels(src, artifact));
       }
       return {
         label,

@@ -71,6 +71,41 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   let tail = Promise.resolve();
   let disposed = false;
 
+  // Only additions are debounced. Remove obsolete subscriptions immediately,
+  // even if a replacement context ACK is still pending. The Viewer hides the
+  // tray but does not change its draft, so visibility is deliberately absent.
+  let prewarm, timer, attachedGeneration, sent = [], serverDirty = false, needsRecoveryClear = false, prewarmSeq = 0;
+  function replacePrewarm(items) {
+    sent = items;
+    const seq = ++prewarmSeq;
+    if (items.length > 0) serverDirty = true;
+    needsRecoveryClear = false;
+    // Only clear serverDirty after a matching empty-set revoke actually ACKs;
+    // an explicit capability drop while dirty re-arms needsRecoveryClear.
+    Promise.resolve(prewarm(items.map(({ sha256, region }) => ({ sha256, region })))).then(acked => {
+      if (acked !== false && !items.length && seq === prewarmSeq) serverDirty = false;
+    }, () => {});
+  }
+  function reconcilePrewarm() {
+    if (!prewarm) return;
+    clearTimeout(timer);
+    timer = undefined;
+    const snapshot = pills.snapshot();
+    // A restored A draft after A → B → A has an old baseline, but is not
+    // attached in the new generation until the host accepts it again.
+    if (pills.status === "attached") attachedGeneration = snapshot.generation;
+    const items = disposed || active.size || checks.size || attachedGeneration !== snapshot.generation ? []
+      : snapshot.items.filter(item => item.attachedSeq !== null && item.serverEpoch);
+    const retained = items.filter(item => sent.some(old => old.instanceId === item.instanceId));
+    if (retained.length !== sent.length || (needsRecoveryClear && !items.length)) replacePrewarm(retained);
+    if (retained.length === items.length) return;
+    const pending = timer = setTimeout(() => {
+      if (timer !== pending || disposed || active.size || checks.size || pills.blocked(snapshot)) return;
+      timer = undefined;
+      replacePrewarm(items);
+    }, 200);
+  }
+
   const input = el("input");
   input.type = "file";
   input.multiple = true;
@@ -140,6 +175,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     setText(retry, msg(empty ? "重试清空" : pills.status === "pending" ? "重新添加" : "重试"));
     queue.render(items);
     monitor.schedule();
+    reconcilePrewarm();
     onSelection();
   }
 
@@ -413,6 +449,15 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
+    setPrewarm(send) {
+      if (prewarm === send) return;
+      clearTimeout(timer);
+      timer = undefined;
+      sent = [];
+      if (!send && serverDirty) needsRecoveryClear = true;
+      prewarm = send;
+      reconcilePrewarm();
+    },
     setHidden(hidden) {
       root.hidden = hidden;
       if (!hidden) return monitor.resume();
@@ -426,6 +471,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     },
     destroy() {
       disposed = true;
+      reconcilePrewarm();
       monitor.stop();
       queue.destroy();
       listeners.abort();

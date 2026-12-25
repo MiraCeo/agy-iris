@@ -34,7 +34,7 @@ function setup(t, legacy = false) {
   if (legacy) {
     fs.unlinkSync(control);
     fs.unlinkSync(path.join(target, "assets", "app.html"));
-    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption", "config"]) {
+    for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm", "operation-log", "index-query", "consumption", "config"]) {
       fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
     }
     for (const name of ["plugin.json", "package.json"]) {
@@ -154,7 +154,7 @@ test("CLI: migration success survives simultaneous staging cleanup and deploy un
   assert.equal(receipt.published, true);
   assert.equal(receipt.mode, "in-place");
   assert.equal(receipt.targetDir, state.target);
-  assert.equal(receipt.version, "0.3.0");
+  assert.equal(receipt.version, "0.3.1");
   assert.equal(receipt.cleanupCompleted, false);
   assert.equal(receipt.lockReleased, false);
   assert.equal(receipt.retryable, false);

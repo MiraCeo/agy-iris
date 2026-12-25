@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.3.0 — User Guide, CLI & Recovery
+# agy-iris v0.3.1 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
@@ -9,6 +9,15 @@ This document covers day-to-day usage of **IRIS Vault**, settings and vault reso
 - **Side pane (`updateModelContext` available):** drop, paste (`Ctrl+V`), or pick images (up to 100 MiB each, streamed in 512 KiB chunks with SHA-256 verification). Click a card to add/remove the whole image; open **Details** and Shift-drag (or use Box Select) to queue a 1:1 region. Up to 8 whole images or regions can be queued per conversation; clearing the queue never deletes originals. After the model reads a queued item in the same conversation, the side pane silently clears delivered items without rewriting the composer input.
 - **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Logs** to inspect storage, warnings, and recent operations; full verification runs only on request.
 - **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
+
+### Background pre-warming
+
+Once the host has accepted the attachment and the side pane has recorded its read baseline, the App can prepare the same files the model would request. It waits for uploads and receipt checks to settle. Opening the viewer keeps queued work; removing an item, clearing the queue or switching conversations or vaults withdraws the corresponding requests.
+
+- **Whole image:** prepare the default `auto` overview for eligible images over 2000 px on the long edge unless already marked `verified-1:1`. It uses `AGY_IRIS_OVERVIEW_MAX_SIDE` and never generates pages automatically.
+- **Selection:** prepare the entire 1:1 box, even on a small or verified image. A 1900×900 selection becomes two overlapping tiles, not a center crop like the viewer’s local preview.
+
+Pre-warming uses free `crops/` slots only. A full cache, unsupported image or failed background job leaves the normal foreground read available. It does not change the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
 
 ## Settings and vault path resolution
 
@@ -48,10 +57,12 @@ node src/cli.mjs verify
 
 Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel-exact derivatives qualify for `verified-1:1`. JPEG and non-interlaced 8-bit PNG support local pixel operations within decode budgets (≤64 MP, ≤100 MiB); other supported originals can still be archived.
 
+Stop if the overview is legible for the task. A fold is navigation only, never 1:1 evidence. Request `layout:"pages"` for continuous reading or use `iris_crop` for unclear details and required 1:1 checks. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins.
+
 ## Local architecture & build
 
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
-- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 13 App-only tools (18 total) and `ui://iris/app.html`.
+- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 14 App-only tools (19 total) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`. A v0.3.0 server keeps working without pre-warming.
 - `app/` compiles via `npm run build:app` into a single self-contained `assets/app.html` (`≤512 KiB`, no CDN, source maps, `localStorage`, or `IndexedDB`). Override locally only when debugging via `IRIS_APP_HTML`.
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (separate budget via `AGY_IRIS_MAX_CROPS`).
 
@@ -61,4 +72,4 @@ Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel
 - **Settings conflict or invalid config:** reopen Settings after a concurrent edit. Back up malformed or newer-schema config files before repairing them. Reconnect disconnected storage or pick the intended vault in Settings.
 - **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers or verification to finish.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
-- **Upgrade & interrupted deployment:** managed installs (including `v0.1.3`–`v0.2.5`) upgrade in place; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.
+- **Upgrade & interrupted deployment:** managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`) can upgrade without a vault migration; modified or unmanaged files block replacement. If an interrupted install reports `published:true`, preserve the receipt and follow [offline cleanup](../SPEC.md#5-部署与迁移) instead of re-publishing.

@@ -48,10 +48,15 @@ function validateBegin({ bytes, originalName, via, expectedSha256, lastModified 
       lastModified < 0 || lastModified > 4102444799999)) fail("INVALID_LAST_MODIFIED");
 }
 
+const MAX_PID = 0x7fffffff;
 function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_PID) return false;
   if (pid === process.pid) return true;
   try { process.kill(pid, 0); return true; }
-  catch (err) { return err.code !== "ESRCH"; }
+  catch (err) {
+    if (err?.code === "ESRCH" || err?.code === "EINVAL" || err?.code === "ERR_OUT_OF_RANGE") return false;
+    return true;
+  }
 }
 
 // Stage a nonempty directory so the quota lock is never published without
@@ -110,21 +115,30 @@ function withUploadLock(vault, fn, create = false) {
   }
 }
 
-function files(vault, id) {
+function sessionPaths(vault, id) {
   if (typeof id !== "string" || !ID.test(id)) fail("INVALID_UPLOAD_ID");
   const dir = vault.directory(path.join(vault.uploadsDir, id));
   const session = vault.absPath(path.join(dir, "session.json"));
-  const payload = vault.absPath(path.join(dir, "payload.part"));
-  const lease = vault.directory(path.join(dir, ".commit.lock"));
-  for (const file of [session, payload]) {
-    const stat = checkNode(file);
-    if (stat && stat.nlink !== 1) fail("UNSAFE_UPLOAD_FILE");
-  }
-  return { dir, session, payload, lease };
+  const stat = checkNode(session);
+  if (stat && stat.nlink !== 1) fail("UNSAFE_UPLOAD_FILE");
+  return { dir, session };
 }
 
-function load(vault, id) {
-  const paths = files(vault, id);
+function validateUploadFiles(vault, paths) {
+  const payload = vault.absPath(path.join(paths.dir, "payload.part"));
+  const stat = checkNode(payload);
+  if (stat && stat.nlink !== 1) fail("UNSAFE_UPLOAD_FILE");
+  const lease = vault.directory(path.join(paths.dir, ".commit.lock"));
+  checkNode(lease, "dir");
+  return { ...paths, payload, lease };
+}
+
+function files(vault, id) {
+  return validateUploadFiles(vault, sessionPaths(vault, id));
+}
+
+function readSessionMetadata(vault, id) {
+  const paths = sessionPaths(vault, id);
   const stat = checkNode(paths.session);
   if (!stat) fail("UPLOAD_NOT_FOUND");
   if (stat.size > MiB) fail("INVALID_UPLOAD_SESSION");
@@ -138,6 +152,11 @@ function load(vault, id) {
       !Number.isSafeInteger(session.received) || session.received < 0 || session.received > session.bytes ||
       (session.state === "completed" && !Number.isSafeInteger(session.completedAt))) fail("INVALID_UPLOAD_SESSION");
   return { paths, session };
+}
+
+function load(vault, id) {
+  const { paths, session } = readSessionMetadata(vault, id);
+  return { paths: validateUploadFiles(vault, paths), session };
 }
 
 function save(vault, session) {
@@ -238,7 +257,22 @@ function scan(vault, clean) {
           continue;
         }
       }
-      const { paths, session } = load(vault, id);
+      const { paths: metadata, session } = readSessionMetadata(vault, id);
+      let paths;
+      try { paths = validateUploadFiles(vault, metadata); }
+      catch (err) {
+        // A bad payload cannot make a live commit disappear from Settings
+        // or release its reservation. Malformed sessions alone aren't busy.
+        if (session.state === "committing" && session.operationId) {
+          const lease = vault.directory(path.join(metadata.dir, ".commit.lock"));
+          if (checkNode(lease, "dir") && owned({ paths: { lease }, session })) {
+            stats.activeUploads++;
+            stats.committingUploads++;
+            stats.reservedBytes += session.bytes;
+          }
+        }
+        throw err;
+      }
       if (expired(session, now)) {
         if (clean) discard(paths, session);
         stats.expiredUploads++;

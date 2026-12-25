@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +8,8 @@ import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import {
   addOuterPixelRuler, cropRgba, downscaleIntegerBox, encodePng, generateCrops, generateOverview, overviewRef,
-  planIntervals, planOverviewLayout, renderAreaWindow,
+  cacheDigest, planCropArtifacts, planIntervals, planOverviewArtifact, planOverviewLayout,
+  prepareCropRef, prepareOverviewRef, renderAreaWindow, renderCropPixels, renderOverviewPixels,
 } from "../src/imaging.mjs";
 import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
 
@@ -35,6 +37,51 @@ function fixture(t, width, height, maxCrops = 120) {
 }
 
 const pageFile = (result, page) => path.join(result.cropsDir, result.filePrefix + page.suffix);
+
+test("transferable v4 plans reproduce foreground filenames, pixels and name-bound checksums", t => {
+  const { vault, file, src } = fixture(t, 2051, 79);
+  const options = { layout: "auto", maxSide: 512, ruler: true };
+  const prepared = prepareOverviewRef(vault, file, options);
+  const { item } = prepared;
+  const roi = { boxes: [{ x: 7, y: 3, w: 1900, h: 64 }] };
+  const crops = prepareCropRef(vault, item.sha256, roi);
+  fs.unlinkSync(file); // No re-resolution or replay of the ingest after a join.
+  const fold = planOverviewArtifact(item, options);
+  const tiles = planCropArtifacts(item, roi);
+  assert.deepEqual(prepared.artifacts, [fold]);
+  assert.deepEqual(crops.artifacts, tiles);
+  assert.match(fold.name, /_ov_v4_f1_m512_o120_a_k4\.png$/);
+  assert.deepEqual(tiles.map(a => a.name), [
+    `${item.sha256}_c_v4_7_3_980x64.png`,
+    `${item.sha256}_c_v4_927_3_980x64.png`,
+  ]);
+  const singleOptions = { layout: "single", maxSide: 512 };
+  const single = planOverviewArtifact(item, singleOptions);
+  const outputs = [prepared.render(), generateOverview(vault, item, singleOptions), ...crops.render().crops];
+  assert.equal(vault.resolveRef(item.sha256).seenCount, 1);
+  for (const [i, a] of structuredClone([fold, single, ...tiles]).entries()) {
+    const pixels = a.kind === "overview" ? renderOverviewPixels(src, a) : renderCropPixels(src, a);
+    assert.deepEqual([pixels.width, pixels.height], [a.width, a.height]);
+    const png = encodePng(pixels);
+    const digest = createHash("sha256").update(a.name + "\0", "utf8").update(png).digest("hex");
+    assert.equal(cacheDigest(a.name, png), digest);
+    const { outputPath, cached } = outputs[i];
+    assert.equal(cached, false);
+    assert.equal(outputPath, path.join(vault.cropsDir, a.name));
+    assert.deepEqual(fs.readFileSync(outputPath), png);
+    assert.equal(fs.readFileSync(outputPath + ".sha256", "utf8"), digest);
+  }
+});
+
+test("direct and paginated overviews expose no joinable single-PNG artifacts", t => {
+  const { vault, file } = fixture(t, 100, 300);
+  const direct = prepareOverviewRef(vault, file, { ruler: false, maxSide: 400 });
+  const pages = prepareOverviewRef(vault, direct.item.sha256, { layout: "pages", maxSide: 256 });
+  assert.deepEqual(direct.artifacts, []);
+  assert.deepEqual(pages.artifacts, []);
+  assert.equal(direct.render().strategy, "direct-blob");
+  assert.equal(pages.render().pages.length, 2);
+});
 
 function evidence(result, exact) {
   assert.equal(result.pixelExact, exact);

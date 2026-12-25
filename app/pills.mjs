@@ -90,6 +90,14 @@ export class PillSet {
   get conversationId() { return this.#conversationId; }
   get status() { return this.#status; }
   get items() { return this.#draft ? Array.from(this.#draft.pills.values(), item => ({ ...item })) : []; }
+  // No labels, context strings, previews or mutable draft references. A
+  // region is already frozen by makePill; sequence zero is a valid baseline.
+  snapshot() {
+    const items = Array.from(this.#draft?.pills.values() ?? [],
+      ({ instanceId, sha256, region, attachedSeq, serverEpoch }) =>
+        Object.freeze({ instanceId, sha256, region, attachedSeq, serverEpoch }));
+    return Object.freeze({ ...this.ticket(), items: Object.freeze(items) });
+  }
   get size() { return this.#draft?.pills.size ?? 0; }
   get busy() {
     if (this.#pendingEdits || this.#sends || this.#waitingAdds.size) return true;

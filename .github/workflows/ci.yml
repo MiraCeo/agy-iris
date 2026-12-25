@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [22]
+        include:
+          - os: ubuntu-latest
+            node-version: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify deterministic App bundle
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { readFileSync } from "node:fs";
+
+          const hash = () => {
+            const buf = readFileSync("assets/app.html");
+            return { bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") };
+          };
+          const before = hash();
+          const res = spawnSync(process.execPath, ["scripts/build-app.mjs"], { stdio: "inherit" });
+          if (res.error) throw res.error;
+          if (res.status !== 0) process.exit(res.status ?? 1);
+          const after = hash();
+          if (before.sha256 !== after.sha256 || before.bytes !== after.bytes) {
+            console.error(`Deterministic build mismatch: committed=${before.sha256} (${before.bytes} B), rebuilt=${after.sha256} (${after.bytes} B)`);
+            process.exit(1);
+          }
+          console.log(`Verified assets/app.html byte-for-byte: ${after.sha256} (${after.bytes} B)`);
+          EOF
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Verify simulated --target deployment
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { mkdtempSync, rmSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+
+          const root = mkdtempSync(join(tmpdir(), "agy-iris-ci-"));
+          const target = join(root, "plugins", "agy-iris");
+          const env = {
+            ...process.env,
+            HOME: root,
+            USERPROFILE: root,
+            AGY_IRIS_CONFIG: join(root, "config", "config.json"),
+            AGY_IRIS_VAULT: join(root, "vault"),
+          };
+          const run = (args) => {
+            const res = spawnSync(process.execPath, args, { env, stdio: "inherit" });
+            if (res.error) throw res.error;
+            if (res.status !== 0) process.exit(res.status ?? 1);
+          };
+          try {
+            run(["scripts/install.mjs", "--target", target]);
+            run(["scripts/install.mjs", "--target", target]);
+            run([join(target, "src", "cli.mjs"), "--help"]);
+          } finally {
+            rmSync(root, { recursive: true, force: true });
+          }
+          EOF

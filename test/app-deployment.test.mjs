@@ -21,7 +21,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.3.0");
+    assert.equal(descriptor.version, "0.3.1");
   }
   assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
   const homepage = "https://github.com/MiraCeo/agy-iris";
@@ -86,7 +86,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
           hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: { locale: "en-US" },
         } : params.name === "iris_app_open" ? {
           content: [], structuredContent: { ok: true, data: {
-            conversationId: "A", version: settings ? "0.3.0" : "0.2.5",
+            conversationId: "A", version: settings ? "0.3.1" : "0.2.5",
             ...(settings && { vaultEpoch: 3, settingsRevision: 4, capabilities: { settings: true } }),
           } },
         } : params.name === "iris_app_settings" ? {
@@ -124,7 +124,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized",
       "tools/call", ...(settings ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.3.0");
+    assert.equal(calls[0].params.appInfo.version, "0.3.1");
     assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(nodes["settings-toggle"].hidden, !settings);
     assert.equal(nodes["update-notice"].hidden, settings);
@@ -162,7 +162,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.3.0");
+  assert.equal(lock.version, "0.3.1");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -183,7 +183,7 @@ test("production staging copies only explicitly listed packages, modules and the
   const { files } = json(target, manifest);
   assert.equal(files["assets/app.html"], htmlSha);
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
-  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "operation-log", "index-query", "consumption", "config"]) {
+  for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm", "operation-log", "index-query", "consumption", "config"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -200,10 +200,12 @@ test("dual handshake rejects broken ordinary and App replies before publication"
     ["if (r.id === 5 && r.error) { delete r.error; r.result = {} }", /non-UI access/],
     ["if (Array.isArray(r)) r.pop()", /legacy batch/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.pop()", /2025-11-25: tools\/list/],
+    ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_prewarm').annotations.readOnlyHint = true", /2025-11-25: tools\/list/],
     ["if (r.id === 4 && r.result) r.result.contents[0].text += '!'", /resources\/read/],
     ["if (r.id === 2 && r.result.tools.length > 5) r.result.tools.find(t => t.name === 'iris_app_open').inputSchema = {}", /app entrypoints/],
     ["if (r.id === 5 && r.result) r.result.structuredContent.extra = 'x'.repeat(512)", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result.structuredContent.data.capabilities", /iris_app_open/],
+    ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/prewarm']", /iris_app_open/],
     ["if (r.id === 5 && r.result) r.result.structuredContent.data.vaultDir = 'leak'", /iris_app_open/],
   ]) {
     fs.writeFileSync(path.join(source, "src/mcp-entry.mjs"), `
@@ -304,7 +306,7 @@ test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.3.0");
+  assert.equal(json(target, manifest).version, "0.3.1");
 });
 
 const appRuntime = ["assets/app.html", "src/app-router.mjs", "src/app-upload.mjs", "src/app-images.mjs",
@@ -318,6 +320,7 @@ for (const [version, rev, extras] of [
   ["0.2.3", "f35172d423127afefb18ffbbd23ae667d5468784", catalogRuntime],
   ["0.2.4", "cc846f338289a2ba421356c4ee764408da9b6831", catalogRuntime],
   ["0.2.5", "25c1c50988de15d5cd5aaa64a4487d2481bd4636", catalogRuntime],
+  ["0.3.0", "1fd3685ddcbd1cadc67a0f1432637c09d5fb7f8b", [...catalogRuntime, "src/config.mjs"]],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -334,7 +337,8 @@ for (const [version, rev, extras] of [
       assert.equal(Boolean(previous.files["src/index-query.mjs"]), extras.includes("src/index-query.mjs"));
       assert.equal(Boolean(previous.files["src/consumption.mjs"]), extras.includes("src/consumption.mjs"));
       assert.equal(Boolean(previous.files["src/app-catalog.mjs"]), extras.includes("src/app-catalog.mjs"));
-      assert.equal(previous.files["src/config.mjs"], undefined);
+      assert.equal(Boolean(previous.files["src/config.mjs"]), extras.includes("src/config.mjs"));
+      assert.equal(previous.files["src/prewarm.mjs"], undefined);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
         if (mode === "in-place" && from === target) throw Object.assign(new Error("busy"), { code: "EBUSY" });
@@ -343,10 +347,12 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.3.0");
+      assert.equal(result.version, "0.3.1");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files, version: installed } = json(target, manifest);
       assert.equal(installed, result.version);
+      assert.ok(files["src/prewarm.mjs"]);
+      assert.equal(read(target, "src/prewarm.mjs"), read(root, "src/prewarm.mjs"));
       assert.ok(files["src/config.mjs"]);
       assert.equal(read(target, "src/config.mjs"), read(root, "src/config.mjs"));
       assert.ok(files["src/app-catalog.mjs"]);

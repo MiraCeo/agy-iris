@@ -7,7 +7,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { uploadStats } from "./app-upload.mjs";
 import { diagnoseLogs } from "./operation-log.mjs";
-import { atomicWriteFile, physicalKey, physicalRoot, retryTransient, sleepSync, syncDirectory } from "./shared.mjs";
+import {
+  TRANSIENT_FS_CODES, atomicWriteFile, captureOwnedLockId, captureParentId, checkNode, dirIdentityState, physicalKey,
+  physicalRoot, retryTransient, scheduleUnlockRetry, sleepSync, syncDirectory, verifyOwnedLockDir,
+} from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
 const defaultVault = home => path.join(home, ".agy-iris-vault");
@@ -185,11 +188,19 @@ function precheckBoundaries(ctx, extra = []) {
     if (doc.vaultDir) roots.push(doc.vaultDir);
   } catch { /* broken config will be reported by snapshot() */ }
   if (doc && shouldAdopt(ctx, doc)) {
+    let candidate;
     try {
-      if (lstat(ctx.legacyDir) && inspect(safeDirectory(ctx.legacyDir), true) === "existing") {
-        roots.push(ctx.legacyDir);
+      if (lstat(ctx.legacyDir)) {
+        candidate = safeDirectory(ctx.legacyDir);
+        if (inspect(candidate, true) === "existing") roots.push(candidate);
       }
-    } catch { /* damaged legacy dir keeps its VAULT_INVALID recoveryRequired path */ }
+    } catch (e) {
+      // Even a damaged archive must be protected before mkdir. Never treat
+      // a rejected junction as a candidate (or follow it to the config).
+      if (candidate) roots.push(candidate);
+      else if (!ctx.recover) throw legacyError(ctx.legacyDir, e);
+      // In recovery mode resolveState reports the unsafe legacy directory.
+    }
   }
   assertConfigBoundary(ctx, ...roots);
 }
@@ -199,28 +210,103 @@ function precheckBoundaries(ctx, extra = []) {
 function locked(ctx, fn, boundaryRoots = []) {
   precheckBoundaries(ctx, boundaryRoots);
   const dir = path.dirname(ctx.configPath), lock = ctx.configPath + ".lock";
+  const owner = path.join(lock, `${process.pid}-${randomUUID()}`);
   const until = performance.now() + ctx.lockTimeoutMs;
+  let lockId = null, lockCreated = false, ownerCreated = false, initialParentId = null;
   try {
     fs.mkdirSync(dir, { recursive: true });
     safeDirectory(dir);
     for (;;) {
-      try { fs.mkdirSync(lock); break; }
+      try { fs.mkdirSync(lock); lockCreated = true; break; }
       catch (e) {
         if (e.code !== "EEXIST") throw e;
         if (performance.now() >= until) throw error("CONFIG_CONFLICT", "IRIS configuration is locked.");
         sleepSync(15);
       }
     }
-  } catch (e) { throw e.code === "CONFIG_CONFLICT" ? e : invalid(e); }
-  let value, primaryError, lockReleased = true;
+    initialParentId = captureParentId(lock, ctx.lockTimeoutMs !== 0);
+    fs.mkdirSync(owner);
+    ownerCreated = true;
+    lockId = captureOwnedLockId(lock, owner, initialParentId, ctx.lockTimeoutMs !== 0);
+  } catch (e) {
+    // Never delete an unverified parent lock dir. Preserve the scene and
+    // record offline-recovery diagnostics whenever ownership cannot be proved.
+    let rollbackErr = null;
+    const parentId = lockId ?? initialParentId;
+    if (lockCreated) {
+      if (ownerCreated) {
+        try {
+          fs.rmdirSync(owner);
+          ownerCreated = false;
+          const check = verifyOwnedLockDir(lock, parentId, true);
+          if (check.state === "ok") {
+            try { fs.rmdirSync(lock); }
+            catch (err) { if (err?.code !== "ENOENT") rollbackErr = err; }
+          } else if (check.state !== "gone") {
+            rollbackErr = check.error ?? Object.assign(new Error("Lock ownership unverified"), { code: "LOCK_UNVERIFIED" });
+          }
+        } catch (err) {
+          if (err?.code === "ENOENT") {
+            if (dirIdentityState(lock).state !== "gone") rollbackErr = err;
+          } else {
+            rollbackErr = err;
+          }
+        }
+      } else {
+        const check = verifyOwnedLockDir(lock, parentId, true);
+        if (check.state === "ok") {
+          try { fs.rmdirSync(lock); }
+          catch (err) { if (err?.code !== "ENOENT") rollbackErr = err; }
+        } else if (check.state !== "gone") {
+          rollbackErr = check.error ?? Object.assign(new Error("Lock ownership unverified"), { code: "LOCK_UNVERIFIED" });
+        }
+      }
+    }
+    const outErr = e.code === "CONFIG_CONFLICT" ? e : invalid(e);
+    if (rollbackErr) {
+      outErr.details = {
+        ...outErr.details,
+        lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+        configLockReleased: false, configLockPath: lock,
+        configLockError: rollbackErr.message, configLockCode: rollbackErr.code,
+      };
+    }
+    throw outErr;
+  }
+  let value, primaryError, lockReleased = true, unlockError, pendingUnlock;
+  let ownerRemoved = false, inAsyncRetry = false;
+  const removeLock = () => {
+    if (!ownerRemoved) {
+      try { fs.rmdirSync(owner); }
+      catch (e) { if (e?.code !== "ENOENT" || !inAsyncRetry) throw e; }
+      ownerRemoved = true;
+    }
+    const check = verifyOwnedLockDir(lock, lockId, true);
+    if (check.state === "gone") return;
+    if (check.state !== "ok") throw check.error;
+    fs.rmdirSync(lock);
+  };
   try { value = fn(snapshot(ctx)); }
   catch (e) { primaryError = e; }
   finally {
-    try { retryTransient(() => fs.rmdirSync(lock)); }
-    catch { lockReleased = false; }
+    try { retryTransient(removeLock, 6, ctx.lockTimeoutMs !== 0); }
+    catch (err) {
+      lockReleased = false;
+      unlockError = err;
+      if (ctx.lockTimeoutMs === 0 && TRANSIENT_FS_CODES.has(err?.code)) {
+        inAsyncRetry = true;
+        const verify = () => verifyOwnedLockDir(lock, lockId, ownerRemoved);
+        pendingUnlock = scheduleUnlockRetry(removeLock, { verify });
+      }
+    }
   }
   if (!lockReleased) {
-    const recovery = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
+    const recovery = {
+      lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+      configLockReleased: false, configLockPath: lock,
+      ...(unlockError && { configLockError: unlockError.message, configLockCode: unlockError.code }),
+      ...(pendingUnlock && { configPendingUnlock: pendingUnlock }),
+    };
     if (primaryError) {
       primaryError.details = { ...primaryError.details, ...recovery };
       throw primaryError;
@@ -232,11 +318,15 @@ function locked(ctx, fn, boundaryRoots = []) {
   return value;
 }
 
+const MAX_PID = 0x7fffffff;
 function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return false;
   if (pid === process.pid) return true;
   try { process.kill(pid, 0); return true; }
-  catch (e) { return e?.code === "EPERM"; }
+  catch (e) {
+    if (e?.code === "ESRCH" || e?.code === "EINVAL" || e?.code === "ERR_OUT_OF_RANGE") return false;
+    return true;
+  }
 }
 
 const retiredLocalLeases = new Set();
@@ -344,6 +434,20 @@ function hasAnyFile(dir) {
   return false;
 }
 
+function hasUploadEvidence(dir) {
+  const stat = lstat(dir);
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
+  for (const name of fs.readdirSync(dir)) {
+    const child = path.join(dir, name);
+    const cstat = lstat(child);
+    if (!cstat) continue;
+    if (!cstat.isDirectory() || cstat.isSymbolicLink() || name === ".upload.lock") return true;
+    if (fs.readdirSync(child).length) return true;
+  }
+  return false;
+}
+
 function inspect(root, legacy = false) {
   if (!lstat(root)) return "missing";
   const names = new Set(fs.readdirSync(root).map(physicalKey));
@@ -359,8 +463,10 @@ function inspect(root, legacy = false) {
   const unexpected = [...names].filter(name => !MANAGED_ENTRIES.has(name));
   if (unexpected.length) {
     const hasIrisEvidence = hasAnyFile(vault.blobsDir) || hasAnyFile(vault.notesDir) ||
-      hasAnyFile(vault.pendingDir) || Boolean(lstat(path.join(vault.logsDir, "iris.jsonl"))) ||
-      Boolean(lstat(path.join(vault.logsDir, "iris.1.jsonl")));
+      hasAnyFile(vault.pendingDir) || hasUploadEvidence(vault.uploadsDir) ||
+      Boolean(lstat(path.join(vault.logsDir, "iris.jsonl"))) ||
+      Boolean(lstat(path.join(vault.logsDir, "iris.1.jsonl"))) ||
+      Boolean(lstat(path.join(vault.logsDir, ".writer.lock")));
     if (hasIrisEvidence) throw new Error("Unrecognized files alongside IRIS archive data");
     if (legacy) return "unrelated";
     throw new Error("Not an IRIS vault");
@@ -373,11 +479,18 @@ function inspect(root, legacy = false) {
   const pendingFiles = vault.pendingFiles();
   for (const file of pendingFiles) vault.readIntent(file);
   if (pendingFiles.length) return "existing";
+  if (legacy && names.size === 1 && names.has("logs")) {
+    const reserved = new Set(["iris.jsonl", "iris.1.jsonl", ".writer.lock"]);
+    const entries = fs.readdirSync(vault.logsDir, { withFileTypes: true });
+    if (entries.every(entry => entry.isFile() && !reserved.has(physicalKey(entry.name)) &&
+        checkNode(vault.absPath(path.join(vault.logsDir, entry.name)))?.nlink === 1)) return "unrelated";
+  }
   if (names.has(".uploads") || names.has("logs")) {
     const warnings = [];
     const validEvents = diagnoseLogs(vault, warnings);
     const stats = uploadStats(vault);
-    if (warnings.length || stats.invalidUploads || stats.unreadableUploads) {
+    const hasUploadLock = Boolean(lstat(path.join(vault.uploadsDir, ".upload.lock")));
+    if (warnings.length || stats.invalidUploads || stats.unreadableUploads || hasUploadLock) {
       throw new Error("Unrecognized staging or log data");
     }
     const hasPositiveEvidence = validEvents > 0 ||
@@ -388,14 +501,16 @@ function inspect(root, legacy = false) {
   throw new Error("Not an IRIS vault");
 }
 
+function legacyError(dir, cause) {
+  return Object.assign(error("VAULT_INVALID", "Legacy IRIS vault requires recovery: " + dir, cause),
+    { details: { recoveryRequired: true } });
+}
+
 function legacyExists(dir) {
   try {
     if (!lstat(dir)) return false;
     return inspect(safeDirectory(dir), true) === "existing";
-  } catch (e) {
-    throw Object.assign(error("VAULT_INVALID", "Legacy IRIS vault requires recovery: " + dir, e),
-      { details: { recoveryRequired: true } });
-  }
+  } catch (e) { throw legacyError(dir, e); }
 }
 
 function metadata(ctx, { doc, epoch }, root, source, vaultError) {
@@ -448,14 +563,39 @@ export function readVaultEpoch(configPath, options) {
 
 export function resolveConfig(options) {
   const ctx = context(options), state = snapshot(ctx);
-  return options?.adopt !== false && shouldAdopt(ctx, state.doc)
-    ? locked(ctx, fresh => resolveState(ctx, fresh, true))
-    : resolveState(ctx, state, false);
+  if (options?.adopt !== false && shouldAdopt(ctx, state.doc)) {
+    return locked(ctx, fresh => resolveState(ctx, fresh, true));
+  }
+  precheckBoundaries(ctx);
+  return resolveState(ctx, state, false);
+}
+
+export const configPathOf = options => context(options).configPath;
+
+export function needsAdoption(options) {
+  const ctx = context(options), state = snapshot(ctx);
+  return Boolean(shouldAdopt(ctx, state.doc));
 }
 
 export function withConfigLock(callback, options) {
   const ctx = context(options);
   return locked(ctx, state => callback(resolveState(ctx, state, true)));
+}
+
+// A speculative cache write is never an occasion for first-run adoption,
+// journal repair or waiting for Settings. Fence even a completed A→B→A.
+export function tryPrewarmPublish(bound, options, publish) {
+  const ctx = context({ ...options, lockTimeoutMs: 0, recover: false });
+  if (physicalKey(ctx.configPath) !== physicalKey(bound.configPath)) return { published: false };
+  return locked(ctx, state => {
+    if (state.pending || state.epoch !== bound.vaultEpoch) return { published: false };
+    const current = resolveState(ctx, state, false);
+    if (current.physicalKey === bound.physicalKey && current.overridden === bound.overridden) {
+      const out = publish();
+      return out && typeof out === "object" ? out : { published: false };
+    }
+    return { published: false };
+  }, [bound.root]);
 }
 
 function contains(parent, child) {

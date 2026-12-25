@@ -17,6 +17,9 @@ const showVersionNotice = versionNotice(IRIS_APP_VERSION);
 // update from a retired vault can never settle after and overwrite a newer vault.
 const hostSendQueue = { tail: Promise.resolve() };
 let locale, session;
+// One pane and one monotonic revision stream across vault remounts. A final
+// empty replace-set must survive aborting the retiring session's UI requests.
+let paneId, prewarmControl, prewarmRevision = 0;
 
 function connectionFailed(error) {
   setText(get("status"), msg("连接失败"));
@@ -75,6 +78,19 @@ function mount(aux, postNotice = null) {
       throw err;
     }
   }
+  async function sendPrewarm(items) {
+    // Never use call(): even VAULT_CHANGED on a speculative request must
+    // not reload the App, touch delivery/consumption or surface an error.
+    const control = prewarmControl;
+    if (!control || control.signal.aborted) return false;
+    try {
+      paneId ??= crypto.randomUUID();
+      const res = await invoke("prewarm", { vaultEpoch, paneId, revision: ++prewarmRevision, items }, control.signal);
+      return !control.signal.aborted && res?.accepted === true;
+    } catch {
+      return false;
+    }
+  }
   const loadImage = (args, signal) => readImage(call, args, signal);
   const view = get("viewer"), refresh = get("refresh");
   let toastTimer, capture, gallery, viewer, health, active, disposed = false;
@@ -117,12 +133,22 @@ function mount(aux, postNotice = null) {
     }
   }
 
-  function observeHost(serial, data, { external, queued, forList }) {
+  let prewarmSerial = 0;
+  function disablePrewarm(serial = prewarmSerial) {
+    if (serial < prewarmSerial) return;
+    prewarmSerial = serial;
+    prewarmControl?.abort();
+    prewarmControl = undefined;
+    capture?.setPrewarm(null);
+  }
+
+  function observeHost(serial, data, { external, queued, forList, meta }) {
     if (disposed || serial <= resetThrough) return;
     const id = data?.conversationId;
     // Explicit null means a confirmed host without a conversation. A missing
     // or malformed identity is not a successful sample.
     if (id !== null && !(typeof id === "string" && id.trim())) {
+      disablePrewarm(serial);
       if (external) {
         // A newer successful sample may already cover this late failure.
         // Otherwise invalidate without reopening the last known draft.
@@ -146,8 +172,17 @@ function mount(aux, postNotice = null) {
     observed = serial;
     showVersionNotice(data);
     const epoch = data.capabilities?.settings === true ? data.vaultEpoch : undefined;
+    const canPrewarm = aux && meta?.["agy-iris/prewarm"] === 1 && Number.isSafeInteger(epoch) && epoch > 0;
+    if (serial >= prewarmSerial) {
+      prewarmSerial = serial;
+      if (!canPrewarm) disablePrewarm(serial);
+    }
     if (hostConversationId !== undefined && vaultEpoch !== epoch) return reload();
     vaultEpoch = epoch;
+    if (canPrewarm && serial >= prewarmSerial) {
+      prewarmControl ??= new AbortController();
+      capture.setPrewarm(sendPrewarm);
+    }
     const loading = settings.observe(data);
     if (hostConversationId === undefined) initialSettings = loading;
     // An interrupted consumption check may have detached the tray even
@@ -207,8 +242,11 @@ function mount(aux, postNotice = null) {
       pendingHostChecks++;
     }
     pendingOpens++;
-    const read = call("open", {}, undefined, (data, queued) => {
-      observeHost(serial, data, { external, queued, forList: source === "list" });
+    const read = call("open", {}, undefined, (data, queued, meta) => {
+      observeHost(serial, data, { external, queued, meta, forList: source === "list" });
+    }).catch(err => {
+      if (!disposed && serial > resetThrough) disablePrewarm(serial);
+      throw err;
     }).finally(() => {
       pendingOpens--;
       if (external) pendingHostChecks--;

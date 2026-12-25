@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.3.0
+# agy-iris v0.3.1
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -10,7 +10,7 @@ Keep original images on disk and send Antigravity a reference to the exact image
 
 On Antigravity Desktop `44.9.1` (Windows), pasting a large screenshot into chat downscaled its long edge to **1024 px** (often re-encoded as lossy JPEG), whereas `read_file` delivered tested PNG, JPEG, and WebP images up to **2000 px**. Across **all 4 Gemini families** (`Gemini Hydrogen`, `Gemini Helium`, `Gemini Carbon` [Low–High], `Gemini Neon`) and **all 15 reasoning tiers**, both `1024 px` and `2000 px` consumed the **exact same vision input tokens** per image (`1,135` / `1,101` / `1,069`).
 
-Across **178 isolated blind runs** (135-run 15-tier cross-model matrix + 43-run `Gemini Neon High` 4-track suite, cold vaults, `v0.2.5` imaging core — unchanged in `v0.3.0`), `agy-iris` scored **`408 / 408 (100.0%)`**:
+Across **323 isolated blind runs** (`178`-run cold-vault baseline + `135`-run `v0.3.1` 15-tier × 3-repeat `Pass^3` pre-warm matrix + `10`-run pilot/ROI checks), `agy-iris` scored **`1,513 / 1,513 (100.0%)`** across all **233** `agy-iris` runs (`1,035 / 1,035` and **`15/15` `Pass^3`** on `v0.3.1`).
 
 ### 15-tier cross-model matrix (135 runs · 345 objective items)
 
@@ -23,6 +23,7 @@ Across **178 isolated blind runs** (135-run 15-tier cross-model matrix + 43-run 
 - **Lower total tokens even with extra 1:1 crops:** Adding every crop's estimated vision input tokens unweighted (1:1) still leaves `agy-iris` **30.3% below `1024 px`** and **16.8% below `2000 px`**; output/thinking tokens — which carry higher weight in Antigravity quota and Gemini API / PAYG billing — drop by **59.5%** vs `1024 px` and **50.8%** vs `2000 px`.
 - **Strict 1-image vs 1-image (`F2 900×7200`, 8:1 ops log):** Across the 7 tiers that solved all 10 items from a single 3-column `fold` overview with **zero crops**, `agy-iris Fold` (`70/70`, `22.2k` outTok, `255 s`) beat `2000 px` (`39/70`, `37.2k` outTok, `397 s`) by **+44.3 pp**, **40.2% fewer output tokens**, and **1.56× faster** wall time; vs `1024 px` (`0/70`, `66.2k` outTok, `685 s`), **+100.0 pp**, **66.4% fewer output tokens**, and **2.69× faster**.
 - **Clear pixels beat 75× thinking compute:** `Gemini Carbon (Low) + agy-iris` (`23/23`, `2,645` outTok, `100 s`) beat `Gemini Neon (XHigh) + 1024 px` (`7/23`, `198,404` outTok, `1,434 s`) by **+69.6 pp**, **75× fewer output tokens**, and **14.3× faster** wall time.
+- **`v0.3.1` background pre-warm & `Pass^3` stability (135 runs, 15 tiers × 3 repeats):** Local cache-hit decode latency drops to **`2.7–5.0 ms`** (**`80×–164×`** faster than cold render). End-to-end across all 15 tiers: **`1,035/1,035 (100.0%)`**, **`15/15` `Pass^3`**, **`135/135` `overviewCached: true`**, total median tool time drops **42.9%** (`315 s → 180 s`, faster on all 15 tiers), and updated fold hints lift `F2` zero-crop rate from **`46.7% → 57.8%`** (`Gemini Neon Medium`: `3/3` zero-crop, `12 → 8` images).
 
 ### Visual comparisons (1:1 nearest-neighbor)
 
@@ -54,36 +55,38 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 - **Immutable Vault v1:** Stores original bytes once in `blobs/` by SHA-256, keeps authoritative provenance and pixel-coordinated notes in `notes/`, and builds a rebuildable `index.json` with separate `thumbs/` and `crops/` cache budgets.
 - **IRIS Vault UI (Side Pane & Full Page):** Drop, paste (`Ctrl+V`), or pick images up to 100 MiB; queue up to 8 whole images or Shift-drag regions per conversation; browse by Folders or Overview album groups (date, project, size); inspect originals with pan/zoom/EXIF controls.
 - **Minimal 3-item Settings:** Vault directory (with preview/confirm; switching never moves files), UI language (`Auto / 简体中文 / English`), and hover preview delay (`Off / 200 / 400 / 800 ms`), shared via `~/.agy-iris/config.json`.
-- **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 13 App-only tools (18 total) backed by a single-file `≤512 KiB` HTML bundle.
+- **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 14 App-only tools (19 total) backed by a single-file `≤512 KiB` HTML bundle.
+- **Background pre-warming (new in v0.3.1):** After the host confirms an attachment, `iris_app_prewarm` can prepare a large image’s default overview or the full 1:1 selection in free cache slots. It never edits the composer or marks an item read. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable it.
 - **Zero-crash cross-platform defaults:** Defaults to `~/.agy-iris-vault` (with a one-time Windows check for legacy `D:\agy-iris-vault`), plus cross-platform file reveal (`explorer.exe`, `open -R`, `xdg-open`).
 
 ## Platform Support
 
-**Windows is verified on real Antigravity Desktop hardware.** macOS and Linux have cross-platform paths and file-manager support ready for community testing. [Issues](https://github.com/MiraCeo/agy-iris/issues) and [PRs](https://github.com/MiraCeo/agy-iris/pulls) are welcome.
+**Windows is verified on real Antigravity Desktop hardware.** GitHub Actions CI runs the full test suite, simulated `--target` deployment, and byte-exact `assets/app.html` deterministic build verification across **Windows, macOS, and Linux**; real-world macOS and Linux Desktop testing is welcome via [Issues](https://github.com/MiraCeo/agy-iris/issues) and [PRs](https://github.com/MiraCeo/agy-iris/pulls).
 
-## Guardrails & Non-Goals (v0.3.0)
+## Guardrails & Non-Goals (v0.3.1)
 
 ### Architectural guardrails
 - **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` (`≤512 KiB`) with zero external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.3.0
+### Explicit non-goals in v0.3.1
 - No manual metadata editing or image deletion yet (deferred until full provenance UI and explicit two-step confirmation land).
 - No detail-view "Jump to IRIS folder", queue drag-to-reorder, or click vs. double-click gesture separation.
 - No host `ConversationService` hooks or native composer pill thumbnails (tracked via upstream host capabilities).
 
 ## Roadmap (TODO)
 
-- **`v0.3.1` (Pre-warm & polish):** Background overview/crop pre-warming for queued images (cutting cold-decode latency), refined `fold` overview and `iris_crop` hints for reasoning/lightweight models, and three low-probability audit edge-case fixes.
-- **`v0.4.0` (UX polish & vault governance):** Detail-view "Jump to IRIS folder", queue drag-reorder, click vs. double-click, refreshed search/filter layout, first-run onboarding overlay, human metadata editing & explicit two-step confirmed delete, compact strip `<260 px`, and OS folder picker / cache controls.
+- **`v0.3.2` (Observability & transparency):** Four zero-privacy fields in operation logs (`ref`, `source`, `cached`, `strategy`) to track pre-warm hit rates, lightweight queue pre-warm status indicator, and `crops/` slot ratio / active-window telemetry in Health.
+- **`v0.4.0` (Queue boundary, model view & 8 KB search):** Smart 60-char pill titles, `#capture` Queued / Sent-in-conversation history view, queue drag-reorder & click/double-click separation, clickable conversation provenance & "Model View" preview (injected text + ruled overview), `<260 px` compact strip, search/filter & onboarding polish, and tokenized AND + relevance-ranked `iris_index`.
+- **`v0.4.1` (Vault governance & write controls):** Readable conversation titles, manual metadata editing, explicit two-step confirmed delete, soft 1:1 crop-evidence tagging for `>2000 px` `verified-1:1` notes, and cache/folder controls.
 - **`v0.5.0` (Fast capture & ecosystem):** Zero-daemon `agy-iris clip` CLI, inline verification cards, cross-client reuse, and SEP-1865 `image` block support when available in host.
 
 ## Documentation
 
 - [User Guide, CLI & Recovery](docs/guide.md) ([中文手册](docs/guide.zh-CN.md))
 - [Full Specification (SPEC.md)](SPEC.md)
-- [Empirical Calibration & 178-Run Benchmark Matrix](docs/empirical-calibration.md)
+- [Empirical Calibration & 323-Run Benchmark Matrix (`Pass^3`)](docs/empirical-calibration.md)
 
 ## License
 

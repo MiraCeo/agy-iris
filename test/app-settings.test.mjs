@@ -5,10 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
+import { uploadStats } from "../src/app-upload.mjs";
 import { updateConfig } from "../src/config.mjs";
 import { createMcpHandler } from "../src/mcp-server.mjs";
 import { readOperations } from "../src/operation-log.mjs";
-import { IrisVault } from "../src/vault.mjs";
+import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 import { runNode } from "./run-node.mjs";
 
 const upload = { originalName: "draft.png", bytes: 8, via: "app-picker" };
@@ -197,6 +198,41 @@ test("a peer process can neither bypass active upload admission nor hide a round
   assert.equal((await call("open", {})).vaultEpoch, 3);
 });
 
+test("P2-R4-03: Settings cannot switch during a real commit with a directory at payload.part", async t => {
+  const { a, b, call, expect } = fixture(t);
+  const bytes = PNG.sync.write(new PNG({ width: 3, height: 2 }));
+  const chunkSha256 = sha256Buffer(bytes);
+  const { uploadId } = await call("ingest_begin", { ...upload, bytes: bytes.length });
+  await call("ingest_chunk", { uploadId, offset: 0, chunkSha256, base64: bytes.toString("base64") });
+  const probe = IrisVault.prototype.probeLocalFile;
+  let blocked;
+  const hook = t.mock.method(IrisVault.prototype, "probeLocalFile", function(file, options) {
+    assert.equal(file, path.join(a, ".uploads", uploadId, "payload.part"));
+    assert.ok(fs.statSync(path.join(path.dirname(file), ".commit.lock")).isDirectory());
+    fs.renameSync(file, file + ".saved");
+    fs.mkdirSync(file);
+    try {
+      assert.deepEqual(uploadStats(new IrisVault(a)), {
+        activeUploads: 1, committingUploads: 1, invalidUploads: 1, unreadableUploads: 0,
+        reservedBytes: bytes.length, completedUploads: 0, expiredUploads: 0,
+      });
+      // Settings executes before its first yield, while the commit still owns the lease.
+      blocked = expect("settings", change(b), "VAULT_BUSY");
+    } finally {
+      fs.rmdirSync(file);
+      fs.renameSync(file + ".saved", file);
+    }
+    return probe.call(this, file, options);
+  });
+  const receipt = await call("ingest_commit", { uploadId });
+  await blocked;
+  assert.equal(receipt.noteCommitted, true);
+  assert.deepEqual(await call("ingest_commit", { uploadId }), receipt);
+  assert.equal(hook.mock.callCount(), 1);
+  assert.equal(new IrisVault(a).loadNoteDoc(chunkSha256).seenCount, 1);
+  assert.equal((await call("settings", change(b))).vaultDir, b);
+});
+
 test("verification blocks switching before its first yield; preference-only edits do not change the epoch", async t => {
   const { b, call, expect, ingest } = fixture(t);
   ingest(4);
@@ -380,7 +416,6 @@ test("P1-R02, P2-R01 & P2-N01: corrupt image returns INVALID_IMAGE, malformed se
   fs.mkdirSync(badDir, { recursive: true });
   for (const content of ["{}", "null", JSON.stringify({ uploadId: "11111111-1111-4111-8111-111111111111", bytes: 1, originalName: "a.png", via: "app-picker", sha256: "bad" })]) {
     fs.writeFileSync(path.join(badDir, "session.json"), content);
-    const { uploadStats } = await import("../src/app-upload.mjs");
     const stats = uploadStats(new IrisVault(a));
     assert.equal(stats.invalidUploads, 1);
     assert.equal(stats.unreadableUploads, 0);
@@ -409,7 +444,6 @@ test("P1-R02, P2-R01 & P2-N01: corrupt image returns INVALID_IMAGE, malformed se
 test("P1-F02 & P2-F03: transient staging write failure stays recoverable (not INVALID_IMAGE) and directory session.json never blocks vault switch", async t => {
   const { a, b, call, expect } = fixture(t);
   const { createHash } = await import("node:crypto");
-  const { uploadStats } = await import("../src/app-upload.mjs");
 
   // 1. Valid PNG + single writeSync returning 0 during staging must NOT map to INVALID_IMAGE or drop the upload session.
   const validPng = PNG.sync.write(new PNG({ width: 1, height: 1 }));
@@ -440,6 +474,52 @@ test("P1-F02 & P2-F03: transient staging write failure stays recoverable (not IN
   assert.equal(stats.activeUploads, 0);
   assert.equal(stats.invalidUploads, 1);
   assert.equal(stats.unreadableUploads, 0);
+  const switched = await call("settings", change(b));
+  assert.equal(switched.vaultDir, b);
+  assert.equal(switched.reloadRequired, true);
+});
+
+test("P2-06 & R2-P1-04: valid-timestamp committing upload checks PID range and treats uncertain kill errors conservatively", async t => {
+  const { a, b, call } = fixture(t);
+  const now = Date.now();
+  const sessionDir = path.join(a, ".uploads", "33333333-3333-4333-8333-333333333333");
+  fs.mkdirSync(path.join(sessionDir, ".commit.lock"), { recursive: true });
+  fs.mkdirSync(path.join(sessionDir, "payload.part"), { recursive: true });
+  const writeSession = ownerPid => fs.writeFileSync(path.join(sessionDir, "session.json"), JSON.stringify({
+    version: 1,
+    uploadId: "33333333-3333-4333-8333-333333333333",
+    state: "committing",
+    operationId: "44444444-4444-4444-8444-444444444444",
+    ownerPid,
+    originalName: "bad.png",
+    bytes: 500,
+    received: 500,
+    via: "app-drop",
+    conversationId: "conv-1",
+    createdAt: now,
+    updatedAt: now,
+  }));
+  // 1. Valid in-range external PID whose kill(0) throws UNKNOWN must be treated conservatively as alive.
+  const extPid = process.pid === 12345 ? 12346 : 12345;
+  writeSession(extPid);
+  const realKill = process.kill;
+  const mockKill = t.mock.method(process, "kill", (pid, sig) => {
+    if (pid === extPid && sig === 0) throw Object.assign(new Error("UNKNOWN"), { code: "UNKNOWN" });
+    return realKill.call(process, pid, sig);
+  });
+  const aliveStats = uploadStats(new IrisVault(a));
+  mockKill.mock.restore();
+  assert.equal(aliveStats.activeUploads, 1);
+  assert.equal(aliveStats.committingUploads, 1);
+  assert.equal(aliveStats.reservedBytes, 500);
+  assert.equal(aliveStats.invalidUploads, 1);
+  // 2. Impossible out-of-range PID is never treated as alive and does not block Settings switch.
+  writeSession(Number.MAX_SAFE_INTEGER);
+  const stats = uploadStats(new IrisVault(a));
+  assert.equal(stats.activeUploads, 0);
+  assert.equal(stats.committingUploads, 0);
+  assert.equal(stats.reservedBytes, 0);
+  assert.equal(stats.invalidUploads, 1);
   const switched = await call("settings", change(b));
   assert.equal(switched.vaultDir, b);
   assert.equal(switched.reloadRequired, true);

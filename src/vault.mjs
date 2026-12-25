@@ -14,15 +14,16 @@ import { isDeepStrictEqual } from "node:util";
 import {
   MIME_BY_FORMAT, needsImageProbe, parseImageHeader, pixelOpsReason, pixelOpsSupported, probeImageFile,
 } from "./headers.mjs";
-import { fitsDirect, generateOverview, planOverviewScale, validCache } from "./imaging.mjs";
+import { fitsDirect, planOverviewScale, prepareOverview, saveCacheBytes, validCache } from "./imaging.mjs";
 import { uploadStats } from "./app-upload.mjs";
 import { resolveConfig } from "./config.mjs";
 import { indexCandidates, indexFilters, inConversation, skippableNoteError, timestamp } from "./index-query.mjs";
 import { diagnoseLogs, recordOperation } from "./operation-log.mjs";
 import {
   ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, InvalidVaultEntryError, TRANSIENT_FS_CODES,
-  atomicWriteFile, checkNode, cleanUnicode, managedPath, physicalKey, physicalRoot, retryTransient,
-  sha256Buffer, sleepSync, syncDirectory, writeTemp,
+  atomicWriteFile, captureOwnedLockId, captureParentId, checkNode, cleanUnicode, dirIdentityState, managedPath,
+  physicalKey, physicalRoot, retryTransient, scheduleUnlockRetry, sha256Buffer, sleepSync, syncDirectory,
+  verifyOwnedLockDir, writeTemp,
 } from "./shared.mjs";
 
 export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, sha256Buffer };
@@ -574,12 +575,12 @@ function recommend(item) {
   if (item.overviewLayout === "fold") {
     const reading = item.bandsOmitted
       ? "Page limit exceeded."
-      : `Use iris_overview(layout:"pages") for sequential ${item.pagesPixelExact ? "1:1" : "scaled"} reading.`;
-    return `Read overviewPath for navigation (absolute original ticks). ${reading} Use iris_crop for exact details.`;
+      : `For full reading: iris_overview(layout:"pages") (${item.pagesPixelExact ? "1:1" : "scaled"}).`;
+    return `Read overviewPath (absolute original ticks). Stop if legible for the task. Fold is overview only, never verified-1:1. ${reading} Use iris_crop only for unclear details or required 1:1 checks.`;
   }
   const first = item.overviewPath ? "Read overviewPath" : "Use iris_overview";
   if (item.isLongStrip) {
-    return `${first} for navigation. Use iris_overview(layout:"pages") for sequential reading or iris_crop for exact details.`;
+    return `${first} for navigation. Stop if legible for the task. For full reading: iris_overview(layout:"pages"). Use iris_crop only for unclear details or required 1:1 checks.`;
   }
   return `${first}. Stop if legible; crop 1:1 only for unclear text or fine detail.`;
 }
@@ -662,20 +663,90 @@ export class IrisVault {
       }
     }
 
+    let lockId = null, ownerCreated = false, initialParentId = null;
     try {
+      initialParentId = captureParentId(this.lockPath, this.lockTimeoutMs !== 0);
       this.directory(this.lockPath);
       fs.mkdirSync(owner);
+      ownerCreated = true;
       this.directory(owner);
+      lockId = captureOwnedLockId(this.lockPath, owner, initialParentId, this.lockTimeoutMs !== 0);
     } catch (err) {
-      try { fs.rmdirSync(this.lockPath); } catch { /* leave nonempty locks alone */ }
+      // Never delete an unverified parent lock dir. Preserve the scene and
+      // record offline-recovery diagnostics whenever ownership cannot be proved.
+      let rollbackErr = null;
+      const parentId = lockId ?? initialParentId;
+      if (ownerCreated) {
+        try {
+          fs.rmdirSync(owner);
+          ownerCreated = false;
+          const check = verifyOwnedLockDir(this.lockPath, parentId, true);
+          if (check.state === "ok") {
+            try { fs.rmdirSync(this.lockPath); }
+            catch (e) { if (e?.code !== "ENOENT") rollbackErr = e; }
+          } else if (check.state !== "gone") {
+            rollbackErr = check.error ?? Object.assign(new Error("Lock ownership unverified"), { code: "LOCK_UNVERIFIED" });
+          }
+        } catch (e) {
+          if (e?.code === "ENOENT") {
+            if (dirIdentityState(this.lockPath).state !== "gone") rollbackErr = e;
+          } else {
+            rollbackErr = e;
+          }
+        }
+      } else {
+        const check = verifyOwnedLockDir(this.lockPath, parentId, true);
+        if (check.state === "ok") {
+          try { fs.rmdirSync(this.lockPath); }
+          catch (e) { if (e?.code !== "ENOENT") rollbackErr = e; }
+        } else if (check.state !== "gone") {
+          rollbackErr = check.error ?? Object.assign(new Error("Lock ownership unverified"), { code: "LOCK_UNVERIFIED" });
+        }
+      }
+      if (rollbackErr) {
+        err.details = {
+          ...err.details,
+          ...lockFailure(rollbackErr),
+          vaultLockReleased: false,
+          vaultLockError: rollbackErr.message,
+          vaultLockCode: rollbackErr.code,
+          lockPath: this.lockPath,
+        };
+      }
       throw err;
     }
     this._lockDepth = 1;
     return () => {
       this._lockDepth = 0;
-      this.directory(owner);
-      retryTransient(() => fs.rmdirSync(owner));
-      retryTransient(() => fs.rmdirSync(this.lockPath));
+      let ownerRemoved = false, inAsyncRetry = false;
+      const remove = () => {
+        if (!ownerRemoved) {
+          try {
+            this.directory(owner);
+            fs.rmdirSync(owner);
+          } catch (e) {
+            // In async retry, verify() already confirmed this.lockPath is still
+            // our exact lockId, so an already-gone owner must proceed to remove parent.
+            if (e?.code !== "ENOENT" || !inAsyncRetry) throw e;
+          }
+          ownerRemoved = true;
+        }
+        const check = verifyOwnedLockDir(this.lockPath, lockId, true);
+        if (check.state === "gone") return;
+        if (check.state !== "ok") throw check.error;
+        fs.rmdirSync(this.lockPath);
+      };
+      try {
+        retryTransient(remove, 6, this.lockTimeoutMs !== 0);
+      } catch (err) {
+        if (this.lockTimeoutMs === 0 && TRANSIENT_FS_CODES.has(err?.code)) {
+          inAsyncRetry = true;
+          const verify = () => verifyOwnedLockDir(this.lockPath, lockId, ownerRemoved);
+          err.pendingUnlock = scheduleUnlockRetry(remove, { verify });
+          err.lockPath = this.lockPath;
+        }
+        throw err;
+      }
     };
   }
 
@@ -692,7 +763,14 @@ export class IrisVault {
     try {
       release();
     } catch (err) {
-      const diagnostic = lockFailure(err);
+      const diagnostic = {
+        ...lockFailure(err),
+        vaultLockReleased: false,
+        vaultLockError: err.message,
+        vaultLockCode: err.code,
+        lockPath: err.lockPath ?? this.lockPath,
+        ...(err.pendingUnlock && { pendingUnlock: err.pendingUnlock }),
+      };
       if (failure) failure.details = { ...failure.details, ...diagnostic };
       else if (result && typeof result === "object") Object.assign(result, diagnostic);
       else throw Object.assign(err, { details: diagnostic });
@@ -1009,7 +1087,17 @@ export class IrisVault {
 
   // Keep the projected item until rendering finishes. Each edit and each cache
   // operation takes its own lock; no lock spans this batch.
-  inspect(paths, meta = {}) {
+  inspect(paths, meta = {}, join) {
+    // Yield only on a real join. CLI, batch and cache misses stay synchronous.
+    const steps = this.#inspectSteps(paths, meta, join);
+    function resume() {
+      const { done, value } = steps.next();
+      return done ? value : value.then(resume);
+    }
+    return resume();
+  }
+
+  *#inspectSteps(paths, meta, join) {
     if (!Array.isArray(paths) || !paths.length || paths.length > 20 || paths.some(p => typeof p !== "string" || !p.trim())) {
       throw new InvalidParamsError("Expected 1..20 non-empty image paths or SHA references");
     }
@@ -1023,24 +1111,32 @@ export class IrisVault {
     const protectedPaths = meta.protectedPaths ?? new Set();
     const auto = meta.overview === undefined && paths.length === 1;
     let offline = false;
-    const items = paths.map(ref => {
-      if (offline) return {
-        input: shorten(ref, 240), code: "LOCK_RECOVERY_REQUIRED", error: "Vault requires offline lock recovery",
-        lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
-      };
+    const items = [];
+    for (const ref of paths) {
+      if (offline) {
+        items.push({
+          input: shorten(ref, 240), code: "LOCK_RECOVERY_REQUIRED", error: "Vault requires offline lock recovery",
+          lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+        });
+        continue;
+      }
       try {
         const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
         const record = this.inspectRecord(ref, meta, bySha);
         offline = record.lockReleased === false;
         const { item } = record;
         const result = this.buildInspectResult(item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
-        if (result.indexUpdated === false || result.lockReleased === false || result.pendingRecovery) return result;
+        items.push(result);
+        if (result.indexUpdated === false || result.lockReleased === false || result.pendingRecovery) continue;
         const eligible = auto && !result.fitsReadFileSize && result.noteStatus !== "verified-1:1";
-        if (!result.pixelOpsSupported || !(meta.overview || eligible)) return result;
+        if (!result.pixelOpsSupported || !(meta.overview || eligible)) continue;
 
         if (!previews.has(item.sha256)) {
           try {
-            const ov = generateOverview(this, item, { layout: "auto", protectedPaths });
+            const plan = prepareOverview(this, item, { layout: "auto", protectedPaths });
+            const pending = join?.(item, plan.artifacts);
+            if (pending) yield pending;
+            const ov = plan.render();
             offline = ov.lockReleased === false;
             const preview = {
               ...releaseStatus(ov),
@@ -1071,12 +1167,11 @@ export class IrisVault {
             });
           }
         }
-        return result;
       } catch (err) {
         offline = err.details?.lockReleased === false;
-        return { input: shorten(ref, 240), code: err.code || "INSPECT_FAILED", ...err.details, error: shorten(err.message, 240) };
+        items.push({ input: shorten(ref, 240), code: err.code || "INSPECT_FAILED", ...err.details, error: shorten(err.message, 240) });
       }
-    });
+    }
     if (paths.length > 1 && !meta.protectedPaths && protectedPaths.size && !offline) {
       const refresh = this.refreshOutputs(protectedPaths);
       for (const [sha, preview] of previews) {
@@ -1635,9 +1730,38 @@ export class IrisVault {
     }
   }
 
+  // Speculation has no recovery or pruning authority. This check is also
+  // repeated after acquiring the config and vault locks, in that order.
+  canPrewarm() {
+    this.checkLayout();
+    if ((!this._lockDepth && checkNode(this.lockPath, "dir")) || this.pendingFiles().length ||
+        checkNode(this.directory(path.join(this.uploadsDir, ".upload.lock")), "dir")) return false;
+    const uploads = uploadStats(this);
+    if (uploads.activeUploads || uploads.invalidUploads || uploads.unreadableUploads) return false;
+    if (!checkNode(this.cropsDir, "dir")) return true;
+    let count = 0;
+    for (const name of fs.readdirSync(this.cropsDir)) {
+      if (MANAGED_CROP_RE.test(name) && ++count >= this.maxCrops) return false;
+    }
+    return true;
+  }
+
+  publishCold({ name, width, height }, png, digest, stillCurrent) {
+    if (!MANAGED_CROP_RE.test(name) || this.lockTimeoutMs !== 0) return { published: false };
+    return this.withLock(() => {
+      if (!this.canPrewarm() || !stillCurrent()) return { published: false };
+      const output = path.join(this.cropsDir, name);
+      if (validCache(this, output, width, height)) return { published: false };
+      if (checkNode(output)?.nlink > 1 || checkNode(output + ".sha256")?.nlink > 1) return { published: false };
+      this.directory(this.cropsDir, true);
+      saveCacheBytes(this, output, png, { digest, mtime: new Date(Date.now() - 60_000) });
+      return { published: true };
+    }, { createRoot: false });
+  }
+
   // Reserve space for all planned paths before publishing. The same lock covers the
   // caller's generation step. Leave a short read window for other completed batches.
-  pruneCrops(protectedPaths = new Set()) {
+  pruneCrops(protectedPaths = new Set(), { touch = true } = {}) {
     return this.withLock(() => {
       const planned = new Set([...protectedPaths].map(p => path.resolve(p)));
       if (planned.size > this.maxCrops) {
@@ -1661,7 +1785,7 @@ export class IrisVault {
         if (!MANAGED_CROP_RE.test(ent.name)) continue;
         try {
           if (planned.has(fp)) {
-            fs.utimesSync(fp, now, now);
+            if (touch) fs.utimesSync(fp, now, now);
             continue;
           }
           const { mtimeMs } = fs.statSync(fp);

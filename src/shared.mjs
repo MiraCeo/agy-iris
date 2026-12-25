@@ -41,7 +41,7 @@ export function sleepSync(ms) {
   Atomics.wait(SLEEP_BUF, 0, 0, Math.max(1, Math.floor(ms)));
 }
 
-export function retryTransient(op, maxRetries = 6) {
+export function retryTransient(op, maxRetries = 6, backoff = true) {
   for (let attempt = 0; ; attempt++) {
     try {
       op();
@@ -50,9 +50,128 @@ export function retryTransient(op, maxRetries = 6) {
       if (attempt >= maxRetries || !TRANSIENT_FS_CODES.has(err?.code)) {
         throw err;
       }
-      sleepSync(15 * (attempt + 1));
+      if (backoff) sleepSync(15 * (attempt + 1));
     }
   }
+}
+
+export function dirIdentityState(dir) {
+  try {
+    const stat = fs.lstatSync(dir, { bigint: true });
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return { state: "changed" };
+    return { state: "ok", id: `${stat.dev}:${stat.ino}` };
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return { state: "gone" };
+    if (TRANSIENT_FS_CODES.has(err?.code)) return { state: "transient", error: err };
+    return { state: "error", error: err };
+  }
+}
+
+export function dirIdentity(dir) {
+  const res = dirIdentityState(dir);
+  return res.state === "ok" ? res.id : null;
+}
+
+export function captureParentId(dir, backoff = true) {
+  let id = null;
+  retryTransient(() => {
+    const res = dirIdentityState(dir);
+    if (res.state === "ok") { id = res.id; return; }
+    if (res.state === "transient") throw res.error;
+    throw res.error ?? Object.assign(new Error("Lock identity unavailable: " + dir), { code: "LOCK_UNVERIFIED" });
+  }, 6, backoff);
+  return id;
+}
+
+export function captureOwnedLockId(dir, owner, expectedParentId, backoff = true) {
+  if (!expectedParentId) {
+    throw Object.assign(new Error("Lock parent identity required: " + dir), { code: "LOCK_UNVERIFIED" });
+  }
+  let id = null;
+  const ownerName = path.basename(owner);
+  retryTransient(() => {
+    const before = dirIdentityState(dir);
+    if (before.state === "transient") throw before.error;
+    if (before.state !== "ok" || before.id !== expectedParentId) {
+      throw before.error ?? Object.assign(new Error("Lock identity unavailable: " + dir), { code: "LOCK_UNVERIFIED" });
+    }
+    // Require our unique random owner subdir to be the SOLE entry inside dir,
+    // bracketed by matching parent-dir inode reads, so two owners can never coexist.
+    let entries;
+    try { entries = fs.readdirSync(dir); }
+    catch (err) {
+      if (TRANSIENT_FS_CODES.has(err?.code)) throw err;
+      throw Object.assign(new Error("Lock directory unreadable: " + dir), { code: "LOCK_UNVERIFIED", cause: err });
+    }
+    if (entries.length !== 1 || entries[0] !== ownerName) {
+      throw Object.assign(new Error("Lock ownership contested: " + dir), { code: "LOCK_UNVERIFIED" });
+    }
+    const own = dirIdentityState(owner);
+    if (own.state === "transient") throw own.error;
+    if (own.state !== "ok") {
+      throw own.error ?? Object.assign(new Error("Lock owner missing: " + owner), { code: "LOCK_UNVERIFIED" });
+    }
+    const after = dirIdentityState(dir);
+    if (after.state === "transient") throw after.error;
+    if (after.state !== "ok" || after.id !== before.id) {
+      throw after.error ?? Object.assign(new Error("Lock identity changed: " + dir), { code: "LOCK_UNVERIFIED" });
+    }
+    id = before.id;
+  }, 6, backoff);
+  return id;
+}
+
+export function verifyOwnedLockDir(dir, expectedId, requireEmpty = true) {
+  if (!expectedId) {
+    return { state: "error", error: Object.assign(new Error("Lock identity unavailable"), { code: "LOCK_UNVERIFIED" }) };
+  }
+  const idState = dirIdentityState(dir);
+  if (idState.state === "gone" || idState.state === "changed") return { state: "gone" };
+  if (idState.state !== "ok") return idState;
+  if (idState.id !== expectedId) return { state: "gone" };
+  if (requireEmpty) {
+    try {
+      // Same-inode lock dir containing unexpected files is contaminated, NEVER gone.
+      if (fs.readdirSync(dir).length) {
+        return { state: "error", error: Object.assign(new Error("Lock directory not empty: " + dir), { code: "ENOTEMPTY" }) };
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return { state: "gone" };
+      if (TRANSIENT_FS_CODES.has(err?.code)) return { state: "transient", error: err };
+      return { state: "error", error: err };
+    }
+  }
+  return { state: "ok" };
+}
+
+export function scheduleUnlockRetry(op, { maxRetries = 8, baseMs = 15, verify } = {}) {
+  return new Promise(resolve => {
+    let attempt = 0;
+    const step = () => {
+      attempt++;
+      try {
+        const check = verify ? verify() : { state: "ok" };
+        if (check.state === "gone") return resolve({ released: true, verifiedGone: true });
+        if (check.state === "transient") {
+          if (attempt >= maxRetries) return resolve({ released: false, error: check.error });
+          setTimeout(step, baseMs * attempt);
+          return;
+        }
+        if (check.state !== "ok") {
+          return resolve({ released: false, error: check.error ?? new Error("Lock ownership unverified") });
+        }
+        op();
+        return resolve({ released: true });
+      } catch (err) {
+        if (err?.code === "ENOENT") return resolve({ released: true });
+        if (attempt >= maxRetries || !TRANSIENT_FS_CODES.has(err?.code)) {
+          return resolve({ released: false, error: err });
+        }
+        setTimeout(step, baseMs * attempt);
+      }
+    };
+    setTimeout(step, baseMs);
+  });
 }
 
 export function sha256Buffer(buf) {
@@ -84,6 +203,14 @@ export function checkNode(file, type = "file") {
     throw new InvalidVaultEntryError(`Unsafe vault node (link or unexpected type): ${file}`);
   }
   return stat;
+}
+
+export function sourceFileIdentity(file, bytes) {
+  const s = fs.lstatSync(file, { bigint: true });
+  if (!s.isFile() || s.nlink !== 1n || (bytes !== undefined && s.size !== BigInt(bytes))) {
+    throw new InvalidVaultEntryError("Unsafe source file");
+  }
+  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
 }
 
 export function managedPath(root, file, { directory = false, create = false } = {}) {
@@ -133,7 +260,7 @@ export function writeTemp(file, content, durable) {
   }
 }
 
-export function atomicWriteFile(filePath, content, { durable = false, exclusive = false, syncDir = syncDirectory } = {}) {
+export function atomicWriteFile(filePath, content, { durable = false, exclusive = false, syncDir = syncDirectory, mtime } = {}) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -142,7 +269,10 @@ export function atomicWriteFile(filePath, content, { durable = false, exclusive 
   );
   try {
     writeTemp(tmpPath, content, durable);
+    // A speculative output must already be evictable when it becomes visible.
+    if (mtime !== undefined) fs.utimesSync(tmpPath, mtime, mtime);
     if (exclusive) fs.linkSync(tmpPath, filePath);
+    else if (mtime !== undefined) fs.renameSync(tmpPath, filePath);
     else retryTransient(() => fs.renameSync(tmpPath, filePath));
     if (durable) {
       try { syncDir(dir); }

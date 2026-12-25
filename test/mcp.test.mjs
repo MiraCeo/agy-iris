@@ -135,6 +135,7 @@ test("inspect: a long strip kept as single reuses overviewPath and reserves page
   assert.equal(metadata.isLongStrip, true);
   assert.equal(metadata.overviewPath, undefined);
   assert.match(metadata.recommendation, /iris_overview for navigation/);
+  assert.match(metadata.recommendation, /Stop if legible for the task/);
   const [item] = inspect([metadata.shortId]);
   assert.equal(item.isLongStrip, true);
   assert.equal(item.overviewLayout, "single");
@@ -162,7 +163,8 @@ test("inspect: strip threshold excludes ruler margins; forced decode failures ke
     assert.equal(item.pagesPixelExact, true);
     assert.equal(item.pixelExact, false);
     assert.equal(item.maxNoteLevel, "overview");
-    assert.match(item.recommendation, /pages/);
+    assert.match(item.recommendation, /Stop if legible for the task\. Fold is overview only, never verified-1:1\./);
+    assert.match(item.recommendation, /For full reading: iris_overview\(layout:"pages"\) \(1:1\)/);
     assert.ok(fs.existsSync(item.overviewPath));
     assert.ok(!fs.readdirSync(path.dirname(item.overviewPath)).some(name => name.includes("_pg1_")));
     const fold = call("iris_overview", { ref: item.shortId, layout: "fold" });
@@ -190,6 +192,21 @@ test("inspect: strip threshold excludes ruler margins; forced decode failures ke
   const [threshold, below] = inspect([png("three", 2100, 700), png("below", 2100, 701)]);
   assert.equal(threshold.isLongStrip, true);
   assert.equal(below.isLongStrip, false);
+});
+
+test("fold differentiates scaled pages and page limits; crop keeps user boxes exact", t => {
+  const { png, inspect } = fixture(t);
+  process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = "512";
+  const [scaled] = inspect([png("scaled", 530, 3900)]);
+  assert.equal(scaled.pagesPixelExact, false);
+  assert.match(scaled.recommendation, /never verified-1:1.*\(scaled\)\./);
+  process.env.AGY_IRIS_MAX_CROPS = "1";
+  const [limited] = inspect([scaled.sha256]);
+  assert.equal(limited.bandsOmitted, true);
+  assert.match(limited.recommendation, /never verified-1:1\. Page limit exceeded\./);
+  assert.doesNotMatch(limited.recommendation, /layout:"pages"/);
+  assert.match(TOOLS.find(t => t.name === "iris_crop").description,
+    /Keep supplied boxes exact; for new boxes, group nearby targets with generous margins/);
 });
 
 test("forced inspect preserves all three fold summaries despite metadata pressure", t => {

@@ -122,6 +122,34 @@ test("small streamed images retain the begin conversation, handle absent IDs and
   assert.equal(vault.verify().ok, true);
 });
 
+test("P2-R4-03: an unsafe payload still reserves the live commit, not an unowned or unleased session", t => {
+  const vault = fixture(t), uploadId = begin(vault);
+  writeChunk(vault, chunk(uploadId));
+  const probe = vault.probeLocalFile.bind(vault);
+  const lease = path.join(dir(vault, uploadId), ".commit.lock");
+  const link = path.join(vault.root, "extra-link");
+  t.mock.method(vault, "probeLocalFile", (file, options) => {
+    fs.linkSync(file, link);
+    const stats = {
+      activeUploads: 1, reservedBytes: image.length, expiredUploads: 0, completedUploads: 0,
+      committingUploads: 1, invalidUploads: 1, unreadableUploads: 0,
+    };
+    assert.deepEqual(uploadStats(vault), stats);
+    assert.deepEqual(cleanupUploads(vault), stats);
+    fs.rmdirSync(lease);
+    assert.deepEqual(uploadStats(vault), { ...stats, activeUploads: 0, committingUploads: 0, reservedBytes: 0 });
+    fs.mkdirSync(lease);
+    const record = session(vault, uploadId), original = fs.readFileSync(record);
+    fs.writeFileSync(record, JSON.stringify({ ...JSON.parse(original), operationId: randomUUID() }));
+    assert.deepEqual(uploadStats(vault), { ...stats, activeUploads: 0, committingUploads: 0, reservedBytes: 0 });
+    fs.writeFileSync(record, original);
+    fs.unlinkSync(link);
+    return probe(file, options);
+  });
+  assert.equal(commitUpload(vault, { uploadId }).seenCount, 1);
+  assert.equal(uploadStats(vault).reservedBytes, 0);
+});
+
 test("bad metadata, malformed chunks and failed whole-file checks do not publish or advance offsets", t => {
   const vault = fixture(t);
   assert.equal(uploadStats(vault).activeUploads, 0);
