@@ -210,7 +210,7 @@ test("Model View: a tight stage collapses the prompt even on a taller screen", a
   assert.ok(prompt.hidden);
 });
 
-test("Model View: new regions do not claim a draft number; attached labels and text match the host", async t => {
+test("Model View: preview stays single-box while the host groups attached regions with their own labels", async t => {
   const ok = data => ({ content: [], structuredContent: { ok: true, data } });
   const detail = { ...image, image: { ...image, ...size }, sources: [], pixelOpsSupported: true,
     observations: [{ region: other, text: "sample", level: "overview" }], obsTotal: 1 };
@@ -234,15 +234,27 @@ test("Model View: new regions do not claim a draft number; attached labels and t
   await click("模型视角");
   fire(stage, "pointerdown", { button: 0, pointerId: 1, shiftKey: true, clientX: 150, clientY: 170 });
   fire(stage, "pointerup", { pointerId: 1, clientX: 240, clientY: 210 });
+  const boxes = [];
   async function attach(number) {
     const preview = prompt.textContent;
     assert.doesNotMatch(preview, /区域\d/);
+    const body = preview.slice(preview.indexOf("\n") + 1);
+    const [box] = JSON.parse(body.split("boxes=")[1]);
+    boxes.push(box);
+    assert.equal(body, makePill(detail, box).text);
     await click("加入选区");
-    const sent = updates.at(-1).params.content.at(-1);
+    const draft = updates.at(-1).params.content, sent = draft.at(-1);
     const label = sent._meta["com.google.antigravity/ui"].label;
     assert.ok(label.endsWith("区域" + number));
-    assert.equal(preview.slice(preview.indexOf("\n") + 1), sent.text);
-    assert.equal(prompt.textContent, label + "\n" + sent.text);
+    assert.equal(prompt.textContent, label + "\n" + body);
+    assert.equal(draft.length, number);
+    if (number === 1) assert.equal(sent.text, body);
+    else {
+      assert.deepEqual(box, other);
+      assert.ok(draft[0].text.endsWith("iris_crop ref=" + detail.sha256 + " boxes=" + JSON.stringify(boxes)));
+      assert.match(sent.text, /Packed crop group 1 \(2\/2,/);
+      assert.ok(sent.text.endsWith("ref=" + detail.sha256 + "\nbox=" + JSON.stringify(other)));
+    }
   }
   await attach(1);
   await click("取消选区");

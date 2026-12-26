@@ -4,9 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
 import { PNG } from "pngjs";
 import { resolveConfig } from "../src/config.mjs";
 import { consumption, conversationField } from "../src/consumption.mjs";
+import { clearConversationHistoryLocked, readConversationHistory } from "../src/conversation-history.mjs";
 import { CropEvidenceTracker } from "../src/crop-evidence.mjs";
 import { bumpGenerationLocked } from "../src/governance.mjs";
 import { createMcpHandler, executeTool, serializeSheet } from "../src/mcp-server.mjs";
@@ -27,13 +29,12 @@ function body(frame, error = false) {
   return bounded(text);
 }
 
-function fixture(t, scan = {}) {
+function fixture(t, scan = {}, tracker = new CropEvidenceTracker()) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-mcp-sheet-")));
   const vault = new IrisVault(path.join(dir, "vault"));
   const configOptions = { home: dir, vaultDir: vault.root, configPath: path.join(dir, "prefs", "config.json"),
     legacyDir: path.join(dir, "legacy"), env: {} };
-  const tracker = new CropEvidenceTracker();
-  const records = t.mock.method(tracker, "record");
+  const records = tracker && t.mock.method(tracker, "record");
   const sheetQueries = new SheetQueries({ scan: { now: () => 0, ...scan } });
   const { handlePayload: run, close } = createMcpHandler({ configOptions, sheetQueries, evidenceTracker: tracker });
   t.after(() => {
@@ -165,22 +166,59 @@ test("sheet schema and lookup reject unknown options, conflicts and even existin
   assert.deepEqual(fs.readFileSync(vault.indexPath), before);
 });
 
-test("only confirmed packed originals receive per-image evidence; never consumption or persistent history", async t => {
-  const { image, vault, records, tracker, stage, deliver } = fixture(t);
-  const a = image(), b = image(34, 50), refs = [a.sha256, b.sha256, a.sha256];
-  const markers = () => [host, filter].map(id => consumption.query(vault.physicalKey, id, [a, b]));
+test("browse, contact grids, missing hosts and oversize originals never consume or persist history", async t => {
+  const { image, vault, records, stage, deliver } = fixture(t);
+  const a = image(), b = image(), refs = [a.sha256, b.sha256];
+  const markers = (...extra) => [host, filter].map(id => consumption.query(vault.physicalKey, id, [a, b, ...extra]));
   const before = markers();
   await deliver({ refs }, host);
+  await deliver({ grid: "2x2", refs }, host);
   await deliver({ grid: "pack", conversationId: filter }); // membership cannot stand in for host identity
   await deliver({ grid: "pack", conversationId: filter }, "  ");
   assert.equal(records.mock.callCount(), 0);
-  const batch = stage({ grid: "pack", refs }, host);
+  await deliver({ grid: "pack", conversationId: filter }, host);
+  assert.deepEqual(records.mock.calls.map(c => c.arguments[0].conversationId), [host, host]);
+  assert.deepEqual(markers(), before, "browse and contact grids never start a consumption sequence");
+  await deliver({ grid: "pack", refs });
+  await deliver({ grid: "pack", refs }, "  ");
+  assert.equal(records.mock.callCount(), 2);
+  const large = image(2001, 4);
+  const oversize = await deliver({ grid: "pack", refs: [large.sha256] }, host);
+  assert.equal(oversize.sheets[0].reason, "OVERSIZE");
+  const failed = stage({ grid: "pack", refs: [a.sha256, "0".repeat(64)] }, host);
+  assert.equal(body(failed.finish(), true).code, "IMAGE_NOT_FOUND");
+  await failed.confirmDelivery();
+  for (const marker of markers(large)) assert.deepEqual(marker.consumed, [null, null, null]);
+  assert.equal(readConversationHistory(vault.root).exists, false);
+});
+
+test("only confirmed refs + pack credit each distinct full image once for the host", async t => {
+  const { image, vault, records, tracker, stage } = fixture(t);
+  const a = image(), b = image(34, 50), refs = [a.sha256, b.sha256, a.sha256];
+  const credits = t.mock.method(consumption, "record");
+  const markers = id => consumption.query(vault.physicalKey, id, [a, b]).consumed;
+  const batch = stage({ grid: "pack", refs }, " " + host + " ");
+  await batch.confirmDelivery(); // No review yet.
   const pack = body(batch.finish());
   assert.deepEqual(pack.sheets[0].packedRegions.map(r => r.readId), ["#1", "#2", "#3"]);
   assert.equal(records.mock.callCount(), 0);
+  assert.deepEqual(markers(host), [null, null]);
+  assert.equal(readConversationHistory(vault.root).exists, false);
   await batch.confirmDelivery();
   await batch.confirmDelivery();
   assert.equal(records.mock.callCount(), 2);
+  assert.equal(credits.mock.callCount(), 1);
+  const expected = [a, b].map(({ sha256 }) => ({ sha256, region: null }));
+  assert.deepEqual(credits.mock.calls[0].arguments[3], expected);
+  const [seq, other] = markers(host);
+  assert.ok(seq > 0 && seq === other);
+  assert.deepEqual(markers(filter), [null, null]);
+  const disk = readConversationHistory(vault.root);
+  assert.equal(disk.revision, 1);
+  assert.deepEqual([...disk.conversations.keys()], [host]);
+  const entries = disk.conversations.get(host).entries;
+  assert.deepEqual(entries.map(({ sha256, region }) => ({ sha256, region })),
+    expected.sort((x, y) => x.sha256.localeCompare(y.sha256)));
   for (const [i, item] of [a, b].entries()) {
     const [binding, regions] = records.mock.calls[i].arguments;
     assert.equal(binding.conversationId, host);
@@ -190,10 +228,54 @@ test("only confirmed packed originals receive per-image evidence; never consumpt
     assert.equal(tracker.coverage(binding, full), "covered");
     assert.equal(tracker.coverage({ ...binding, conversationId: filter }, full), "unverified");
   }
-  await deliver({ grid: "pack", conversationId: filter }, host);
-  assert.deepEqual(records.mock.calls.slice(2).map(c => c.arguments[0].conversationId), [host, host]);
-  assert.deepEqual(markers(), before);
-  assert.equal(fs.existsSync(path.join(vault.root, "conversation-history.json")), false);
+});
+
+test("refs + pack pins consumption independently of optional crop evidence", async t => {
+  const { vault, image, stage } = fixture(t, {}, null);
+  const a = image(), b = image();
+  const batch = stage({ grid: "pack", refs: [a.sha256, b.sha256] }, host);
+  body(batch.finish());
+  fs.utimesSync(b.blobPath, 1, 1);
+  await batch.confirmDelivery();
+  const [first, second] = consumption.query(vault.physicalKey, host, [a, b]).consumed;
+  assert.ok(first > 0);
+  assert.equal(second, null);
+  assert.deepEqual(readConversationHistory(vault.root).conversations.get(host).entries.map(e => e.sha256), [a.sha256]);
+});
+
+test("a clear during a pack join or after review fences history but preserves queue consumption", async t => {
+  const { configOptions: options, image, vault, stage, deliver } = fixture(t);
+  const items = [image(), image()], args = { grid: "pack", refs: items.map(it => it.sha256) };
+  const clear = () => vault.withLock(() => clearConversationHistoryLocked(vault.root, { scope: "current", conversationId: host }));
+  const read = () => readConversationHistory(vault.root);
+  const prewarm = new PrewarmSession();
+  try {
+    prewarm.replace({ config: resolveConfig(options), options, state: { retired: false } }, {
+      paneId: randomUUID(), revision: 1, items: items.map(({ sha256 }) => ({ sha256, region: null })),
+    });
+    await tick(); // After deferred dispatch, before the worker response.
+    const pending = stage(args, host);
+    assert.ok(pending instanceof Promise);
+    const peer = clear(); // No in-process sequence fence: the disk epoch alone must prevent resurrection.
+    const late = await pending;
+    assert.equal(body(late.finish()).sheets[0].cached, true);
+    await late.confirmDelivery();
+    assert.equal(read().revision, peer.revision);
+  } finally {
+    await prewarm.whenIdle();
+    prewarm.close();
+  }
+  assert.equal(read().conversations.size, 0);
+  assert.ok(consumption.query(vault.physicalKey, host, items).consumed.every(seq => seq > 0));
+  await deliver(args, host);
+  assert.equal(read().conversations.get(host).entries.length, 2);
+  const earlier = stage(args, host);
+  body(earlier.finish());
+  const local = clear();
+  consumption.clearHistory(vault.physicalKey, host);
+  await earlier.confirmDelivery();
+  assert.equal(read().revision, local.revision);
+  assert.deepEqual(consumption.history(vault.physicalKey, host), []);
 });
 
 test("pack checks each pinned source identity, recovery and deletion generation at confirmation", async t => {
@@ -204,6 +286,11 @@ test("pack checks each pinned source identity, recovery and deletion generation 
   fs.utimesSync(a.blobPath, 1, 1);
   await replaced.confirmDelivery();
   assert.deepEqual(records.mock.calls.map(call => call.arguments[0].sha256), [b.sha256]);
+  const markers = () => consumption.query(vault.physicalKey, host, [a, b]).consumed;
+  const before = markers();
+  assert.equal(before[0], null);
+  assert.ok(before[1] > 0);
+  assert.deepEqual(readConversationHistory(vault.root).conversations.get(host).entries.map(it => it.sha256), [b.sha256]);
 
   const recovering = stage(args, host);
   const refresh = IrisVault.refreshOutputGroups;
@@ -219,15 +306,32 @@ test("pack checks each pinned source identity, recovery and deletion generation 
   vault.withLock(() => bumpGenerationLocked(vault.root, "deleteGen"));
   await stale.confirmDelivery();
   assert.equal(records.mock.callCount(), 1);
+  assert.deepEqual(markers(), before);
+  assert.equal(readConversationHistory(vault.root).revision, 1);
+});
+
+test("direct-only pack is credited without managed paths and only with a current delete generation", async t => {
+  const { vault, image, stage, records } = fixture(t);
+  const a = image(), b = image();
+  const solo = stage({ grid: "pack", refs: [a.sha256] }, host);
+  assert.equal(solo.pending.size, 0);
+  assert.equal(body(solo.finish()).sheets[0].blobPath, a.blobPath);
+  await solo.confirmDelivery();
+  const stale = stage({ grid: "pack", refs: [b.sha256] }, host);
+  body(stale.finish());
+  vault.withLock(() => bumpGenerationLocked(vault.root, "deleteGen"));
+  await stale.confirmDelivery();
+  const [first, second] = consumption.query(vault.physicalKey, host, [a, b]).consumed;
+  assert.ok(first > 0);
+  assert.equal(second, null);
+  assert.deepEqual(readConversationHistory(vault.root).conversations.get(host).entries.map(it => it.sha256), [a.sha256]);
+  assert.equal(records.mock.callCount(), 0);
 });
 
 test("only managed sheet PNGs participate in output review; expiry has no single-SHA retry", async t => {
   const { vault, image, stage, records } = fixture(t);
   const a = image(), b = image(), large = image(2001, 4);
-  const solo = stage({ grid: "pack", refs: [a.sha256] }, host);
-  assert.equal(solo.pending.size, 0);
-  assert.equal(body(solo.finish()).sheets[0].blobPath, a.blobPath);
-  await solo.confirmDelivery();
+  const markers = () => consumption.query(vault.physicalKey, host, [a, b, large]).consumed;
   const args = { grid: "pack", refs: [a.sha256, b.sha256, large.sha256] };
   const batch = stage(args, host);
   const [request] = batch.pending.get(vault.physicalKey);
@@ -243,10 +347,16 @@ test("only managed sheet PNGs participate in output review; expiry has no single
   await batch.confirmDelivery();
   batch.log();
   assert.equal(records.mock.callCount(), 0);
+  assert.deepEqual(markers(), [null, null, null]);
+  assert.equal(readConversationHistory(vault.root).exists, false);
   const retry = stage(args, host);
   assert.equal(body(retry.finish()).sheets[1].blobPath, large.blobPath);
   await retry.confirmDelivery();
   assert.deepEqual(records.mock.calls.map(c => c.arguments[0].sha256), [a.sha256, b.sha256]);
+  const [first, second, third] = markers();
+  assert.ok(first > 0 && second === first);
+  assert.equal(third, null);
+  assert.equal(readConversationHistory(vault.root).conversations.get(host).entries.length, 2);
 });
 
 test("sheet logs report only reviewed cache diagnostics, never refs, paths, titles or conversation filters", async t => {

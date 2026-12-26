@@ -176,7 +176,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.5.4", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.5.5", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -285,7 +285,7 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   assert.equal(fs.existsSync(vault.root), false);
 });
 
-test("3.2-2: prewarm returns only positional terminal states for eight entries including duplicates", async t => {
+test("prewarm reports positional terminal states for singles and packed images, including duplicate entries", async t => {
   const { vault, ingest } = setup(t);
   const old = process.env.AGY_IRIS_PREWARM;
   process.env.AGY_IRIS_PREWARM = "1";
@@ -298,18 +298,22 @@ test("3.2-2: prewarm returns only positional terminal states for eight entries i
   vault.appendNote(verified.sha256, { level: "verified-1:1", content: "private", full: true });
   const missing = { sha256: "a".repeat(64), region: null };
   const crop = { ...small, region: { x: 1, y: 1, w: 4, h: 4 }, attempt: Number.MAX_SAFE_INTEGER };
-  const revision = Number.MAX_SAFE_INTEGER;
-  const request = app("prewarm", {
-    vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision, waitForResult: true,
-    items: [small, crop, missing, verified, missing, crop, verified, small],
-  });
-  const { result } = await run(request);
-  assert.deepEqual(result, { content: [], structuredContent: { ok: true, data: {
-    accepted: true, revision, states: ["direct", "ready", "cold", "skip", "cold", "ready", "skip", "direct"],
-  } } });
-  assert.ok(size(request) <= 4096);
-  assert.ok(size(result.structuredContent) <= 256);
-  assert.equal(CallToolResultSchema.safeParse(result).success, true);
+  for (const [revision, items, states] of [
+    [1, [small, small], ["direct", "direct"]],
+    [2, [verified, verified], ["skip", "skip"]],
+    // Both whole images now share a 1:1 sheet, even with a verified note.
+    [Number.MAX_SAFE_INTEGER, [small, crop, missing, verified, missing, crop, verified, small],
+      ["ready", "ready", "cold", "ready", "cold", "ready", "ready", "ready"]],
+  ]) {
+    const request = app("prewarm", {
+      vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a", revision, waitForResult: true, items,
+    });
+    const { result } = await run(request);
+    assert.deepEqual(result, { content: [], structuredContent: { ok: true, data: { accepted: true, revision, states } } });
+    assert.ok(size(request) <= 4096);
+    assert.ok(size(result.structuredContent) <= 256);
+    assert.equal(CallToolResultSchema.safeParse(result).success, true);
+  }
 });
 
 test("prewarm stdio request budget includes the original UTF-8 envelope and whitespace", async t => {

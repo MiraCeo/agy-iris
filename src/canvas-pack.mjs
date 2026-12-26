@@ -185,11 +185,11 @@ function planLines(items, tier, { maxWidth, maxHeight, headerHeight, forced }) {
   return { tier, lines };
 }
 
-function minimumPages({ lines }) {
+function minimumPages({ lines }, packedOnly = false) {
   if (lines[0][lines.length]) return 1;
   const pages = [0];
   for (let end = 1; end <= lines.length; end++) {
-    pages[end] = pages[end - 1] + 1; // Standalone is always possible.
+    pages[end] = packedOnly ? Infinity : pages[end - 1] + 1;
     for (let s = 0; s < end - 1; s++) {
       if (lines[s][end]) pages[end] = Math.min(pages[end], pages[s] + 1);
     }
@@ -259,13 +259,17 @@ function orderedPage(items, s, end, { tier, lines }, headerHeight) {
   return packedPage(entries, headerHeight, m);
 }
 
-function orderedPacking(items, options, deliveryLimit) {
+function orderedPacking(items, options, deliveryLimit, strictOrder = false) {
   const { headerHeight, gutter, forced } = options;
   const tight = planLines(items, { name: "tight", m: 0, gx: gutter, gy: gutter }, options);
   const k = minimumPages(tight);
   if (k > deliveryLimit) return null;
   if (items.length === 1) return [standalone(items[0])];
 
+  // A wider tier can match k only by introducing a standalone (1+3
+  // instead of 2+2). Preserve zero-solo feasibility for ordered sheets.
+  // Each sheet item has its own group, so balancedRanges then picks zero solos.
+  const packedOnly = strictOrder && minimumPages(tight, true) === k;
   // Every wider tier is at least as restrictive as tight: if its minimum
   // is k, an exact k-page partition exists. Reuse these tables for upgrades.
   const plans = [];
@@ -273,7 +277,7 @@ function orderedPacking(items, options, deliveryLimit) {
     if (tier.name !== "tight" && (tier.gx < gutter || tier.gy < gutter)) continue;
     const plan = tier.name === "tight" ? tight : planLines(items, tier, options);
     plans.push(plan);
-    if (plan === tight || minimumPages(plan) === k) break;
+    if (plan === tight || minimumPages(plan, packedOnly) === k) break;
   }
   const ranges = k === 1 ? [[0, items.length]] : balancedRanges(items, plans.at(-1), k, forced);
   return ranges.map(([s, end]) => {
@@ -333,7 +337,7 @@ export function packRects2D(items, {
   // MaxRects may place #3 beside #1 across a standalone #2. For sheets and
   // explicit barriers, request order takes priority over the B0 page budget.
   if (strictOrder || sorted.some(item => item.forcedStandalone)) {
-    const outputs = orderedPacking(sorted, options, sorted.length);
+    const outputs = orderedPacking(sorted, options, sorted.length, strictOrder);
     assertValidPacking(sorted, outputs, sorted.length, options);
     return outputs;
   }

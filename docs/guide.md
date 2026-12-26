@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.5.4 — User Guide, CLI & Recovery
+# agy-iris v0.5.5 — User Guide, CLI & Recovery
 
 This guide covers **IRIS Vault**, settings and vault selection, model tools, CLI examples, local architecture, and offline recovery. See [CHANGELOG.md](../CHANGELOG.md) for release history and [SPEC.md](../SPEC.md) for the full protocol contracts.
 
@@ -11,6 +11,8 @@ This guide covers **IRIS Vault**, settings and vault selection, model tools, CLI
 - **Side pane (`updateModelContext` available):** drop, paste (`Ctrl+V`), or pick images (up to 100 MiB each, streamed in 512 KiB chunks with SHA-256 verification). With a conversation connected, click the **＋** on an image to queue it, or click its number to remove the whole image without removing regions. For images that support pixel operations, open **Details**. Shift-drag or use **Select** to draw a region, then click **Attach selection** to queue it. Other images can be queued whole only. Up to 8 whole images or regions can be queued per conversation; clearing the queue never deletes originals. After the model reads a queued item in the same conversation, the side pane silently clears delivered items without rewriting the composer input.
 - **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Log** to inspect storage, `crops/` slot occupancy (`used / limit`) and 5-second protection counts, warnings, and recent operations (annotated with zero-privacy `ref`, `source`, `cached`, `strategy` tags); both Health summary and on-demand App verification are strictly zero-write.
 - **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Use [Model view](#model-view-in-details) to preview what the model sees and copy the selection prompt. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
+
+**Grouping happens when you attach items.** For images that support pixel operations, IRIS suggests one `iris_sheet({refs,grid:"pack"})` call per group of two or more whole images that can share 1:1 pages in queue order. Two or more distinct regions of the same image share one `iris_crop({ref,boxes})` call if they total at most 32 tiles after splitting. The first attachment carries the suggestion; each keeps its own `ref` and, for regions, `box`. Only include items still attached. Other items keep their individual prompts.
 
 With a conversation connected and the queue empty and idle, the side pane shows a **44px upload strip** if there are gallery cards or [sent items](#reuse-sent-items). Click the strip to pick files. Dragging a gallery image to an empty queue expands the strip only after you drop it. With items queued, the upload area and tray stay at 216px combined (194px in windows under 600px high) as you switch tabs. Upload progress rows take extra space.
 
@@ -28,7 +30,7 @@ If a write fails, the model still gets the result. Unsaved entries can remain in
 
 ### Model view in Details
 
-Open an image and click **Model view**. The route and dimensions describe the whole image. The monospace prompt updates live as you select, change or clear a region. Click **Copy text** to copy the prompt body without the display label. Previewing or copying does not queue the image.
+Open an image and click **Model view**. The route and dimensions describe the whole image. The single-item prompt updates live as you select, change or clear a region. Click **Copy text** to copy the prompt body without the display label. Previewing or copying does not queue the image.
 
 In short windows the prompt starts collapsed. Expand it to read from the beginning; changing the selection resets the scroll position. Only queued regions show a number, matching the queue. If a layout change pushes your selection off-screen, the viewer pans it back into view. Images without a preview show no observation boxes.
 
@@ -123,10 +125,11 @@ Whole images and regions are removed from all local drafts. IRIS also tries to r
 
 Once the host has accepted the attachment and the side pane has recorded its read baseline, the App can prepare the same files the model would request. It waits for uploads and receipt checks to settle. Opening the viewer keeps queued work; removing an item, clearing the queue or switching conversations or vaults withdraws the corresponding requests.
 
-- **Whole image:** prepare the default `auto` overview for eligible images over 2000 px on the long edge unless already marked `verified-1:1`. It uses `AGY_IRIS_OVERVIEW_MAX_SIDE` and never generates pages automatically.
-- **Selection:** prepare the entire 1:1 box, even on a small or verified image. For example, a 1900×900 selection splits into two overlapping 980×900 tiles (`#1.1`, `#1.2`) stacked on **one** 1012×1904 sheet, byte-for-byte identical to the default foreground crop. The viewer’s local preview shows only the center.
+- **Grouped attachments:** prepare the same packed pages or multi-box crops as the suggested call. A matching foreground call can reuse work in progress. Reordering a group changes its layout; moving unrelated items does not restart it.
+- **Ungrouped whole image:** prepare the default `auto` overview for eligible images over 2000 px on the long edge unless already marked `verified-1:1`. It uses `AGY_IRIS_OVERVIEW_MAX_SIDE` and never generates pages automatically.
+- **Single selection:** prepare the entire 1:1 box, even on a small or verified image. For example, a 1900×900 selection splits into two overlapping 980×900 tiles (`#1.1`, `#1.2`) stacked on **one** 1012×1904 sheet, byte-for-byte identical to the default foreground crop. The viewer’s local preview shows only the center.
 
-Pre-warming uses only available slots and bytes in `crops/`; it never evicts existing files. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show **Warming**, **Ready** or **Direct** at the bottom left. On cold fallback, **Cold ↻** replaces the badge. Click it to **Retry prewarm** in the filmstrip or expanded queue; the center still opens the image. No automatic retries. Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
+Pre-warming uses only available slots and bytes in `crops/`; it never evicts existing files. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show **Warming**, **Ready** or **Direct** at the bottom left. On cold fallback, **Cold ↻** replaces the badge. Click it to retry that item or its entire group, not other cold items. A cold group never retries automatically or splits into smaller jobs. Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
 
 ## Settings and vault path resolution
 
@@ -142,7 +145,7 @@ Leaving Settings cancels directory checks and clears creation confirmation. Afte
 
 ### `config.json` v1
 
-v0.5.4 reads v0.4.7 through v0.5.3 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
+v0.5.5 reads v0.4.7 through v0.5.4 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
 
 | Field | Values and defaults |
 | --- | --- |
@@ -212,7 +215,9 @@ iris_sheet({refs:["bfb9471e","74aa1d38"], grid:"pack"}) // compare two saved ima
 
 Read each generated PNG in `sheets[]` at `outputPath`, or resolve `cropsDir/file` from the vault root when `relativeToVault:true`. **Equal cells are for navigation only** (`pixelExact:false`, `maxNoteLevel:"none"`). Match `#01`, `#02`, … to `slots[].ref`. A placeholder means no preview was available. For coarse browsing, try `MediaResolution:"medium"` when reading the PNG.
 
-With **`grid:"pack"`**, match each `readId` to a whole image, using `dst` for unlabelled tiles. Images that can’t share a canvas stay in order as `standalone:true`: read `blobPath` directly, relative to the vault when indicated. Check each output’s `pixelExact` and `maxNoteLevel`. Only confirmed exact packed canvases contribute recent coverage for each distinct image, not standalone paths. Neither mode consumes the queue or writes sent history.
+With **`grid:"pack"`**, match each `readId` to a whole image, using `dst` for unlabelled tiles. Images that can’t share a canvas stay in order as `standalone:true`: read `blobPath` directly, relative to the vault when indicated. Check each output’s `pixelExact` and `maxNoteLevel`. Only confirmed exact packed canvases contribute recent coverage for each distinct image, not standalone paths.
+
+**Queue and Sent:** Only MCP sheet reads with explicit `refs`, `grid:"pack"` and a valid host conversation count. On confirmed delivery, each distinct image with both `pixelExact:true` and `fitsLosslessReadFile:true` counts once, including standalone originals. Oversized originals, browsing (even with `pack`), equal-cell grids and CLI calls do not count.
 
 ```sh
 node src/cli.mjs sheet --project report --query "invoice April" --grid 3x4
@@ -267,14 +272,14 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 6 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (21 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
 - Build-time pruning removes SDK schema descriptions, the unused MCP `2026-07-28` schema builder and Zod’s JSON Schema export code. Runtime validation stays in place. The build checks the expected dependency shapes and never edits `node_modules`.
-- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. For v0.5.4, `npm test` requires **≤ 436 KiB** and `Other vendor: 0 B`. CI’s zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. `npm test` requires **≤ 436 KiB** and `Other vendor: 0 B`. CI’s zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS` and **256 MiB** via `AGY_IRIS_MAX_CROP_BYTES`). Separate files hold conversation aliases (`conversation-aliases.json`), sent history (`conversation-history.json`) and cache/deletion counters (`.iris-generations.json`).
 
 **Cache budgets.** Set `AGY_IRIS_MAX_CROP_BYTES` to a positive integer in bytes (default `268435456`) in the server environment and restart. Settings and Health & Log show the file and byte limits and their sources, not editable preferences. Foreground rendering releases the vault lock during image processing. Each managed overview, page, crop or sheet uses one slot; its PNG and checksum both count toward the byte budget. Eviction starts with the oldest eligible files and protects recent results for five seconds. The current foreground batch alone can exceed a very small byte budget after all eligible evictions. A thumbnail hit skips the writer lock and directory scan; the next cold write enforces changed thumbnail limits.
 
 ### Offline browser tests
 
-`npm test` runs the Node.js suite (`test/*.test.mjs`) without shell `AGY_IRIS_*` overrides. CI requires the historical Git objects for upgrade tests. The three Edge scripts below run **separately** against the built `assets/app.html` in isolated contexts with mock hosts. They do not use an installed plugin or a live vault.
+`npm test` runs the Node.js suite (`test/*.test.mjs`) without shell `AGY_IRIS_*` overrides. CI requires the historical Git objects for upgrade tests. The Edge scripts below run **separately** against the built `assets/app.html` in isolated contexts with mock hosts. They do not use an installed plugin or a live vault.
 
 Set `IRIS_PLAYWRIGHT` to an existing Playwright package directory and `IRIS_CHROMIUM` to the Edge executable. Only the gallery comparison requires the local `v0.2.4` tag. From the repository root:
 
@@ -283,7 +288,8 @@ npm run build:app
 npm run build:app -- --check
 node test/browser/edge-pointer.mjs       # marquee, stable drag, expansion on drop and reordering
 node test/browser/delete-governance.mjs  # single and batch deletion, queue sync
-node test/browser/edge-gallery.mjs       # gallery, settings, both history clears, Health log, Model view and onboarding
+node test/browser/edge-gallery.mjs       # gallery, packed prompts, settings, history, Health log, Model view and onboarding
+node test/browser/edge-ux-check.mjs      # packed queue reordering and group retry
 ```
 
 ## Recovery and troubleshooting
@@ -301,7 +307,7 @@ node test/browser/edge-gallery.mjs       # gallery, settings, both history clear
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`–`v0.5.3`) can upgrade without a vault migration. Modified or unmanaged files block replacement. The installer treats `conversation-history.json` as vault data and refuses to overwrite it. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`–`v0.5.4`) can upgrade without a vault migration. Modified or unmanaged files block replacement. The installer treats `conversation-history.json` as vault data and refuses to overwrite it. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

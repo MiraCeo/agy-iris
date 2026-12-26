@@ -13,7 +13,7 @@ import { getAppImage } from "../src/app-images.mjs";
 import { updateConfig } from "../src/config.mjs";
 import { consumption, conversationField } from "../src/consumption.mjs";
 import { createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
-import { PrewarmSession, getPrewarmDiagnostics, resetPrewarmDiagnostics } from "../src/prewarm.mjs";
+import { PrewarmSession, getPrewarmDiagnostics, hasForegroundForSha, resetPrewarmDiagnostics } from "../src/prewarm.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
 const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: {
@@ -174,10 +174,78 @@ for (const name of ["inspect", "overview", "crop"]) {
   });
 }
 
+async function heldSheet(t) {
+  const f = fixture(t, 120, sourcePng({ w: 160, h: 80 })), { entered, posts } = gate(t);
+  fs.writeFileSync(f.file, sourcePng({ w: 128, h: 96 }));
+  const { sha256 } = f.vault.ingestFile(f.file);
+  const refs = [f.sha256, sha256];
+  const waiting = f.watch([f.item(), { sha256, region: null }]);
+  const held = await entered;
+  assert.equal(held.job.multiSource, true);
+  assert.equal(held.job.file, undefined);
+  assert.equal(held.job.artifacts[0].kind, "sheet-pack");
+  assert.deepEqual(held.job.artifacts[0].placements.map(p => p.sha256), refs);
+  const preview = () => getAppImage(f.vault, { sha256: f.sha256, tier: "preview" });
+  async function deleteSecond() {
+    const target = { sha256, vaultEpoch: 1, paneId: f.paneId };
+    const { noteRev, confirmToken } = await f.app("manage", { action: "previewDelete", ...target });
+    const { result } = await f.run(rpc("app_manage", {
+      action: "confirmDelete", ...target, expectedRev: noteRev, confirmToken,
+    }));
+    return result.structuredContent;
+  }
+  return { f, held, posts, refs, waiting, preview, deleteSecond };
+}
+
+test("sheet-pack: P0 protects every SHA against deletion and keeps the lane ahead of P1 after pane cancellation",
+  { timeout: 10_000 }, async t => {
+    const { f, held, posts, refs, waiting, preview, deleteSecond } = await heldSheet(t);
+    const model = f.run(rpc("sheet", { refs, grid: "pack" }));
+    assert.ok(model instanceof Promise);
+    const protectedRefs = () => refs.map(sha => hasForegroundForSha(f.vault.physicalKey, sha));
+    assert.deepEqual(protectedRefs(), [true, true]);
+    const interactive = preview();
+    assert.equal((await deleteSecond()).error.code, "DELETE_BUSY");
+    assert.deepEqual((await waiting).states, ["cold", "cold"]);
+    assert.deepEqual(protectedRefs(), [true, true]);
+    assert.equal(posts.length, 1);
+    const decode = t.mock.method(PNG.sync, "read");
+    held.resume();
+    const { result } = await model;
+    assert.equal(result.isError, false, result.content[0].text);
+    const { sheets } = JSON.parse(result.content[0].text);
+    assert.deepEqual(sheets.map(s => s.cached), [true]);
+    assert.deepEqual(sheets[0].packedRegions.map(p => p.sha256), refs);
+    assert.deepEqual(protectedRefs(), [false, false]);
+    assert.equal(decode.mock.callCount(), 0);
+    assert.equal((await interactive).tier, "preview");
+    assert.deepEqual(posts.map(p => p.jobType), ["prewarm", "preview"]);
+    assert.equal(posts[1].workerGeneration, posts[0].workerGeneration);
+    await f.idle();
+  });
+
+for (const cause of ["P1 preview", "second member deletion"]) {
+  test("sheet-pack: " + cause + " cancels unjoined P3 for the entire group", { timeout: 10_000 }, async t => {
+    const { f, held, posts, waiting, preview, deleteSecond } = await heldSheet(t);
+    const exit = once(held.thread, "exit");
+    if (cause === "P1 preview") {
+      assert.equal((await preview()).tier, "preview");
+      assert.ok(posts[1].workerGeneration > posts[0].workerGeneration);
+    } else {
+      assert.equal((await deleteSecond()).data.deleteCommitted, true);
+    }
+    await exit;
+    assert.deepEqual((await waiting).states, ["cold", "cold"]);
+    await f.idle();
+    assert.deepEqual(f.files(), []);
+  });
+}
+
 test("one model crop can join queued and running ROIs in reverse order without preempting either", async t => {
   const f = fixture(t), { entered, posts } = gate(t);
-  const boxes = [box(1, 5), box(11, 7)];
-  await f.replace(boxes.map(f.item));
+  const boxes = [box(1, 5), box(11, 7)], peer = randomUUID();
+  await f.replace([f.item(boxes[0])]);
+  await f.replace([f.item(boxes[1])], 1, peer);
   const held = await entered;
   await tick();
   const decode = t.mock.method(PNG.sync, "read");
@@ -186,6 +254,7 @@ test("one model crop can join queued and running ROIs in reverse order without p
   const request = f.run(rpc("crop", { ref: f.sha256, boxes: reversed, pack: false }));
   assert.ok(request instanceof Promise);
   await f.replace([], 2);
+  await f.replace([], 2, peer);
   held.resume();
   const { result } = await request;
   assert.equal(result.isError, false);
@@ -199,11 +268,12 @@ test("one model crop can join queued and running ROIs in reverse order without p
 test("revoking a tiled ROI retains only the independently subscribed second slice", async t => {
   const f = fixture(t, 120, twoTilePng), { entered, posts } = gate(t);
   const second = f.item(secondTile);
-  await f.replace([f.item(twoTiles), second]);
+  await f.replace([f.item(twoTiles)]);
+  await f.replace([second], 1, randomUUID());
   const held = await entered;
   assert.equal(held.job.artifacts.length, 2);
   await tick();
-  await f.replace([second], 2);
+  await f.replace([], 2);
   held.resume();
   await f.idle();
   assert.equal(posts.filter(p => p.artifacts).length, 1);
@@ -346,8 +416,10 @@ test("60-second lease and 16-intent process cap include queued work across indep
     if (ms === 60_000) timers.push(fn);
     return timer(fn, ms, ...args);
   });
-  const replace = (offset, paneId = randomUUID()) =>
-    f.replace(Array.from({ length: 8 }, (_, i) => f.item(box(offset + i, 2))), 1, paneId);
+  // Same-image ROIs on one pane now share an intent. Use independent panes.
+  const replace = async offset => {
+    for (let i = 0; i < 8; i++) await f.replace([f.item(box(offset + i, 2))], 1, randomUUID());
+  };
   await replace(1);
   const held = await entered;
   const exit = once(held.thread, "exit");
@@ -901,7 +973,8 @@ test("R3-P1-01: two independent flights and Settings share the async unlock barr
   delete process.env.AGY_IRIS_VAULT;
   const { entered } = gate(t);
   const boxes = [box(1, 5), box(11, 7)];
-  await f.replace(boxes.map(f.item));
+  await f.replace([f.item(boxes[0])]);
+  await f.replace([f.item(boxes[1])], 1, randomUUID());
   const held = await entered;
   await tick();
   const modelA = f.run(rpc("crop", { ref: f.sha256, boxes: [boxes[0]] }));

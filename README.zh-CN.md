@@ -1,6 +1,6 @@
 [English](README.md) · 简体中文
 
-# agy-iris v0.5.4
+# agy-iris v0.5.5
 
 面向 **Antigravity（`agy`）** 的本地无损原图资料库与视觉路由插件。**IRIS**（Immutable Raw Image Store，不可变原始图像资料库）按 SHA-256 去重归档无损原图，生成带原图坐标标尺的概览与多列折叠画布，并保存带像素坐标的核验记录，便于跨会话精准复用。
 
@@ -50,10 +50,11 @@ node scripts/install.mjs
 
 重启 Antigravity Desktop，启用 **agy-iris**，即可从辅栏或全页打开 **IRIS Vault**。安装器默认写入 `~/.gemini/config/plugins/agy-iris`（可用 `--target <目录>` 指向独立位置）。设置项、CLI 用法与故障恢复详见[使用、CLI 与排障手册](docs/guide.zh-CN.md)。
 
-## v0.5.4 核心亮点
+## 核心亮点
 
-* **[看图找图](docs/guide.zh-CN.md#多图浏览与比较)**：调用 `iris_sheet({project:"report"})` 或运行 `node src/cli.mjs sheet --project report`，默认每页最多预览 12 张图，满页排成 3×4。按图上编号找到对应的 `ref`，再回原图看细节。
-* **按 1:1 并排比较整图**：传已有 `refs` 和 `grid:"pack"`，按阅读顺序拼图，不缩放。无法同页的图片直接返回原件路径，逐项检查 `pixelExact`。两种方式都不会移除队列项或写入已发历史。
+* **多图与多选区自动分组**：能按 1:1 拼在同页的整图，辅栏建议每组调用一次 `iris_sheet`；同图多个选区（合计不超过 32 片）则建议一次 `iris_crop`。每项仍保留自己的标签和引用。
+* **[看图找图](docs/guide.zh-CN.md#多图浏览与比较)**：调用 `iris_sheet({project:"report"})` 或运行 `node src/cli.mjs sheet --project report`，默认每页最多预览 12 张图。筛选浏览和等大网格预览都不会移除队列项或写入已发历史。
+* **按 1:1 并排比较整图**：传已有 `refs` 和 `grid:"pack"`，按阅读顺序拼图，不缩放。关联对话后，MCP 确认无损交付的整图会计入「本对话已发」并移出对应队列，单独返回的无损原件也算。
 * **跨页按请求编号读图**：与紧凑排版相比，只要不增加输出数或不同文件数，`iris_crop` 就优先按阅读顺序排版。用图上编号查[切片回执](docs/guide.zh-CN.md#如何读切片回执)中的 `readId`，不用页内位置 `slot`。第 2 个框拆为 `#2.1` 和 `#2.2` 后，即使紧凑排版调整了位置，第 3 个框仍是 `#3`。
 * **复用笔记前先看覆盖范围**：单图 `iris_inspect` 和 `iris_note` 通过 [`verifiedScope`](docs/guide.zh-CN.md#查看笔记覆盖范围) 说明 `verified-1:1` 观察记录覆盖的区域，不证明像素已交付。未覆盖的部分可请求概览或按 1:1 切图。
 * **预览模型能读到什么**：[详情中的模型视角](docs/guide.zh-CN.md#详情中的模型视角)显示原图直读（`direct`）、单图或折叠概览（`single` / `fold`）或仅提供路径与元数据（`unsupported`）。提示文本随选区实时更新，点「复制文本」不会将图片加入队列。
@@ -90,7 +91,7 @@ node scripts/install.mjs
 * **多选区 1:1 拼图**：`iris_crop` 默认（`--pack`）将多块切片拼成不超过 2000 × 2000 px 的 PNG，不缩放、不旋转，编号栏不遮挡原图像素。设 `pack: false`（CLI 用 `--no-pack`）可输出独立 PNG。读取 `outputPath` 或 `cropsDir/file`，用 `packedRegions[].region` 而非 `dst` 写笔记。MCP 按实际交付的选区分别记录 `cropEvidence`。
 * **不可变原件库（Vault v1）**：原图按 SHA-256 存入 `blobs/` 永不改写，来源与像素级观察记录存入 `notes/`，支持重建的 `index.json` 负责跨会话秒查，`thumbs/` 与 `crops/` 独立配额。
 * **资料库位置**：默认 `~/.agy-iris-vault`，Windows 首次运行时会检查旧库。可用系统文件管理器定位原图（Windows `explorer.exe` / macOS `open -R` / Linux `xdg-open`）。
-* **[后台预热](docs/guide.zh-CN.md#后台预热)**：宿主确认挂载后，`iris_app_prewarm` 利用空闲缓存槽提前生成大图默认概览或完整选区 1:1 切片。点队列缩略图左下角的「冷回退 ↻」可手动重试，不遮挡图片中心。在 MCP 服务环境设置 `AGY_IRIS_PREWARM=0` 即可关闭预热。
+* **[后台预热](docs/guide.zh-CN.md#后台预热)**：宿主确认挂载后，`iris_app_prewarm` 利用空闲缓存槽提前生成概览、选区切片或跨图拼图。点「冷回退 ↻」重试单项或整组，不重发草稿。在 MCP 服务环境设置 `AGY_IRIS_PREWARM=0` 即可关闭预热。
 * **缓存上限**：`crops/` 默认限制为 120 张 PNG、含校验文件共 256 MiB（`AGY_IRIS_MAX_CROP_BYTES`）。「设置」和「健康与日志」只读显示生效上限。前台未命中时在资料库锁外渲染；缩略图命中时不取缓存锁、不扫描目录。
 
 ### 资料库管理与恢复
@@ -99,13 +100,13 @@ node scripts/install.mjs
 * **已发历史**：要清空当前对话的已发记录，点「本对话已发 → 清空本对话」；要清空整个库的已发记录，点「健康与日志 → 清空全部已发历史」。两者都不影响队列、原件和笔记。
 * **[分级删除](docs/guide.zh-CN.md#资料库管理与删除)**：「快捷删除」和「删除记录」打开同一份预览。已有观察、核验记录、自定义标题或关联多个对话、项目时需二次确认。批量删除跳过已被替换的记录，删除计数异常变化时停止确认。删除影响**本库所有对话共用的整条记录**，不影响库外源文件。
 * **[离线恢复](docs/guide.zh-CN.md#校验与恢复)**：`node src/cli.mjs verify` 只读校验并输出 JSON 报告。遇到 `lockReleased:false`，保留回执并离线恢复锁。遇到 `HARDLINK_REPAIR_REQUIRED`，先停止所有访问、备份并核对现场，再执行 `rebuild-index --repair-links`，随后重新校验。
-* **[升级中断](docs/guide.zh-CN.md#挂载到-antigravity-与部署排障)**：包括 v0.5.3 在内的受管版本可直接升级，无需转换 Vault v1。若替换目录时中断，安装器根据父目录中的 `.tx.json` 诊断两次重命名的状态，不重放事务。
+* **[升级中断](docs/guide.zh-CN.md#挂载到-antigravity-与部署排障)**：包括 v0.5.4 在内的受管版本可直接升级，无需转换 Vault v1。若替换目录时中断，安装器根据父目录中的 `.tx.json` 诊断两次重命名的状态，不重放事务。
 
 ## 平台支持
 
 **Windows 已通过真实 Antigravity Desktop 环境验证。** GitHub Actions CI 已在 **Windows、macOS、Linux** 三端覆盖 Node.js 测试（`npm test`）、`--target` 模拟部署与 `assets/app.html` 逐字节确定性构建校验；macOS 与 Linux 真机体验欢迎提交 [Issue](https://github.com/MiraCeo/agy-iris/issues) 和 [PR](https://github.com/MiraCeo/agy-iris/pulls)。
 
-`npm test` 运行 `test/*.test.mjs`，不含离线 Edge 脚本。执行 `npm run build:app` 后，可用 Playwright 分别运行 `delete-governance.mjs`、`edge-gallery.mjs` 和 `edge-pointer.mjs`，详见[离线浏览器验收](docs/guide.zh-CN.md#离线浏览器验收)。
+`npm test` 运行 `test/*.test.mjs`，不含离线 Edge 脚本。执行 `npm run build:app` 后，可用 Playwright 分别运行 `delete-governance.mjs`、`edge-gallery.mjs`、`edge-ux-check.mjs` 和 `edge-pointer.mjs`，详见[离线浏览器验收](docs/guide.zh-CN.md#离线浏览器验收)。
 
 ## 设计红线与明确不做
 
@@ -122,8 +123,7 @@ node scripts/install.mjs
 
 ## 后续方向
 
-* **当前版本（v0.5.4）**：通过 MCP 和 CLI 生成多图预览，按阅读顺序跨图 1:1 拼排。历次发布见[更新日志](CHANGELOG.md)。
-* **图像工具计划**：在辅栏自动拼排多图，按填充率对宽图分块，用 `iris_diff` 对比图片。
+* **图像工具计划**：按填充率对宽图分块，用 `iris_diff` 对比图片。
 * **工作流设想**：无需常驻进程的 `agy-iris clip` CLI、跨客户端复用、行内核验卡片，以及在宿主支持后接入 SEP-1865 `image` 块。
 
 ## 详细文档

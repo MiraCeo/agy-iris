@@ -1,3 +1,4 @@
+import { planQueuePacking } from "../src/pack-grouping.mjs";
 import { resolvePillName } from "../src/pill-source.mjs";
 import { timestamp } from "../src/timestamp.mjs";
 import { key, t } from "./i18n.mjs";
@@ -98,6 +99,36 @@ export function makePill(item, region = null, number = 1) {
   return pill;
 }
 
+// Group only at send time. The composer can drop any pill independently,
+// so every member still names its own source and, for crops, its own box.
+export function formatModelContext(items) {
+  const { groups, byIndex } = planQueuePacking(items);
+  const counts = { sheet: 0, crop: 0 };
+  const numbers = groups.map(({ kind }) => ++counts[kind]);
+  return items.map((item, i) => {
+    let text = item.text;
+    const part = byIndex[i];
+    if (part) {
+      const { kind, group, groupIndex, memberIndex, groupSize: k } = part;
+      const { width, height, sha256, region } = item;
+      const name = `${kind} group ${numbers[groupIndex]}`;
+      const crop = kind === "crop";
+      const source = crop ? "0-based unrotated pixels" : `image ${width}×${height}`;
+      const detail = memberIndex ? `part of ${name} above if still attached`
+        : crop ? `${k} regions on same image` : `${k} images, 1:1 on <=2000×2000`;
+      text = `[agy-iris] Original ${source}. Packed ${name} (${memberIndex + 1}/${k}, ${detail}).\nref=${sha256}`;
+      if (crop) text += "\nbox=" + JSON.stringify(region);
+      if (!memberIndex) {
+        const batch = JSON.stringify(group.indices.map(j => crop ? items[j].region : items[j].sha256));
+        text += crop
+          ? `\nRecommended single call (omit any removed boxes): iris_crop ref=${sha256} boxes=${batch}`
+          : `\nRecommended single call (omit any removed items): iris_sheet refs=${batch} grid="pack"`;
+      }
+    }
+    return { type: "text", text, _meta: { "com.google.antigravity/ui": { label: formatPillLabel(item) } } };
+  });
+}
+
 export class PillSet {
   #drafts = new Map();
   #autoPending = new Set();
@@ -144,6 +175,14 @@ export class PillSet {
       ({ instanceId, sha256, region, attachedSeq, serverEpoch }) =>
         Object.freeze({ instanceId, sha256, region, attachedSeq, serverEpoch }));
     return Object.freeze({ ...this.ticket(), items: Object.freeze(items) });
+  }
+  geometry(instanceId) {
+    for (const item of this.#draft?.pills.values() ?? []) {
+      if (item.instanceId !== instanceId) continue;
+      const { width, height, pixelOpsSupported } = item;
+      return Object.freeze({ width, height, pixelOpsSupported });
+    }
+    return null;
   }
   get size() { return this.#draft?.pills.size ?? 0; }
 
@@ -629,9 +668,7 @@ export class PillSet {
           this.#publish("idle");
           return "idle";
         }
-        const content = items.map(item => ({
-          type: "text", text: item.text, _meta: { "com.google.antigravity/ui": { label: formatPillLabel(item) } },
-        }));
+        const content = formatModelContext(items);
         const reply = await this.#update({ content });
         if (!reply?.isError && !this.#retired && !this.blocked(ticket, receipt)) {
           if (revision === this.#revision) this.#draft.removalPending = false;

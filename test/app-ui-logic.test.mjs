@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "../app/coords.mjs";
 import {
-  classifyPlaceholder, formatLabelTime, formatPillLabel, formatPlaceholder, formatQueueName,
+  classifyPlaceholder, formatLabelTime, formatModelContext, formatPillLabel, formatPlaceholder, formatQueueName,
   getShowSeconds, makePill, MAX_LABEL_POINTS, pillLabel, PillSet, resolveLabelTime, resolvePillName, setShowSeconds,
 } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
@@ -380,7 +380,9 @@ test("pills: locale changes stay local until the next edit; re-adding a region c
   assert.notEqual(pills.items.at(-1).instanceId, crop.instanceId);
   assert.equal(hostLabel(calls.at(-1).at(-1)), "▣ Clipboard · 680×420 · Region 3");
   assert.equal(calls.at(-1)[0].text, whole.text);
-  assert.equal(calls.at(-1).at(-1).text, crop.text);
+  assert.equal(pills.items.at(-1).text, crop.text);
+  assert.ok(calls.at(-1)[1].text.endsWith("boxes=" + JSON.stringify([pixelBox, box])));
+  assert.ok(calls.at(-1)[2].text.endsWith("ref=" + screenshot.sha256 + "\nbox=" + JSON.stringify(box)));
   assert.equal(crop.text, "[agy-iris] Original 0-based unrotated pixels.\nref=" + screenshot.sha256 +
     '\niris_crop boxes=[{"x":10,"y":20,"w":680,"h":420}]');
 });
@@ -417,6 +419,81 @@ test("pills: model text is exact; only the SHA and validated original coordinate
   }
 });
 
+const smallImage = (id, width = 640, height = 360) => ({
+  sha256: id.repeat(64), width, height, pixelOpsSupported: true,
+});
+
+test("formatModelContext: singles, unsupported images and over-budget crops retain their exact text", () => {
+  const image = smallImage("a"), full = makePill(image), crop = makePill(image, pixelBox);
+  const unsupported = makePill({ ...smallImage("b"), pixelOpsSupported: false });
+  const wide = smallImage("c", 54000, 100);
+  const large = w => makePill(wide, { x: 0, y: 0, w, h: 1 });
+  for (const items of [[], [full], [crop], [full, crop, unsupported], [large(54000), large(1801)]]) {
+    assert.deepEqual(formatModelContext(items), items.map(({ text, label }) => ({
+      type: "text", text, _meta: { "com.google.antigravity/ui": { label } },
+    })));
+  }
+});
+
+test("formatModelContext: interleaved sheets, oversize originals and crops keep one self-contained block each", () => {
+  const a = makePill(smallImage("a")), b = makePill(smallImage("b", 320, 200));
+  const big = makePill(sourcePill), box = { ...pixelBox, x: 120 };
+  const items = [a, makePill(sourcePill, pixelBox), big, b, makePill(sourcePill, box, 2)];
+  const content = formatModelContext(Object.freeze(items.map(Object.freeze)));
+  const ref = sourcePill.sha256;
+  assert.deepEqual(content.map(block => block.text), [
+    "[agy-iris] Original image 640×360. Packed sheet group 1 (1/2, 2 images, 1:1 on <=2000×2000).\nref=" + a.sha256 +
+      "\nRecommended single call (omit any removed items): iris_sheet refs=" + JSON.stringify([a.sha256, b.sha256]) + ' grid="pack"',
+    "[agy-iris] Original 0-based unrotated pixels. Packed crop group 1 (1/2, 2 regions on same image).\nref=" + ref +
+      "\nbox=" + JSON.stringify(pixelBox) + "\nRecommended single call (omit any removed boxes): iris_crop ref=" + ref +
+      " boxes=" + JSON.stringify([pixelBox, box]),
+    big.text,
+    "[agy-iris] Original image 320×200. Packed sheet group 1 (2/2, part of sheet group 1 above if still attached).\nref=" + b.sha256,
+    "[agy-iris] Original 0-based unrotated pixels. Packed crop group 1 (2/2, part of crop group 1 above if still attached).\nref=" +
+      ref + "\nbox=" + JSON.stringify(box),
+  ]);
+  assert.ok(content.every(block => block.type === "text"));
+  assert.deepEqual(content.map(hostLabel), items.map(item => formatPillLabel(item)));
+});
+
+test("formatModelContext: alternating 1:1 groups and two ROI sources number independently in queue order", () => {
+  // The tall images can only share a row with each other; the wide pair needs two rows.
+  const tall = id => makePill(smallImage(id, 900, 1500)), wide = id => makePill(smallImage(id, 1300, 550));
+  const roi = (id, x) => makePill(smallImage(id), { ...pixelBox, x });
+  const items = [tall("e"), roi("a", 50), wide("f"), roi("b", 60), tall("c"), roi("a", 4), wide("d"), roi("b", 2)];
+  const texts = formatModelContext(items).map(block => block.text);
+  for (const [i, kind, g] of [[0, "sheet", 1], [1, "crop", 1], [2, "sheet", 2], [3, "crop", 2]]) {
+    const leader = texts[i], follower = texts[i + 4], pair = [items[i], items[i + 4]];
+    assert.ok(leader.includes(`Packed ${kind} group ${g} (1/2,`));
+    assert.ok(leader.endsWith(kind === "sheet" ?
+      "iris_sheet refs=" + JSON.stringify(pair.map(item => item.sha256)) + ' grid="pack"' :
+      "iris_crop ref=" + pair[0].sha256 + " boxes=" + JSON.stringify(pair.map(item => item.region))));
+    assert.ok(follower.includes(`Packed ${kind} group ${g} (2/2, part of ${kind} group ${g} above if still attached).`));
+    assert.ok(follower.endsWith("ref=" + pair[1].sha256 + (pair[1].region ? "\nbox=" + JSON.stringify(pair[1].region) : "")));
+    assert.doesNotMatch(follower, /iris_(crop|sheet)/);
+  }
+});
+
+test("pills: packed sends keep geometry out of snapshots and revert to the original text on removal", async () => {
+  const calls = [], pills = drafts(({ content }) => calls.push(content), { readConsumption: watermarks().read });
+  const images = [smallImage("a"), smallImage("b"), smallImage("c")];
+  await pills.setFull(images, true);
+  const snapshot = pills.snapshot();
+  assert.deepEqual(snapshot, { conversationId: "A", generation: 1, items: images.map(({ sha256 }, i) => ({
+    instanceId: i + 1, sha256, region: null, attachedSeq: 1, serverEpoch: "process-1",
+  })) });
+  assert.ok([snapshot, snapshot.items, ...snapshot.items].every(Object.isFrozen));
+  const geometry = pills.geometry(1);
+  assert.deepEqual(geometry, { width: 640, height: 360, pixelOpsSupported: true });
+  assert.ok(Object.isFrozen(geometry));
+  assert.deepEqual(calls[0], formatModelContext(pills.items));
+  assert.match(calls[0][2].text, /Packed sheet group 1 \(3\/3,/);
+  await pills.setFull(images.slice(0, 2), false);
+  assert.equal(pills.geometry(1), null);
+  assert.equal(snapshot.items.length, 3);
+  assert.equal(calls[1][0].text, makePill(images[2]).text);
+});
+
 test("pills: up to eight ordered SHA+ROI keys, duplicate ACK, removal, and explicit clear", async () => {
   const calls = [];
   const pills = drafts(({ content }) => calls.push(content));
@@ -429,7 +506,9 @@ test("pills: up to eight ordered SHA+ROI keys, duplicate ACK, removal, and expli
   for (let x = 4; x < 9; x++) await pills.add(sourcePill, { ...pixelBox, x });
   assert.equal(await pills.add(other, pixelBox), "full");
   assert.equal(calls.length, 8);
-  assert.deepEqual(calls[7].map(block => block.text), pills.items.map(pill => pill.text));
+  assert.deepEqual(calls[7], formatModelContext(pills.items));
+  assert.ok(calls[7][2].text.endsWith("boxes=" + JSON.stringify(pills.items.slice(2).map(pill => pill.region))));
+  assert.match(calls[7][7].text, /Packed crop group 1 \(6\/6,/);
   assert.ok(calls[7].every(block => block.type === "text"));
   assert.equal(calls[7][1].text, makePill(other).text);
   assert.deepEqual(calls[7][2]._meta, { "com.google.antigravity/ui": { label: "▣ 图像.png · 区域1" } });
@@ -643,7 +722,8 @@ test("reorder: only an exact permutation changes send positions, never ROI ident
   assert.equal(await pills.reorder([c, d, b, a]), "attached");
   assert.deepEqual(pills.ticket(), ticket);
   assert.deepEqual(pills.items, [before[2], before[3], before[1], whole]);
-  assert.deepEqual(sent.at(-1), pills.items.map(pill => pill.text));
+  assert.deepEqual(sent.at(-1), formatModelContext(pills.items).map(block => block.text));
+  assert.ok(sent.at(-1)[0].endsWith("boxes=" + JSON.stringify([before[2].region, before[1].region])));
   assert.deepEqual(pills.selection(sourcePill.sha256), { fullIndex: 4, regionCount: 2, canAttach: true });
   assert.equal(pills.selection(secondPill.sha256).fullIndex, 2);
   await pills.add(sourcePill, { ...pixelBox, x: 5 });

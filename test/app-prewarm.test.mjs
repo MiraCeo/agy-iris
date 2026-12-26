@@ -73,6 +73,230 @@ function terminalSetup(t, overrides) {
   return { ...session, calls, cards: find(session.root, "queue-rail").children };
 }
 
+const small = (id, width = 640, height = 360) => ({ ...detail, sha256: id.repeat(64), width, height });
+const badges = cards => cards.map(card => find(card, "queue-warm").textContent);
+const ids = capture => capture.queueSnapshot().items.map(item => item.instanceId);
+const wires = call => call.items.map(item => item.sha256[0]);
+
+test("sheet-pack entry, reorder and exit retire only the affected attempts and terminal states", async t => {
+  const { capture, cards, calls, clock } = terminalSetup(t);
+  const b = small("b"), c = small("c");
+  await capture.setFull([b, detail], true); // a is too large to pack
+  await clock.fire();
+  calls[0].finish(["direct", "ready"]);
+  await tick();
+  const independent = calls[0].items[1];
+  await capture.attach(c);
+  assert.deepEqual(badges(cards), ["", "就绪", ""]);
+  await clock.fire();
+  assert.equal(calls.length, 2, "entering a group without removals must not revoke the old set first");
+  const pair = calls[1];
+  assert.deepEqual(pair.items, [{ sha256: b.sha256, region: null, attempt: pair.revision },
+    independent, { sha256: c.sha256, region: null, attempt: pair.revision }]);
+  pair.finish(["cold", "ready", "ready"]);
+  await tick();
+  const [first, large, last] = ids(capture);
+  await capture.reorder([last, large, first]);
+  assert.deepEqual(badges(cards), ["", "就绪", ""]);
+  await clock.fire();
+  const reversed = calls[2];
+  assert.deepEqual(wires(reversed), ["c", "a", "b"]);
+  assert.deepEqual(reversed.items.map(i => i.attempt), [reversed.revision, independent.attempt, reversed.revision]);
+  reversed.finish(["ready", "ready", "cold"]);
+  await tick();
+  await capture.setFull([c], false);
+  assert.deepEqual(calls[3].items, [independent], "revoke the old pair immediately, not just its removed member");
+  assert.deepEqual(badges(cards), ["就绪", ""]);
+  await clock.fire();
+  assert.deepEqual(calls[4].items, [independent, { sha256: b.sha256, region: null, attempt: calls[4].revision }]);
+  calls[4].finish(["ready", "direct"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["就绪", "直读"]);
+});
+
+test("crop-pack entry replaces a cold single; swapping boxes changes the attempt and preserves ROI numbers", async t => {
+  const { capture, cards, calls, clock, updates } = terminalSetup(t);
+  const second = { ...region, x: 31 };
+  await capture.attach(detail, region);
+  await clock.fire();
+  calls[0].finish(["cold"]);
+  await tick();
+  await capture.attach(detail, second);
+  await clock.fire();
+  const pair = calls[1];
+  assert.deepEqual(pair.items.map(i => i.region), [region, second]);
+  assert.ok(pair.items.every(i => i.attempt === pair.revision && i.attempt > calls[0].revision));
+  pair.finish(["ready", "ready"]);
+  await tick();
+  await capture.reorder(ids(capture).reverse());
+  assert.deepEqual(badges(cards), ["", ""]);
+  await clock.fire();
+  const latest = calls[2];
+  assert.deepEqual(latest.items, [second, region].map(region => ({ ...full, region, attempt: latest.revision })));
+  assert.deepEqual(capture.queueSnapshot().items.map(i => i.number), [2, 1]);
+  assert.ok(updates.at(-1).content[0].text.endsWith("boxes=" + JSON.stringify([second, region])));
+  latest.finish(["ready", "ready"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["就绪", "就绪"]);
+});
+
+test("a cold member excludes its whole pack; retry refreshes that pack alone, never the composer", async t => {
+  const { capture, cards, calls, clock, updates } = terminalSetup(t);
+  await capture.setFull([small("b"), small("c")], true);
+  await capture.attach(detail, region);
+  await capture.attach(detail, { ...region, x: 10 });
+  await capture.setFull([small("d", 2200), small("e", 2200)], true);
+  await clock.fire();
+  calls[0].finish(["ready", "cold", "cold", "direct", "cold", "ready"]);
+  await tick();
+  await capture.attach(small("f", 2200));
+  const count = updates.length;
+  assert.deepEqual(calls[1].items, [calls[0].items[5]]);
+  await clock.fire();
+  assert.deepEqual(wires(calls[2]), ["e", "f"]);
+  calls[2].finish(["ready", "direct"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["就绪", "冷回退", "冷回退", "直读", "冷回退", "就绪", "直读"]);
+  find(cards[1], "queue-retry-warm").onclick();
+  const sheet = calls[3];
+  assert.deepEqual(wires(sheet), ["b", "c", "e", "f"]);
+  assert.deepEqual(sheet.items.slice(2), calls[2].items);
+  assert.ok(sheet.items.slice(0, 2).every(i => i.attempt === sheet.revision));
+  assert.deepEqual(badges(cards).slice(0, 4), ["预热中", "预热中", "冷回退", "直读"]);
+  sheet.finish(["cold", "ready", "ready", "direct"]);
+  await tick();
+  find(cards[2], "queue-retry-warm").onclick();
+  const crop = calls[4];
+  assert.deepEqual(crop.items, [
+    ...calls[0].items.slice(2, 4).map(i => ({ ...i, attempt: crop.revision })), ...calls[2].items,
+  ]);
+  assert.deepEqual(badges(cards).slice(0, 4), ["冷回退", "就绪", "预热中", "预热中"]);
+  crop.finish(["ready", "ready", "ready", "direct"]);
+  await tick();
+  assert.equal(clock.size, 0);
+  assert.equal(updates.length, count);
+});
+
+test("cold filtering and independent retry cannot turn a 33-tile draft into a different crop pack", async t => {
+  const { capture, cards, calls, clock } = terminalSetup(t);
+  const large = { ...detail, width: 54000 };
+  for (const [x, w] of [[0, 54000], [1, 100], [2, 100]]) await capture.attach(large, { x, y: 0, w, h: 1 });
+  await capture.attach(small("b", 2100));
+  await clock.fire();
+  calls[0].finish(["cold", "ready", "ready", "cold"]);
+  await tick();
+  await capture.attach(small("c", 2100));
+  assert.deepEqual(calls[1].items, []);
+  await clock.fire();
+  assert.deepEqual(wires(calls[2]), ["c"]);
+  calls[2].finish(["direct"]);
+  await tick();
+  find(cards[3], "queue-retry-warm").onclick();
+  assert.deepEqual(wires(calls[3]), ["b", "c"]);
+  calls[3].finish(["direct", "direct"]);
+  await tick();
+  find(cards[0], "queue-retry-warm").onclick();
+  assert.deepEqual(wires(calls[4]), ["a", "a", "a", "b", "c"]);
+  assert.deepEqual(calls[4].items.slice(1, 3), calls[0].items.slice(1, 3));
+});
+
+test("upload pause during a topology debounce and during its resumed wait never strands warming badges", async t => {
+  let begin;
+  const { capture, root, cards, calls, clock } = terminalSetup(t, {
+    call: (name, args) => name === "ingest_begin" ? begin.promise : Promise.resolve(watermark(args.items)),
+  });
+  const pause = async () => {
+    begin = barrier();
+    const [input] = root.children;
+    input.files = [new File(["x"], "other.png", { type: "image/png" })];
+    input.onchange();
+    await tick();
+    assert.equal(clock.size, 0);
+    assert.deepEqual(calls.at(-1).items, []);
+    assert.deepEqual(badges(cards), ["", ""]);
+  };
+  const resume = async () => {
+    begin.release(Promise.reject(Object.assign(new Error(), { code: "UPLOAD_SIZE" })));
+    await tick();
+    await clock.fire();
+    assert.deepEqual(wires(calls.at(-1)), ["b", "c"]);
+    assert.deepEqual(badges(cards), ["预热中", "预热中"]);
+  };
+  await capture.attach(small("b"));
+  await clock.fire();
+  calls[0].finish(["direct"]);
+  await tick();
+  await capture.attach(small("c"));
+  const stale = clock.current;
+  await pause();
+  stale();
+  assert.equal(calls.length, 2);
+  await resume();
+  const held = calls.at(-1);
+  await pause();
+  assert.ok(held.signal.aborted);
+  await resume();
+  held.finish(["cold", "cold"]);
+  calls.at(-1).finish(["ready", "ready"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["就绪", "就绪"]);
+  assert.equal(clock.size, 0);
+});
+
+test("AB → AC → AB with unchanged instances rejects both late terminal replies, even for the same pack key", async t => {
+  const { capture, cards, calls, clock } = terminalSetup(t);
+  // Exactly two fit. The third is independent; all three instances survive.
+  await capture.setFull(Array.from("abc", id => small(id, 950, 1200)), true);
+  await clock.fire();
+  const [a, b, c] = ids(capture);
+  await capture.reorder([a, c, b]);
+  await capture.reorder([a, b, c]);
+  assert.deepEqual(calls.map(wires), [["a", "b", "c"], ["a", "c", "b"], ["a", "b", "c"]]);
+  assert.deepEqual(calls.map(call => call.signal.aborted), [true, true, false]);
+  for (const { items, revision } of calls) assert.ok(items.every(i => i.attempt === revision));
+  calls[1].finish(["cold", "cold", "cold"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["预热中", "预热中", "预热中"]);
+  calls[2].finish(["ready", "ready", "direct"]);
+  await tick();
+  calls[0].finish(["cold", "cold", "cold"]);
+  await tick();
+  assert.deepEqual(badges(cards), ["就绪", "就绪", "直读"]);
+  assert.equal(clock.size, 0);
+});
+
+test("committed history clear collapses the tray and releases busy once even when a concurrent read already emptied it", async t => {
+  const states = [], pending = barrier();
+  let capture, history = [{ ...detail, region: null, consumedAt: 123 }];
+  const session = setup(t, {
+    onSelection() { if (capture) states.push(capture.busy); },
+    async call(name, args) {
+      if (name === "manage") return pending.promise;
+      return { ...watermark(args.items), history };
+    },
+  });
+  capture = session.capture;
+  const [, , , tray, toggle] = session.root.children;
+  capture.setHistoryClear(true);
+  await tick();
+  await toggle.click();
+  const clear = session.root.querySelector(".capture-history-clear");
+  assert.equal(clear.hidden, false);
+  states.length = 0;
+  const clearing = clear.click();
+  assert.ok(capture.busy);
+  history = [];
+  await capture.checkConsumption();
+  assert.deepEqual(states, [true]);
+  pending.release({ ok: true, action: "clearHistory", scope: "current", changed: true,
+    clearedConversations: 1, clearedEntries: 1 });
+  await clearing;
+  assert.deepEqual(states, [true, false]);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.ok(toggle.hidden && tray.hidden && clear.hidden && !clear.disabled);
+  assert.equal(find(tray, "capture-history").children.length, 0);
+});
+
 test("batch reorder keeps debounce, outstanding attempts and terminal badges on the same instances", async t => {
   const { capture, clock, cards, calls, updates } = terminalSetup(t);
   const { rail, canReorder } = capture.queueSnapshot();
@@ -785,4 +1009,30 @@ test("P2-01: high-priority open preempts a low-priority terminal prewarm wait wh
   assert.deepEqual(await open, { conversationId: "A" });
   for (const slot of active.slice(1)) slot.done.release({ structuredContent: { ok: true, data: {} } });
   await Promise.all(imgs);
+});
+
+test("reverting a topology change within 200ms debounce reschedules instead of stranding blank badges", async t => {
+  const { capture, clock, cards, calls } = terminalSetup(t);
+  const smallA = { ...detail, sha256: "a".repeat(64), width: 600, height: 400 };
+  const smallB = { ...detail, sha256: "b".repeat(64), width: 600, height: 400 };
+  await capture.setFull([smallA, smallB], true);
+  await clock.fire();
+  assert.equal(calls.length, 1);
+  calls[0].finish(["ready", "ready"]);
+  await tick();
+  const badges = () => cards.map(card => find(card, "queue-warm").textContent);
+  assert.deepEqual(badges(), ["就绪", "就绪"]);
+  // Reorder [A, B] -> [B, A] arms 200ms debounce and clears stale group badges.
+  const [idA, idB] = capture.queueSnapshot().items.map(item => item.instanceId);
+  await capture.reorder([idB, idA]);
+  assert.equal(clock.size, 1);
+  // Revert [B, A] -> [A, B] within 200ms: must still arm debounce and restore badges.
+  await capture.reorder([idA, idB]);
+  assert.equal(clock.size, 1);
+  await clock.fire();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(badges(), ["预热中", "预热中"]);
+  calls[1].finish(["ready", "ready"]);
+  await tick();
+  assert.deepEqual(badges(), ["就绪", "就绪"]);
 });

@@ -107,7 +107,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     }
     if (method === "ui/update-model-context") {
       calls.updateModelContext++;
-      if (historyROI || model) window.draft = params.content;
+      window.draft = params.content;
       if (matrix) window.labels = params.content.map(item => item._meta["com.google.antigravity/ui"].label);
       return reply({});
     }
@@ -682,8 +682,7 @@ async function checkRetry(card, zh, expectedWidth) {
     width: expectedWidth ?? state.width, size: [24, 6, 6], clear: true });
 }
 
-// Real drag selections, queue delivery, prewarm results and manual retry.
-// Deliberately keep the neighbour cold when retrying just one instance.
+// Real drag selections, queue delivery, prewarm results and manual group retry.
 async function addRegions(page, f, zh) {
   await f.click('.viewer-toolbar [aria-label="' + (zh ? "框选" : "Select") + '"]');
   const stage = await f.locator(".viewer-stage").boundingBox();
@@ -713,25 +712,27 @@ async function retryQueue(page, f, zh, tag) {
     await checkRetry(modal.last(), zh);
     if (width === 640) await page.keyboard.press("Escape");
   }
-  const sends = await page.evaluate(() => {
-    window.acceptRetry = true;
-    return window.calls.updateModelContext;
-  });
+  // The first group retry stays cold. A retry on the other member in
+  // the rail must warm both, without retrying the unrelated whole image.
+  const [sends, count] = await page.evaluate(() => [window.calls.updateModelContext, window.warm.length]);
   await modal.last().locator(".queue-retry-warm").click();
-  await modal.last().locator(".queue-warm[data-state=ready]").waitFor();
+  await page.waitForFunction(count => window.warm.length > count, count);
+  await modal.last().locator(".queue-retry-warm").waitFor();
   assert.ok(await modal.last().locator(".queue-open").evaluate(el => el.matches(":focus")));
-  assert.ok(await last.locator(".queue-retry-warm").isHidden());
-  assert.ok(await strip.nth(1).locator(".queue-retry-warm").isVisible());
   await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.acceptRetry = true; });
   await strip.nth(1).locator(".queue-retry-warm").click();
   await strip.nth(1).locator(".queue-warm[data-state=ready]").waitFor();
   assert.ok(await strip.nth(1).locator(".queue-open").evaluate(el => el.matches(":focus")));
   assert.equal(await f.locator(".queue-warm[data-state=ready]").count(), 6);
   assert.equal(await page.evaluate(() => window.calls.updateModelContext), sends);
-  const [first, second] = await page.evaluate(() => window.warm.filter(r => r.waitForResult).slice(-2));
-  assert.deepEqual([first.items.length, second.items.length], [2, 3]);
-  assert.deepEqual(first.items[1], second.items[2]);
-  assert.ok(second.items[1].attempt > first.items[1].attempt);
+  const [initial, ...retries] = await page.evaluate(count => window.warm.slice(count - 1), count);
+  assert.equal(initial.items.length, 3);
+  assert.equal(retries.length, 2);
+  for (const { items, revision } of retries) {
+    assert.ok(revision > initial.revision);
+    assert.deepEqual(items, initial.items.map(item => item.region ? { ...item, attempt: revision } : item));
+  }
 }
 
 // Keep the top image partially visible. Other cards crossing the observer
@@ -1907,6 +1908,20 @@ async function checkModel(page, f, { model, metadataOnly }) {
   assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
 }
 
+async function checkPackedSheet(page, f) {
+  const tiles = f.locator("#images .tile:not(.folder)");
+  const refs = ["2", "1"].map(n => n.padStart(64, "0"));
+  for (const i of [1, 0]) {
+    await toggleQueue(tiles.nth(i));
+    await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
+  }
+  const texts = await page.evaluate(() => window.draft.map(item => item.text));
+  assert.equal(texts.length, 2);
+  assert.ok(texts[0].endsWith("iris_sheet refs=" + JSON.stringify(refs) + ' grid="pack"'));
+  assert.ok(texts[1].endsWith("ref=" + refs[1]));
+  assert.doesNotMatch(texts[1], /iris_sheet/);
+}
+
 async function checkModelLayout(page, f) {
   const { stage, image, button, toggle, strip, prompt, paint } = await openModel(f);
   const collapse = button("展开或收起提示文本"), outline = f.locator(".viewer-outline");
@@ -1938,18 +1953,27 @@ async function checkModelLayout(page, f) {
   await collapse.click();
   await prompt.waitFor();
   assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+  const boxes = [], sha = "1".padStart(64, "0");
   async function attach(n) {
     const preview = await prompt.textContent();
     assert.match(preview, /iris_crop boxes=/);
     assert.doesNotMatch(preview, /区域\d/);
+    const body = preview.slice(preview.indexOf("\n") + 1);
+    boxes.push(JSON.parse(body.split("boxes=")[1])[0]);
     await button("加入选区").click();
     await page.waitForFunction(n => window.draft?.length === n, n);
     await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
-    const item = await page.evaluate(() => window.draft.at(-1));
+    const draft = await page.evaluate(() => window.draft), item = draft.at(-1);
     const label = item._meta["com.google.antigravity/ui"].label;
     assert.ok(label.endsWith("区域" + n));
-    assert.equal(preview.slice(preview.indexOf("\n") + 1), item.text);
-    assert.equal(await prompt.textContent(), label + "\n" + item.text);
+    assert.equal(await prompt.textContent(), label + "\n" + body, "Viewer keeps the individual ROI preview");
+    if (n === 1) assert.equal(item.text, body);
+    else {
+      assert.match(draft[0].text, /Packed crop group 1 \(1\/2,/);
+      assert.ok(draft[0].text.endsWith("iris_crop ref=" + sha + " boxes=" + JSON.stringify(boxes)));
+      assert.match(item.text, /Packed crop group 1 \(2\/2,/);
+      assert.ok(item.text.endsWith("ref=" + sha + "\nbox=" + JSON.stringify(boxes[1])));
+    }
   }
   await attach(1);
   await page.setViewportSize({ width: 360, height: 800 });
@@ -2059,6 +2083,7 @@ try {
   }
   await checkRelease("2A-metadata", { aux: true, model: "unsupported", metadataOnly: true }, checkModel);
   await checkRelease("2A-layout", { aux: true, model: "direct", height: 560 }, checkModelLayout);
+  await checkRelease("sheet-pack", { aux: true }, checkPackedSheet);
   await checkRelease("3A-empty", { aux: true, emptyVault: true }, checkGuide);
   await checkRelease("3A-nonempty", { aux: false }, checkGuide);
   await checkRelease("3A-empty-thread", { aux: true, emptyThread: true }, checkGuide);

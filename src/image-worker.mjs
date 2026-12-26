@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import { parentPort } from "node:worker_threads";
-import { cacheDigest, decodeImageFile, encodePng, renderAreaWindow, renderCropPixels, renderOverviewPixels } from "./imaging.mjs";
+import { PACK_HEADER_HEIGHT, renderPackedCanvas } from "./canvas-pack.mjs";
+import {
+  cacheDigest, copyRgbaRows, decodeImageFile, drawText5x7, encodePng, fillRect,
+  renderAreaWindow, renderCropPixels, renderOverviewPixels,
+} from "./imaging.mjs";
 import { managedPath, sourceFileIdentity } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
@@ -21,23 +25,39 @@ function render(job) {
   return encodePng(image);
 }
 
-// The original is retained only between acknowledgements for one ROI.
+function decodeSource(root, { file, expected, source }) {
+  managedPath(root, file);
+  if (sourceFileIdentity(file, expected.bytes) !== source) throw new Error("Source changed");
+  return decodeImageFile(file, expected.format, expected);
+}
+
+// Only the current placement holds decoded pixels, never the whole sheet.
+function paintSource(placement, data, stride, x, y) {
+  const src = decodeSource(warm.root, placement);
+  copyRgbaRows(src, placement.region, data, stride, x, y);
+}
+
+// Only single-source jobs retain an original between acknowledgements.
 function prewarm(job, send) {
   if (job.cancel) {
     if (warm?.id === job.jobId) warm = undefined;
     return;
   }
   if (job.next === undefined) {
-    managedPath(job.root, job.file);
-    if (sourceFileIdentity(job.file, job.expected.bytes) !== job.source) throw new Error("Source changed");
-    warm = { id: job.jobId, artifacts: job.artifacts, src: decodeImageFile(job.file, job.expected.format, job.expected) };
+    const { root, artifacts } = job, multiSource = job.multiSource === true;
+    const kinds = multiSource ? ["sheet-pack"] : ["overview", "crop", "packed-crop"];
+    if (!artifacts.every(a => kinds.includes(a?.kind))) throw new Error("Invalid prewarm artifact");
+    warm = { id: job.jobId, root, artifacts, multiSource, src: multiSource ? undefined : decodeSource(root, job) };
   }
   if (warm?.id !== job.jobId) throw new Error("Stale tile");
   const index = job.next ?? 0;
   const artifact = warm.artifacts[index];
-  if (!["overview", "crop", "packed-crop"].includes(artifact?.kind)) throw new Error("Invalid prewarm artifact");
   const render = artifact.kind === "overview" ? renderOverviewPixels : renderCropPixels;
-  const png = encodePng(render(warm.src, artifact));
+  const png = encodePng(warm.multiSource
+    ? renderPackedCanvas(artifact.width, artifact.height, artifact.placements, paintSource, {
+      headerHeight: PACK_HEADER_HEIGHT, fillRect, drawText: drawText5x7, showOrigin: false,
+    })
+    : render(warm.src, artifact));
   if (index + 1 === warm.artifacts.length) warm = undefined;
   const chunk = Uint8Array.from(png);
   send({ chunk, index, digest: cacheDigest(artifact.name, png) }, [chunk.buffer]);

@@ -1,5 +1,5 @@
-// Contact sheets and exact cross-image packs share the crop cache, not the
-// single-image ingestion, prewarm, or consumption pipelines.
+// Contact sheets and exact cross-image packs share the crop cache. Only
+// exact packs participate in queue prewarm and explicit-ref consumption.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -20,6 +20,8 @@ import {
 /**
  * @typedef {"auto"|"2x2"|"3x4"|"4x4"|"5x5"|"pack"} SheetGrid
  * @typedef {{blobRelPath: string, bytes: number, sourceIdentity: string}} EvidenceSource
+ * @typedef {{generation: ReturnType<typeof readGenerations>, allShas: string[], allManagedNames: string[],
+ *   artifacts: {name: string, width: number, height: number, sourceDigest: string}[]}} PendingPackTargets
  * @typedef {{x: number, y: number, w: number, h: number}} Rect
  * @typedef {{ref: string, sha256: string, size: string, title: string, date: string|null,
  *   noteStatus: "none"|"overview"|"verified-1:1"}} SheetImage
@@ -314,21 +316,35 @@ function gridKind(vault, item, dst, reuseThumbs, thumbGen) {
 
 const regionOf = ({ width: w, height: h }) => ({ x: 0, y: 0, w, h });
 
-function sheetPath(vault, { grid, width: w, height: h, placements }, pins) {
+const hash = key => createHash("sha256").update(JSON.stringify(key)).digest("hex");
+const sheetName = key => `sheet_${SHEET_VERSION}_${hash(key).slice(0, 16)}.png`;
+
+export function sheetPackSourceDigest(placements, pins) {
+  return hash(placements.map(p => {
+    const sha = p.sha256 ?? p.item.sha256;
+    return [sha, pins.get(sha).sourceIdentity];
+  }));
+}
+
+export function sheetPackFileName({ width: w, height: h, placements }, pins) {
   // Titles, note state and changing unique-prefix lengths are receipt-only.
   // Bind hits to the verified physical version: a same-size replacement
   // must not inherit 1:1 evidence (or silently reuse a healthy fit).
-  const identity = item => pins.get(item.sha256)?.sourceIdentity;
-  const key = grid === "pack" ? {
+  return sheetName({
     v: SHEET_VERSION, mode: "pack", w, h,
-    slots: placements.map(({ item, readId, dst }) => [item.sha256, identity(item), readId, dst.x, dst.y, dst.w, dst.h]),
-  } : {
+    slots: placements.map(({ item: { sha256 }, readId, dst }) =>
+      [sha256, pins.get(sha256).sourceIdentity, readId, dst.x, dst.y, dst.w, dst.h]),
+  });
+}
+
+function sheetPath(vault, plan, pins) {
+  const { grid, width: w, height: h, placements } = plan;
+  const name = grid === "pack" ? sheetPackFileName(plan, pins) : sheetName({
     v: SHEET_VERSION, mode: "grid", grid, w, h,
     slots: placements.map(({ item, renderKind, reason }) =>
-      [item.sha256, identity(item), item.width, item.height, renderKind, reason]),
-  };
-  const hash16 = createHash("sha256").update(JSON.stringify(key)).digest("hex").slice(0, 16);
-  return path.join(vault.cropsDir, `sheet_${SHEET_VERSION}_${hash16}.png`);
+      [item.sha256, pins.get(item.sha256)?.sourceIdentity, item.width, item.height, renderKind, reason]),
+  });
+  return path.join(vault.cropsDir, name);
 }
 
 function planGrid(vault, items, grid, thumbGen) {
@@ -350,7 +366,7 @@ function planGrid(vault, items, grid, thumbGen) {
   return { grid, width, height, placements };
 }
 
-function planPack(items) {
+export function planSheetPack(items) {
   const rects = items.map((item, index) => ({
     ...item, index, readId: "#" + (index + 1), groupId: index + 1,
     w: item.width, h: item.height, forcedStandalone: !pixelOpsSupported(item),
@@ -558,7 +574,7 @@ function renderSheetBatch(vault, page, items, grid, protectedPaths) {
   for (const item of sources.values()) if (needsImageProbe(item)) probe(vault, item, page);
 
   const pack = grid === "pack";
-  let plans = pack ? planPack(ordered) : null;
+  let plans = pack ? planSheetPack(ordered) : null;
   if (pack) {
     for (const plan of plans) {
       if (!plan.standalone) continue;
@@ -570,6 +586,14 @@ function renderSheetBatch(vault, page, items, grid, protectedPaths) {
   let generation, evidenceSources, managed;
   const reserved = () => new Set([...(protectedPaths ?? []), ...managed.map(p => p.outputPath)]);
   const hit = plan => validCache(vault, plan.outputPath, plan.width, plan.height);
+
+  function checkPages() {
+    for (const plan of managed) plan.cached = hit(plan);
+    const missing = managed.filter(p => !p.cached);
+    if (missing.length) return { missing };
+    vault.pruneCrops(reserved(), { touch: true });
+    return {};
+  }
 
   // 1. Snapshot under a single lock. A fully warm batch needs no codec
   // work or second lock. Direct-only packs never even create crops/.
@@ -584,19 +608,30 @@ function renderSheetBatch(vault, page, items, grid, protectedPaths) {
     if (paths.size > vault.maxCrops) {
       throw new InvalidParamsError(`Sheet batch produces ${paths.size} unique files, exceeding vault maxCrops=${vault.maxCrops}`);
     }
-    for (const plan of managed) plan.cached = hit(plan);
-    const missing = managed.filter(p => !p.cached);
-    if (missing.length) return { missing };
-    vault.pruneCrops(reserved(), { touch: true });
-    return {};
+    return checkPages();
   });
+
+  const pendingPackTargets = pack && initial.missing?.length > 0 && initial.lockReleased !== false ? {
+    generation: { ...generation }, allShas: [...sources.keys()], allManagedNames: managed.map(p => path.basename(p.outputPath)),
+    artifacts: initial.missing.map(p => ({
+      name: path.basename(p.outputPath), width: p.width, height: p.height,
+      sourceDigest: sheetPackSourceDigest(p.placements, evidenceSources),
+    })),
+  } : undefined;
 
   // 2. Exactly one decoded original per painter invocation. Only encoded
   // outputs survive between pages, including a bounded retry for peer eviction.
-  function render() {
+  function render({ joined = false } = {}) {
     const rendered = new Map();
     let status = initial;
-    if (!status.missing) recheck(vault, generation, evidenceSources);
+    if (joined && initial.missing?.length) {
+      requireReleased(initial);
+      // A sibling hit can be evicted while waiting for another page.
+      status = vault.withLock(() => {
+        recheck(vault, generation, evidenceSources);
+        return checkPages();
+      });
+    } else if (!status.missing) recheck(vault, generation, evidenceSources);
     for (let attempt = 0; status.missing; attempt++) {
       const { missing, ...release } = status;
       requireReleased(release);
@@ -637,7 +672,7 @@ function renderSheetBatch(vault, page, items, grid, protectedPaths) {
     for (const plan of managed) protectedPaths?.add(plan.outputPath);
     return { ...receipt(page, grid, items.length, plans.map(p => describeSheet(vault, p))), ...status };
   }
-  return { render, evidenceSources: new Map(evidenceSources) };
+  return { render, evidenceSources: new Map(evidenceSources), ...(pendingPackTargets && { pendingPackTargets }) };
 }
 
 const defaultQueries = new SheetQueries();
@@ -650,7 +685,8 @@ const defaultQueries = new SheetQueries();
  * @param {import("./vault.mjs").IrisVault} vault
  * @param {SheetArgs} [args]
  * @param {SheetOptions} [options]
- * @returns {{render: () => SheetResult, release: () => void, deleteGen: number, evidenceSources: Map<string, EvidenceSource>}}
+ * @returns {{render: (options?: {joined?: boolean}) => SheetResult, release: () => void, deleteGen: number,
+ *   evidenceSources: Map<string, EvidenceSource>, pendingPackTargets?: PendingPackTargets}}
  */
 export function prepareSheet(vault, args = {}, {
   queries = defaultQueries, protectedPaths, page = queries.prepare(args),
@@ -668,13 +704,13 @@ export function prepareSheet(vault, args = {}, {
     const batch = items.length ? renderSheetBatch(vault, page, items, grid, protectedPaths) :
       { evidenceSources: new Map(), render: () => receipt(page, grid, 0, []) };
     return {
-      deleteGen: page.deleteGen, evidenceSources: batch.evidenceSources, release,
-      render() {
+      ...batch, deleteGen: page.deleteGen, release,
+      render(options) {
         if (settled) throw expired();
         try {
           if (items.length) queries.checkLease(page);
           else queries.checkGeneration(page, vault);
-          const result = batch.render();
+          const result = batch.render(options);
           queries.commit(page);
           settled = true;
           return result;

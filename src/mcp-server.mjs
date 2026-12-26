@@ -25,7 +25,7 @@ import { DeleteTokenStore, readGenerations } from "./governance.mjs";
 import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { inspectTotalBytes, recordResult, resultDiagnostics } from "./operation-log.mjs";
-import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
+import { drainPendingUnlocks, joinPrewarm, joinSheetPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
 import { checkNode, cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
 import { MAX_SHEET_ITEMS, SHEET_GRIDS, SHEET_HEADER_HEIGHT, SheetQueries, prepareSheet } from "./sheet.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
@@ -34,7 +34,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.5.4",
+  version: "0.5.5",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -923,14 +923,24 @@ function finishModelForVault(name, a, action, page, config, vault, context, quer
 function runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin) {
   const protectedPaths = context?.batch?.protect(vault);
   const evidence = context?.evidence;
+  const finish = data => {
+    if (context) context.data = data;
+    return data;
+  };
 
   if (name === "iris_sheet") {
     const plan = prepareSheet(vault, a, { queries, page, protectedPaths });
-    const data = plan.render();
     context.deleteGen = plan.deleteGen;
+    context.sources = plan.evidenceSources;
     if (evidence) evidence.sources = plan.evidenceSources;
-    context.data = data;
-    return data;
+    if (allowJoin && a.grid === "pack" && plan.pendingPackTargets) {
+      const fail = err => { plan.release(); throw err; };
+      try {
+        const pending = joinSheetPrewarm(vault, config, plan.pendingPackTargets);
+        if (pending) return pending.then(() => plan.render({ joined: true }), fail).then(finish);
+      } catch (err) { return fail(err); }
+    }
+    return finish(plan.render());
   }
 
   if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
@@ -940,10 +950,6 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
     const opts = context?.batch ? { ...a, protectedPaths } : a;
     const onRecoveryLockFailure = status => context?.batch?.observe(vault, status);
     const join = allowJoin ? (item, artifacts) => joinPrewarm(vault, config, item, artifacts) : undefined;
-    const finish = data => {
-      if (context) context.data = data;
-      return data;
-    };
     if (name === "iris_inspect") {
       const data = vault.inspect(a.paths, opts, join);
       return data instanceof Promise ? data.then(finish) : finish(data);
@@ -1144,15 +1150,24 @@ class OutputBatch {
     return this.protectedByVault.get(key);
   }
 
-  record({ vault, data, startedSeq, evidence, source, deleteGen, conversation, historyClearEpoch }, { name, arguments: args }, result) {
+  record({ vault, data, startedSeq, evidence, source, sources: sheetSources, deleteGen, conversation, historyClearEpoch },
+    { name, arguments: args }, result) {
     if (!vault || !data) return;
     const key = vault.physicalKey;
-    if (name === "iris_inspect" || name === "iris_overview" || (name === "iris_crop" && args.boxes)) {
+    const sheetRead = name === "iris_sheet" && data.mode === "refs" && data.grid === "pack";
+    if (sheetRead || name === "iris_inspect" || name === "iris_overview" || (name === "iris_crop" && args.boxes)) {
       // Retain references to the rows reviewed in finish(), including full
       // digests that may not fit in a bounded, multi-item inspect receipt.
       if (conversation) {
         const sources = new Map();
-        if (name === "iris_inspect") {
+        if (sheetRead) {
+          // Direct-only packs have no output paths to review. Keep the
+          // original pins for confirmation, independently of crop evidence.
+          for (const [sha256, { blobRelPath, sourceIdentity }] of sheetSources) {
+            try { sources.set(sha256, { file: vault.absPath(blobRelPath), identity: sourceIdentity }); }
+            catch { /* do not credit this row */ }
+          }
+        } else if (name === "iris_inspect") {
           for (const { sha256, blobPath, bytes } of data) {
             if (!blobPath) continue;
             try {
@@ -1201,8 +1216,8 @@ class OutputBatch {
   async confirmDelivery() {
     if (!this.#reviewed || this.#confirmed) return;
     this.#confirmed = true;
-    // Consumption intentionally tracks requested boxes only. For evidence use
-    // the reviewed outputs themselves, including grid tiles and auto-splits.
+    // Crop consumption tracks requested boxes only. For evidence use the
+    // reviewed outputs themselves, including grid tiles and auto-splits.
     for (const requests of this.pending.values()) {
       for (const { vault, name, data, result, evidence, deleteGen } of requests) {
         if ((!evidence?.source && !evidence?.sources) || result.isError || needsRecovery(data) ||
@@ -1243,6 +1258,17 @@ class OutputBatch {
         if (name === "iris_inspect") {
           items = data.filter(row => !row.error && !row.overviewError && row.noteCommitted !== false &&
             row.renderCompleted !== false && !needsRecovery(row));
+        } else if (name === "iris_sheet") {
+          const shas = new Set();
+          for (const sheet of data.sheets) {
+            if (sheet.pixelExact !== true || sheet.fitsLosslessReadFile !== true) continue;
+            if (sheet.standalone) shas.add(sheet.sha256);
+            else if (sheet.packed === true) {
+              for (const { sha256 } of sheet.packedRegions) shas.add(sha256);
+            }
+          }
+          if (!shas.size) continue;
+          items = Array.from(shas, sha256 => ({ sha256, region: null }));
         } else if (name === "iris_crop") {
           // The renderer may have split one box into overlapping tiles.
           // Repeat its exact clipping/rounding on the original request only.
@@ -1420,15 +1446,18 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
     }
     const started = performance.now();
     const sheet = params.name === "iris_sheet";
-    const context = { batch, configOptions, startedSeq: batch && !sheet ? consumption.start() : undefined };
+    const consumableSheet = sheet && Array.isArray(params.arguments?.refs) && params.arguments?.grid === "pack";
+    const startedSeq = batch && (!sheet || consumableSheet) ? consumption.start() : undefined;
+    const context = { batch, configOptions, startedSeq };
     if (sheet || ["iris_inspect", "iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
       // On a sheet conversationId is a search filter, never host identity.
       const host = params._meta?.[conversationField], claimed = sheet ? undefined : params.arguments?.conversationId;
-      const conversationId = conversationKey(host === undefined ? claimed : host);
-      if (batch && !sheet && params.name !== "iris_note") context.conversation = conversationId;
+      const conversationId = conversationKey(sheet || host !== undefined ? host : claimed);
+      if (startedSeq !== undefined && params.name !== "iris_note" && conversationId) context.conversation = conversationId;
       // Never use a malformed host or attest an observation attributed to a
       // different conversation. Leave note provenance and validation unchanged.
-      if (params.name !== "iris_inspect" && conversationId && (claimed === undefined || conversationKey(claimed) === conversationId)) {
+      if (evidenceTracker && params.name !== "iris_inspect" && conversationId &&
+          (claimed === undefined || conversationKey(claimed) === conversationId)) {
         context.evidence = { tracker: evidenceTracker, sessionKey, conversationId, startedSeq: evidenceTracker.start?.() };
       }
     }

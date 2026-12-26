@@ -16,7 +16,7 @@ const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "ass
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
 const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker",
   "prewarm", "operation-log", "index-query", "timestamp", "pill-source", "consumption", "governance", "conversation-aliases",
-  "conversation-history", "crop-evidence", "verified-scope", "cache-maintenance", "canvas-pack", "sheet"];
+  "conversation-history", "crop-evidence", "verified-scope", "cache-maintenance", "canvas-pack", "sheet", "pack-grouping"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const legacyTools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const tools = [...legacyTools, "iris_sheet"].sort();

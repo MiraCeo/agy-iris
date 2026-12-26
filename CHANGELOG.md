@@ -2,6 +2,22 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.5] - 2026-12-27
+
+### Added
+
+- **Queue grouping:** The side pane suggests one `iris_sheet` call per group of whole images that fit together at 1:1, or one `iris_crop` call for multiple regions of the same image (up to 32 tiles). Each attachment keeps its own reference and label. Matching reads can reuse in-flight pre-warming.
+
+### Changed
+
+- **Sent history:** With a valid host conversation, confirmed lossless `iris_sheet` reads using explicit `refs` and `grid:"pack"` count once per image, including eligible standalone originals. Browsing and equal-cell previews never clear queued items or add to Sent.
+- **Deployment:** The runtime includes `src/pack-grouping.mjs`. Upgrades from v0.5.4 (`043594b`) preserve Vault v1, runtime dependencies and all 6 model and 15 App tool input schemas.
+- **App bundle:** `assets/app.html` is **442,499 B (432.13 KiB)** with `Other vendor: 0 B`.
+
+### Fixed
+
+- **Queue updates:** Cold groups retry together. Late replies cannot overwrite a newer grouping. Clearing Sent collapses the list and refreshes selection even if another update emptied it first.
+
 ## [0.5.4] - 2026-12-27
 
 ### Added

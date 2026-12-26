@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { getEventListeners } from "node:events";
+import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 import jpeg from "jpeg-js";
+import { PNG } from "pngjs";
 import { beginUpload, commitUpload, writeChunk } from "../src/app-upload.mjs";
 import { resolveConfig } from "../src/config.mjs";
 import { consumption } from "../src/consumption.mjs";
 import { MAX_DECODE_FILE_BYTES, pixelOpsReason } from "../src/headers.mjs";
-import { encodePng, generateCrops, generateOverview, validCache } from "../src/imaging.mjs";
+import { encodePng, generateCrops, generateOverview, prepareCropRef, validCache } from "../src/imaging.mjs";
 import { readOperations, recordOperation } from "../src/operation-log.mjs";
-import { PrewarmSession, resetPrewarmDiagnostics, revokePrewarm } from "../src/prewarm.mjs";
+import { PrewarmSession, joinPrewarm, joinSheetPrewarm, resetPrewarmDiagnostics, revokePrewarm } from "../src/prewarm.mjs";
+import { generateSheet, prepareSheet } from "../src/sheet.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
 const selection = ({ sha256 }, region = null) => ({ sha256, region });
@@ -38,6 +40,9 @@ function image(width, height, format = "png") {
 }
 
 const twoTilePng = image(twoTiles.w, twoTiles.h);
+// Exactly two per page: three columns would overflow, as would two rows.
+const twoPagePngs = [670, 671, 672, 673].map(width =>
+  encodePng({ width, height: 980, data: Buffer.alloc(width * 980 * 4, width % 256) }));
 
 // Include the exact files, bytes, inodes and timestamps, not just the
 // public projection: a rewrite of an unchanged note is a mutation too.
@@ -76,7 +81,8 @@ function fixture(t) {
   function submit(paneId, revision, ...items) {
     return session.replace(binding, { paneId, revision, items });
   }
-  const wait = (...items) => session.replace(binding, { paneId, revision: ++revision, items, waitForResult: true });
+  const waitOn = (paneId, ...items) => session.replace(binding, { paneId, revision: ++revision, items, waitForResult: true });
+  const wait = (...items) => waitOn(paneId, ...items);
   function replace(...items) {
     submit(paneId, ++revision, ...items);
     return session.whenIdle();
@@ -85,6 +91,7 @@ function fixture(t) {
   t.mock.method(Worker.prototype, "postMessage", function(job, ...rest) {
     if (job.jobType === "prewarm") jobs.push({
       thread: this.threadId, id: job.jobId, next: job.next, names: job.artifacts?.map(a => a.name),
+      sheet: job.multiSource ? job : undefined,
       locked: fs.existsSync(vault.lockPath) || fs.existsSync(config.configPath + ".lock"),
       published: fs.readdirSync(vault.cropsDir).filter(name => name.endsWith(".png")),
     });
@@ -95,7 +102,7 @@ function fixture(t) {
     fs.writeFileSync(input, bytes);
     return vault.ingestFile(input, { conversationId: "A", project: "fixture" });
   }
-  return { dir, vault, jobs, replace, ingest, config, submit, paneId, wait, binding, session };
+  return { dir, vault, jobs, replace, ingest, config, submit, paneId, wait, waitOn, binding, session };
 }
 
 // No prewarm action (including an all-hit intent) is allowed to make a log
@@ -178,6 +185,236 @@ for (const format of ["png", "jpeg"]) {
   });
 }
 
+test("crop-pack: same-image ROIs join the exact foreground pack, deduplicating boxes before assigning read IDs", async t => {
+  const { vault, config, wait, ingest, jobs } = fixture(t);
+  const item = ingest(image(260, 120));
+  const boxes = [{ x: 5, y: 10, w: 110, h: 90 }, { x: 145, y: 14, w: 80, h: 40 }];
+  const [a, b] = boxes.map(box => selection(item, box));
+  const pending = wait(a, selection(item), b, { ...a, sha256: a.sha256.toUpperCase() });
+  await new Promise(setImmediate);
+  const plan = prepareCropRef(vault, item.sha256, { boxes });
+  const joined = joinPrewarm(vault, config, plan.item, plan.artifacts);
+  assert.ok(joined instanceof Promise);
+  const decode = t.mock.method(PNG.sync, "read");
+  await joined;
+  const { crops } = plan.render();
+  assert.deepEqual((await pending).states, ["ready", "direct", "ready", "ready"]);
+  assert.equal(decode.mock.callCount(), 0);
+  assert.equal(crops.length, 1);
+  assert.equal(crops[0].cached, true);
+  assert.equal(crops[0].packed, true);
+  assert.deepEqual(crops[0].packedRegions.map(p => p.region), boxes);
+  assert.deepEqual(jobs.map(j => j.names), [[path.basename(crops[0].outputPath)]]);
+  assert.deepEqual(flush(vault).map(e => [e.event, e.strategy, e.cached]), [["crop", "crop", false]]);
+});
+
+test("sheet-pack: verified notes and benign concurrent edits permit an exact PNG + JPEG join with no foreground decode", async t => {
+  const { vault, config, wait, ingest, jobs } = fixture(t);
+  const a = ingest(image(257, 120)), b = ingest(image(150, 96, "jpeg"));
+  const refs = [a.sha256, b.sha256], args = { refs, grid: "pack" };
+  vault.appendNote(a.sha256, { level: "verified-1:1", full: true, content: "already checked" });
+  assert.equal(vault.loadIndexRaw().items[a.sha256].noteStatus, "verified-1:1");
+  const plan = prepareSheet(vault, args), targets = plan.pendingPackTargets;
+  const [artifact] = targets.artifacts;
+  assert.deepEqual(targets.allShas, refs);
+  assert.deepEqual(targets.allManagedNames, [artifact.name]);
+  assert.match(artifact.name, /^sheet_sh1_[0-9a-f]{16}\.png$/);
+  const identities = refs.map(sha => [sha, plan.evidenceSources.get(sha).sourceIdentity]);
+  assert.equal(artifact.sourceDigest, createHash("sha256").update(JSON.stringify(identities)).digest("hex"));
+  const pending = wait(selection(a), selection(b), selection(b));
+  await new Promise(setImmediate);
+  vault.appendNote(b.sha256, { level: "overview", content: "updated while rendering" });
+  assert.equal(joinSheetPrewarm(vault, config, {
+    ...targets, artifacts: [{ ...artifact, sourceDigest: "0".repeat(64) }],
+  }), undefined);
+  const joined = joinSheetPrewarm(vault, config, targets);
+  assert.ok(joined instanceof Promise);
+  const png = t.mock.method(PNG.sync, "read"), jpg = t.mock.method(jpeg, "decode");
+  await joined;
+  const { sheets: [sheet] } = plan.render({ joined: true });
+  assert.deepEqual((await pending).states, ["ready", "ready", "ready"]);
+  assert.deepEqual(jobs.map(j => j.names), [[artifact.name]]);
+  assert.equal(sheet.cached, true);
+  assert.equal(path.basename(sheet.outputPath), artifact.name);
+  assert.deepEqual(sheet.packedRegions.map(p => p.sha256), refs);
+  assert.equal(png.mock.callCount() + jpg.mock.callCount(), 0);
+  const hot = prepareSheet(vault, args);
+  assert.equal(hot.pendingPackTargets, undefined);
+  hot.release();
+  const bytes = fs.readFileSync(sheet.outputPath);
+  fs.unlinkSync(sheet.outputPath);
+  const cold = generateSheet(vault, args).sheets[0];
+  assert.equal(cold.cached, false);
+  assert.deepEqual(fs.readFileSync(cold.outputPath), bytes);
+  const events = flush(vault);
+  assert.deepEqual(events.map(e => [e.event, e.strategy, e.bytes, e.cached]), [["sheet", "sheet", a.bytes + b.bytes, false]]);
+  assert.ok(!("ref" in events[0]));
+});
+
+test("sheet-pack: joined recheck repairs an evicted sibling hit and decodes only the missing page", async t => {
+  const { vault, config, wait, ingest, jobs } = fixture(t);
+  const rows = twoPagePngs.map(ingest), items = rows.map(row => selection(row));
+  const args = { refs: rows.map(row => row.sha256), grid: "pack" };
+  const [first, second] = generateSheet(vault, args).sheets;
+  const original = fs.readFileSync(second.outputPath);
+  fs.unlinkSync(second.outputPath);
+  const plan = prepareSheet(vault, args), targets = plan.pendingPackTargets;
+  assert.deepEqual(targets.allManagedNames, [first, second].map(p => path.basename(p.outputPath)));
+  assert.deepEqual(targets.artifacts.map(a => a.name), [path.basename(second.outputPath)]);
+  const pending = wait(...items);
+  await new Promise(setImmediate);
+  const joined = joinSheetPrewarm(vault, config, targets);
+  assert.ok(joined instanceof Promise);
+  fs.unlinkSync(first.outputPath);
+  await joined;
+  assert.deepEqual((await pending).states, Array(4).fill("cold"));
+  assert.deepEqual(jobs.map(j => j.names), [[path.basename(second.outputPath)]]);
+  assert.deepEqual(fs.readFileSync(second.outputPath), original);
+  const decode = t.mock.method(PNG.sync, "read");
+  const { sheets } = plan.render({ joined: true });
+  assert.deepEqual(sheets.map(s => s.cached), [false, true]);
+  assert.equal(decode.mock.callCount(), 2);
+  assert.ok(sheets.every(s => validCache(vault, s.outputPath)));
+});
+
+test("sheet-pack: a peer eviction during the post-join fallback still runs the bounded second decode", t => {
+  const { vault, ingest } = fixture(t);
+  const args = { refs: twoPagePngs.map(png => ingest(png).sha256), grid: "pack" };
+  const [first, second] = generateSheet(vault, args).sheets;
+  fs.unlinkSync(first.outputPath);
+  const plan = prepareSheet(vault, args);
+  assert.deepEqual(plan.pendingPackTargets.artifacts.map(a => a.name), [path.basename(first.outputPath)]);
+  // The flight settled without filling page one. Page two disappears only
+  // after the post-join lock is released, while the foreground paints one.
+  const read = PNG.sync.read;
+  const decode = t.mock.method(PNG.sync, "read", (...params) => {
+    assert.equal(vault._lockDepth, 0);
+    if (decode.mock.callCount() === 0) fs.unlinkSync(second.outputPath);
+    return read(...params);
+  });
+  const { sheets } = plan.render({ joined: true });
+  assert.deepEqual(sheets.map(s => s.cached), [false, false]);
+  assert.equal(decode.mock.callCount(), 4);
+  assert.ok(sheets.every(s => validCache(vault, s.outputPath)));
+});
+
+test("sheet-pack: a failed initial unlock cannot advertise a join or acquire a second lock", t => {
+  const { vault, ingest } = fixture(t);
+  const refs = [ingest(image(111, 42)).sha256, ingest(image(120, 44)).sha256];
+  const grid = prepareSheet(vault, { refs, grid: "2x2" });
+  assert.ok(!("pendingPackTargets" in grid));
+  grid.release();
+  const lock = vault.withLock;
+  const locks = t.mock.method(vault, "withLock", fn => ({ ...lock.call(vault, fn), lockReleased: false }));
+  const plan = prepareSheet(vault, { refs, grid: "pack" });
+  assert.ok(!("pendingPackTargets" in plan));
+  assert.throws(() => plan.render({ joined: true }), { code: "LOCK_RECOVERY_REQUIRED" });
+  assert.equal(locks.mock.callCount(), 1);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+});
+
+test("sheet-pack: ordered retry tokens use the max per duplicate and recheck every source and sidecar", async t => {
+  const { vault, wait, ingest, jobs } = fixture(t);
+  const rows = twoPagePngs.map(ingest), items = rows.map(row => selection(row));
+  const ready = Array(4).fill("ready"), cold = Array(4).fill("cold");
+  const dup = { ...items[0], attempt: 9 };
+  assert.deepEqual((await wait(...items, dup)).states, [...ready, "ready"]);
+  assert.deepEqual(jobs.map(j => j.next), [undefined, 1]);
+  const [first, last] = jobs[0].names;
+  fs.unlinkSync(path.join(vault.cropsDir, last + ".sha256"));
+  items[0] = dup;
+  assert.deepEqual((await wait(...items)).states, cold);
+  assert.equal(jobs.length, 2);
+  items[1].attempt = 1; // tuple changed, group maximum still 9
+  assert.deepEqual((await wait(...items)).states, ready);
+  assert.deepEqual(jobs[2].names, [last]);
+  fs.utimesSync(rows.at(-1).blobPath, 100, 100);
+  assert.deepEqual((await wait(...items)).states, cold);
+  assert.equal(jobs.length, 3);
+  assert.ok(validCache(vault, path.join(vault.cropsDir, first)));
+});
+
+test("sheet-pack: deletion of a later page's source at the publish fence prevents even page one from committing", async t => {
+  const { vault, wait, ingest } = fixture(t);
+  const rows = twoPagePngs.map(ingest), last = rows.at(-1);
+  const publish = IrisVault.prototype.publishCold;
+  let locked, page;
+  t.mock.method(IrisVault.prototype, "publishCold", function(artifact, png, digest, stillCurrent, gen) {
+    return publish.call(this, artifact, png, digest, () => {
+      locked = fs.existsSync(this.lockPath);
+      page = artifact.placements.map(p => p.sha256);
+      fs.unlinkSync(last.blobPath);
+      return stillCurrent();
+    }, gen);
+  });
+  assert.deepEqual((await wait(...rows.map(row => selection(row)))).states, Array(4).fill("cold"));
+  assert.equal(locked, true);
+  assert.deepEqual(page, rows.slice(0, 2).map(row => row.sha256));
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+});
+
+test("sheet-pack: a malformed note, a missing blob or failed CAS check on a later member fails the entire group", async t => {
+  const { vault, wait, ingest, jobs } = fixture(t);
+  const bytes = image(182, 65), a = ingest(image(120, 70)), b = ingest(bytes);
+  const note = fs.readFileSync(b.notePath);
+  const retry = async attempt => (await wait(selection(a), { ...selection(b), attempt })).states;
+  fs.writeFileSync(b.notePath, "{");
+  assert.deepEqual(await retry(1), ["cold", "cold"]);
+  fs.writeFileSync(b.notePath, note);
+  fs.unlinkSync(b.blobPath);
+  assert.deepEqual(await retry(2), ["cold", "cold"]);
+  assert.deepEqual(jobs, []);
+  const corrupt = Buffer.from(bytes);
+  corrupt[corrupt.length - 1] ^= 1;
+  fs.writeFileSync(b.blobPath, corrupt);
+  assert.deepEqual(await retry(3), ["cold", "cold"]);
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+  fs.writeFileSync(b.blobPath, bytes);
+  assert.deepEqual(await retry(4), ["ready", "ready"]);
+});
+
+test("sheet-pack: too many unique pages for maxCrops is CACHE_BUSY before dispatch", async t => {
+  const { vault, wait, ingest, jobs } = fixture(t);
+  const rows = twoPagePngs.map(ingest);
+  process.env.AGY_IRIS_MAX_CROPS = "1";
+  assert.deepEqual((await wait(...rows.map(row => selection(row)))).states, Array(4).fill("cold"));
+  assert.deepEqual(jobs, []);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+  assert.deepEqual(flush(vault).map(e => [e.event, e.ok, e.code]), [["sheet", false, "CACHE_BUSY"]]);
+});
+
+test("worker rejects mixed prewarm modes and drops sheet state on failure, cancellation and completion", { timeout: 10_000 }, async t => {
+  const { wait, ingest, jobs } = fixture(t);
+  const items = [ingest(image(60, 60)), ingest(image(80, 60))].map(row => selection(row));
+  assert.deepEqual((await wait(...items)).states, ["ready", "ready"]);
+  const { root, artifacts: [page] } = jobs[0].sheet;
+  const [first] = page.placements;
+  const crop = { kind: "crop", name: "crop.png", box: pixel };
+  const worker = new Worker(new URL("../src/image-worker.mjs", import.meta.url), { execArgv: [] });
+  t.after(() => worker.terminate());
+  const send = job => worker.postMessage({ jobId: 1, jobType: "prewarm", root, ...job });
+  const run = async job => {
+    send(job);
+    const [reply] = await once(worker, "message");
+    return reply;
+  };
+  const start = (...artifacts) => run({ multiSource: true, artifacts });
+  const rejected = async pending => assert.equal((await pending).error, "RENDER_FAILED");
+  // A valid first artifact must not hide an incompatible later one.
+  await rejected(run({ ...first, artifacts: [crop, page] }));
+  await rejected(start(page, crop));
+  const changed = { ...page, placements: [{ ...first, source: "stale" }] };
+  assert.ok((await start(page, changed)).chunk);
+  await rejected(run({ next: 1 }));
+  await rejected(run({ next: 0 }));
+  assert.ok((await start(page, page)).chunk);
+  send({ cancel: true });
+  await rejected(run({ next: 1 }));
+  assert.ok((await start(page)).chunk);
+  await rejected(run({ next: 0 }));
+});
+
 test("deferred prewarm logs count one intent across duplicate panes, all hits and mixed tile regeneration", async t => {
   const { vault, jobs, replace, submit, ingest } = fixture(t);
   const item = ingest(twoTilePng), crop = selection(item, twoTiles);
@@ -224,13 +461,15 @@ test("revoked, stale, direct, missing and disabled selections never enqueue succ
 });
 
 test("a 2040×980 ROI with only one published tile is cold even when that tile's own subscriber is ready", async t => {
-  const { vault, wait, ingest, jobs } = fixture(t);
+  const { vault, wait, waitOn, ingest, jobs } = fixture(t);
   const item = ingest(twoTilePng);
   // The ROI fits the per-call limit, but the first tile fills the last slot.
   generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [pixel] });
   process.env.AGY_IRIS_MAX_CROPS = "2";
   const full = selection(item, twoTiles), first = selection(item, firstTile);
-  assert.deepEqual(await wait(full, first, full), { accepted: true, revision: 1, states: ["cold", "ready", "cold"] });
+  const [main, peer] = await Promise.all([wait(full, full), waitOn(randomUUID(), first)]);
+  assert.deepEqual(main, { accepted: true, revision: 1, states: ["cold", "cold"] });
+  assert.deepEqual(peer.states, ["ready"]);
   assert.equal(jobs.filter(job => job.names).length, 1, "overlap joins the same flight");
   assert.equal(fs.readdirSync(vault.cropsDir).filter(name => name.endsWith(".png")).length, 2);
   const events = flush(vault);
@@ -451,9 +690,7 @@ test("intent timeouts and the 16-intent cap are cold; legacy submissions never w
   const pending = wait(crop(0));
   expiries[0]();
   assert.deepEqual((await pending).states, ["cold"]);
-  for (const offset of [1, 10]) {
-    assert.equal(submit(randomUUID(), 1, ...Array.from({ length: 8 }, (_, i) => crop(offset + i))), undefined);
-  }
+  for (let i = 1; i <= 16; i++) assert.equal(submit(randomUUID(), 1, crop(i)), undefined);
   assert.deepEqual((await wait(crop(22))).states, ["cold"]);
   assert.equal(expiries.length, 17);
   assert.equal(jobs.length, 0);
@@ -548,7 +785,7 @@ test("P2-02: direct requires intact original blob and full-cache skip logs CACHE
 });
 
 test("R2-P1-01 & R3-P1-01: tampered sidecar immediately after publishCold or before tile 2 finishes returns cold; crops/ junction rejected", async t => {
-  const { dir, vault, wait, ingest } = fixture(t);
+  const { dir, vault, wait, waitOn, ingest } = fixture(t);
   const item = ingest(twoTilePng);
   const publish = IrisVault.prototype.publishCold;
   let publishedFirst = null, count = 0;
@@ -562,11 +799,13 @@ test("R2-P1-01 & R3-P1-01: tampered sidecar immediately after publishCold or bef
     return out;
   });
   const fullSel = selection(item, twoTiles), tile1Sel = selection(item, firstTile);
-  assert.deepEqual((await wait(fullSel, tile1Sel)).states, ["cold", "cold"]);
+  const peer = randomUUID();
+  const check = async () => (await Promise.all([wait(fullSel), waitOn(peer, tile1Sel)])).flatMap(r => r.states);
+  assert.deepEqual(await check(), ["cold", "cold"]);
   assert.equal(count, 2);
   assert.equal(validCache(vault, publishedFirst, firstTile.w, firstTile.h), false);
   // Subsequent revision reusing same attempt must also stay cold.
-  assert.deepEqual((await wait(fullSel, tile1Sel)).states, ["cold", "cold"]);
+  assert.deepEqual(await check(), ["cold", "cold"]);
   const events = flush(vault);
   assert.equal(events.length, 2);
   assert.ok(events.every(e => e.ok === false && e.code === "RENDER_FAILED"));
@@ -582,7 +821,7 @@ test("R2-P1-01 & R3-P1-01: tampered sidecar immediately after publishCold or bef
 });
 
 test("R2-P2-01 & R3-P2-01: reused direct downgrades if original vanishes; shared flight propagates CACHE_BUSY to all subscribers", async t => {
-  const { vault, jobs, wait, ingest } = fixture(t);
+  const { vault, jobs, wait, waitOn, submit, ingest } = fixture(t);
   const small = ingest(image(12, 12));
   const selSmall = selection(small);
   assert.deepEqual((await wait(selSmall)).states, ["direct"]);
@@ -596,7 +835,13 @@ test("R2-P2-01 & R3-P2-01: reused direct downgrades if original vanishes; shared
   const fullSel = selection(wide, twoTiles);
   const tile1Sel = selection(wide, firstTile);
   const tile2Sel = selection(wide, secondTile);
-  assert.deepEqual((await wait(fullSel, tile1Sel, tile2Sel)).states, ["cold", "ready", "cold"]);
+  // Only two simultaneous waiters are allowed. Subscribe all three panes now
+  // and collect the third pane's retained result after the shared flight ends.
+  const last = randomUUID();
+  const pending = Promise.all([wait(fullSel), waitOn(randomUUID(), tile1Sel)]);
+  submit(last, 1, tile2Sel);
+  const results = [...await pending, await waitOn(last, tile2Sel)];
+  assert.deepEqual(results.flatMap(r => r.states), ["cold", "ready", "cold"]);
   assert.equal(jobs.filter(j => j.names).length, 1);
   const events = flush(vault);
   assert.equal(events.length, 3);
