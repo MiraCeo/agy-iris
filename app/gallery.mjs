@@ -1,4 +1,4 @@
-import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
+import { bind, errorLabel, key, languageTag, msg, setText, t } from "./i18n.mjs";
 import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
@@ -192,6 +192,7 @@ export function createThumbnails(loadImage, { maxConcurrent = 4 } = {}) {
 // Local calendar dates, not UTC and not fixed 24-hour windows. Only the
 // label is relative: the key must still match a prior page after midnight.
 const day = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()].join("-");
+const sizeLabels = { small: key("小图"), medium: key("中图"), large: key("大图") };
 export function albumGroup({ groupKey, groupLabel, sortMs }, groupBy, now = Date.now()) {
   if (groupBy === "none") return { key: null, label: null };
   if (groupBy === "project") {
@@ -200,7 +201,7 @@ export function albumGroup({ groupKey, groupLabel, sortMs }, groupBy, now = Date
     return { key: groupKey, label: groupLabel === unassigned ? t("{0}（项目名）", groupLabel) : groupLabel };
   }
   if (groupBy === "size") {
-    const label = { small: "小图", medium: "中图", large: "大图" }[groupKey];
+    const label = sizeLabels[groupKey];
     return { key: groupKey, label: label ? t(label) : groupLabel };
   }
   const date = new Date(sortMs);
@@ -328,7 +329,7 @@ export function folderCard(item, { enter, select }) {
   return { tile, cells, opener: main, titleEl: label, item, open, id: tile.dataset.id };
 }
 
-const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览" };
+const titles = { "verified-1:1": key("1:1 已核验"), overview: key("仅概览") };
 export function imageTitle(item) {
   const text = pills.formatPlaceholder(item, { showDimensions: false, showSeconds: pills.getShowSeconds?.() ?? true });
   const dot = text.lastIndexOf(".");
@@ -363,7 +364,7 @@ export function imageCard(item, {
       queue.hidden = queue.disabled = !canAttach;
       queue.textContent = String(fullIndex || "＋");
       queue.setAttribute("aria-pressed", String(!!fullIndex));
-      bind(queue, "aria-label", () => t(fullIndex ? "取消整图" : "加入整图") + " · " + name());
+      bind(queue, "aria-label", () => t(fullIndex ? key("取消整图") : key("加入整图")) + " · " + name());
       regions.hidden = !regionCount;
       setText(regions, regionCount ? msg("{0}区", regionCount) : "");
     }
@@ -426,10 +427,10 @@ export function imageCard(item, {
     actions.append(control);
     return control;
   }
-  if (aux) shortcut("maximize", "查看详情", view);
-  const reveal = shortcut("folder", "打开原图位置", async () => {
+  if (aux) shortcut("maximize", key("查看详情"), view);
+  const reveal = shortcut("folder", key("打开原图位置"), async () => {
     const response = await call("reveal", { sha256 });
-    notify(t(response?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
+    notify(t(response?.mode === "folder" ? key("已打开所在文件夹") : key("已请求打开原图位置")));
   });
   let quick;
   function setDelete(enabled) {
@@ -440,7 +441,7 @@ export function imageCard(item, {
       return;
     }
     if (!deletion || retired || quick) return;
-    const opener = shortcut("trash", "快捷删除");
+    const opener = shortcut("trash", key("快捷删除"));
     const owner = new AbortController();
     // Leave the opener focusable even while the preview is pending.
     const remove = (returnFocus = opener) => {

@@ -1,4 +1,4 @@
-import { errorLabel, msg, resolveLocale, setLocale, setText } from "./i18n.mjs";
+import { errorLabel, key, msg, resolveLocale, setLocale, setText } from "./i18n.mjs";
 import { dismissPreview, setHoverDwellMs } from "./hover-preview.mjs";
 import { cachePolicyBlock, sourceLabel } from "./governance.mjs";
 import { setShowSeconds } from "./pills.mjs";
@@ -10,9 +10,9 @@ const unsafePaste = /[\p{Cc}\p{Bidi_Control}\u2028\u2029\ud800-\udfff]/u;
 // The host OS owns canonicalization, overlap and access checks. Reject only
 // unambiguous input errors here; allow POSIX, drive and UNC paths.
 function pathError(value) {
-  if (unsafePaste.test(value)) return "请粘贴单行路径，不含控制字符。";
-  if (value.length > 4096) return "路径过长，最多 4096 个字符。";
-  if (!/^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value)) return "请输入绝对目录路径。";
+  if (unsafePaste.test(value)) return key("请粘贴单行路径，不含控制字符。");
+  if (value.length > 4096) return key("路径过长，最多 4096 个字符。");
+  if (!/^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value)) return key("请输入绝对目录路径。");
 }
 
 // Dismissal belongs to a version pair, not a vault or a conversation.
@@ -140,7 +140,7 @@ export function createSettings({
     } catch (err) {
       if (disposed) return;
       if (saved) preferences(saved);
-      const fallback = action === "get" ? "无法读取设置，请重新打开设置。" : "设置保存失败，请重试。";
+      const fallback = action === "get" ? key("无法读取设置，请重新打开设置。") : key("设置保存失败，请重试。");
       const lockFailed = err.code !== "CONFIG_LOCK_RECOVERY" &&
         (err.details?.lockReleased === false || err.details?.lockRecovery === "offline-lock-recovery");
       const label = () => {
@@ -162,7 +162,7 @@ export function createSettings({
     setText(active, data.vaultDir);
     setText(source, sourceLabel(data.vaultSource));
     setText(get("vault-override"), msg(data.vaultSource === "explicit"
-      ? "启动参数已指定资料库，目录只读。" : "AGY_IRIS_VAULT 已指定资料库，目录只读。"));
+      ? key("启动参数已指定资料库，目录只读。") : key("AGY_IRIS_VAULT 已指定资料库，目录只读。")));
     budget.hidden = !data.cachePolicy && !aux;
     budget.replaceChildren();
     if (data.cachePolicy) budget.append(cachePolicyBlock(data.cachePolicy));
@@ -229,7 +229,7 @@ export function createSettings({
     try {
       const data = await call("settings", { action: "preview", vaultDir: input }, signal);
       if (stale()) return;
-      const labels = { existing: "现有资料库", empty: "空目录", missing: "目录不存在，将新建" };
+      const labels = { existing: key("现有资料库"), empty: key("空目录"), missing: key("目录不存在，将新建") };
       if (!Object.hasOwn(labels, data.kind) || !data.vaultDir || data.needsCreate !== (data.kind === "missing")) throw new Error();
       checked = { ...data, input };
       badge(data.kind, msg(labels[data.kind]));

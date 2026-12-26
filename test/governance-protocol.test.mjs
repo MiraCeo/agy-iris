@@ -23,8 +23,9 @@ const metadata = { action: "patchMetadata", vaultEpoch: 1, sha256, expectedRev,
 const preview = { action: "previewDelete", vaultEpoch: 1, paneId, sha256 };
 const confirm = { ...preview, action: "confirmDelete", expectedRev, confirmToken: "07ca".repeat(16) };
 const cache = { action: "clearCache", vaultEpoch: 1, target: "both" };
-const actions = [alias, metadata, preview, confirm, cache];
-const zero = { aliases: 0, metadata: 0, delete: 0, cacheClear: 0 };
+const history = { action: "clearHistory", vaultEpoch: 1, scope: "current" };
+const actions = [alias, metadata, preview, confirm, cache, history];
+const zero = { aliases: 0, metadata: 0, delete: 0, cacheClear: 0, historyClear: 0 };
 const binding = { physicalVaultKey: "vault-a", vaultEpoch: 1, paneId, sha256, noteRev: expectedRev, blobIdentity: "1:2:3:4:5" };
 const size = value => Buffer.byteLength(JSON.stringify(value));
 const read = file => fs.readFileSync(file, "utf8");
@@ -132,18 +133,20 @@ test("manage is visible only to negotiated Apps, never part of the five model to
   assert.deepEqual(spec.annotations, { readOnlyHint: false, destructiveHint: true });
   assert.deepEqual(spec.inputSchema.required, ["action", "vaultEpoch"]);
   assert.deepEqual(spec.inputSchema.properties.action.enum, actions.map(a => a.action));
+  assert.deepEqual(spec.inputSchema.properties.scope.enum, ["current", "all"]);
   assert.equal(spec.inputSchema.properties.forceProtectedCrops.default, false);
   assert.ok(spec.inputSchema.oneOf.every(branch => !branch.additionalProperties && branch.required.includes("vaultEpoch")));
   const { result } = await app("open", {});
   assert.ok(size(result.structuredContent) <= 512);
   assert.ok(!JSON.stringify(result).includes("vaultDir"));
-  assert.deepEqual(result._meta["agy-iris/governance"], { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 });
+  assert.deepEqual(result._meta["agy-iris/governance"], { aliases: 1, metadata: 1, delete: 1, cacheClear: 1, historyClear: 1 });
   for (const args of actions) {
     const missing = { setAlias: "INVALID_ALIAS_NODE", patchMetadata: "IMAGE_NOT_FOUND", clearCache: "VAULT_NOT_FOUND",
-      previewDelete: "IMAGE_NOT_FOUND", confirmDelete: "DELETE_TOKEN_INVALID" };
+      previewDelete: "IMAGE_NOT_FOUND", confirmDelete: "DELETE_TOKEN_INVALID", clearHistory: "CONVERSATION_REQUIRED" };
     checkError(await manage(args), missing[args.action]);
     checkError(await manage({ ...args, vaultEpoch: 2 }), "VAULT_CHANGED");
   }
+  checkError(await manage({ ...history, scope: "all" }), "VAULT_NOT_FOUND");
   assert.deepEqual(fs.readdirSync(home), []);
 });
 
@@ -154,7 +157,7 @@ test("capabilities track actual handler functions, both delete phases, and the l
   assert.deepEqual(GOVERNANCE_CAPABILITIES(partial), { ...zero, aliases: 1 });
   const { app, manage } = session(Object.fromEntries(actions.map(a => [a.action, handler])));
   const caps = async () => (await app("open", {})).result._meta["agy-iris/governance"];
-  assert.deepEqual(await caps(), { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 });
+  assert.deepEqual(await caps(), { aliases: 1, metadata: 1, delete: 1, cacheClear: 1, historyClear: 1 });
   for (const args of actions) checkError(await manage({ ...args, vaultEpoch: 9 }), "VAULT_CHANGED");
   process.env.IRIS_APP_HTML = path.join(home, "external.html");
   assert.deepEqual(await caps(), zero);
@@ -198,6 +201,7 @@ test("each action is closed, epoch-bound and rejects all cross-action fields bef
     [preview, { paneId: ["pane", "*", 1, null] }],
     [confirm, { forceProtectedCrops: [0, 1, null, "true", "false", [], {}] }],
     [cache, { target: ["all", "*", "crops/*", "../thumbs", ["both"], null] }],
+    [history, { scope: ["both", "CURRENT", "current ", "*", ["all"], 1, null] }],
   ]) {
     for (const [key, values] of Object.entries(fields)) for (const value of values) await invalid({ ...args, [key]: value });
   }
@@ -213,6 +217,7 @@ test("each action is closed, epoch-bound and rejects all cross-action fields bef
   assert.deepEqual(validateGovernanceArgs(confirm), { ...confirm, forceProtectedCrops: false });
   assert.equal(Object.hasOwn(confirm, "forceProtectedCrops"), false);
   for (const target of ["crops", "thumbs", "both"]) assert.equal(validateGovernanceArgs({ ...cache, target }).target, target);
+  for (const scope of ["current", "all"]) assert.equal(validateGovernanceArgs({ ...history, scope }).scope, scope);
   assert.equal(validateGovernanceArgs({ ...alias, label: "" }).label, "");
 });
 
@@ -406,12 +411,14 @@ test("oversized RPC ids preserve small write and post-commit recovery receipts, 
     patchMetadata: { noteCommitted: true, noteRev: expectedRev, indexUpdated: false, recovery: "rebuild-index" },
     confirmDelete: { deleteCommitted: true, blobDeleted: true, deleted: true, deleteGen: 5, bytes: 200 },
     clearCache: { cacheCleared: true, target: "both", removedFiles: 12, freedBytes: 1500, cropGen: 2, thumbGen: 4 },
+    clearHistory: { ok: true, action: "clearHistory", scope: "current", changed: true, clearedEntries: 4,
+      clearedConversations: 1, revision: 5 },
   };
   const handlers = Object.fromEntries(Object.entries(receipts).map(([action, receipt]) =>
     [action, () => ({ ...receipt, ...diagnostics })]));
   handlers.previewDelete = () => ({ committed: true, confirmToken: confirm.confirmToken });
   const { app, manage } = session(handlers);
-  for (const args of [alias, metadata, confirm, cache]) {
+  for (const args of [alias, metadata, confirm, cache, history]) {
     const frame = await manage(args, id);
     assert.equal(frame.id, id);
     assert.deepEqual(frame.result.structuredContent, { ok: true, data: receipts[args.action] });
@@ -424,15 +431,20 @@ test("oversized RPC ids preserve small write and post-commit recovery receipts, 
   assert.equal(update.result.structuredContent.data.revision, 1);
   const recovery = { deleteCommitted: true, pendingRecovery: true, lockReleased: false, retryable: false,
     lockRecovery: "offline-lock-recovery", dirSyncFailed: true };
+  const historyCommit = { committed: true, dirSyncFailed: true, retryable: false };
   const failures = session({
     confirmDelete() { throw Object.assign(new Error(id), { code: "PENDING_RECOVERY", details: { ...diagnostics, ...recovery } }); },
     clearCache() { throw Object.assign(new Error(id), { code: "PRIVATE_SENTINEL", details: diagnostics }); },
+    clearHistory() { throw governanceError("HISTORY_WRITE_FAILED", { ...diagnostics, ...historyCommit }); },
     previewDelete() { return { payload: id }; },
   });
   checkError(await failures.manage(confirm, id), "PENDING_RECOVERY", recovery);
   checkError(await failures.manage(cache, id), "APP_OPERATION_FAILED");
+  checkError(await failures.manage(history, id), "HISTORY_WRITE_FAILED", historyCommit);
   checkError(await failures.manage(preview), "DELETE_PREVIEW_TOO_LARGE");
   assert.deepEqual(governanceReceiptFields({ ...diagnostics, retryAfterMs: -1, target: "*", deleted: "1" }), {});
+  assert.deepEqual(governanceReceiptFields({ ...diagnostics, action: "clearHistory", ok: true, scope: "*",
+    clearedEntries: -1, clearedConversations: 0.5 }, "clearHistory"), {});
   const busy = governanceError("DELETE_BUSY", { ...diagnostics, retryAfterMs: 4999 });
   assert.deepEqual(busy.details, { code: "DELETE_BUSY", retryAfterMs: 4999 });
 });
@@ -471,8 +483,8 @@ test("governance operation log: only trusted refs and event-specific counters su
     title: sentinel, tags: [sentinel], projects: [sentinel], summary: sentinel, observations: [sentinel],
     confirmToken: confirm.confirmToken, message: sentinel, stack: sentinel, cached: true, strategy: "crop" };
   const success = { ...privateFields, sha256, bytes: 42, committed: true };
-  const events = ["alias.set", "metadata.patch", "record.delete", "cache.clear"];
-  const writes = [{ ...alias, label: sentinel }, { ...metadata, patch: { summary: sentinel } }, confirm, cache];
+  const events = ["alias.set", "metadata.patch", "record.delete", "cache.clear", "history.clear"];
+  const writes = [{ ...alias, label: sentinel }, { ...metadata, patch: { summary: sentinel } }, confirm, cache, history];
   let failed = false;
   const handlers = Object.fromEntries(actions.map(({ action }) => [action, () => {
     if (failed) throw Object.assign(new Error(sentinel), { code: action === "confirmDelete" ? "DELETE_BUSY" : sentinel,
@@ -482,6 +494,8 @@ test("governance operation log: only trusted refs and event-specific counters su
   const { manage } = session(handlers);
   const current = path.join(vault.logsDir, "iris.jsonl"), previous = path.join(vault.logsDir, "iris.1.jsonl");
   await manage(preview);
+  const noop = await session({ clearHistory: () => ({ changed: false }) }).manage(history);
+  assert.deepEqual(noop.result.structuredContent.data, { changed: false });
   assert.equal(fs.existsSync(current), false);
   for (const args of writes) assert.equal((await manage(args)).result.structuredContent.ok, true);
   const ref = sha256.slice(0, 8);
@@ -493,7 +507,7 @@ test("governance operation log: only trusted refs and event-specific counters su
     return rest;
   };
   const expected = events.map((event, i) => ({ event, ok: true, source: "app",
-    ...[{}, { ref }, { ref, bytes: 42 }, { bytes: 42 }][i] }));
+    ...[{}, { ref }, { ref, bytes: 42 }, { bytes: 42 }, {}][i] }));
   const lines = read(current);
   assert.deepEqual(lines.trim().split("\n").map(line => strip(JSON.parse(line))), expected);
   // Pad with valid records, leaving exactly zero room for another append.
@@ -509,7 +523,7 @@ test("governance operation log: only trusted refs and event-specific counters su
     assert.deepEqual(resultDiagnostics(event, { shortId: ref, ref, ...privateFields }), {});
     recordOperation(vault, event, { ...privateFields, source: "cli", ref, bytes: 42 });
   }
-  const page = readOperations(vault, { limit: 12 });
+  const page = readOperations(vault, { limit: 3 * events.length });
   assert.equal(page.invalid, 0);
   assert.deepEqual(page.items.reverse().map(strip), [...expected, ...errors, ...expected]);
   for (const file of [current, previous]) {

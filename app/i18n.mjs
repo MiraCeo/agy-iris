@@ -180,7 +180,18 @@ export const en = {
   "整图 + 1 个选区": "Full image + 1 area",
   "整图 + {0} 个选区": "Full image + {0} areas",
   "↺ 再次加入": "↺ Queue again",
-  "仅记录当前进程内已被模型读取的图片": "Only images read by the model in this process.",
+  "按对话保存在本地资料库，跨重启保留": "Saved per conversation in this vault across restarts.",
+  "清空本对话": "Clear this chat",
+  "清空全部已发历史": "Clear all sent history",
+  "清理已发历史": "Clear sent history",
+  "正在清理已发历史…": "Clearing sent history…",
+  "已发历史已清空": "Sent history cleared",
+  "已清理 {0} 个对话、{1} 条记录。": "Cleared {0} conversations and {1} entries.",
+  "已清空当前对话的已发记录": "Cleared sent history for this conversation",
+  "无法清理已发历史。": "Could not clear sent history.",
+  "已发历史文件无效，可在健康与日志中清空全部已发历史。": "Invalid sent history file. Clear all sent history in Health & Log to reset it.",
+  "无法读取已发历史，请检查资料库访问权限。": "Cannot read sent history. Check vault permissions.",
+  "已清空历史，但目录同步失败，请检查磁盘状态。": "History cleared, but directory sync failed. Check disk status.",
   "清空": "Clear",
   "清空队列": "Clear queue",
   "携带图片发送后若宿主弹出草稿恢复提示属正常现象，消息已送达。": "A draft recovery prompt may appear after sending images. Your message was delivered.",
@@ -273,7 +284,6 @@ export const en = {
   "当前标题：{0}。按 Enter 覆盖。": "Current title: {0}. Press Enter to overwrite.",
   "添加标签": "Add tags",
   "批量添加标签": "Add tags to images",
-  "请检查标签，每项最多 48 字。": "Check tags. Limit: 48 characters each.",
   "用逗号或空白分隔，每项最多 48 字。": "Separate with commas or spaces. Up to 48 characters per tag.",
   "成功 {0} · 未变 {1} · 冲突 {2} · 跳过 {3} · 未执行 {4}": "Saved: {0} · Unchanged: {1} · Conflicts: {2} · Skipped: {3} · Not run: {4}",
   "将从整个资料库永久删除已核对的记录，无法撤销。": "Permanently delete reviewed records from the vault. This cannot be undone.",
@@ -297,7 +307,6 @@ export const en = {
   "资料库": "Vault",
   "图片资料库": "Image vault",
   "当前对话": "Current conversation",
-  "项目列表": "Projects",
   "对话": "Conversations",
   "未关联对话": "Unlinked local images",
   "打开文件夹 · {0}": "Open folder · {0}",
@@ -513,8 +522,9 @@ export const en = {
   ...healthTranslations,
 };
 
-// Build-time indices follow the same order as the source catalog. Dynamic
+// Static key() markers compile to truthy, 1-based catalog indices. Dynamic
 // keys (including strings that look like numbers) always stay strings.
+export const key = value => value;
 const zh = Object.keys(en);
 let locale = "zh";
 export const languageTag = () => locale === "zh" ? "zh-CN" : "en";
@@ -524,7 +534,7 @@ export function resolveLocale(pref, hostLocale) {
 
 const render = value => typeof value === "function" ? value() : value;
 export function t(key, ...args) {
-  if (typeof key === "number") key = zh[key];
+  if (typeof key === "number") key = Number.isInteger(key) && key >= 1 && key <= zh.length ? zh[key - 1] : String(key);
   const format = locale === "en" && Object.hasOwn(en, key) ? en[key] : key;
   return args.length ? format.replace(/\{(\d+)\}/g, (_, index) => render(args[index])) : format;
 }
@@ -604,6 +614,10 @@ export const errors = {
   CACHE_CLEAR_PARTIAL: "部分缓存未清理",
   CACHE_UNSAFE: "缓存目录不安全，未清理。",
   CACHE_CLEAR_FAILED: "无法清理缓存。",
+  CONVERSATION_REQUIRED: "尚未确认当前对话",
+  HISTORY_INVALID: "已发历史文件无效，可在健康与日志中清空全部已发历史。",
+  HISTORY_WRITE_FAILED: "无法清理已发历史。",
+  HISTORY_UNREADABLE: "无法读取已发历史，请检查资料库访问权限。",
   NOTE_CONFLICT: "笔记已更改，草稿已保留。请重新加载并核对。",
   ALIAS_CONFLICT: "别名已更改，草稿已保留。刷新可查看最新名称，重新保存将覆盖它。",
   ALIASES_INVALID: "别名文件无效，未覆盖原文件。",

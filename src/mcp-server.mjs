@@ -17,21 +17,22 @@ import {
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
 import { configPathOf, needsAdoption, resolveConfig } from "./config.mjs";
-import { consumption, conversationField, conversationKey } from "./consumption.mjs";
+import { consumption, conversationField, conversationKey, currentSource } from "./consumption.mjs";
+import { appendConversationHistoryLocked, historyItemKey, readClearEpoch } from "./conversation-history.mjs";
 import { cropEvidence } from "./crop-evidence.mjs";
 import { DeleteTokenStore, readGenerations } from "./governance.mjs";
 import { intersectBox, prepareCropRef, prepareOverviewRef } from "./imaging.mjs";
 import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { inspectTotalBytes, recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
-import { cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
+import { checkNode, cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
 
 export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.5.1",
+  version: "0.5.2",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -759,6 +760,7 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
       };
       const cfgUnlock = allowJoin ? pendingUnlockFor(physicalKey(configPathOf(context?.configOptions)), preview.physicalKey) : null;
       if (cfgUnlock) {
+        if (context.conversation) context.historyClearEpoch = readClearEpoch(preview.root, context.conversation);
         return cfgUnlock.then(() => {
           const adopted = adoptAndVerify();
           const vault = IrisVault.forRequest(adopted.root, context?.configOptions);
@@ -777,6 +779,8 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
 
 function finishModelForVault(name, a, action, page, config, vault, context, queries, allowJoin) {
   if (context) context.vault = vault;
+  // A clear during a prewarm unlock wait must also fence this dispatch.
+  if (context?.conversation) context.historyClearEpoch ??= readClearEpoch(vault.root, context.conversation);
   // Index reads never take .vault.lock, even on the first page. Keep the
   // entire cursor check/serialize/commit sequence synchronous.
   const vaultUnlock = allowJoin && name !== "iris_index" ? pendingUnlockFor(vault.physicalKey) : null;
@@ -988,12 +992,10 @@ class OutputBatch {
     return this.protectedByVault.get(key);
   }
 
-  record({ vault, data, startedSeq, evidence, source, deleteGen }, { name, arguments: args, _meta }, result) {
+  record({ vault, data, startedSeq, evidence, source, deleteGen, conversation, historyClearEpoch }, { name, arguments: args }, result) {
     if (!vault || !data) return;
     const key = vault.physicalKey;
     if (name === "iris_inspect" || name === "iris_overview" || (name === "iris_crop" && args.boxes)) {
-      const host = _meta?.[conversationField];
-      const conversation = conversationKey(host === undefined ? args.conversationId : host);
       // Retain references to the rows reviewed in finish(), including full
       // digests that may not fit in a bounded, multi-item inspect receipt.
       if (conversation) {
@@ -1009,7 +1011,7 @@ class OutputBatch {
           try { if (deleteGen !== readGenerations(vault.root).deleteGen) sources.clear(); }
           catch { sources.clear(); }
         } else sources.set(data.sha256, source);
-        this.reads.push({ vault, key, conversation, startedSeq, name, data, result, boxes: args.boxes, sources, deleteGen });
+        this.reads.push({ vault, key, conversation, startedSeq, name, data, result, boxes: args.boxes, sources, deleteGen, historyClearEpoch });
       }
     }
     const paths = outputPaths(data);
@@ -1044,7 +1046,7 @@ class OutputBatch {
     for (const event of this.events) logModelResult(event, transportFailed);
   }
 
-  confirmDelivery() {
+  async confirmDelivery() {
     if (!this.#reviewed || this.#confirmed) return;
     this.#confirmed = true;
     // Consumption intentionally tracks requested boxes only. For evidence use
@@ -1070,7 +1072,9 @@ class OutputBatch {
         } catch { /* Best effort. Never alter delivery or consumption on a tracker failure. */ }
       }
     }
-    for (const { vault, key, conversation, startedSeq, name, data, result, boxes, sources, deleteGen } of this.reads) {
+    const deliveries = new Map();
+    for (const read of this.reads) {
+      const { vault, key, conversation, startedSeq, name, data, result, boxes, sources, deleteGen, historyClearEpoch } = read;
       if (result.isError || needsRecovery(data)) continue;
       try {
         let items;
@@ -1085,9 +1089,49 @@ class OutputBatch {
         } else items = [data];
         vault.assertNoDeletePending();
         if (readGenerations(vault.root).deleteGen !== deleteGen) continue;
-        consumption.record(key, conversation, startedSeq, items, sources);
+        const consumedAt = consumption.record(key, conversation, startedSeq, items, sources, { clearEpoch: historyClearEpoch });
+        if (!conversation || !items.length || this.offline.has(key)) continue;
+        if (!deliveries.has(key)) deliveries.set(key, []);
+        deliveries.get(key).push({ vault, conversation, historyClearEpoch, startedSeq, sources, deleteGen,
+          items: items.map(({ sha256, region }) => ({ sha256, region: region ?? null, consumedAt })) });
       } catch { /* A best-effort watermark must not affect stdio delivery. */ }
     }
+    // Credit every watermark before any await. Only the optional history
+    // write waits for a local unlock, once per physical vault per delivery.
+    for (const [key, reads] of deliveries) {
+      try {
+        const unlockWait = pendingUnlockFor(key);
+        if (unlockWait) await unlockWait;
+        persistHistory(key, reads);
+      } catch { /* Keep unpersisted history in memory; stdout already succeeded. */ }
+    }
+  }
+}
+
+function persistHistory(key, reads) {
+  const { vault } = reads[0];
+  if (!checkNode(vault.root, "dir") || !fs.existsSync(vault.indexPath)) return;
+  const batches = [];
+  const written = vault.withLock(() => {
+    vault.assertNoDeletePending();
+    const { deleteGen } = readGenerations(vault.root);
+    for (const read of reads) {
+      if (read.deleteGen !== deleteGen || !consumption.allowsHistory(key, read.conversation, read.startedSeq)) continue;
+      const items = read.items.filter(({ sha256 }) => consumption.allows(key, sha256, read.startedSeq) &&
+        currentSource(vault.root, read.sources?.get(sha256)));
+      if (items.length) batches.push({ conversationId: read.conversation, capturedClearEpoch: read.historyClearEpoch,
+        startedSeq: read.startedSeq, items });
+    }
+    if (batches.length) return appendConversationHistoryLocked(vault.root, batches);
+  }, { createRoot: false, lockTimeoutMs: 50 });
+  if (!written?.ok || written.lockReleased === false) return;
+  // A conversation can have multiple starts in a legacy array. Don't mark
+  // a newer in-memory read or a pointer evicted by the per-file limits.
+  const retained = new Map(written.persisted.map(({ conversationId, items }) =>
+    [conversationId, new Set(items.map(historyItemKey))]));
+  for (const { conversationId, items, startedSeq } of batches) {
+    const keys = retained.get(conversationId);
+    if (keys) consumption.markPersisted(key, conversationId, items.filter(item => keys.has(historyItemKey(item))), startedSeq);
   }
 }
 
@@ -1213,12 +1257,13 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
     }
     const started = performance.now();
     const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
-    if (["iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
+    if (["iris_inspect", "iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
       const host = params._meta?.[conversationField], claimed = params.arguments?.conversationId;
       const conversationId = conversationKey(host === undefined ? claimed : host);
+      if (batch && params.name !== "iris_note") context.conversation = conversationId;
       // Never use a malformed host or attest an observation attributed to a
       // different conversation. Leave note provenance and validation unchanged.
-      if (conversationId && (claimed === undefined || conversationKey(claimed) === conversationId)) {
+      if (params.name !== "iris_inspect" && conversationId && (claimed === undefined || conversationKey(claimed) === conversationId)) {
         context.evidence = { tracker: evidenceTracker, sessionKey, conversationId, startedSeq: evidenceTracker.start?.() };
       }
     }
@@ -1377,7 +1422,7 @@ export async function startStdioServer({ input = process.stdin, output = process
         // must not allow teardown to race the completion callback.
         const [, drained] = await Promise.allSettled([written, drain]);
         if (drained.status === "rejected" && !writeFailure) stop(drained.reason);
-        if (!writeFailure) batch?.confirmDelivery();
+        if (!writeFailure) await batch?.confirmDelivery();
       } catch (err) {
         stop(err);
       } finally {

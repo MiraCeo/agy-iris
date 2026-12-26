@@ -42,11 +42,14 @@
 .capture-history-toggle:hover { color: var(--accent); }
 .capture-history {
   display: flex; gap: 10px; overflow: auto; scrollbar-width: thin; --frame-h: 54px;
+  /* Keep the same 160px tray when the footer grows from 14px to 20px. */
+  &:has(+ .capture-history-foot .capture-history-clear:not([hidden])) { --frame-h: 48px; }
   & .queue-cover img.swap { width: var(--frame-h); height: 120px; }
   & > div { flex: 0 0 120px; min-width: 0; text-align: center; }
   & .queue-region { top: 4px; bottom: auto; }
 }
-/* 36px heading + 100px cards + 10px thin scrollbar + 14px caption = 160px. */
+.capture-history-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.capture-history-foot .capture-history-clear { flex: none; min-height: 20px; }
 .capture-tray small { display: block; line-height: 14px; }
 [data-queued=true] .capture-tray { min-height: var(--tray); }
 .capture-heading {

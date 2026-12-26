@@ -3,7 +3,7 @@ import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { auditStatus, createHealth, filterOperations, logRow, renderSummary, requestLogPage } from "../app/health.mjs";
 import { setLocale, t as translate } from "../app/i18n.mjs";
-import { dom, find } from "./app-fixture.mjs";
+import { dom, find, mountApp } from "./app-fixture.mjs";
 
 test("health renders live bilingual crop slots and distinguishes prewarm capacity from CACHE_BUSY", t => {
   dom(t);
@@ -248,5 +248,158 @@ test("Health retains a single verify or clear task across navigation without scr
   assert.equal(document.activeElement, other);
   assert.equal(verify.disabled, false);
   assert.deepEqual(calls, ["summary", "logs", "verify", "clearCache", "summary", "logs"]);
+  health.destroy();
+});
+
+const allReceipt = { ok: true, action: "clearHistory", scope: "all", changed: true,
+  clearedConversations: 2, clearedEntries: 15, revision: 5 };
+
+test("Global Health clears all history without a conversation only for numeric governance capability 1", async t => {
+  const writes = [];
+  let historyClear = true;
+  const ok = data => ({ content: [], structuredContent: { ok: true, data } });
+  const { n, change } = await mountApp(t, { initial: null, server: {
+    version: "0.5.2",
+    settings: { vaultDir: "/fixture", vaultSource: "config", locale: "zh", hoverDwellMs: 0, revision: 1, vaultEpoch: 7 },
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_open") result._meta = { "agy-iris/governance": { historyClear } };
+      if (name === "iris_app_health") return ok({ warnings: [] });
+      if (name === "iris_app_logs") return ok({ items: [], total: 0 });
+      if (name === "iris_app_manage") {
+        writes.push(args);
+        return ok({ ...allReceipt, clearedConversations: 0, clearedEntries: 0 });
+      }
+      return result;
+    },
+  } });
+  n["health-toggle"].onclick();
+  await tick();
+  const clear = () => find(n.health, "btn clear-history-all");
+  assert.equal(clear(), undefined);
+  for (historyClear of ["1", 0, 1, undefined]) {
+    change(null, "focus");
+    await tick();
+    assert.equal(!!clear(), historyClear === 1);
+    if (!clear()) continue;
+    assert.equal(find(n.health, "btn clear-both"), undefined);
+    await clear().onclick();
+    assert.match(find(n.health, "clear-result").textContent, /0 个对话、0 条记录/);
+  }
+  assert.deepEqual(writes, [{ action: "clearHistory", scope: "all", vaultEpoch: 7 }]);
+});
+
+test("History shares the Health lock through refresh, renders a bilingual receipt and logs history.clear", async t => {
+  const { health: root } = dom(t);
+  t.after(() => setLocale("zh"));
+  const calls = [];
+  let release, finishLogs;
+  const health = createHealth({
+    root,
+    async call(name, args, signal) {
+      calls.push([name, args]);
+      if (name === "health") return { warnings: [] };
+      if (name === "logs") {
+        if (!release) return { items: [], total: 0 };
+        return new Promise(resolve => { finishLogs = resolve; });
+      }
+      assert.equal(signal.aborted, false);
+      return new Promise(resolve => { release = resolve; });
+    },
+  });
+  health.setCacheClear(true);
+  health.setHistoryClear(true);
+  health.show();
+  const clear = find(root, "btn clear-history-all");
+  assert.equal(clear.disabled, true);
+  await tick();
+  assert.equal(clear.textContent, "清空全部已发历史");
+  const result = find(find(root, "health-history-clear"), "clear-result");
+  const controls = [clear, find(root, "btn clear-both"), find(root, "health-refresh"), find(root, "health-verify")];
+  const pending = clear.onclick();
+  assert.equal(result.textContent, "正在清理已发历史…");
+  for (const button of controls) {
+    assert.equal(button.disabled, true);
+    await button.onclick();
+  }
+  release({ ...allReceipt, lockReleased: true });
+  await tick();
+  assert.ok(controls.every(button => button.disabled));
+  assert.deepEqual(calls, [
+    ["health", { mode: "summary" }], ["logs", { limit: 100 }],
+    ["manage", { action: "clearHistory", scope: "all" }],
+    ["health", { mode: "summary" }], ["logs", { limit: 100 }],
+  ]);
+  finishLogs({ items: [{ recordedAt: "2026-01-01", event: "history.clear", ok: true }], total: 1 });
+  await pending;
+  assert.ok(controls.every(button => !button.disabled));
+  assert.equal(result.dataset.tone, "ok");
+  assert.match(result.textContent, /已发历史已清空.*已清理 2 个对话、15 条记录。/);
+  const option = find(root, "health-event").children.find(item => item.value === "history.clear");
+  const cell = find(root, "tbody").querySelector("tr").children[1];
+  assert.equal(cell.title, "history.clear");
+  assert.equal(cell.textContent, "清理已发历史");
+  assert.equal(option.textContent, cell.textContent);
+  setLocale("en");
+  assert.equal(clear.textContent, "Clear all sent history");
+  assert.match(result.textContent, /Sent history cleared.*Cleared 2 conversations and 15 entries\./);
+  assert.equal(cell.textContent, "Clear sent history");
+  assert.equal(option.textContent, cell.textContent);
+  health.destroy();
+});
+
+test("Health reports lock and history errors, retires stale clear writes independently of cache", async t => {
+  const { health: root } = dom(t);
+  const calls = [];
+  let respond, active;
+  const health = createHealth({
+    root,
+    async call(name, args, signal) {
+      calls.push(name);
+      if (name === "health") return { warnings: [] };
+      if (name === "logs") return { items: [], total: 0 };
+      active = signal;
+      return respond();
+    },
+  });
+  health.show();
+  await tick();
+  health.setHistoryClear(true);
+  const clear = find(root, "btn clear-history-all"), result = find(root, "clear-result");
+  for (const [reply, message] of [
+    [() => ({ ...allReceipt, scope: "current" }), /无法清理/],
+    [() => ({ ...allReceipt, changed: false }), /无法清理/],
+    [() => ({ ...allReceipt, clearedEntries: -1 }), /无法清理/],
+    [() => ({ ...allReceipt, clearedConversations: 1.5 }), /无法清理/],
+    [() => ({ ...allReceipt, lockReleased: false }), /锁释放失败/],
+    [() => { throw { code: "HISTORY_UNREADABLE" }; }, /访问权限/],
+    [() => { throw { code: "HISTORY_WRITE_FAILED", details: { committed: true, dirSyncFailed: true } }; }, /目录同步失败/],
+    [() => { throw { code: "HISTORY_WRITE_FAILED", details: { lockReleased: false } }; }, /锁释放失败/],
+    [() => { throw { code: "HISTORY_WRITE_FAILED" }; }, /无法清理已发历史/],
+  ]) {
+    respond = reply;
+    calls.length = 0;
+    await clear.onclick();
+    assert.equal(result.dataset.tone, "error");
+    assert.match(result.textContent, message);
+    assert.deepEqual(calls, ["manage", "health", "logs"]);
+  }
+  calls.length = 0;
+  let release;
+  respond = () => new Promise(resolve => { release = resolve; });
+  const pending = clear.onclick();
+  health.setCacheClear(true);
+  const cache = find(root, "btn clear-both");
+  assert.equal(cache.disabled, true);
+  assert.equal(active.aborted, false);
+  health.setHistoryClear(false);
+  assert.equal(active.aborted, true);
+  assert.equal(find(root, "btn clear-history-all"), undefined);
+  health.setHistoryClear(true);
+  release(allReceipt);
+  await pending;
+  await clear.onclick();
+  assert.deepEqual(calls, ["manage"]);
+  assert.equal(cache.disabled, false);
+  assert.equal(find(find(root, "health-history-clear"), "clear-result").textContent ?? "", "");
   health.destroy();
 });

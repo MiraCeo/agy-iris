@@ -29,6 +29,7 @@ function current(vault, source) {
   try { return sourceFileIdentity(managedPath(vault, source.file)) === source.identity; }
   catch { return false; }
 }
+export { current as currentSource };
 
 // A delayed stdout callback may arrive after deletion (even after the
 // same bytes are imported again). Keep a per-record start-sequence fence,
@@ -61,6 +62,8 @@ export class DeliveryFence {
 export class ConsumptionTracker {
   #epoch = randomUUID();
   #fence = new DeliveryFence();
+  #clearAllSeq = new Map();
+  #clearConvSeq = new Map();
   #recent = new Map();
   #nextExpiry = Infinity;
   #now;
@@ -68,6 +71,8 @@ export class ConsumptionTracker {
   constructor(now = Date.now) { this.#now = now; }
 
   start() { return this.#fence.start(); }
+
+  allows(vault, sha256, startedSeq) { return this.#fence.allows(vault, sha256, startedSeq); }
 
   invalidateForSha(vault, sha256) {
     this.#fence.invalidate(vault, sha256);
@@ -88,12 +93,18 @@ export class ConsumptionTracker {
     }
   }
 
-  record(vault, conversation, startedSeq, items, sources) {
+  allowsHistory(vault, conversation, startedSeq) {
+    const floor = this.#clearConvSeq.get(vault)?.get(conversation) ?? this.#clearAllSeq.get(vault) ?? 0;
+    return startedSeq > floor;
+  }
+
+  record(vault, conversation, startedSeq, items, sources, { clearEpoch = 0 } = {}) {
     const consumedAt = this.#now();
     this.#expire(consumedAt);
+    const historyHidden = !this.allowsHistory(vault, conversation, startedSeq);
     for (const item of items) {
       if (!/^[0-9a-f]{64}$/.test(item.sha256)) continue;
-      if (!this.#fence.allows(vault, item.sha256, startedSeq)) continue;
+      if (!this.allows(vault, item.sha256, startedSeq)) continue;
       const source = sources?.get(item.sha256);
       if (sources && !current(vault, source)) continue;
       const id = key(vault, conversation, item);
@@ -101,25 +112,51 @@ export class ConsumptionTracker {
       if (this.#recent.get(id)?.startedSeq >= startedSeq) continue;
       this.#recent.delete(id);
       this.#recent.set(id, { vault, conversation, sha256: item.sha256, region: cloneRegion(item.region),
-        startedSeq, consumedAt, source });
+        startedSeq, consumedAt, source, persisted: false, historyHidden, clearEpoch });
       this.#nextExpiry = Math.min(this.#nextExpiry, consumedAt + ttl);
       if (this.#recent.size > limit) this.#recent.delete(this.#recent.keys().next().value);
     }
+    return consumedAt; // Share the delivery timestamp with the optional disk write.
   }
 
-  history(vault, conversation, max = 64) {
+  markPersisted(vault, conversation, items, startedSeq) {
+    for (const item of items) {
+      const entry = this.#recent.get(key(vault, conversation, item));
+      if (entry && entry.startedSeq <= startedSeq) entry.persisted = true;
+    }
+  }
+
+  // Clear only the history view. Even pre-clear reads awaiting stdout must
+  // still be credited by query(), independently of the history clear floor.
+  clearHistory(vault, conversation = null) {
+    if (conversation === null) {
+      this.#clearAllSeq.set(vault, this.#fence.seq);
+      this.#clearConvSeq.delete(vault);
+    } else {
+      if (!this.#clearConvSeq.has(vault)) this.#clearConvSeq.set(vault, new Map());
+      this.#clearConvSeq.get(vault).set(conversation, this.#fence.seq);
+    }
+    for (const entry of this.#recent.values()) {
+      if (entry.vault === vault && (conversation === null || entry.conversation === conversation)) {
+        entry.historyHidden = true;
+      }
+    }
+  }
+
+  history(vault, conversation, max = 64, { includePersisted = true } = {}) {
     if (!conversation) return [];
     this.#expire(this.#now());
     // Don't refresh LRU order or advance the delivery fence. Check identities
     // newest first so a short history needn't stat the entire conversation.
     const entries = [...this.#recent.values()]
-      .filter(entry => entry.vault === vault && entry.conversation === conversation)
+      .filter(entry => entry.vault === vault && entry.conversation === conversation &&
+        !entry.historyHidden && (includePersisted || !entry.persisted))
       .sort((a, b) => b.consumedAt - a.consumedAt || b.startedSeq - a.startedSeq);
     const history = [];
-    for (const { sha256, region, consumedAt, startedSeq, source } of entries) {
+    for (const { sha256, region, consumedAt, startedSeq, source, persisted, clearEpoch } of entries) {
       if (history.length >= max) break;
       if (source && !current(vault, source)) continue;
-      history.push({ sha256, region: cloneRegion(region), consumedAt, startedSeq });
+      history.push({ sha256, region: cloneRegion(region), consumedAt, startedSeq, persisted, clearEpoch });
     }
     return history;
   }

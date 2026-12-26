@@ -1,4 +1,4 @@
-import { t } from "./i18n.mjs";
+import { key, t } from "./i18n.mjs";
 
 const CHUNK = 512 * 1024;
 const MAX_BYTES = 100 * 1024 * 1024;
@@ -65,10 +65,10 @@ function encode(bytes) {
 }
 
 export function fileProblem(file, translate = t) {
-  if (!file.size) return translate("无法上传空文件");
-  if (file.size > MAX_BYTES) return translate("超过 100 MiB，请改用本地路径归档");
+  if (!file.size) return translate(key("无法上传空文件"));
+  if (file.size > MAX_BYTES) return translate(key("超过 100 MiB，请改用本地路径归档"));
   if (!/^image\/(png|jpeg|webp|bmp|gif)$/i.test(file.type) && !/\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name)) {
-    return translate("仅支持 PNG、JPEG、WebP、BMP 与 GIF");
+    return translate(key("仅支持 PNG、JPEG、WebP、BMP 与 GIF"));
   }
   return "";
 }
@@ -103,7 +103,7 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
   signal.addEventListener("abort", cancel, { once: true });
   try {
     signal.throwIfAborted();
-    progress(translate("正在校验原件"), 0);
+    progress(translate(key("正在校验原件")), 0);
     // No whole-file copy in the fallback path; commit independently hashes the CAS snapshot.
     let expectedSha256;
     if (subtle) {
@@ -113,7 +113,7 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
     const total = Math.ceil(file.size / CHUNK);
     for (let offset = 0; offset < file.size; offset += CHUNK) {
       signal.throwIfAborted();
-      progress(translate("正在上传 {0}/{1}", offset / CHUNK + 1, total), offset / file.size);
+      progress(translate(key("正在上传 {0}/{1}"), offset / CHUNK + 1, total), offset / file.size);
       const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
       const chunkSha256 = await digest(subtle, bytes) ?? chunkDigest(bytes);
       signal.throwIfAborted();
@@ -123,7 +123,7 @@ export async function uploadFile(file, via, { call, signal, progress = () => {},
     signal.throwIfAborted();
     // Once commit starts, cancellation could misreport an already published original.
     signal.removeEventListener("abort", cancel);
-    progress(translate("正在入库"), 1, false);
+    progress(translate(key("正在入库")), 1, false);
     commitArgs = { uploadId, ...(expectedSha256 && { expectedSha256 }) };
     return await call("ingest_commit", commitArgs);
   } catch (err) {

@@ -1,8 +1,12 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.5.1 — User Guide, CLI & Recovery
+# agy-iris v0.5.2 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
+
+## What changed in v0.5.2
+
+[Sent history](#reuse-sent-items-1a) now survives a restart in the same vault and conversation. Clear just that conversation in the side pane or [clear all sent history](#vault-controls-and-deletion) in Health & Log. The smaller App bundle requires no upgrade to Vault v1 or `config.json` v1.
 
 ## What changed in v0.5.1
 
@@ -32,7 +36,11 @@ With an empty queue, click **Sent** beside the 44px strip. The same button switc
 
 **Sent (1 img · 2 areas)** means one card with a **2 areas** badge. Click its thumbnail to open the full image. If the only read was a single region, the thumbnail opens that selection instead. **↺ Queue again** always queues the **full image**, without sending a message. To queue just a region, select it in Details and click **Attach selection**.
 
-With `includeHistory: true`, `iris_app_consumption` returns up to 64 recent reads in the current vault and conversation, newest first. The whole image and each distinct region count separately **before** grouping. Cards are sorted by the latest read for each image. Entries live only in server process memory for up to 45 minutes and disappear on restart. Nothing is saved to the vault or `localStorage`.
+With `includeHistory: true`, `iris_app_consumption` returns up to 64 recent reads in the current vault and conversation, newest first. The whole image and each distinct region count separately **before** grouping. Cards are sorted by the latest read for each image.
+
+**What survives a restart?** After a successful model read, IRIS tries to save the conversation ID, image SHA-256, region (or whole image) and read time in the vault’s optional `conversation-history.json`. It keeps up to 256 conversations, 64 entries each, within 4 MiB. It drops older entries as needed. Titles come from the current index. The file contains no image bytes, source paths or chat messages.
+
+If a write fails, the model still gets the result. Unsaved entries can remain in server memory for up to 45 minutes. The queue uses separate, process-local read receipts with the same time limit. A saved history entry cannot remove an item from a new queue.
 
 ### Model view in Details (2A)
 
@@ -109,6 +117,10 @@ These controls appear only when the connected server advertises them. Servers be
 - **Gallery → Add tags:** to add tags to several images without replacing existing tags, select the images and choose **Add tags**. Review the result for each batch. If a save succeeds but refreshing fails, refresh the view before editing again.
 - **Image details → Edit:** replace the user title, summary, tags or projects. A saved nonempty summary is protected from model updates until you clear it. Truncated fields are read-only. If another editor saved first, reload and review before saving again.
 - **Full page → Health & Log → Clear cache:** choose crops, thumbnails or both. Check the counts of cleared, protected, active, unsafe and failed entries. This skips recent files and never removes a note or original. Settings and Health show the effective limits and their sources. On `lockReleased:false`, keep the counts and [recover the lock offline](#recovery-and-troubleshooting) before continuing.
+- **Side pane → Sent → Clear this chat:** clears the current conversation’s sent history and collapses the list. It does not delete the host conversation.
+- **Full page → Health & Log → Clear all sent history:** clears sent history for every conversation in the active vault. The receipt counts conversations and entries, not image cards. Check **Clear sent history** (`history.clear`) in the activity log.
+
+Both history buttons require `historyClear: 1` and use the App-only `iris_app_manage` action `clearHistory` with scope `current` or `all`. Neither clears queued drafts, originals, notes or caches. A clear writes a marker even if the counts are zero, so earlier reads still in flight cannot repopulate the list. The `history.clear` event omits conversation IDs and image references.
 
 ### Deleting a record
 
@@ -121,7 +133,7 @@ Choose **Quick delete** on an image in Grid, List or Overview, or **Delete recor
 
 Confirmation removes the archived image, note and managed caches for **every conversation in this vault**, not the external source file. Unlike routine cache clearing, explicit deletion includes recent crops. Active foreground work, uploads, pending commits and unsafe files still block deletion. The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Incomplete or oversized previews cannot be confirmed. Deletion never retries automatically.
 
-Whole images and regions are removed from all local drafts. If composer sync fails, retry the queue update, not deletion. The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
+Whole images and regions are removed from all local drafts. IRIS also tries to remove the image’s sent-history references across conversations. If composer sync fails, retry the queue update, not deletion. The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
 
 ## Background pre-warming
 
@@ -146,7 +158,7 @@ Leaving Settings cancels directory checks and clears creation confirmation. Afte
 
 ### `config.json` v1
 
-v0.5.1 reads v0.4.7, v0.4.8 and v0.5.0 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
+v0.5.2 reads v0.4.7 through v0.5.1 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
 
 | Field | Values and defaults |
 | --- | --- |
@@ -223,8 +235,9 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
-- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A compaction keeps `node_modules` unmodified and `Other vendor: 0 B`. For v0.5.1, `npm test` enforces a **≤ 474 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
-- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS` and **256 MiB** via `AGY_IRIS_MAX_CROP_BYTES`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
+- Tier 2 removes SDK schema descriptions, the unused MCP `2026-07-28` schema builder and Zod’s JSON Schema export code at build time. Runtime validation stays in place. The build checks the expected dependency shapes and never edits `node_modules`.
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. For v0.5.2, `npm test` requires **≤ 436 KiB** and `Other vendor: 0 B`. CI’s zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
+- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS` and **256 MiB** via `AGY_IRIS_MAX_CROP_BYTES`). Separate files hold conversation aliases (`conversation-aliases.json`), sent history (`conversation-history.json`) and cache/deletion counters (`.iris-generations.json`).
 
 **Cache budgets.** Set `AGY_IRIS_MAX_CROP_BYTES` to a positive integer in bytes (default `268435456`) in the server environment and restart. Settings and Health & Log show limits and sources, not editable preferences. Each managed overview, page, crop or sheet uses one slot; its PNG and checksum both count toward the byte budget. Eviction starts with the oldest eligible files and protects recent results for five seconds. The current foreground batch alone can exceed a very small byte budget after all eligible evictions. A thumbnail hit skips the writer lock and directory scan; the next cold write enforces changed thumbnail limits.
 
@@ -239,7 +252,7 @@ npm run build:app
 npm run build:app -- --check
 node test/browser/edge-pointer.mjs       # marquee, stable drag, expansion on drop and reordering
 node test/browser/delete-governance.mjs  # single and batch deletion, queue sync
-node test/browser/edge-gallery.mjs       # gallery, settings, sent history, Model view and onboarding
+node test/browser/edge-gallery.mjs       # gallery, settings, both history clears, Health log, Model view and onboarding
 ```
 
 ## Recovery and troubleshooting
@@ -248,6 +261,8 @@ node test/browser/edge-gallery.mjs       # gallery, settings, sent history, Mode
 - **Settings conflict or invalid config:** reopen Settings after a concurrent edit. Back up malformed or newer-schema config files before repairing them. Reconnect disconnected storage or pick the intended vault in Settings.
 - **Uncertain upload status:** click **Check archive status** on the upload row to re-verify the same upload ID without re-uploading or duplicating counts. On `VAULT_BUSY`, wait for other writers to finish. `UPLOAD_RECEIPT_STALE` means the old receipt no longer proves that record exists. It cannot reattach a later import.
 - **Verification:** `node src/cli.mjs verify` is read-only. Inspect the JSON on stdout even on exit 1: a missing vault (`VAULT_NOT_FOUND`) or unsafe managed entry (`UNSAFE_VAULT_ENTRY`) produces `ok:false` and `errors`. Configuration and root-path safety failures go to stderr instead.
+- **Sent history:** A missing file is normal. `HISTORY_INVALID` in `warnings` means the file contents are invalid. Verification and ordinary reads do not replace them. Back up the file first; only **Clear all sent history** can reset a malformed regular file, discarding every conversation’s history. `HISTORY_UNREADABLE` or `UNSAFE_VAULT_ENTRY` fails verification instead. Resolve access or file safety issues offline before trying again.
+- **History clear failed:** On `CONVERSATION_REQUIRED`, reconnect to the intended conversation. For `HISTORY_WRITE_FAILED` with `committed:true` and `dirSyncFailed:true`, the file was replaced but directory sync failed. Keep the receipt and verify the result instead of repeating the clear.
 - **Recovery before retry:** Check `lockReleased:false` first. Stop all processes using the vault and resolve stranded locks offline before `rebuild-index`. Preserve the receipt. Do not retry automatically if `pendingRecovery:true` or `retryable:false`. For `CACHE_BUSY`, `OUTPUT_EXPIRED` or `RENDER_FAILED`, retry rendering only when retryable and `retryBy:"sha256"`: use the returned SHA after any `retryAfterMs`, never the original path.
 - **Index drift:** stop all writers and back up the vault. Run `node src/cli.mjs verify`. If originals and notes are intact while `index.json` is missing or stale, run `node src/cli.mjs rebuild-index` and verify again. Never delete `.pending/` manually; remove stale `.vault.lock` offline only after all CLI/MCP processes have stopped.
 - **Unexpected hard links:** on `HARDLINK_REPAIR_REQUIRED`, stop all processes using the vault, back it up and inspect the affected paths. Neither verification nor a normal index rebuild repairs links. After confirming the files are trustworthy, run `node src/cli.mjs rebuild-index --repair-links` and then `node src/cli.mjs verify` against the same vault. Link repair cannot recover corrupted bytes; restore a verified copy if content checks fail.
@@ -255,7 +270,7 @@ node test/browser/edge-gallery.mjs       # gallery, settings, sent history, Mode
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`–`v0.5.1`) can upgrade without a vault migration. Modified or unmanaged files block replacement. The installer treats `conversation-history.json` as vault data and refuses to overwrite it. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

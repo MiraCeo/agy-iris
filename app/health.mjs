@@ -1,15 +1,16 @@
 import { formatBytes as bytes, icon, el } from "./ui.mjs";
-import { bind, errorLabel, languageTag, msg, setText, t, translateTemplate } from "./i18n.mjs";
-import { cachePolicyBlock, cacheReceipt } from "./governance.mjs";
+import { bind, errorLabel, key, languageTag, msg, setText, t, translateTemplate } from "./i18n.mjs";
+import { cachePolicyBlock, cacheReceipt, clearSentHistory } from "./governance.mjs";
 
 const operations = {
   inspect: msg("检查图片"), overview: msg("生成概览"), crop: msg("像素裁切"), note: msg("读写笔记"),
   "ingest.commit": msg("上传入库"), "ingest.cancel": msg("取消上传"), reveal: msg("定位原件"),
   verify: msg("全库校验"), recover: msg("提交恢复"), "rebuild-index": msg("重建索引"), "alias.set": msg("重命名对话"),
   "metadata.patch": msg("编辑元数据"), "record.delete": msg("删除记录"), "cache.clear": msg("清理缓存"),
+  "history.clear": msg("清理已发历史"),
 };
-const sources = { mcp: "MCP", cli: "CLI", app: "App", prewarm: "预热" };
-const strategies = { single: "单图", fold: "折叠", pages: "分页", crop: "裁切" };
+const sources = { mcp: "MCP", cli: "CLI", app: "App", prewarm: key("预热") };
+const strategies = { single: key("单图"), fold: key("折叠"), pages: key("分页"), crop: key("裁切") };
 
 const notices = {
   VAULT_LOCK: msg("资料库锁占用"), UPLOAD_LOCK: msg("上传锁占用"), THUMB_LOCK: msg("缩略图锁占用"),
@@ -57,10 +58,10 @@ function metric(label, value, exactBytes) {
 export function renderSummary(root, data, policy = root) {
   const { byNoteStatus: counts, totalItems, totalBlobBytes, warnings, cropSlots: slots } = data;
   const totals = el("dl", "health-totals");
-  totals.append(metric("图片总数", number(totalItems)), metric("原件占用", bytes(totalBlobBytes), totalBlobBytes));
+  totals.append(metric(key("图片总数"), number(totalItems)), metric(key("原件占用"), bytes(totalBlobBytes), totalBlobBytes));
   const scale = el("div", "health-scale");
   const legend = el("dl", "health-legend");
-  for (const [level, label] of [["verified-1:1", "已核验"], ["overview", "仅概览"], ["none", "无记录"]]) {
+  for (const [level, label] of [["verified-1:1", key("已核验")], ["overview", key("仅概览")], ["none", key("无记录")]]) {
     const count = counts?.[level];
     const block = el("span");
     block.style.flexGrow = String(count || 0);
@@ -69,17 +70,17 @@ export function renderSummary(root, data, policy = root) {
   }
   const metrics = el("dl", "health-metrics");
   metrics.append(
-    metric("裁切缓存", bytes(data.cropsBytes), data.cropsBytes),
-    metric("缓存槽位", slots ? `${number(slots.used)} / ${number(slots.limit)}` : msg("未知")),
-    metric("近 5 秒保护", slots ? number(slots.protected) : msg("未知")),
-    metric("缩略图缓存", bytes(data.thumbsBytes), data.thumbsBytes),
-    metric("活动上传", number(data.activeUploads)),
-    metric("预留空间", bytes(data.reservedBytes), data.reservedBytes),
-    metric("提交中", number(data.committingUploads)),
-    metric("过期上传", number(data.expiredUploads)),
-    metric("异常上传", number(data.invalidUploads)),
-    metric("待恢复提交", number(data.pending)),
-    metric("丢弃日志", number(data.droppedEvents)),
+    metric(key("裁切缓存"), bytes(data.cropsBytes), data.cropsBytes),
+    metric(key("缓存槽位"), slots ? `${number(slots.used)} / ${number(slots.limit)}` : msg("未知")),
+    metric(key("近 5 秒保护"), slots ? number(slots.protected) : msg("未知")),
+    metric(key("缩略图缓存"), bytes(data.thumbsBytes), data.thumbsBytes),
+    metric(key("活动上传"), number(data.activeUploads)),
+    metric(key("预留空间"), bytes(data.reservedBytes), data.reservedBytes),
+    metric(key("提交中"), number(data.committingUploads)),
+    metric(key("过期上传"), number(data.expiredUploads)),
+    metric(key("异常上传"), number(data.invalidUploads)),
+    metric(key("待恢复提交"), number(data.pending)),
+    metric(key("丢弃日志"), number(data.droppedEvents)),
   );
   const alert = el("div", "health-notices");
   const slotWarning = slots && (slots.protected >= slots.limit
@@ -106,7 +107,7 @@ function renderAudit(root, report) {
     el("p", "", msg("原件 {0} · 笔记 {1} · {2}", number(checkedBlobs), number(checkedNotes), bytes(totalBytes))),
     el("p", "", msg("错误 {0} · 提醒 {1} · 临时文件 {2}", number(errorCount), number(warningCount), number(temporaryFileCount))));
   if (report.lockError) root.append(el("p", "", report.lockError));
-  for (const [name, rows, total] of [["错误详情", report.errors, errorCount], ["提醒详情", report.warnings, warningCount]]) {
+  for (const [name, rows, total] of [[key("错误详情"), report.errors, errorCount], [key("提醒详情"), report.warnings, warningCount]]) {
     if (!rows?.length) continue;
     const group = el("details");
     group.open = true;
@@ -127,13 +128,13 @@ export function logRow(item) {
   const event = el("td", "", Object.hasOwn(operations, item.event) ? operations[item.event] : item.event);
   event.title = item.event;
   const source = sources[item.source], strategy = strategies[item.strategy];
-  const cache = typeof item.cached === "boolean" && (item.cached ? "缓存命中" : "新生成");
+  const cache = typeof item.cached === "boolean" && (item.cached ? key("缓存命中") : key("新生成"));
   if (source || strategy || item.ref || cache) {
     event.append(el("small", "health-log-detail", () => [
       source && t(source), strategy && t(strategy), item.ref && "#" + item.ref, cache && t(cache),
     ].filter(Boolean).join(" · ")));
   }
-  const status = el("span", "health-result", msg(item.ok ? "成功" : "失败"));
+  const status = el("span", "health-result", msg(item.ok ? key("成功") : key("失败")));
   status.dataset.tone = item.ok ? "ok" : "error";
   const outcome = el("td");
   outcome.append(status);
@@ -160,9 +161,10 @@ function mount({ root, call, onBack, visible }) {
       <section class="health-overview" tabindex="0" aria-label="资料库概览">
         <h3>资料库概览</h3>
         <div class="health-stats" role="status"></div>
-        <section class="health-maintenance" tabindex="-1" aria-label="缓存维护">
+        <section class="health-maintenance" tabindex="-1" aria-label="资料库维护">
           <div class="health-policy"></div>
           <div class="health-clear" hidden></div>
+          <div class="health-history-clear" hidden></div>
         </section>
         <button type="button" class="btn health-verify">执行全库校验</button>
         <p class="health-hint">只读检查原件、笔记和索引，不自动修复。</p>
@@ -221,7 +223,7 @@ function mount({ root, call, onBack, visible }) {
     for (const item of matches.slice(table.rows.length)) fragment.append(logRow(item));
     table.append(fragment);
     setText(empty, matches.length ? "" :
-      msg(entries.length ? "已加载的记录中没有匹配项" : "暂无操作记录"));
+      msg(entries.length ? key("已加载的记录中没有匹配项") : key("暂无操作记录")));
     more.hidden = next == null;
   }
   event.onchange = outcome.onchange = () => renderLogs();
@@ -263,7 +265,7 @@ function mount({ root, call, onBack, visible }) {
         return;
       }
       if (!append) counter.textContent = "";
-      setText(logError, () => errorLabel(err.code, append ? "加载失败，请重试。" : "无法读取日志，请刷新重试。"));
+      setText(logError, () => errorLabel(err.code, append ? key("加载失败，请重试。") : key("无法读取日志，请刷新重试。")));
     }
   }
   async function audit() {
@@ -277,35 +279,49 @@ function mount({ root, call, onBack, visible }) {
     if (visible() && !document.hidden) report.scrollIntoView({ block: "nearest" });
   }
 
-  const controls = get(".health-clear");
-  const result = el("div", "clear-result");
-  result.setAttribute("role", "status");
-  let permission, buttons = [];
-  function setCacheClear(enabled) {
-    if (enabled === !!permission) return;
-    permission?.abort();
-    permission = null;
-    buttons = [];
-    controls.hidden = !enabled;
-    controls.replaceChildren();
-    if (!enabled) return;
-    // Retire queued writes as well as their visible controls on revocation.
-    permission = new AbortController();
-    const { signal } = permission;
-    result.replaceChildren();
-    const actions = el("div", "clear-actions");
-    for (const [target, label] of [["crops", "清理切片缓存"], ["thumbs", "清理缩略图缓存"], ["both", "清理全部缓存"]]) {
-      const button = el("button", "btn clear-" + target, msg(label));
-      button.disabled = busy;
-      button.onclick = () => {
-        if (!signal.aborted) return run(button, target, signal);
-      };
-      buttons.push(button);
-      actions.append(button);
-    }
-    controls.append(actions, el("p", "health-hint", msg("跳过使用中或近 5 秒内的缓存，保留原件和笔记。")), result);
+  const reload = () => Promise.all([summary(), logs(false)]);
+  const buttons = new Set([refresh, verify, more]);
+  // Each capability retires its own controls and queued writes. Both use the
+  // same busy lock through the post-write summary and log refresh.
+  function clearGroup(controls, targets, clear, hint) {
+    let permission;
+    return enabled => {
+      if (enabled === !!permission) return;
+      permission?.abort();
+      permission = enabled ? new AbortController() : null;
+      for (const button of controls.querySelectorAll("button")) buttons.delete(button);
+      controls.hidden = !enabled;
+      controls.replaceChildren();
+      if (!enabled) return;
+      const { signal } = permission;
+      const result = el("div", "clear-result");
+      result.setAttribute("role", "status");
+      const actions = el("div", "clear-actions");
+      for (const [target, label] of targets) {
+        const button = el("button", "btn clear-" + target, msg(label));
+        button.disabled = busy;
+        button.onclick = () => {
+          if (signal.aborted) return;
+          return run(button, async () => {
+            await clear(result, signal, target);
+            if (!signal.aborted) await reload();
+          });
+        };
+        buttons.add(button);
+        actions.append(button);
+      }
+      controls.append(actions);
+      if (hint) controls.append(el("p", "health-hint", hint));
+      controls.append(result);
+    };
   }
-  async function clear(target, signal) {
+  const setCacheClear = clearGroup(get(".health-clear"), [
+    ["crops", key("清理切片缓存")], ["thumbs", key("清理缩略图缓存")], ["both", key("清理全部缓存")],
+  ], clearCache, msg("跳过使用中或近 5 秒内的缓存，保留原件和笔记。"));
+  const setHistoryClear = clearGroup(get(".health-history-clear"), [
+    ["history-all", key("清空全部已发历史")],
+  ], clearHistory);
+  async function clearCache(result, signal, target) {
     result.dataset.tone = "notice";
     setText(result, msg("正在清理缓存…"));
     try {
@@ -319,31 +335,35 @@ function mount({ root, call, onBack, visible }) {
         setText(result, () => errorLabel(err.code, "无法清理缓存。"));
       }
     }
-    if (!signal.aborted) await Promise.all([summary(), logs(false)]);
+  }
+  async function clearHistory(result, signal) {
+    result.dataset.tone = "notice";
+    setText(result, msg("正在清理已发历史…"));
+    const { clearedConversations, clearedEntries, error } = await clearSentHistory(call, "all", signal);
+    if (signal.aborted) return;
+    result.dataset.tone = error ? "error" : "ok";
+    setText(result, error ?? (() => t("已发历史已清空") + " · " +
+      t("已清理 {0} 个对话、{1} 条记录。", number(clearedConversations), number(clearedEntries))));
   }
 
   // Navigation never cancels a committed task or starts another one.
   let busy = false;
-  async function run(task, target, signal) {
+  async function run(task, execute) {
     if (busy || !visible()) return;
     busy = true;
-    refresh.disabled = verify.disabled = more.disabled = true;
     for (const button of buttons) button.disabled = true;
     task.setAttribute("aria-busy", "true");
     try {
-      if (target) await clear(target, signal);
-      else if (task === verify) await audit();
-      else if (task === more) await logs(true);
-      else await Promise.all([summary(), logs(false)]);
+      await execute();
     } finally {
       task.removeAttribute("aria-busy");
-      refresh.disabled = verify.disabled = more.disabled = busy = false;
+      busy = false;
       for (const button of buttons) button.disabled = false;
     }
   }
-  refresh.onclick = () => run(refresh);
-  verify.onclick = () => run(verify);
-  more.onclick = () => next != null && run(more);
+  refresh.onclick = () => run(refresh, reload);
+  verify.onclick = () => run(verify, audit);
+  more.onclick = () => next != null && run(more, () => logs(true));
   function saveScroll() {
     saved = { body: body.scrollTop, overview: overview.scrollTop, scroll: scroll.scrollTop };
   }
@@ -358,11 +378,11 @@ function mount({ root, call, onBack, visible }) {
     (cache ? maintenance : back).focus({ preventScroll: true });
     if (cache) maintenance.scrollIntoView({ block: "nearest" });
   }
-  return { focus, refresh: refresh.onclick, restoreScroll, saveScroll, setCacheClear };
+  return { focus, refresh: refresh.onclick, restoreScroll, saveScroll, setCacheClear, setHistoryClear };
 }
 
 export function createHealth({ root, call, onBack }) {
-  let panel, cacheClear = false, destroyed = false;
+  let panel, cacheClear = false, historyClear = false, destroyed = false;
   const visible = () => !destroyed && !root.hidden;
   return {
     show({ cache = false } = {}) {
@@ -372,6 +392,7 @@ export function createHealth({ root, call, onBack }) {
       if (!panel) {
         panel = mount({ root, call, onBack, visible });
         panel.setCacheClear(cacheClear);
+        panel.setHistoryClear(historyClear);
         panel.refresh();
       } else panel.restoreScroll();
       panel.focus(cache);
@@ -384,9 +405,14 @@ export function createHealth({ root, call, onBack }) {
       cacheClear = enabled === true;
       panel?.setCacheClear(cacheClear);
     },
+    setHistoryClear(enabled) {
+      historyClear = enabled === true;
+      panel?.setHistoryClear(historyClear);
+    },
     destroy() {
       destroyed = root.hidden = true;
       panel?.setCacheClear(false);
+      panel?.setHistoryClear(false);
       root.replaceChildren();
       panel = undefined;
     },

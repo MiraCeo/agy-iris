@@ -1,7 +1,7 @@
 export const healthTranslations = {
   "健康与操作日志": "Health & Log",
   "刷新": "Refresh",
-  "缓存维护": "Cache maintenance",
+  "资料库维护": "Vault maintenance",
   "资料库概览": "Vault summary",
   "默认值": "Default",
   "配置文件": "Config file",

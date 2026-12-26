@@ -1,4 +1,4 @@
-import { msg, setText } from "./i18n.mjs";
+import { key, msg, setText } from "./i18n.mjs";
 import { composing, el } from "./ui.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 
@@ -137,20 +137,20 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     const single = list.length === 1 && list[0], entries = images(list);
     const items = entries.map(c => c.item), first = entries[0], opener = first?.opener;
     const actions = [];
-    if (single) actions.push(["打开", single.open]);
+    if (single) actions.push([key("打开"), single.open]);
     if (first && canDragToQueue(first)) {
       const n = entries.filter(c => selection(c.sha256).fullIndex).length;
-      if (n < items.length) actions.push([single ? "加入队列" : "批量加入队列", () => queue(entries, true), " "]);
-      if (n) actions.push([single ? "移出队列" : "批量移出队列", () => queue(entries, false), " "]);
+      if (n < items.length) actions.push([single ? key("加入队列") : key("批量加入队列"), () => queue(entries, true), " "]);
+      if (n) actions.push([single ? key("移出队列") : key("批量移出队列"), () => queue(entries, false), " "]);
     }
     if (single && canRename(single)) {
       const ticket = revision;
-      actions.push(["重命名", () => runRename(single, ticket), "F2"]);
+      actions.push([key("重命名"), () => runRename(single, ticket), "F2"]);
     }
     if (first) {
-      if (options.metadata) actions.push(["添加标签", () => edits.addTags(items, opener)]);
-      if (single) actions.push(["打开原图位置", () => first.reveal.click()]);
-      if (options.canDelete) actions.push(["永久删除", items.length === 1 ? () => first.remove(first.opener) :
+      if (options.metadata) actions.push([key("添加标签"), () => edits.addTags(items, opener)]);
+      if (single) actions.push([key("打开原图位置"), () => first.reveal.click()]);
+      if (options.canDelete) actions.push([key("永久删除"), items.length === 1 ? () => first.remove(first.opener) :
         () => deletion.openMany({ items, opener }), "Delete"]);
     }
     return actions;
@@ -179,7 +179,7 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     signature = next;
     close(true);
     bar.hidden = selected.size < 2;
-    if (!bar.hidden) draw(bar, [...actions, ["取消选择", clear]], true);
+    if (!bar.hidden) draw(bar, [...actions, [key("取消选择"), clear]], true);
     else bar.replaceChildren();
   }
   function close(restore, opener = menu?.opener) {
@@ -199,9 +199,9 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     dismissPreview();
     if (card && !selected.has(card.id)) commit([card.id], card.id);
     const actions = card ? commands(chosen()) : [
-      ["全选", all], ...(selected.size ? [["取消选择", clear]] : []), ["刷新当前视图", refresh],
+      [key("全选"), all], ...(selected.size ? [[key("取消选择"), clear]] : []), [key("刷新当前视图"), refresh],
     ];
-    if (!actions.length) actions.push(["取消选择", clear]);
+    if (!actions.length) actions.push([key("取消选择"), clear]);
     menu = el("div", "tile-menu");
     menu.opener = card?.opener ?? document.activeElement;
     menu.setAttribute("role", "menu");

@@ -16,6 +16,7 @@ const count = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 const vaultEpoch = { ...count, minimum: 1 };
 const paneId = { type: "string", pattern: "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$" };
 const targets = ["crops", "thumbs", "both"];
+const historyScopes = ["current", "all"];
 const labelPattern = "^(?![a-zA-Z]:[\\\\/]|(?:\\.{1,2})?[\\\\/]|[?*]+$)";
 export const METADATA_LIMITS = {
   userTitle: { points: 160 }, summary: { points: 240 },
@@ -41,6 +42,7 @@ const actions = {
   confirmDelete: { paneId, sha256: digest, expectedRev: digest, confirmToken: digest,
     forceProtectedCrops: { type: "boolean", default: false } },
   clearCache: { target: { type: "string", enum: targets } },
+  clearHistory: { scope: { type: "string", enum: historyScopes } },
 };
 
 // Publish the same closed branches we validate. Top-level properties also let
@@ -113,6 +115,7 @@ export function GOVERNANCE_CAPABILITIES(handlers) {
   return {
     aliases: Number(has("setAlias")), metadata: Number(has("patchMetadata")),
     delete: Number(has("previewDelete") && has("confirmDelete")), cacheClear: Number(has("clearCache")),
+    historyClear: Number(has("clearHistory")),
   };
 }
 
@@ -122,6 +125,7 @@ export const GOVERNANCE_ERROR_CODES = Object.freeze([
   "VAULT_LOCK_REQUIRED", "LOCK_RECOVERY_REQUIRED", "PENDING_RECOVERY", "UNSAFE_VAULT_ENTRY",
   "GENERATIONS_INVALID", "GENERATION_WRITE_FAILED", "IMAGE_NOT_FOUND", "NOTE_COMMIT_FAILED",
   "ALIAS_CONFLICT", "INVALID_ALIAS_NODE", "ALIASES_INVALID", "ALIASES_LIMIT", "ALIASES_WRITE_FAILED", "ALIASES_UNREADABLE",
+  "CONVERSATION_REQUIRED", "HISTORY_INVALID", "HISTORY_WRITE_FAILED", "HISTORY_UNREADABLE",
   "METADATA_CONFLICT", "NOTE_CONFLICT", "DELETE_TOKEN_EXPIRED", "DELETE_TOKEN_INVALID", "DELETE_CONFLICT",
   "DELETE_PREVIEW_TOO_LARGE", "DELETE_PENDING", "DELETE_RECOVERY_REQUIRED",
   "DELETE_BUSY", "DELETE_FAILED", "CACHE_BUSY", "CACHE_CLEAR_FAILED", "CACHE_CLEAR_PARTIAL", "CACHE_UNSAFE",
@@ -139,6 +143,9 @@ export function governanceReceiptFields(source = {}, action) {
   if (action === "setAlias" && source.action === action && source.ok === true &&
       typeof source.nodeId === "string" && nodeId.test(source.nodeId)) {
     Object.assign(out, { ok: true, action, nodeId: source.nodeId, label: normalizeAliasLabel(source.label) });
+  }
+  if (action === "clearHistory" && source.action === action && source.ok === true && historyScopes.includes(source.scope)) {
+    Object.assign(out, { ok: true, action, scope: source.scope });
   }
   if (action === "clearCache" && source.action === action && source.ok === true && targets.includes(source.target)) {
     Object.assign(out, { ok: true, action });
@@ -159,7 +166,7 @@ export function governanceReceiptFields(source = {}, action) {
   }
   for (const key of ["revision", "aliasRevision", "deleteGen", "cropGen", "thumbGen", "retryAfterMs",
     "bytes", "deletedBytes", "freedBytes", "clearedBytes", "removedBytes", "removedFiles", "clearedFiles", "skippedFiles",
-    "cleared", "removed", "skipped", "protectedCrops"]) {
+    "cleared", "clearedEntries", "clearedConversations", "removed", "skipped", "protectedCrops"]) {
     if (out.action === "confirmDelete" && key === "bytes") continue; // log only
     if (Number.isSafeInteger(source[key]) && source[key] >= 0) out[key] = source[key];
   }

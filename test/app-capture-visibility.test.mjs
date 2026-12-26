@@ -7,7 +7,7 @@ import { createCapture } from "../app/capture.mjs";
 import { refreshBindings, setLocale } from "../app/i18n.mjs";
 import { formatLabelTime, formatQueueName, getShowSeconds, setShowSeconds } from "../app/pills.mjs";
 import { createPointer } from "../app/pointer.mjs";
-import { dom, fire } from "./app-fixture.mjs";
+import { dom, fire, mountApp } from "./app-fixture.mjs";
 
 function setup(t, call, { history = async () => ({}), ...hooks } = {}) {
   let capture;
@@ -60,6 +60,8 @@ const sent = {
   firstSeenAt: 1730602800000, consumedAt: 1730603035000,
 };
 const full = { ...sent, sha256: "d".repeat(64), region: null, userTitle: "Full" };
+const currentReceipt = { ok: true, action: "clearHistory", scope: "current", changed: true,
+  clearedConversations: 1, clearedEntries: 2, revision: 3 };
 const watermark = async (_, { items }) => ({
   epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: items.map(() => null),
 });
@@ -75,7 +77,7 @@ test("empty queue keeps the same compact toggle; Escape from a card or the toggl
   });
   await tick();
   const [, drop, , tray, toggle] = root.children;
-  const [heading, film, rail, caption] = tray.children;
+  const [heading, film, rail, foot] = tray.children;
   assert.ok(rail.id);
   assert.equal(toggle.getAttribute("aria-controls"), rail.id);
   function check(open) {
@@ -88,7 +90,7 @@ test("empty queue keeps the same compact toggle; Escape from a card or the toggl
     assert.equal(root.dataset.queued, "false");
     assert.equal(tray.hidden, !open);
     assert.equal(rail.hidden, !open);
-    assert.equal(caption.hidden, !open);
+    assert.equal(foot.hidden, !open);
     assert.equal(film.hidden, true);
     assert.equal(byClass(root, "capture-heading"), undefined);
     assert.equal(byText(root, "待发送 (0)"), undefined);
@@ -119,6 +121,189 @@ test("empty queue keeps the same compact toggle; Escape from a card or the toggl
   assert.equal(escaped, 1, "collapsed history must not consume Escape");
 });
 
+test("sent history clear requires an open tray, a conversation and capability; success fences older reads", async t => {
+  const notices = [], calls = [];
+  const data = { conversationId: "A", history: [sent, full] };
+  let reply = data, finish, releaseRead;
+  const { root, capture, doc } = setup(t, (name, args, signal) => {
+    calls.push({ name, args, signal });
+    return new Promise(resolve => { finish = resolve; });
+  }, { history: async () => reply, notify: message => notices.push(message()) });
+  await tick();
+  const [, drop, , tray, toggle] = root.children;
+  const button = root.querySelector(".capture-history-clear");
+  assert.equal(button.hidden, true);
+  await toggle.click();
+  assert.ok(byText(root, "按对话保存在本地资料库，跨重启保留"));
+  assert.equal(button.hidden, true);
+  await button.onclick();
+  assert.equal(calls.length, 0);
+  capture.setHistoryClear(true);
+  assert.equal(byText(root, "清空本对话"), button);
+  await toggle.click();
+  assert.equal(button.hidden, true);
+  await toggle.click();
+  reply = new Promise(resolve => { releaseRead = resolve; });
+  const stale = capture.checkConsumption();
+  await tick();
+  button.focus();
+  const clearing = button.click();
+  assert.equal(button.disabled, true);
+  await button.onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, "manage");
+  assert.deepEqual(calls[0].args, { action: "clearHistory", scope: "current" });
+  assert.equal(calls[0].signal.aborted, false);
+  finish(currentReceipt);
+  await clearing;
+  assert.equal(button.disabled, false);
+  assert.equal(button.hidden, true);
+  assert.equal(tray.hidden, true);
+  assert.equal(doc.activeElement, drop);
+  assert.deepEqual(notices, ["已清空当前对话的已发记录"]);
+  releaseRead(data);
+  await stale;
+  assert.equal(toggle.hidden, true);
+  assert.equal(tray.querySelector(".capture-history").children.length, 0);
+});
+
+test("history clear restores focus after browser-like button disable blur and releases busy before notifying selection", async t => {
+  const busyStates = [];
+  let reply, capture;
+  const { root, capture: created, doc } = setup(t, () => reply(), {
+    history: async () => ({ conversationId: "A", history: [sent] }),
+    onSelection: () => { if (capture) busyStates.push(capture.busy); },
+  });
+  capture = created;
+  capture.setHistoryClear(true);
+  await tick();
+  const [, drop, , , toggle] = root.children;
+  await toggle.click();
+  const button = root.querySelector(".capture-history-clear");
+  let disabled = false;
+  Object.defineProperty(button, "disabled", {
+    get() { return disabled; },
+    set(value) {
+      disabled = Boolean(value);
+      if (disabled && doc.activeElement === button) doc.activeElement = doc.body;
+    },
+  });
+
+  busyStates.length = 0;
+  button.focus();
+  reply = () => Promise.reject({ code: "UNKNOWN" });
+  await button.click();
+  assert.equal(capture.busy, false);
+  assert.equal(busyStates.at(-1), false, "failed clear must notify selection after clearing busy");
+  assert.equal(doc.activeElement, button, "failed clear must restore focus to clear button");
+
+  busyStates.length = 0;
+  reply = () => Promise.resolve(currentReceipt);
+  await button.click();
+  assert.equal(capture.busy, false);
+  assert.equal(busyStates.at(-1), false, "committed clear must notify selection after clearing busy");
+  assert.equal(doc.activeElement, drop, "committed clear must restore focus to fallback after disable blur");
+});
+
+test("history clear preserves cards on failure and ignores late replies after revocation or host change", async t => {
+  const requests = [], notices = [];
+  const { root, capture } = setup(t, (name, args, signal) => new Promise((resolve, reject) => {
+    requests.push({ signal, resolve, reject });
+  }), {
+    history: async () => ({ conversationId: "A", history: [sent] }),
+    notify: message => notices.push(message()),
+  });
+  capture.setHistoryClear(true);
+  await tick();
+  const toggle = byClass(root, "capture-history-toggle");
+  await toggle.click();
+  const button = byClass(root, "capture-history-clear");
+  const failed = button.click();
+  requests[0].reject({ code: "UNKNOWN" });
+  await failed;
+  assert.deepEqual(notices, ["无法清理已发历史。"]);
+  assert.equal(button.disabled, false);
+  assert.ok(byClass(root, "queue-open"));
+
+  const revoked = button.click();
+  capture.setHistoryClear(false);
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(button.hidden, true);
+  capture.setHistoryClear(true);
+  const switched = button.click();
+  requests[1].resolve({});
+  await revoked;
+  assert.equal(button.disabled, true, "old completion must not unlock the new clear");
+  capture.setConversation(null);
+  assert.equal(requests[2].signal.aborted, true);
+  assert.equal(button.hidden, true);
+  capture.setConversation("A");
+  await tick();
+  await toggle.click();
+  requests[2].resolve({});
+  await switched;
+  assert.ok(byClass(root, "queue-open"));
+  assert.equal(button.disabled, false);
+  assert.deepEqual(notices, ["无法清理已发历史。"]);
+});
+
+test("current history clear retires cards only on commit and prioritizes offline recovery", async t => {
+  let reply;
+  const notices = [];
+  const { root, capture } = setup(t, () => reply(), {
+    history: async () => ({ conversationId: "A", history: [sent, full] }),
+    notify: message => notices.push(message()),
+  });
+  capture.setHistoryClear(true);
+  await tick();
+  const toggle = root.querySelector(".capture-history-toggle");
+  const button = root.querySelector(".capture-history-clear");
+  for (const [respond, message, committed] of [
+    [() => ({ ...currentReceipt, scope: "all" }), /无法清理/, false],
+    [() => ({ ...currentReceipt, changed: false }), /无法清理/, false],
+    [() => { throw { code: "CONVERSATION_REQUIRED" }; }, /尚未确认当前对话/, false],
+    [() => { throw { code: "HISTORY_INVALID" }; }, /清空全部已发历史/, false],
+    [() => { throw { code: "HISTORY_UNREADABLE" }; }, /访问权限/, false],
+    [() => { throw { code: "HISTORY_WRITE_FAILED", details: { lockReleased: false } }; }, /锁释放失败/, false],
+    [() => ({ ...currentReceipt, lockReleased: false }), /锁释放失败/, true],
+    [() => { throw { code: "HISTORY_WRITE_FAILED", details: { committed: true, dirSyncFailed: true } }; }, /目录同步失败/, true],
+  ]) {
+    if (toggle.hidden) await capture.checkConsumption();
+    if (button.hidden) await toggle.click();
+    reply = respond;
+    await button.click();
+    assert.match(notices.pop(), message);
+    assert.equal(toggle.hidden, committed);
+    assert.equal(button.hidden, committed);
+    assert.equal(!!byClass(root, "queue-open"), !committed);
+  }
+});
+
+test("aux pane honors the exact historyClear version and sends the current scope with its vault epoch", async t => {
+  let historyClear = true;
+  const writes = [];
+  const { n, change } = await mountApp(t, { aux: true, server: {
+    version: "0.5.2", settings: { vaultEpoch: 4, revision: 1, locale: "zh" },
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_open") result._meta = { "agy-iris/governance": { historyClear } };
+      if (name === "iris_app_consumption" && args.includeHistory) result.structuredContent.data.history = [full];
+      if (name === "iris_app_manage") {
+        writes.push(args);
+        return { content: [], structuredContent: { ok: true, data: { ...currentReceipt, clearedEntries: 1 } } };
+      }
+      return result;
+    },
+  } });
+  await byClass(n.capture, "capture-history-toggle").click();
+  assert.equal(byClass(n.capture, "capture-history-clear"), undefined);
+  historyClear = 1;
+  change("A");
+  await tick();
+  await byClass(n.capture, "capture-history-clear").click();
+  assert.deepEqual(writes, [{ action: "clearHistory", scope: "current", vaultEpoch: 4 }]);
+  assert.equal(byClass(n.capture, "capture-history-toggle"), undefined);
+});
+
 test("a lone area opens that selection, but re-adding queues one full image and keeps history active", async t => {
   const reads = [], opens = [], thumbs = [];
   const previous = getShowSeconds();
@@ -137,7 +322,7 @@ test("a lone area opens that selection, but re-adding queues one full image and 
   await tick();
   assert.equal(reads.length, 2);
   const rail = byClass(root, "capture-history");
-  assert.ok(byText(root, "仅记录当前进程内已被模型读取的图片"));
+  assert.ok(byText(root, "按对话保存在本地资料库，跨重启保留"));
   const cover = byClass(rail, "queue-cover");
   assert.equal(byClass(cover, "queue-region").textContent, "1选区");
   assert.ok(thumbs.some(args => args.sha256 === sent.sha256 && args.tier === "thumb"));
@@ -153,6 +338,7 @@ test("a lone area opens that selection, but re-adding queues one full image and 
   assert.equal(main.title, "1 个选区");
   t.after(() => setLocale("zh", null));
   setLocale("en");
+  assert.ok(byText(root, "Saved per conversation in this vault across restarts."));
   assert.equal(toggle.textContent, "Sent (1 img · 1 area) ▴");
   assert.equal(byClass(cover, "queue-region").textContent, "1 area");
   assert.equal(main.title, "1 area");

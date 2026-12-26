@@ -1,4 +1,4 @@
-import { bind, errorLabel, msg, setText } from "./i18n.mjs";
+import { bind, errorLabel, key, msg, setText } from "./i18n.mjs";
 import { digest, mustStop, targets } from "./governance.mjs";
 import { el } from "./ui.mjs";
 
@@ -41,14 +41,14 @@ function provenance(p, high) {
     });
     facts.append(el("dt", "", msg(label)), value);
   }
-  field("原始尺寸", [p.width + " × " + p.height + " px · " + p.bytes + " B"]);
+  field(key("原始尺寸"), [p.width + " × " + p.height + " px · " + p.bytes + " B"]);
   if (high) {
-    field("自定义标题", [p.userTitle]);
-    field("AI 标题", [p.aiTitle]);
+    field(key("自定义标题"), [p.userTitle]);
+    field(key("AI 标题"), [p.aiTitle]);
   }
-  field("原始文件名", p.originalNames);
-  field("关联项目", p.projects);
-  field("会话 ID", p.conversationIds, p.conversationAliases);
+  field(key("原始文件名"), p.originalNames);
+  field(key("关联项目"), p.projects);
+  field(key("会话 ID"), p.conversationIds, p.conversationAliases);
   return facts;
 }
 
@@ -74,7 +74,7 @@ export function createDeleteControl({ signal, canDelete, deletion }, sha256) {
     entry = null;
     panel.replaceChildren();
     if (enabled !== true || !deletion || signal.aborted) return;
-    const open = entry = button("record", "删除记录");
+    const open = entry = button("record", key("删除记录"));
     open.setAttribute("aria-haspopup", "dialog");
     open.onclick = () => {
       if (entry === open && !signal.aborted) return deletion.open({ sha256, opener: open, signal });
@@ -120,9 +120,9 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     const status = el("div", "delete-status");
     status.setAttribute("role", "alert");
     const footer = el("footer");
-    const cancel = button("cancel", "取消"), refresh = button("refresh", "重新预览");
-    const next = button("continue", "继续删除"), back = button("back", "上一步");
-    const confirm = button("confirm", "永久删除");
+    const cancel = button("cancel", key("取消")), refresh = button("refresh", key("重新预览"));
+    const next = button("continue", key("继续删除")), back = button("back", key("上一步"));
+    const confirm = button("confirm", key("永久删除"));
     cancel.autofocus = true;
     footer.append(back, cancel, refresh, next, confirm);
     body.append(warning, summary, details, status);
@@ -177,7 +177,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     function show(state, message = "") {
       step = state;
       const final = step === "final";
-      const title = msg(final ? "确认永久删除" : "删除记录");
+      const title = msg(final ? key("确认永久删除") : key("删除记录"));
       bind(dialog, "aria-label", title);
       setText(heading, title);
       setText(status, message);
@@ -187,7 +187,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
       next.hidden = step !== "review";
       refresh.hidden = step !== "retry";
       confirm.hidden = !final && step !== "ordinary";
-      setText(confirm, msg(final ? "确认永久删除" : "永久删除"));
+      setText(confirm, msg(final ? key("确认永久删除") : key("永久删除")));
       cancel.disabled = back.disabled = confirm.disabled = false;
       if (!dialog.open) dialog.showModal();
       body.scrollTop = 0;

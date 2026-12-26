@@ -20,6 +20,10 @@ import {
 } from "./config.mjs";
 import { ALIASES_FILE, readAliases, setConversationAliasLocked } from "./conversation-aliases.mjs";
 import {
+  HISTORY_FILE, MAX_HISTORY_PER_CONVERSATION, clearConversationHistoryLocked, effectiveClearEpoch,
+  historyItemKey, purgeShaFromHistoryLocked, readConversationHistory,
+} from "./conversation-history.mjs";
+import {
   DELETE_TOKEN_TTL_MS, DeleteTokenStore, GOVERNANCE_CAPABILITIES, MANAGE_INPUT_SCHEMA, METADATA_LIMITS,
   governanceError, governanceHandler, governanceReceiptFields,
   readGenerations, validateGovernanceArgs,
@@ -447,6 +451,7 @@ function auditFiles(vault) {
     visit(vault.pendingDir);
     visit(vault.indexPath, false);
     visit(path.join(vault.root, ALIASES_FILE), false);
+    visit(path.join(vault.root, HISTORY_FILE), false);
   } catch { throw fault("VERIFY_BUSY"); } // No reliable snapshot.
   return digest.digest("hex");
 }
@@ -505,7 +510,7 @@ const operations = new Map([
 ]);
 const governanceEvents = new Map([
   ["setAlias", "alias.set"], ["patchMetadata", "metadata.patch"],
-  ["confirmDelete", "record.delete"], ["clearCache", "cache.clear"],
+  ["confirmDelete", "record.delete"], ["clearCache", "cache.clear"], ["clearHistory", "history.clear"],
 ]);
 
 // Config -> vault is the same lock order as prewarm publication. Recheck
@@ -563,16 +568,22 @@ function confirmDelete(vault, args, context) {
   if (checkNode(vault.directory(vault.lockPath), "dir")) throw governanceError("DELETE_BUSY");
   let bytes;
   const selection = { state, configOptions: { ...configOptions, adopt: false } };
-  const receipt = withSelection(vault, selection, () => vault.withLock(() => tryThumbLock(vault, () => {
-    const current = resolveConfig(selection.configOptions);
-    if (current.physicalKey !== key || current.vaultEpoch !== config.vaultEpoch || observe(current) !== state) {
-      throw governanceError("VAULT_CHANGED");
-    }
-    requireIdle(vault, sha256);
-    return vault.deleteLocked({ sha256, expectedRev, blobIdentity }, {
-      onStep: onDeleteStep, onChecked: item => { bytes = item.bytes; },
+  const receipt = withSelection(vault, selection, () => vault.withLock(() => {
+    const deleted = tryThumbLock(vault, () => {
+      const current = resolveConfig(selection.configOptions);
+      if (current.physicalKey !== key || current.vaultEpoch !== config.vaultEpoch || observe(current) !== state) {
+        throw governanceError("VAULT_CHANGED");
+      }
+      requireIdle(vault, sha256);
+      return vault.deleteLocked({ sha256, expectedRev, blobIdentity }, {
+        onStep: onDeleteStep, onChecked: item => { bytes = item.bytes; },
+      });
     });
-  }), { createRoot: false, beforeUnlock: () => onDeleteStep?.("beforeUnlock") }));
+    if (deleted?.deleteCommitted === true && !deleted.pendingRecovery) {
+      try { purgeShaFromHistoryLocked(vault.root, sha256); } catch { /* optional companion */ }
+    }
+    return deleted;
+  }, { createRoot: false, beforeUnlock: () => onDeleteStep?.("beforeUnlock") }));
 
   // The blob unlink is final even when a subsequent cleanup or unlock
   // failed. Fence delayed deliveries synchronously, before yielding to JS.
@@ -590,6 +601,22 @@ function confirmDelete(vault, args, context) {
 
 const defaultGovernanceHandlers = {
   previewDelete, confirmDelete,
+  clearHistory(vault, { scope }, context) {
+    const { conversationId } = context;
+    if (scope === "current" && !conversationId) throw governanceError("CONVERSATION_REQUIRED");
+    if (!checkNode(vault.root, "dir")) throw fault("VAULT_NOT_FOUND");
+    return withSelection(vault, context, () => vault.withLock(() => {
+      const hide = () => consumption.clearHistory(vault.physicalKey, scope === "current" ? conversationId : null);
+      try {
+        const receipt = clearConversationHistoryLocked(vault.root, { scope, conversationId });
+        hide();
+        return receipt;
+      } catch (err) {
+        if (err.code === "HISTORY_WRITE_FAILED" && err.details?.committed === true) hide();
+        throw err;
+      }
+    }, { createRoot: false }));
+  },
   clearCache(vault, { target }, context) {
     if (!checkNode(vault.root, "dir")) throw fault("VAULT_NOT_FOUND");
     return withSelection(vault, context, () => vault.clearCache({ target }));
@@ -824,30 +851,64 @@ function historyRow({ sha256, region, consumedAt }, item) {
   };
 }
 
+function sentHistory(vault, conversationId) {
+  let disk;
+  try { disk = readConversationHistory(vault.root); }
+  catch (err) {
+    if (err.code === "UNSAFE_VAULT_ENTRY") throw err;
+    throw fault("HISTORY_UNREADABLE");
+  }
+  const limit = MAX_HISTORY_PER_CONVERSATION;
+  if (!disk.ok) return consumption.history(vault.physicalKey, conversationId, limit);
+  // Missing on healthy disk means cleared or evicted. Only an unpersisted
+  // delivery captured at or above the current clear floor may supplement it.
+  const floor = effectiveClearEpoch(disk, conversationId);
+  const entries = new Map();
+  for (const entry of disk.conversations.get(conversationId)?.entries ?? []) entries.set(historyItemKey(entry), entry);
+  for (const entry of consumption.history(vault.physicalKey, conversationId, limit, { includePersisted: false })) {
+    if (entry.clearEpoch < floor) continue;
+    const key = historyItemKey(entry);
+    if ((entries.get(key)?.consumedAt ?? -1) < entry.consumedAt) entries.set(key, entry);
+  }
+  // Stable sort preserves the tracker's descending start order for memory ties.
+  return [...entries.values()].sort((a, b) => b.consumedAt - a.consumedAt).slice(0, limit);
+}
+
 // Both opt-ins share a single read-only index snapshot and deletion fence.
-function consumptionDetails(vault, { items, checkRecords, includeHistory }, conversationId) {
+function consumptionDetails(vault, { items, checkRecords, includeHistory }, conversationId, id) {
+  const key = vault?.physicalKey ?? null;
+  const result = consumption.query(key, conversationId, items);
+  const meta = { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) };
+  const reply = () => serializeAppResult("iris_app_consumption", result, id, meta);
+  const withHistory = includeHistory === true && conversationId;
+  if (!checkRecords && !withHistory) return reply();
   const { deleteGen } = readGenerations(vault.root);
-  const entries = includeHistory === true && conversationId ? consumption.history(vault.physicalKey, conversationId, 64) : null;
+  const entries = withHistory ? sentHistory(vault, conversationId) : null;
   const index = checkRecords || entries?.length ? appIndex(vault) : null;
-  const result = {};
   if (checkRecords) {
     result.deleteGen = deleteGen;
     result.recordIds = items.map(({ sha256 }) => recordId(vault, index.items[sha256.toLowerCase()]));
   }
   if (entries) {
     result.history = [];
+    let room = pageBudget - 512 - wireBytes(id ?? null, { ...success(result), _meta: meta });
     for (const entry of entries) {
       const item = index.items[entry.sha256];
-      if (item) result.history.push(historyRow(entry, item));
+      if (!item) continue;
+      const row = historyRow(entry, item);
+      const bytes = Buffer.byteLength(JSON.stringify(row)) + (result.history.length ? 1 : 0);
+      if (bytes > room) break;
+      result.history.push(row);
+      room -= bytes;
     }
   }
   vault.assertNoDeletePending();
   if (deleteGen !== readGenerations(vault.root).deleteGen) throw fault("CATALOG_CHANGED");
-  return result;
+  return reply();
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.5.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.5.2", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";
@@ -919,13 +980,7 @@ export async function executeAppTool(name, args = {}, {
       // saw before an asynchronous call. Do not expose the vault path.
       const selection = conversationId || args.checkRecords ? new IrisVault(binding.config.root) : null;
       selection?.assertNoDeletePending();
-      const key = selection?.physicalKey ?? null;
-      const result = consumption.query(key, conversationId, args.items);
-      if (args.checkRecords || (args.includeHistory === true && conversationId)) {
-        Object.assign(result, consumptionDetails(selection, args, conversationId));
-      }
-      return serializeAppResult(name, result, id,
-        { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
+      return consumptionDetails(selection, args, conversationId, id);
     }
     if (name === "iris_app_settings") {
       // Jointly drain both config and active vault unlock barriers in a loop
@@ -980,8 +1035,9 @@ export async function executeAppTool(name, args = {}, {
     const execute = () => run(vault, name, args, conversationId, id, reader?.signal ?? signal, launcher, accepted, configOptions);
     if (manage) {
       // Handlers own the synchronous transaction and authoritative revision checks.
-      // No caller-supplied path, conversation metadata or session store.
-      data = await handler(vault, args, { deleteTokens, configOptions, state, config: binding.config, id, onDeleteStep, evidenceTracker });
+      // Only the host, never the action arguments, can select a conversation.
+      data = await handler(vault, args, { deleteTokens, configOptions, state, config: binding.config, id, onDeleteStep,
+        evidenceTracker, conversationId });
     } else if (name === "iris_app_ingest_begin") {
       // Lock order: config -> admission. The durable session then blocks a
       // switch until cancellation, expiration or a completed commit receipt.

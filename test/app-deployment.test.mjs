@@ -9,7 +9,7 @@ import { runInNewContext } from "node:vm";
 import { deployRuntime } from "../scripts/deployment.mjs";
 import { appRuntime, catalogRuntime, historicalInstaller, release032Files, release032Rev } from "./fixtures/historical-deployment.mjs";
 import { release040Files, release041Files, release042Rev, release043Rev, release044Rev, release045Rev,
-  release046Rev, release047Rev, release048Rev, release050Rev, release050Files } from "./upgrade-vault.mjs";
+  release046Rev, release047Rev, release048Rev, release050Rev, release051Rev, release050Files } from "./upgrade-vault.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const manifest = ".agy-iris-manifest.json";
@@ -23,7 +23,7 @@ test("package, installed lock graph, plugin and server agree on the release and 
   const lock = json(root, "package-lock.json");
   const { SERVER_INFO } = await import("../src/mcp-server.mjs");
   for (const descriptor of [pkg, lock, lock.packages[""], json(root, "plugin.json"), SERVER_INFO]) {
-    assert.equal(descriptor.version, "0.5.1");
+    assert.equal(descriptor.version, "0.5.2");
   }
   assert.ok(read(root, "rules/AGENTS.md").startsWith(`# agy-iris v${pkg.version} · `));
   const homepage = "https://github.com/MiraCeo/agy-iris";
@@ -98,7 +98,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
           hostCapabilities: { serverTools: {}, ...capabilities }, hostContext: { locale: "en-US" },
         } : params.name === "iris_app_open" ? {
           content: [], structuredContent: { ok: true, data: {
-            conversationId: "A", version: settings ? "0.5.1" : "0.2.5",
+            conversationId: "A", version: settings ? "0.5.2" : "0.2.5",
             ...(settings && { vaultEpoch: 3, settingsRevision: 4, capabilities: { settings: true } }),
           } },
         } : params.name === "iris_app_settings" ? {
@@ -146,7 +146,7 @@ test("self-contained app opens Folders at the current conversation in aux and th
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls.map(m => m.method), ["ui/initialize", "ui/notifications/initialized",
       "tools/call", ...(settings ? ["tools/call"] : []), ...(aux ? ["tools/call"] : []), "tools/call"]);
-    assert.equal(calls[0].params.appInfo.version, "0.5.1");
+    assert.equal(calls[0].params.appInfo.version, "0.5.2");
     assert.equal(calls[2].params.name, "iris_app_open");
     assert.equal(nodes["settings-toggle"].hidden, !settings);
     assert.equal(nodes["update-notice"].hidden, settings);
@@ -228,7 +228,7 @@ test("first install reports publication even if parent sync or the tail of renam
 test("production staging copies only explicitly listed packages, modules and the exact App bundle", t => {
   const { tmp, target, vault } = fixture(t);
   const lock = json(root, "package-lock.json");
-  assert.equal(lock.version, "0.5.1");
+  assert.equal(lock.version, "0.5.2");
   assert.equal(lock.packages[""].version, lock.version);
   assert.deepEqual(Object.keys(lock.packages).filter(k => !lock.packages[k].dev).sort(),
     ["", "node_modules/jpeg-js", "node_modules/pngjs"]);
@@ -251,7 +251,7 @@ test("production staging copies only explicitly listed packages, modules and the
   assert.ok(!Object.keys(files).some(rel => /\.bin|esbuild|ext-apps|zod|unlisted/.test(rel)));
   for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm",
     "operation-log", "index-query", "timestamp", "pill-source", "consumption", "config", "governance", "conversation-aliases",
-    "crop-evidence", "cache-maintenance", "canvas-pack"]) {
+    "conversation-history", "crop-evidence", "cache-maintenance", "canvas-pack"]) {
     assert.ok(files["src/" + mod + ".mjs"]);
   }
   assert.equal(fs.existsSync(vault), false);
@@ -280,7 +280,7 @@ test("dual handshake rejects broken ordinary and App replies before publication"
     ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/prewarm-result']", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/governance']", /iris_app_open/],
     ["if (r.id === 5 && r.result) delete r.result._meta['agy-iris/delete-gen']", /iris_app_open/],
-    ...["aliases", "metadata", "delete", "cacheClear"].map(key =>
+    ...["aliases", "metadata", "delete", "cacheClear", "historyClear"].map(key =>
       ["if (r.id === 5 && r.result) r.result._meta['agy-iris/governance']." + key + " = 0", /iris_app_open/]),
     ["if (r.id === 5 && r.result) r.result.structuredContent.data.vaultDir = 'leak'", /iris_app_open/],
   ]) {
@@ -307,7 +307,7 @@ test("deployment protects auxiliary vault entries even when nested or empty", t 
     assert.throws(() => deployRuntime(root, target, vault), /vault or lock/);
     fs.rmdirSync(dir);
   }
-  for (const marker of [".iris-generations.json", "conversation-aliases.json"]) {
+  for (const marker of [".iris-generations.json", "conversation-aliases.json", "conversation-history.json"]) {
     const file = path.join(target, "src", marker);
     fs.writeFileSync(file, "{}");
     assert.throws(() => deployRuntime(root, target, vault), /vault or lock/);
@@ -365,7 +365,7 @@ test("P2-12: real 7e41dea copier, busy root, permanent backup, narrow npm lock e
   assert.equal(result.mode, "in-place");
   assert.equal(read(result.backupPath, hiddenLock), original);
   assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
-  assert.equal(json(target, manifest).version, "0.5.1");
+  assert.equal(json(target, manifest).version, "0.5.2");
 });
 
 for (const [version, rev, extras] of [
@@ -389,6 +389,7 @@ for (const [version, rev, extras] of [
   ["0.4.7", release047Rev, release041Files],
   ["0.4.8", release048Rev, release041Files],
   ["0.5.0", release050Rev, release050Files],
+  ["0.5.1", release051Rev, release050Files],
 ]) {
   test(`${rev.slice(0, 7)}: upgrade real v${version} installer manifests by replacement and in-place`, async t => {
     const { tmp, vault } = fixture(t);
@@ -411,6 +412,7 @@ for (const [version, rev, extras] of [
       assert.equal(Boolean(previous.files["src/pill-source.mjs"]), extras.includes("src/pill-source.mjs"));
       assert.equal(Boolean(previous.files["src/timestamp.mjs"]), extras.includes("src/timestamp.mjs"));
       assert.equal(Boolean(previous.files["src/canvas-pack.mjs"]), extras.includes("src/canvas-pack.mjs"));
+      assert.equal(previous.files["src/conversation-history.mjs"], undefined);
       if (version !== "0.1.3") assert.notEqual(previous.files["assets/app.html"], htmlSha);
       const rename = fs.renameSync;
       const busy = t.mock.method(fs, "renameSync", (from, to) => {
@@ -420,7 +422,7 @@ for (const [version, rev, extras] of [
       const result = deployRuntime(root, target, vault);
       busy.mock.restore();
       assert.equal(result.mode, mode);
-      assert.equal(result.version, "0.5.1");
+      assert.equal(result.version, "0.5.2");
       assert.equal(fs.existsSync(path.join(target, hiddenLock)), false);
       const { files, version: installed } = json(target, manifest);
       assert.equal(installed, result.version);
@@ -442,7 +444,7 @@ for (const [version, rev, extras] of [
       assert.equal(read(target, "src/consumption.mjs"), read(root, "src/consumption.mjs"));
       assert.ok(files["src/index-query.mjs"]);
       assert.equal(read(target, "src/index-query.mjs"), read(root, "src/index-query.mjs"));
-      for (const module of ["src/timestamp.mjs", "src/pill-source.mjs", "src/canvas-pack.mjs"]) {
+      for (const module of ["src/timestamp.mjs", "src/pill-source.mjs", "src/canvas-pack.mjs", "src/conversation-history.mjs"]) {
         assert.ok(files[module]);
         assert.equal(read(target, module), read(root, module));
       }

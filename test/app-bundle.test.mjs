@@ -7,15 +7,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import * as source from "../app/i18n.mjs";
-import { appPlugin, bundleBudget, checkCSS, compactHTML, compileMessages, jsGroup } from "../scripts/build-app.mjs";
+import { appPlugin, bundleBudget, checkCSS, compactHTML, compileMessages, jsGroup, pruneBuildSchemas2026,
+  stripDescribeCalls, stubJSONSchemaProcessors, stubToJSONSchema, verifyExtAppsProtocol } from "../scripts/build-app.mjs";
 import { runNode } from "./run-node.mjs";
 
 const assets = new URL("../assets/", import.meta.url);
 const file = new URL("app.html", assets);
 const shipped = fs.readFileSync(file);
 
-test("v0.5.1 App stays within the 474 KiB release regression budget", () => {
-  assert.ok(shipped.length <= 474 * 1024, `App: ${shipped.length} B`);
+test("v0.5.2 App stays within the 436 KiB release regression budget", () => {
+  assert.ok(shipped.length <= 436 * 1024, `App: ${shipped.length} B`);
 });
 
 test("T-P2-09: attribution groups repository, SDK and Zod inputs by path boundary", () => {
@@ -72,26 +73,93 @@ test("shipped CSS has no dangling references and retains JS and host property na
 });
 
 test("only static message keys and error fallbacks compile, not titles or substitution values", () => {
-  const index = key => Object.keys(source.en).indexOf(key);
+  const index = key => Object.keys(source.en).indexOf(key) + 1;
   const code = 'msg("设置"); t("移除 {0}", "设置"); errorLabel(err.code, "设置")';
   assert.equal(compileMessages(code),
     `msg(${index("设置")}); t(${index("移除 {0}")}, "设置"); errorLabel(err.code, ${index("设置")})`);
-  const raw = `t(key); msg("设置" + title); t("not a key"); obj.t("设置"); const note = 'msg("设置")'`;
+  const first = Object.keys(source.en)[0];
+  assert.equal(source.key(first), first);
+  assert.equal(compileMessages(`key("${first}") && t(key( "设置" )); msg(x ? key("设置") : key("${first}"))`),
+    `1 && t(${index("设置")}); msg(x ? ${index("设置")} : 1)`);
+  assert.throws(() => compileMessages('key("not a key")'), /Missing translation.*not a key/);
+  const raw = `t(key); msg("设置" + title); t("not a key"); obj.t("设置"); const note = 'msg("设置")';
+    obj.key("设置"); $key("设置"); key(dynamic); 'key("设置")'; /* key("missing") */ // key("设置")`;
   assert.equal(compileMessages(raw), raw);
   const html = shipped.toString("utf8");
   assert.doesNotMatch(html, /校验租约|verify lease/i);
   assert.equal(html.split("原件校验通过 · 有诊断提醒").length, 2, "stored once, not repeated at the call site");
+  assert.equal(html.split("请按 Ctrl+C 复制模型提示文本").length, 2, "indirect keys are stored only in the catalog");
+  assert.doesNotMatch(html, /console\.(debug|log|warn)\(/);
+  assert.match(html, /console\.error\("Failed to parse message"/);
   assert.match(html, /DELETE_TOKEN_EXPIRED:\d+/);
 });
 
-test("source and minified App share every bilingual key, error, placeholder and live binding", async t => {
+test("ext-apps descriptions must be pure literals and match the pinned count and protocol", () => {
+  const untouched = '/* x.describe("ignored") */ const text = ".describe(bad)"; // .describe(1)\n';
+  const source = String.raw`a.describe("a ) \"(\\").b.describe('it\'s (ok)').c` +
+    '.describe(`a\nmulti-line ) \\` literal`).optional()';
+  assert.equal(stripDescribeCalls(untouched + source, 3), untouched + "a.b.c.optional()");
+  for (const arg of ["", "compute()", '"a" + "b"', '"a", 1', '`hello ${fn({})}`', '"unterminated']) {
+    assert.throws(() => stripDescribeCalls("a.describe(" + arg + ")", 1), /literal/);
+  }
+  assert.throws(() => stripDescribeCalls(source), /117/);
+  const sdk = 'var X="2026-01-26";export{X as LATEST_PROTOCOL_VERSION}';
+  assert.equal(verifyExtAppsProtocol(sdk), true);
+  assert.throws(() => verifyExtAppsProtocol(sdk.replace("01-26", "07-28")), /LATEST_PROTOCOL_VERSION/);
+  assert.throws(() => verifyExtAppsProtocol(sdk.replace("X as", "Y as")), /LATEST_PROTOCOL_VERSION/);
+  assert.throws(() => verifyExtAppsProtocol("// " + sdk), /LATEST_PROTOCOL_VERSION/);
+});
+
+test("only a unique, balanced 2026 schema builder can be pruned", () => {
+  const prefix = 'const text = "function buildSchemas2026() {}"; function buildSchemas2025(){return 1}\n';
+  const body = 'function buildSchemas2026() { /* } */ if (ok && /}/.test(x) || /"/.test(x)) { return { s: "}", r: /}/ }; } return `${{x: "}"}.x}`; }';
+  assert.equal(pruneBuildSchemas2026(prefix + body + "after()"),
+    prefix + 'function buildSchemas2026(){throw new Error("MCP 2026-07-28 disabled")}after()');
+  for (const bad of [prefix, body + body, body.slice(0, -1)]) {
+    assert.throws(() => pruneBuildSchemas2026(bad), /buildSchemas2026|Unbalanced/);
+  }
+});
+
+test("Zod stubs reject missing, extra or renamed exports before tree shaking", () => {
+  const read = name => fs.readFileSync(new URL("../node_modules/zod/v4/core/" + name + ".js", import.meta.url), "utf8");
+  const toJSON = read("to-json-schema"), processors = read("json-schema-processors");
+  for (const [stub, input] of [[stubToJSONSchema, toJSON], [stubJSONSchemaProcessors, processors]]) {
+    assert.throws(() => stub(""), /Missing Zod exports/);
+    assert.throws(() => stub(input + "\nexport const added = 1;"), /Unexpected Zod export/);
+  }
+  assert.throws(() => stubToJSONSchema(toJSON.replace("as process }", "as other }")), /Zod export/);
+  assert.throws(() => stubToJSONSchema(toJSON.trimEnd().slice(0, -1) + ", extra = 1;"), /Unexpected Zod export/);
+  assert.throws(() => stubJSONSchemaProcessors(processors.replace("stringProcessor", "otherProcessor")), /Zod export/);
+  assert.throws(() => stubJSONSchemaProcessors(processors.replace("aggregateChecks(schema)", "aggregateChecks()")), /aggregateChecks/);
+  const stub = stubJSONSchemaProcessors(processors);
+  assert.match(stub, /export const allProcessors = \{\}/);
+  assert.equal(stub.match(/export const \w+Processor = disabled;/g).length, 39);
+});
+
+test("a skipped vendor filter fails even if esbuild itself has no errors", async () => {
+  await assert.rejects(build({ stdin: { contents: "export const ok = true" }, plugins: [appPlugin()],
+    bundle: true, write: false, logLevel: "silent" }), /Unexpected App vendor transform counts/);
+});
+
+async function bundleFixture() {
   // Exercise the production plugin without shipping any test/debug globals.
   const { outputFiles } = await build({
     stdin: { resolveDir: fileURLToPath(new URL("../", import.meta.url)),
-      contents: 'export * from "./app/i18n.mjs"; export { auditStatus } from "./app/health.mjs";' },
+      contents: `export * from "./app/i18n.mjs";
+        export { auditStatus } from "./app/health.mjs";
+        export { App } from "@modelcontextprotocol/ext-apps";
+        export { string, number, bigint, object, boolean } from "zod";` },
     plugins: [appPlugin()], bundle: true, minify: true, write: false, format: "esm", target: "es2022",
+    legalComments: "none", drop: ["debugger"], pure: ["console.debug", "console.log", "console.warn"],
   });
-  const built = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+  return import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+}
+
+let fixture;
+const bundled = () => fixture ??= bundleFixture();
+
+test("source and minified App share every bilingual key, error, placeholder and live binding", async t => {
+  const built = await bundled();
   t.after(() => source.setLocale("zh"));
   assert.deepEqual(built.en, source.en);
   const entries = Object.entries(source.en);
@@ -116,14 +184,16 @@ test("source and minified App share every bilingual key, error, placeholder and 
       for (const [index, [key, translation]] of entries.entries()) {
         const expected = english ? translation : key;
         assert.equal(api.t(key), expected);
-        if (api === built) assert.equal(api.t(index), expected);
+        assert.equal(api.t(index + 1), expected);
       }
       for (const [code, key] of Object.entries(source.errors)) {
-        if (api === built) assert.ok(Number.isInteger(api.errors[code]));
+        if (api === built) assert.ok(Number.isInteger(api.errors[code]) && api.errors[code] >= 1);
         assert.equal(api.errorLabel(code), english ? source.en[key] : key);
       }
       assert.equal(api.errorLabel("toString", "设置"), english ? "Settings" : "设置");
       assert.equal(api.t("0"), "0");
+      assert.equal(api.t("1"), "1");
+      for (const invalid of [0, -1, 1.5, entries.length + 1]) assert.equal(api.t(invalid), String(invalid));
       assert.equal(api.t("未收录 {0}", "设置"), "未收录 设置");
       assert.equal(text.data, english ? "Settings" : "设置");
       assert.equal(label.textContent, english ? "Selection Settings" : "选区 设置");
@@ -132,6 +202,78 @@ test("source and minified App share every bilingual key, error, placeholder and 
       if (api === built) assert.equal(api.auditStatus({ ok: true }).title, english ? "Vault verified" : "全库校验通过");
     }
   }
+});
+
+test("pruned Zod retains Standard Schema validation and string, number and bigint checks", async () => {
+  const z = await bundled();
+  const text = z.string().email().min(4).max(31);
+  const number = z.number().int().min(-2).max(33);
+  const bigint = z.bigint().min(-3n).max(13n);
+  assert.deepEqual([text.format, text.minLength, text.maxLength], ["email", 4, 31]);
+  assert.deepEqual([number.isInt, number.minValue, number.maxValue], [true, -2, 33]);
+  assert.deepEqual([bigint.minValue, bigint.maxValue], [-3n, 13n]);
+  const standard = number["~standard"];
+  assert.deepEqual(await standard.validate(2), { value: 2 });
+  assert.ok((await standard.validate(2.5)).issues.length);
+  assert.throws(() => number.toJSONSchema(), /zod json-schema disabled/);
+  assert.throws(() => standard.jsonSchema.input(), /zod json-schema disabled/);
+  assert.throws(() => standard.jsonSchema.output(), /zod json-schema disabled/);
+});
+
+test("pruned App negotiates, receives host notifications and validates tool and extension results", { timeout: 10000 }, async t => {
+  const { App, object, boolean } = await bundled();
+  const createApp = () => new App({ name: "IRIS Vault", version: "test" }, {}, { autoResize: false, webMcpBridge: false });
+  const app = createApp();
+  const context = { theme: "light", locale: "zh-CN" }, capabilities = { updateModelContext: { text: {} } };
+  const content = [{ type: "text", text: "ok" }];
+  const responses = {
+    "ui/initialize": { protocolVersion: "2026-01-26", hostInfo: { name: "test", version: "1" },
+      hostContext: context, hostCapabilities: capabilities },
+    "tools/call": { content, structuredContent: { ok: true } },
+    "ui/update-model-context": {},
+    "com.google.antigravity/toggle-aux-pane": { isError: false },
+  };
+  const sent = [];
+  const createTransport = () => ({
+    async start() {},
+    async close() { this.onclose?.(); },
+    async send(message) {
+      sent.push(message);
+      if (message.id === undefined) return;
+      assert.ok(Object.hasOwn(responses, message.method), message.method);
+      this.onmessage({ jsonrpc: "2.0", id: message.id, result: responses[message.method] });
+    },
+  });
+  const transport = createTransport();
+  const changed = new Promise(resolve => { app.onhostcontextchanged = resolve; });
+  const tool = new Promise(resolve => { app.ontoolresult = resolve; });
+  t.after(() => app.close());
+  await app.connect(transport);
+  assert.deepEqual(sent.map(m => m.method), ["ui/initialize", "ui/notifications/initialized"]);
+  assert.equal(sent[0].params.protocolVersion, "2026-01-26");
+  assert.deepEqual(app.getHostContext(), context);
+  assert.deepEqual(app.getHostCapabilities(), capabilities);
+  transport.onmessage({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
+  transport.onmessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { content } });
+  assert.deepEqual(await changed, { theme: "dark" });
+  assert.deepEqual(app.getHostContext(), { ...context, theme: "dark" });
+  assert.deepEqual((await tool).content, content);
+
+  const open = { name: "iris_app_open", arguments: {} };
+  assert.deepEqual((await app.callServerTool(open)).structuredContent, { ok: true });
+  assert.equal(sent.at(-1).params.name, open.name);
+  await app.updateModelContext({ content });
+  assert.equal(sent.at(-1).method, "ui/update-model-context");
+  assert.deepEqual(sent.at(-1).params.content, content);
+  const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView" } };
+  const acknowledgement = object({ isError: boolean() });
+  assert.deepEqual(await app.request(request, acknowledgement), { isError: false });
+  responses[request.method] = { isError: "no" };
+  await assert.rejects(app.request(request, acknowledgement), /invalid result/i);
+  responses["tools/call"] = { content: "bad" };
+  await assert.rejects(app.callServerTool(open), /invalid result/i);
+  responses["ui/initialize"].hostContext = { theme: "not-a-theme" };
+  await assert.rejects(createApp().connect(createTransport()), /invalid result/i);
 });
 
 test("--check twice is read-only and reports deterministic, fully attributed App bytes", async t => {

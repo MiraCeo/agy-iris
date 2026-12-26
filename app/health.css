@@ -66,7 +66,7 @@
 .cache-policy small, .cache-policy span:last-child { color: var(--muted); text-align: right; }
 .cache-policy small { display: block; font-size: 11px; font-weight: 400; }
 .health-maintenance { margin-block: 20px; scroll-margin-block: 12px; border-radius: 6px; }
-.health-clear { margin-top: 14px; }
+.health-clear, .health-history-clear { margin-top: 14px; }
 .clear-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .clear-actions .btn { flex: 1 0 auto; font-size: 12px; padding-inline: 8px; white-space: normal; }
 .clear-result:not(:empty) {

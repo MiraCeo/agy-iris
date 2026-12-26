@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { uploadStats } from "./app-upload.mjs";
 import { ALIASES_FILE, aliasIdentity } from "./conversation-aliases.mjs";
+import { HISTORY_FILE, historyIdentity } from "./conversation-history.mjs";
 import { GENERATIONS_FILE } from "./governance.mjs";
 import { diagnoseLogs } from "./operation-log.mjs";
 import {
@@ -27,7 +28,7 @@ export const preferenceKeys = Object.freeze([
 ]);
 const keys = new Set(["schemaVersion", "revision", "vaultDir", ...preferenceKeys]);
 const MANAGED_DIRS = ["blobs", "notes", "crops", "thumbs", ".uploads", "logs", ".pending", ".vault.lock"];
-const MANAGED_ENTRIES = new Set(["index.json", GENERATIONS_FILE, ALIASES_FILE, ...MANAGED_DIRS]);
+const MANAGED_ENTRIES = new Set(["index.json", GENERATIONS_FILE, ALIASES_FILE, HISTORY_FILE, ...MANAGED_DIRS]);
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const error = (code, message, cause) => Object.assign(new Error(message, { cause }), { code });
@@ -377,8 +378,9 @@ function inspect(root, legacy = false) {
   const names = new Set(fs.readdirSync(root).map(physicalKey));
   if (!names.size) return "empty";
   // Reject linked companions on selection only. An already configured vault
-  // must remain available for diagnosis and model reads, which need no aliases.
+  // must remain available for diagnosis and model reads without companions.
   if (names.has(ALIASES_FILE)) aliasIdentity(root);
+  if (names.has(HISTORY_FILE)) historyIdentity(root);
   const vault = new IrisVault(root);
   if (names.has("index.json")) {
     checkVaultStructure(root);

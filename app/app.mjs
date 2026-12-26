@@ -1,4 +1,4 @@
-import { bind, errorLabel, msg, refreshBindings, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
+import { bind, errorLabel, key, msg, refreshBindings, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
 import { createSettings, versionNotice } from "./settings.mjs";
 import { dismissPreview, suppressPreview } from "./hover-preview.mjs";
 import { createPointer } from "./pointer.mjs";
@@ -137,11 +137,11 @@ function mount(aux, postNotice = null) {
   async function copyPath(value, kind = "path") {
     if (disposed) return;
     const [copied, manual] = {
-      path: ["原图路径已复制", "请按 Ctrl+C 复制原图路径"],
-      conversation: ["会话 ID 已复制", "请按 Ctrl+C 复制会话 ID"],
-      shortId: ["短 ID 已复制", "请按 Ctrl+C 复制短 ID"],
-      ref: ["ref= 已复制", "请按 Ctrl+C 复制 ref="],
-      modelText: ["模型提示文本已复制", "请按 Ctrl+C 复制模型提示文本"],
+      path: [key("原图路径已复制"), key("请按 Ctrl+C 复制原图路径")],
+      conversation: [key("会话 ID 已复制"), key("请按 Ctrl+C 复制会话 ID")],
+      shortId: [key("短 ID 已复制"), key("请按 Ctrl+C 复制短 ID")],
+      ref: [key("ref= 已复制"), key("请按 Ctrl+C 复制 ref=")],
+      modelText: [key("模型提示文本已复制"), key("请按 Ctrl+C 复制模型提示文本")],
     }[kind === true ? "conversation" : kind || "path"];
     const origin = page, revision = pageRevision;
     try {
@@ -301,6 +301,9 @@ function mount(aux, postNotice = null) {
       }
     }
     health?.setCacheClear(bound && meta?.["agy-iris/governance"]?.cacheClear === 1);
+    const historyClearable = bound && meta?.["agy-iris/governance"]?.historyClear === 1;
+    health?.setHistoryClear(historyClearable);
+    capture?.setHistoryClear(historyClearable);
     if (editable !== metadata) {
       metadata = editable;
       viewer?.setMetadata(editable);
@@ -655,7 +658,7 @@ function mount(aux, postNotice = null) {
       finally { refreshing = false; if (!disposed) renderTop(); }
     };
     renderPage();
-    setText(get("status"), msg(aux ? "对话辅栏" : "本地资料库"));
+    setText(get("status"), msg(aux ? key("对话辅栏") : key("本地资料库")));
     if (postNotice) notify(postNotice);
     const initial = gallery.refresh(), revision = gallery.revision;
     await initial;

@@ -19,6 +19,7 @@ import { uploadStats } from "./app-upload.mjs";
 import { CROP_GRACE_MS, MANAGED_CROP_RE, THUMB_RE, clearCache, inspectDeleteCache, resolveCachePolicy } from "./cache-maintenance.mjs";
 import { resolveConfig } from "./config.mjs";
 import { readAliases } from "./conversation-aliases.mjs";
+import { purgeShaFromHistoryLocked, readConversationHistory } from "./conversation-history.mjs";
 import {
   bumpGenerationLocked, computeNoteRevision, governanceError, governanceReceiptFields, normalizeMetadataPatch, readGenerations,
 } from "./governance.mjs";
@@ -85,6 +86,12 @@ function deleteFileId(vault, file) {
 
 function unchanged(vault, file, identity) {
   if (deleteFileId(vault, file) !== identity) throw governanceError("DELETE_CONFLICT");
+}
+
+// A crash after intent removal leaves no delete witness for rebuild-index.
+// Attempt the optional purge while that witness and the vault lock still exist.
+function purgeCommittedHistory(root, sha256) {
+  try { purgeShaFromHistoryLocked(root, sha256); } catch { /* never block CAS recovery */ }
 }
 
 const HEX_PREFIX_RE = /^[0-9a-f]{8,64}$/;
@@ -797,7 +804,8 @@ export class IrisVault {
 
   // Synchronous, reentrant per instance. Never steal based on time, PID or a stale stat.
   // A crashed owner's directory must be removed offline with all writers stopped.
-  #acquireLock(createRoot, waitUntil = Infinity, uploadOperation) {
+  #acquireLock(createRoot, waitUntil = Infinity, uploadOperation, lockTimeoutMs) {
+    if (!Number.isFinite(lockTimeoutMs)) lockTimeoutMs = this.lockTimeoutMs;
     this.directory(this.root, createRoot);
     this.directory(this.lockPath);
     // Only an upload can reuse its independent transaction UUID as proof
@@ -805,7 +813,7 @@ export class IrisVault {
     const token = typeof uploadOperation === "string" && OPERATION_ID_RE.test(uploadOperation)
       ? uploadOperation : crypto.randomUUID();
     const owner = path.join(this.lockPath, `${process.pid}-${token}`);
-    const deadline = Math.min(waitUntil, performance.now() + this.lockTimeoutMs);
+    const deadline = Math.min(waitUntil, performance.now() + lockTimeoutMs);
     for (;;) {
       try {
         fs.mkdirSync(this.lockPath);
@@ -829,12 +837,12 @@ export class IrisVault {
 
     let lockId = null, ownerCreated = false, initialParentId = null;
     try {
-      initialParentId = captureParentId(this.lockPath, this.lockTimeoutMs !== 0);
+      initialParentId = captureParentId(this.lockPath, lockTimeoutMs !== 0);
       this.directory(this.lockPath);
       fs.mkdirSync(owner);
       ownerCreated = true;
       this.directory(owner);
-      lockId = captureOwnedLockId(this.lockPath, owner, initialParentId, this.lockTimeoutMs !== 0);
+      lockId = captureOwnedLockId(this.lockPath, owner, initialParentId, lockTimeoutMs !== 0);
     } catch (err) {
       // Never delete an unverified parent lock dir. Preserve the scene and
       // record offline-recovery diagnostics whenever ownership cannot be proved.
@@ -904,9 +912,9 @@ export class IrisVault {
         fs.rmdirSync(this.lockPath);
       };
       try {
-        retryTransient(remove, 6, this.lockTimeoutMs !== 0);
+        retryTransient(remove, 6, lockTimeoutMs !== 0);
       } catch (err) {
-        if (this.lockTimeoutMs === 0 && TRANSIENT_FS_CODES.has(err?.code)) {
+        if (lockTimeoutMs === 0 && TRANSIENT_FS_CODES.has(err?.code)) {
           inAsyncRetry = true;
           const verify = () => verifyOwnedLockDir(this.lockPath, lockId, ownerRemoved);
           err.pendingUnlock = scheduleUnlockRetry(remove, { verify });
@@ -917,9 +925,9 @@ export class IrisVault {
     };
   }
 
-  withLock(fn, { createRoot = true, uploadOperation, beforeUnlock } = {}) {
+  withLock(fn, { createRoot = true, uploadOperation, beforeUnlock, lockTimeoutMs } = {}) {
     if (this._lockDepth) return fn();
-    const release = this.#acquireLock(createRoot, Infinity, uploadOperation);
+    const release = this.#acquireLock(createRoot, Infinity, uploadOperation, lockTimeoutMs);
     this.recoveryEvent = null;
     let result, failure;
     try {
@@ -1273,6 +1281,7 @@ export class IrisVault {
       this.#syncBarrier(path.dirname(notePath));
       onStep?.("afterSync");
       onStep?.("beforeCleanup");
+      purgeCommittedHistory(this.root, sha256);
       this.removeIntent(file, intentId);
       status.pendingRecovery = false;
       onStep?.("afterCleanup");
@@ -2269,6 +2278,10 @@ export class IrisVault {
         fs.unlinkSync(notePath);
       }
       this.#syncRecovery(pending);
+      // Retained 111/110 pairs still have their original blob and history.
+      for (const { state, intent } of pending.deletes.values()) {
+        if (state === "010" || state === "000") purgeCommittedHistory(this.root, intent.sha256);
+      }
       try {
         // A previous intent unlink may be visible but its final fsync may
         // have failed. Explicit rebuild also retries that empty-dir barrier.
@@ -2633,6 +2646,13 @@ export class IrisVault {
         if (aliases.invalid) result.warnings.push(aliases.code);
       } catch (err) {
         const code = err.code === "UNSAFE_VAULT_ENTRY" ? err.code : "ALIASES_UNREADABLE";
+        return { ...result, ok: false, code, errors: [code] };
+      }
+      try {
+        const history = readConversationHistory(this.root);
+        if (history.invalid) result.warnings.push(history.code);
+      } catch (err) {
+        const code = err.code === "UNSAFE_VAULT_ENTRY" ? err.code : "HISTORY_UNREADABLE";
         return { ...result, ok: false, code, errors: [code] };
       }
       try {

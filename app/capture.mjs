@@ -1,9 +1,10 @@
-import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
+import { bind, errorLabel, key, msg, setText, t } from "./i18n.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { icon, el, formatBytes } from "./ui.mjs";
 import { formatLabelTime, formatQueueName, getShowSeconds, MAX_PILLS, PillSet } from "./pills.mjs";
 import { createQueue } from "./queue.mjs";
 import { createThumbnails, previewTier } from "./gallery.mjs";
+import { clearSentHistory } from "./governance.mjs";
 import { queuePreview } from "./queue-preview.mjs";
 import { CANCELABLE_COMMIT_ERRORS, fileProblem, TERMINAL_COMMIT_ERRORS, uploadFile } from "./upload.mjs";
 
@@ -288,7 +289,10 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const rail = el("div", "capture-history");
   rail.id = "capture-history";
   toggle.setAttribute("aria-controls", rail.id);
-  const caption = el("small", "", msg("仅记录当前进程内已被模型读取的图片"));
+  const historyFoot = el("div", "capture-history-foot");
+  const caption = el("small", "", msg("按对话保存在本地资料库，跨重启保留"));
+  const clearHistoryBtn = el("button", "capture-action capture-history-clear", msg("清空本对话"));
+  historyFoot.append(caption, clearHistoryBtn);
   // Native files have no server thumbnail. Use the queue's bounded,
   // still-frame snapshot instead of playing GIFs or retaining originals.
   const thumbs = createThumbnails((args, signal) => args.tier === "original"
@@ -297,10 +301,46 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   tabs.append(pendingTab, sentTab);
   title.append(label, tabs);
   heading.append(title, count, note, state, retry, expand, clear);
-  tray.append(heading, film, rail, caption);
+  tray.append(heading, film, rail, historyFoot);
   root.replaceChildren(input, drop, jobs, tray, toggle);
 
   let history = [], historyOpen = false, conversation = null, read, afterPrune, shown, compact = false;
+  let historyClearEnabled = false, historyClear;
+  function cancelHistoryClear() {
+    historyClear?.abort();
+    historyClear = undefined;
+    clearHistoryBtn.disabled = false;
+  }
+  clearHistoryBtn.onclick = async () => {
+    if (disposed || clearHistoryBtn.hidden || historyClear) return;
+    const controller = historyClear = new AbortController();
+    const { signal } = controller;
+    const hadFocus = document.activeElement === clearHistoryBtn;
+    clearHistoryBtn.disabled = true;
+    let committed = false;
+    try {
+      const { committed: ok, error } = await clearSentHistory(call, "current", signal);
+      if (signal.aborted) return;
+      committed = ok;
+      historyClear = undefined;
+      clearHistoryBtn.disabled = false;
+      if (committed) pruneHistory();
+      else if (!disposed) onSelection();
+      notify(error ?? msg("已清空当前对话的已发记录"));
+      if (hadFocus && !disposed && (!document.activeElement || document.activeElement === document.body)) {
+        if (committed) {
+          const fallback = !toggle.hidden ? toggle : !tabs.hidden ? (historyOpen ? sentTab : pendingTab) : drop;
+          fallback.focus({ preventScroll: true });
+        } else if (!clearHistoryBtn.hidden) clearHistoryBtn.focus({ preventScroll: true });
+      }
+    } finally {
+      if (historyClear === controller) {
+        historyClear = undefined;
+        clearHistoryBtn.disabled = false;
+        if (!disposed) onSelection();
+      }
+    }
+  };
   function showHistory(value) {
     if (historyOpen === value) return;
     historyOpen = value;
@@ -398,6 +438,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     const busy = active.size || [...checks].some(([ui, ticket]) => candidates.has(ui) && !pills.blocked(ticket));
     const retryable = ["pending", "failed"].includes(pills.status);
     if (conversation !== pills.conversationId) {
+      cancelHistoryClear();
       conversation = pills.conversationId;
       read?.abort();
       history = [];
@@ -425,7 +466,8 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       pendingTab.setAttribute("aria-pressed", String(!historyOpen));
       sentTab.setAttribute("aria-pressed", String(historyOpen));
     }
-    caption.hidden = rail.hidden = !historyOpen;
+    historyFoot.hidden = rail.hidden = !historyOpen;
+    clearHistoryBtn.hidden = !(historyOpen && historyClearEnabled && conversation && imageCount);
     const clearing = tray.hidden && pills.status === "syncing";
     root.dataset.clearing = String(clearing);
     // Use the existing subtitle line rather than growing an empty tray.
@@ -447,6 +489,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     setText(retry, empty ? msg("重试清空") : pills.status === "pending" ? msg("重新添加") : msg("重试"));
     const fallback = !toggle.hidden ? toggle : !tabs.hidden ? (historyOpen ? sentTab : pendingTab) : drop;
     const hiddenFocus = (toggle.hidden && focused === toggle) ||
+      (clearHistoryBtn.hidden && focused === clearHistoryBtn) ||
       ((tabs.hidden || heading.hidden || tray.hidden) && tabs.contains(focused)) ||
       ((film.hidden || tray.hidden) && film.contains(focused)) ||
       [clear, note, expand, retry].some(b => focused === b && (b.hidden || heading.hidden || tray.hidden));
@@ -500,13 +543,13 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       meter.value = fraction;
       action.hidden = !cancellable;
     }
-    function finish(text, error = false, retry = null, label = "重试添加") {
+    function finish(text, error = false, retry = null, label = key("重试添加")) {
       if (!retry) candidates.delete(ui);
       row.dataset.error = String(error);
       setText(status, text);
       meter.hidden = true;
       action.hidden = false;
-      setText(action, msg(retry ? label : "关闭"));
+      setText(action, msg(retry ? label : key("关闭")));
       action.onclick = () => {
         if (!retry) return row.remove();
         if (action.hidden || disposed || ui.retired) return;
@@ -553,8 +596,8 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     const offline = info?.lockReleased === false || info?.lockRecovery === "offline-lock-recovery";
     const checkable = info?.receiptCheckable ?? (info?.retryable !== false);
     if (!offline && checkable) return false;
-    const state = info?.noteCommitted ? "已入库" : "提交状态待核对";
-    const instruction = offline ? "请先停止所有写入并执行离线锁恢复" : "资料库需恢复";
+    const state = info?.noteCommitted ? key("已入库") : key("提交状态待核对");
+    const instruction = offline ? key("请先停止所有写入并执行离线锁恢复") : key("资料库需恢复");
     ui.finish(msg("{0} · {1}，请勿重复投递", msg(state), msg(instruction)), true);
     if (checks.delete(ui)) render();
     return true;
@@ -566,8 +609,8 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (ui.retired) return;
     checks.set(ui, ticket);
     render();
-    const message = error.code === "VAULT_BUSY" ? "资料库忙，请稍后核对" :
-      error.details?.noteCommitted ? "已入库 · 回执待核对" : "提交状态待核对，请勿重复投递";
+    const message = error.code === "VAULT_BUSY" ? key("资料库忙，请稍后核对") :
+      error.details?.noteCommitted ? key("已入库 · 回执待核对") : key("提交状态待核对，请勿重复投递");
     ui.finish(msg(message), true, async () => {
       ui.progress(msg("正在核对入库状态"), 1, false);
       let receipt;
@@ -596,7 +639,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
         checks.delete(ui);
         if (!disposed) render();
       }
-    }, "核对入库状态");
+    }, key("核对入库状态"));
   }
 
   async function transfer(file, via, ticket, ui, controller) {
@@ -640,7 +683,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       if (signal.aborted) return ui.row.remove();
       if (info?.noteCommitted || info?.blobPublished || info?.pendingRecovery) {
         ensureRow();
-        return ui.finish(msg("{0} · 需恢复，请勿重复投递", msg(info.noteCommitted ? "已入库" : "提交状态待核对")), true);
+        return ui.finish(msg("{0} · 需恢复，请勿重复投递", msg(info.noteCommitted ? key("已入库") : key("提交状态待核对"))), true);
       }
       return ui.finish(() => errorLabel(err.code, "入库未确认，请检查图库和文件格式"), true);
     }
@@ -780,13 +823,19 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       queue.render(pills.items);
       if (history.some(item => item.sha256 === detail.sha256)) refreshHistory();
     },
-    get busy() { return uploading() || pills.busy; },
+    get busy() { return !!historyClear || uploading() || pills.busy; },
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     async checkConsumption() {
       const before = afterPrune;
       await monitor.check();
       if (visible()) return before === afterPrune ? refreshHistory() : afterPrune;
+    },
+    setHistoryClear(enabled) {
+      if (historyClearEnabled === enabled) return;
+      historyClearEnabled = enabled;
+      if (!enabled) cancelHistoryClear();
+      render();
     },
     setPrewarm(send, results = false, generation) {
       // A different pane cleared crops. Retire just cache-backed hits,
@@ -826,6 +875,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     },
     destroy() {
       disposed = true;
+      cancelHistoryClear();
       read?.abort();
       thumbs.clear();
       reconcilePrewarm();

@@ -30,7 +30,7 @@ export function compactHTML(html) {
   return html.replaceAll("\r\n", "\n").trim().replace(/>[ \t]*\n\s*</g, "><");
 }
 
-const indices = new Map(Object.keys(en).map((key, i) => [key, i]));
+const indices = new Map(Object.keys(en).map((key, i) => [key, i + 1]));
 function compileCatalog(source) {
   const rows = Object.entries(en).map(([zh, english]) => {
     if (!english || /[|~]/.test(zh + english)) throw new Error("Invalid translation: " + zh);
@@ -59,9 +59,165 @@ function compileCatalog(source) {
 // examples, template literals, expressions and substitution arguments alone.
 const quoted = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/;
 const literal = /(?<![\w$.])((?:t|msg)\(\s*|errorLabel\([\w$?.]+,\s*)"([^"\\\n]*)"(?=\s*[,)])/;
-const messages = new RegExp(quoted.source + "|" + literal.source, "g");
+const marker = /(?<![\w$.])key\(\s*"([^"\\\n]*)"\s*\)/;
+const messages = new RegExp([quoted, literal, marker].map(re => re.source).join("|"), "g");
 export function compileMessages(source) {
-  return source.replace(messages, (call, prefix, key) => indices.has(key) ? prefix + indices.get(key) : call);
+  return source.replace(messages, (call, prefix, key, marked) => {
+    if (marked === undefined) return indices.has(key) ? prefix + indices.get(key) : call;
+    if (!indices.has(marked)) throw new Error("Missing translation for key: " + marked);
+    return indices.get(marked);
+  });
+}
+
+// Scan the pinned distributions. Ignore comments, quoted text, regexes and
+// templates (including nested expressions) when matching declarations/braces.
+const regexKeywords = new Set(["return", "case", "else", "throw", "typeof", "void"]);
+
+function* tokens(source, start = 0) {
+  const token = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[\w$]+|\S/g;
+  const regex = /\/(?:\\.|[^/\\[\r\n]|\[(?:\\.|[^\]\\\r\n])*\])+\/[a-z]*/y;
+  token.lastIndex = start;
+  let previous, match;
+  while ((match = token.exec(source))) {
+    const [first] = match;
+    if (first.startsWith("//") || first.startsWith("/*")) continue;
+    let literal = false;
+    if (first === '"' || first === "'" || first === "`") {
+      literal = true;
+      let i = token.lastIndex;
+      for (; source[i] !== first; i++) {
+        if (i >= source.length || (first !== "`" && /[\r\n]/.test(source[i]))) {
+          throw new Error("Unterminated vendor string literal");
+        }
+        if (source[i] === "\\") i += source.startsWith("\r\n", i + 1) ? 2 : 1;
+        else if (first === "`" && source.startsWith("${", i)) {
+          literal = false;
+          i = braceEnd(source, i + 2) - 1;
+        }
+      }
+      token.lastIndex = i + 1;
+    } else if (first === "/" && (!previous || regexKeywords.has(previous) || "(:=,!?[;{>&|^~*%<".includes(previous))) {
+      regex.lastIndex = match.index;
+      if (!regex.test(source)) throw new Error("Unexpected vendor regex literal");
+      token.lastIndex = regex.lastIndex;
+    }
+    previous = source.slice(match.index, token.lastIndex);
+    yield { text: previous, start: match.index, end: token.lastIndex, literal };
+  }
+}
+
+function braceEnd(source, start) {
+  let depth = 1;
+  for (const { text, end } of tokens(source, start)) {
+    if (text === "{") depth++;
+    if (text === "}" && --depth === 0) return end;
+  }
+  throw new Error("Unbalanced vendor braces");
+}
+
+const DESCRIPTIONS = 117;
+export function stripDescribeCalls(source, expectedCount = DESCRIPTIONS) {
+  const stream = tokens(source);
+  let previous, kept = "", offset = 0, count = 0;
+  for (const token of stream) {
+    if (previous?.text === "." && token.text === "describe") {
+      const open = stream.next().value, arg = stream.next().value, close = stream.next().value;
+      if (open?.text !== "(" || !arg?.literal || close?.text !== ")") {
+        throw new Error("Expected a single pure string literal in .describe()");
+      }
+      kept += source.slice(offset, previous.start);
+      offset = close.end;
+      count++;
+    }
+    previous = token;
+  }
+  if (count !== expectedCount) throw new Error(`Expected ${expectedCount} .describe() calls, found ${count}`);
+  return kept + source.slice(offset);
+}
+
+export function verifyExtAppsProtocol(source) {
+  // Resolve the actual exported binding, not a date in a description or
+  // another SDK constant. Both matches must begin on executable tokens.
+  const exports = /export\s*\{[^}]*?\b(\w+)\s+as\s+LATEST_PROTOCOL_VERSION\b[^}]*\}/y;
+  const version = /var\s+(\w+)\s*=\s*"2026-01-26"\s*[,;]/y;
+  const pinned = new Set();
+  let id;
+  for (const { text, start } of tokens(source)) {
+    if (text === "export") {
+      exports.lastIndex = start;
+      id = exports.exec(source)?.[1] ?? id;
+    } else if (text === "var") {
+      version.lastIndex = start;
+      const match = version.exec(source);
+      if (match) pinned.add(match[1]);
+    }
+  }
+  if (!pinned.has(id)) {
+    throw new Error("Expected ext-apps LATEST_PROTOCOL_VERSION 2026-01-26");
+  }
+  return true;
+}
+
+export function pruneBuildSchemas2026(source) {
+  const declaration = /function\s+buildSchemas2026\s*\(\s*\)\s*\{/y;
+  const matches = [];
+  for (const { text, start } of tokens(source)) {
+    if (text !== "function") continue;
+    declaration.lastIndex = start;
+    if (declaration.test(source)) matches.push([start, declaration.lastIndex]);
+  }
+  if (matches.length !== 1) throw new Error("Expected exactly one buildSchemas2026 declaration");
+  const [[start, body]] = matches;
+  return source.slice(0, start) + 'function buildSchemas2026(){throw new Error("MCP 2026-07-28 disabled")}' +
+    source.slice(braceEnd(source, body));
+}
+
+// Only the locked Zod export forms and names are accepted. A renamed API
+// must fail the build even if no surviving import needs that symbol.
+function verifyZodExports(source, names) {
+  const expected = new Set(names);
+  const declaration = /export\s+(?:(function|const)\s+([\w$]+)|\{\s*processSchema\s+as\s+(process)\s*\})/y;
+  let inConst = false, depth = 0;
+  for (const { text, start } of tokens(source)) {
+    if (inConst) {
+      if ("({[".includes(text)) depth++;
+      if (")}]".includes(text)) depth--;
+      if (!depth && text === ",") throw new Error("Unexpected Zod export: multiple declarations");
+      if (!depth && text === ";") inConst = false;
+    }
+    if (text !== "export") continue;
+    declaration.lastIndex = start;
+    const match = declaration.exec(source);
+    if (!match || !expected.delete(match[2] ?? match[3])) {
+      throw new Error("Unexpected Zod export: " + source.slice(start, start + 60));
+    }
+    inConst = match[1] === "const";
+  }
+  if (expected.size) throw new Error("Missing Zod exports: " + [...expected].join(", "));
+}
+
+const disabled = 'const disabled = () => { throw new Error("zod json-schema disabled"); };';
+const disableExports = names => names.map(name => "export const " + name + " = disabled;").join("\n");
+export function stubToJSONSchema(source) {
+  const names = ["initializeContext", "handleUnrepresentable", "processSchema", "process", "extractDefs", "finalize"];
+  verifyZodExports(source, [...names, "createToJSONSchemaMethod", "createStandardJSONSchemaMethod"]);
+  // Reading schema["~standard"] constructs these methods even for ordinary
+  // validation. Only invoking a JSON Schema converter should fail.
+  return [disabled, "export const createToJSONSchemaMethod = () => disabled;",
+    "export const createStandardJSONSchemaMethod = () => disabled;", disableExports(names)].join("\n");
+}
+
+export function stubJSONSchemaProcessors(source) {
+  const processors = ("string number boolean bigint symbol null undefined void never any unknown date enum literal nan " +
+    "templateLiteral file success custom function transform map set array object union intersection tuple record " +
+    "nullable nonoptional default prefault catch pipe readonly promise optional lazy").split(" ").map(type => type + "Processor");
+  verifyZodExports(source, [...processors, "toJSONSchema", "allProcessors", "aggregateChecks"]);
+  // String/number/bigint getters use the real check fold and its contributors,
+  // all defined before the first JSON Schema processor in the pinned module.
+  const fold = /^export function aggregateChecks\(schema\) \{/m.exec(source);
+  if (!fold) throw new Error("Expected Zod aggregateChecks function");
+  const prefix = source.slice(0, braceEnd(source, fold.index + fold[0].length));
+  return [prefix, disabled, "export const allProcessors = {};", disableExports(["toJSONSchema", ...processors])].join("\n");
 }
 
 const hostProperty = name => /^--(?:color|font)-/.test(name);
@@ -101,9 +257,43 @@ export function appPlugin() {
   const names = cssNames(sources(".css"), sources(".mjs"));
   return {
     name: "iris-app",
-    setup({ onLoad }) {
+    setup({ onStart, onLoad, onEnd }) {
+      // Transform in the file namespace so the metafile still accounts for
+      // every byte under the original dependency path.
+      let hits;
+      onStart(() => {
+        hits = { extAppsFiles: 0, describedStripped: 0, protocolVerified: false,
+          zodStubbedFiles: 0, clientPrunedFiles: 0, buildSchemas2026Pruned: 0 };
+      });
+      onLoad({ filter: /[\\/]node_modules[\\/]@modelcontextprotocol[\\/]ext-apps[\\/]dist[\\/]src[\\/]app\.js$/ }, ({ path }) => {
+        const source = readFileSync(path, "utf8");
+        hits.protocolVerified = verifyExtAppsProtocol(source);
+        const contents = stripDescribeCalls(source);
+        hits.extAppsFiles++;
+        hits.describedStripped += DESCRIPTIONS;
+        return { loader: "js", contents };
+      });
+      onLoad({ filter: /[\\/]node_modules[\\/]zod[\\/]v4[\\/]core[\\/](to-json-schema|json-schema-processors)\.js$/ }, ({ path }) => {
+        const stub = path.endsWith("to-json-schema.js") ? stubToJSONSchema : stubJSONSchemaProcessors;
+        const contents = stub(readFileSync(path, "utf8"));
+        hits.zodStubbedFiles++;
+        return { loader: "js", contents };
+      });
+      onLoad({ filter: /[\\/]node_modules[\\/]@modelcontextprotocol[\\/]client[\\/]dist[\\/]src-[^\\/]+\.mjs$/ }, ({ path }) => {
+        const contents = pruneBuildSchemas2026(readFileSync(path, "utf8"));
+        hits.clientPrunedFiles++;
+        hits.buildSchemas2026Pruned++;
+        return { loader: "js", contents };
+      });
+      onEnd(result => {
+        if (result.errors.length) return;
+        if (hits.extAppsFiles !== 1 || hits.describedStripped !== DESCRIPTIONS || !hits.protocolVerified ||
+            hits.zodStubbedFiles !== 2 || hits.clientPrunedFiles !== 1 || hits.buildSchemas2026Pruned !== 1) {
+          throw new Error("Unexpected App vendor transform counts: " + JSON.stringify(hits));
+        }
+      });
       onLoad({ filter: /[\\/]app[\\/][^\\/]+\.(mjs|css)$/ }, ({ path }) => {
-        // Exact repository paths only; no dependency or shared module transforms.
+        // Only the repository's own App modules use the catalog and CSS rewrites.
         if (!files.has(path)) return;
         let contents = files.get(path);
         if (path.endsWith(".css")) {
@@ -164,10 +354,14 @@ async function buildApp(check) {
     format: "iife",
     target: "es2022",
     bundle: true,
+    preserveSymlinks: true, // Keep worktree dependency links relative in the metafile.
     charset: "utf8",
     write: false,
     metafile: true,
     minify: true,
+    legalComments: "none",
+    drop: ["debugger"],
+    pure: ["console.debug", "console.log", "console.warn"],
     plugins: [appPlugin()],
     sourcemap: false,
   });

@@ -1,4 +1,4 @@
-import { t } from "./i18n.mjs";
+import { key, t } from "./i18n.mjs";
 
 export const canRename = meta => meta?.["agy-iris/governance"]?.aliases === 1;
 export const isCommit = (name, args) => name === "manage" &&
@@ -140,7 +140,8 @@ export async function openFileView(app, { blobUri }) {
     }, acknowledgement, { timeout: 10000 });
     if (result.isError) throw new Error("fileView failed");
   } catch (err) {
-    throw new Error(t(err.code === -32601 ? "宿主不支持文件视图，请使用「打开原图位置」" : "打开原图失败，请使用「打开原图位置」"));
+    throw new Error(t(err.code === -32601
+      ? key("宿主不支持文件视图，请使用「打开原图位置」") : key("打开原图失败，请使用「打开原图位置」")));
   }
 }
 

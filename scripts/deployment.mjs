@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { deploymentPaths } from "../src/config.mjs";
 import { ALIASES_FILE } from "../src/conversation-aliases.mjs";
+import { HISTORY_FILE } from "../src/conversation-history.mjs";
 import { GENERATIONS_FILE, MANAGE_INPUT_SCHEMA } from "../src/governance.mjs";
 import { atomicWriteFile, syncDirectory } from "../src/shared.mjs";
 
@@ -15,7 +16,7 @@ const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "ass
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
 const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker",
   "prewarm", "operation-log", "index-query", "timestamp", "pill-source", "consumption", "governance", "conversation-aliases",
-  "crop-evidence", "cache-maintenance", "canvas-pack"];
+  "conversation-history", "crop-evidence", "cache-maintenance", "canvas-pack"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
 const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
 const appTools = [
@@ -177,7 +178,8 @@ function snapshot(root) {
         conflicts.push("unexpected entry: " + file);
         continue;
       }
-      if (["blobs", "notes", "crops", ".pending", ".uploads", "thumbs", "logs", GENERATIONS_FILE, ALIASES_FILE].includes(lower) ||
+      if (["blobs", "notes", "crops", ".pending", ".uploads", "thumbs", "logs",
+        GENERATIONS_FILE, ALIASES_FILE, HISTORY_FILE].includes(lower) ||
           lower.endsWith(".lock")) {
         conflicts.push("vault or lock: " + file);
         continue;
@@ -457,7 +459,7 @@ function checkHandshake(run, next, version, ui) {
     open._meta?.["agy-iris/prewarm"] === 1 &&
     open._meta?.["agy-iris/prewarm-result"] === 1 &&
     open._meta?.["agy-iris/delete-gen"] === 0 &&
-    isDeepStrictEqual(governance, { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 }) &&
+    isDeepStrictEqual(governance, { aliases: 1, metadata: 1, delete: 1, cacheClear: 1, historyClear: 1 }) &&
     Buffer.byteLength(JSON.stringify(open.structuredContent)) <= 512 && data?.version === version && data.appProtocol === 1 &&
     data.capabilities?.settings === true && Number.isSafeInteger(data.vaultEpoch) && data.vaultEpoch > 0 &&
     Number.isSafeInteger(data.settingsRevision) && data.settingsRevision >= 0 && !Object.hasOwn(data, "vaultDir") &&

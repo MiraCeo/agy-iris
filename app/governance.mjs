@@ -1,4 +1,4 @@
-import { bind, errorLabel, msg, setText } from "./i18n.mjs";
+import { bind, errorLabel, key, msg, setText } from "./i18n.mjs";
 import { folderName } from "./gallery.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { button, composing, el, formatBytes } from "./ui.mjs";
@@ -6,25 +6,51 @@ import { button, composing, el, formatBytes } from "./ui.mjs";
 const invalid = /[\p{Cc}\p{Bidi_Control}\u2028\u2029\ud800-\udfff]/u;
 const pathOrWildcard = /^(?:[a-zA-Z]:[\\/]|(?:\.{1,2})?[\\/]|[?*]+$)/;
 const invalidText = msg("请检查长度、空行、换行或控制字符。");
-const lockFailure = "资料库锁释放失败 · 需离线恢复";
+const lockFailure = key("资料库锁释放失败 · 需离线恢复");
 const refreshFailed = msg("已保存，详情刷新失败。请重新打开图片。");
 export const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-const sourceNames = { default: "默认值", config: "配置文件", env: "环境变量", explicit: "显式指定", legacy: "旧版资料库" };
-export const sourceLabel = source => msg(sourceNames[source] ?? "未知");
+const sourceNames = {
+  default: key("默认值"), config: key("配置文件"), env: key("环境变量"),
+  explicit: key("显式指定"), legacy: key("旧版资料库"),
+};
+export const sourceLabel = source => msg(sourceNames[source] ?? key("未知"));
+
+// Both surfaces use the same receipt. A post-commit failure must retire
+// stale cards, but must never appear to the user as a clean success.
+export async function clearSentHistory(call, scope, signal) {
+  let receipt, code;
+  try {
+    receipt = await call("manage", { action: "clearHistory", scope }, signal);
+  } catch (err) {
+    code = err.code ?? "APP_OPERATION_FAILED";
+    receipt = err.details;
+  }
+  const { clearedConversations, clearedEntries, lockReleased } = receipt ?? {};
+  const success = !code && receipt?.ok === true && receipt.action === "clearHistory" &&
+    receipt.scope === scope && receipt.changed === true &&
+    [clearedConversations, clearedEntries].every(n => Number.isSafeInteger(n) && n >= 0);
+  const committed = success || (code === "HISTORY_WRITE_FAILED" && receipt?.committed === true);
+  let error;
+  if (lockReleased === false || code === "LOCK_RECOVERY_REQUIRED" || code === "LOCK_RELEASE_FAILED") error = msg(lockFailure);
+  else if (!success) error = committed ? msg("已清空历史，但目录同步失败，请检查磁盘状态。")
+    : () => errorLabel(code, "无法清理已发历史。");
+  return { committed, error, clearedConversations, clearedEntries };
+}
 
 // Shared read-only projection. Never derive limits from the current usage,
 // and preserve a zero thumbnail budget as distinct from an unknown one.
 export function cachePolicyBlock(policy) {
   const block = el("section", "cache-policy");
   block.append(el("strong", "", msg("生效缓存上限 · 只读")));
-  for (const [key, label] of [
-    ["crops", "切片数量"], ["cropBytes", "裁切空间"], ["thumbs", "缩略图数量"], ["thumbBytes", "缩略图空间"],
+  for (const [field, label] of [
+    ["crops", key("切片数量")], ["cropBytes", key("裁切空间")],
+    ["thumbs", key("缩略图数量")], ["thumbBytes", key("缩略图空间")],
   ]) {
-    if (!policy?.[key]) continue;
-    const { limit, source } = policy[key];
+    if (!policy?.[field]) continue;
+    const { limit, source } = policy[field];
     const row = el("div");
-    const isBytes = key === "cropBytes" || key === "thumbBytes";
+    const isBytes = field === "cropBytes" || field === "thumbBytes";
     const value = isBytes ? formatBytes(limit) : String(limit);
     const amount = el("bdi", "", value);
     if (isBytes && limit >= 1024) amount.append(el("small", "", limit + " B"));
@@ -36,12 +62,12 @@ export function cachePolicyBlock(policy) {
 
 export function cacheReceipt(root, receipt, target) {
   const problem = receipt.lockReleased === false ? lockFailure :
-    receipt.partial ? "部分缓存未清理" : "缓存清理完成";
+    receipt.partial ? key("部分缓存未清理") : key("缓存清理完成");
   root.dataset.tone = receipt.lockReleased === false ? "error" : receipt.partial ? "notice" : "ok";
   root.replaceChildren(el("strong", "", msg(problem)));
-  for (const [key, label] of [["crops", "裁切缓存"], ["thumbs", "缩略图缓存"]]) {
-    if (key !== target && target !== "both") continue;
-    const data = receipt[key];
+  for (const [field, label] of [["crops", key("裁切缓存")], ["thumbs", key("缩略图缓存")]]) {
+    if (field !== target && target !== "both") continue;
+    const data = receipt[field];
     if (!data) continue;
     root.append(el("p", "", msg("{0}：清理 {1} 项，释放 {2} B", msg(label), data.cleared, data.bytesCleared)),
       el("small", "", msg("保护中 {0} · 使用中 {1} · 不安全 {2} · 失败 {3}",
@@ -145,7 +171,7 @@ export function createAliasEditor(call, notify, refresh) {
         if (signal.aborted) return;
         if (result.nodeId !== nodeId || result.label !== label) throw new Error();
         close();
-        notify?.(msg(result.lockReleased === false ? lockFailure : label ? "对话别名已保存" : "已恢复自动命名"));
+        notify?.(msg(result.lockReleased === false ? lockFailure : label ? key("对话别名已保存") : key("已恢复自动命名")));
         return refresh();
       } catch (err) {
         if (signal.aborted) return;
@@ -205,10 +231,10 @@ export async function patchMetadata(call, sha256, expectedRev, patch, signal) {
 }
 
 const metadataFields = [
-  ["userTitle", "自定义标题", 160],
-  ["summary", "摘要", 240],
-  ["tags", "标签", 48, 64],
-  ["projects", "项目", 80, 32],
+  ["userTitle", key("自定义标题"), 160],
+  ["summary", key("摘要"), 240],
+  ["tags", key("标签"), 48, 64],
+  ["projects", key("项目"), 80, 32],
 ];
 
 // Only this panel owns the draft. A capability change retires both the
@@ -285,7 +311,7 @@ export function createMetadataPanel({ call, signal, metadata, notify, onMetadata
     const cancel = el("button", "btn metadata-cancel", msg("取消"));
     const resave = Object.keys(draft).length > 0;
     if (resave) setText(status, msg("已加载最新值。请核对草稿，重新保存将覆盖对应字段。"));
-    const save = el("button", "btn primary metadata-save", msg(resave ? "重新保存" : "保存"));
+    const save = el("button", "btn primary metadata-save", msg(resave ? key("重新保存") : key("保存")));
     actions.append(reload, cancel, save);
     panel.append(form, status, actions);
     reload.hidden = true;

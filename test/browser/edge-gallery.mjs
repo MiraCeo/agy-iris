@@ -24,7 +24,7 @@ console.log(out);
 // Synthetic MCP host and generated fixtures only. Use the shipped script,
 // CSP, iframe transport, decoders and layout without opening any local file.
 function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false, provenance,
-  historyROI, model, metadataOnly, emptyVault, emptyThread }) {
+  historyROI, historyClear, model, metadataOnly, emptyVault, emptyThread }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:none";
   const colors = ["#2b628c", "#267e7a", "#df9852", "#9d685f", "#667ac6"];
@@ -86,6 +86,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
   window.emptyThread = emptyThread;
   window.modelRequests = [];
   window.settingsWrites = [];
+  window.historyClears = [];
   window.imageCalls = 0;
   window.conversation = provenance?.source.conversationId ?? "A";
   if (provenance) images[0].sha256 = provenance.sha256;
@@ -116,7 +117,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     switch (params.name) {
       case "iris_app_open": return ok({ conversationId: window.conversation, version: mismatch ? "older" : window.version,
         vaultEpoch: 1, settingsRevision: settings.revision, capabilities: { settings: true } },
-        { "agy-iris/governance": { aliases: 1, cacheClear: 1, metadata: 1, ...(canDelete && { delete: 1 }) },
+        { "agy-iris/governance": { aliases: 1, cacheClear: 1, metadata: 1, ...(canDelete && { delete: 1 }),
+          ...(historyClear && { historyClear }) },
           ...(matrix && { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1, "agy-iris/crop-gen": 1 }) });
       case "iris_app_prewarm":
         window.warm.push(a);
@@ -137,6 +139,13 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         return window.failures.push(a.action);
       }
       case "iris_app_manage": {
+        if (a.action === "clearHistory" && historyClear === 1) {
+          window.historyClears.push(a);
+          history.length = 0;
+          // Two distinct selections here, plus another conversation for a global clear.
+          return ok({ ok: true, action: "clearHistory", scope: a.scope, changed: true, revision: 2,
+            clearedConversations: aux ? 1 : 2, clearedEntries: aux ? 2 : 7 });
+        }
         const image = images.find(it => it.sha256 === a.sha256);
         if (a.action !== "patchMetadata" || !image || a.expectedRev !== (image.noteRev ?? "a".repeat(64)) || !a.patch?.userTitle)
           return window.failures.push(a);
@@ -158,6 +167,9 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         const items = Array.from({ length: a.cursor ? 2 : 100 }, (_, i) => ({
           recordedAt: date, event: i % 2 ? "overview" : "inspect", source: "app", ok: true, durationMs: 15, bytes: 6144,
         }));
+        if (!a.cursor && window.historyClears.length) {
+          items[0] = { recordedAt: date, event: "history.clear", source: "app", ok: true, durationMs: 2 };
+        }
         return ok({ items, nextCursor: a.cursor ? null : "next-page", total: 102, invalid: 0 });
       }
       case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null),
@@ -1714,6 +1726,7 @@ async function checkHistory(page, f) {
   await toggle.click();
   await rail.locator("img").first().waitFor();
   await empty(true);
+  assert.ok(await f.isHidden(".capture-history-clear"), "legacy host cannot clear sent history");
   assert.deepEqual(await rail.locator(".queue-name").allTextContents(), ["水岸 · 色彩提案 1"]);
   assert.equal(await rail.locator(".queue-region").innerText(), "2选区");
   await toggle.click();
@@ -1754,6 +1767,47 @@ async function checkHistory(page, f) {
   await toggle.waitFor();
   await empty(false);
   assert.ok(await toggle.evaluate(el => el === document.activeElement));
+}
+
+async function checkClearCurrent(page, f) {
+  const capture = f.locator("#capture"), toggle = capture.locator(".capture-history-toggle");
+  const clear = capture.getByRole("button", { name: "清空本对话", exact: true });
+  await toggle.click();
+  await capture.locator(".capture-history .queue-open").waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await capture.locator(".capture-history-foot small:visible").innerText(), "按对话保存在本地资料库，跨重启保留");
+  await noOverflow(f, ["#capture", ".capture-history-foot"]);
+  const reads = await page.evaluate(() => window.calls.consumption);
+  await clear.click();
+  await toggle.waitFor({ state: "hidden" });
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await capture.locator(".capture-history > *").count(), 0);
+  assert.ok(await capture.locator(".capture-tray").isHidden() && await clear.isHidden());
+  assert.ok(await capture.locator(".capture-drop").evaluate(el => el === document.activeElement),
+    "clearing current history must restore keyboard focus to drop zone");
+  assert.deepEqual(await page.evaluate(() => window.historyClears),
+    [{ action: "clearHistory", scope: "current", vaultEpoch: 1 }]);
+  assert.deepEqual(await page.evaluate(() => [window.calls.consumption, window.calls.updateModelContext]),
+    [reads, 0], "the receipt alone collapses history without polling or touching the draft");
+}
+
+async function checkClearAll(page, f) {
+  await f.click("#health-toggle");
+  await f.waitForSelector(".health-more:enabled");
+  const controls = f.locator("#health .health-history-clear");
+  const cell = f.locator('.health-scroll tbody td[title="history.clear"]');
+  assert.equal(await cell.count(), 0);
+  await controls.getByRole("button", { name: "清空全部已发历史", exact: true }).click();
+  await cell.waitFor();
+  assert.deepEqual(await page.evaluate(() => window.historyClears),
+    [{ action: "clearHistory", scope: "all", vaultEpoch: 1 }]);
+  assert.deepEqual(await page.evaluate(() => [window.calls.health, window.calls.logs]), [2, 2]);
+  assert.equal(await controls.locator('.clear-result[data-tone="ok"]:visible').innerText(),
+    "已发历史已清空 · 已清理 2 个对话、7 条记录。");
+  await f.selectOption(".health-event", "history.clear");
+  assert.equal(await f.locator(".health-scroll tbody tr").count(), 1);
+  assert.match(await cell.innerText(), /^清理已发历史/);
+  assert.equal(await f.innerText(".health-scroll tbody .health-result"), "成功");
 }
 
 async function openModel(f) {
@@ -1988,6 +2042,7 @@ async function checkGuide(page, f, { aux, emptyVault, emptyThread }) {
 async function checkHealthLogs(page, f) {
   await f.click("#health-toggle");
   await f.waitForSelector(".health-more:enabled");
+  assert.ok(await f.isHidden(".health-history-clear"), "legacy host cannot clear sent history");
   assert.equal(await f.innerText(".health-history h3"), "Activity log");
   assert.equal(await f.locator(".health-scroll tbody tr").count(), 100);
   await noOverflow(f, ["#health", ".health-history", ".health-scroll"]);
@@ -1995,7 +2050,10 @@ async function checkHealthLogs(page, f) {
 }
 
 try {
-  await checkRelease("1A-history", { aux: true, historyROI: { x: 12, y: 24, w: 120, h: 80 } }, checkHistory);
+  const historyROI = { x: 12, y: 24, w: 120, h: 80 };
+  await checkRelease("1A-history", { aux: true, historyROI }, checkHistory);
+  await checkRelease("0.5.2-history-current", { aux: true, historyROI, historyClear: 1 }, checkClearCurrent);
+  await checkRelease("0.5.2-history-all", { aux: false, historyClear: 1 }, checkClearAll);
   for (const model of ["direct", "single", "fold", "unsupported"]) {
     await checkRelease("2A-" + model, { aux: true, model }, checkModel);
   }

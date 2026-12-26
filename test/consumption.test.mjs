@@ -12,6 +12,7 @@ import { PillSet } from "../app/pills.mjs";
 import { executeAppTool } from "../src/app-router.mjs";
 import { tryThumbLock } from "../src/cache-maintenance.mjs";
 import { consumption, ConsumptionTracker } from "../src/consumption.mjs";
+import { HISTORY_FILE, readConversationHistory } from "../src/conversation-history.mjs";
 import { createMcpHandler, startStdioServer } from "../src/mcp-server.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
@@ -179,6 +180,58 @@ test("stdout callback and drain must both succeed; a late delivery keeps its pre
   assert.ok((await query([item()])).consumed[0] > rebound.seq);
 });
 
+test("history lock contention keeps stdout, queue credits and a local fallback until a fresh delivery persists", async t => {
+  const { ref, vault, item } = fixture(t);
+  const read = () => send(call("inspect", { paths: [ref], overview: false }, "A"));
+  const local = () => consumption.history(vault.physicalKey, "A");
+  const poll = async () => (await executeAppTool("iris_app_consumption", {
+    items: [item()], includeHistory: true, vaultDir: vault.root,
+  }, { meta: { [cid]: "A" } })).structuredContent.data;
+  const original = IrisVault.prototype.withLock;
+  let attempts = 0;
+  const busy = t.mock.method(IrisVault.prototype, "withLock", function (fn, options) {
+    if (options?.lockTimeoutMs === 50 && options.createRoot === false) {
+      attempts++;
+      throw Object.assign(new Error("busy"), { code: "VAULT_BUSY" });
+    }
+    return original.call(this, fn, options);
+  });
+  assert.equal((await read())[0].result.isError, false);
+  assert.equal(attempts, 1);
+  assert.equal(fs.existsSync(path.join(vault.root, HISTORY_FILE)), false);
+  const [first] = local();
+  assert.equal(first.persisted, false);
+  const pending = await poll();
+  assert.deepEqual(pending.consumed, [first.startedSeq]);
+  assert.deepEqual(pending.history.map(row => row.sha256), [ref]);
+  busy.mock.restore();
+  await read();
+  assert.equal(local()[0].persisted, true);
+  assert.deepEqual(consumption.history(vault.physicalKey, "A", 64, { includePersisted: false }), []);
+  assert.equal(readConversationHistory(vault.root).conversations.get("A").entries.length, 1);
+  const persisted = await poll();
+  assert.ok(persisted.consumed[0] > first.startedSeq);
+  assert.deepEqual(persisted.history.map(row => row.sha256), [ref]);
+});
+
+test("one delivered legacy batch uses one history lock and one revision for a physical vault", async t => {
+  const { ref, vault } = fixture(t);
+  const legacy = { ...init, params: { ...init.params, protocolVersion: "2025-03-26" } };
+  const requests = ["A", "B", "A"].map(id => call("inspect", { paths: [ref], overview: false }, id));
+  const lock = t.mock.method(IrisVault.prototype, "withLock");
+  const { replies, finished } = deliver([requests], writeOk, legacy);
+  await finished;
+  assert.equal(replies[0].length, requests.length);
+  assert.equal(lock.mock.calls.filter(({ arguments: [, options] }) => options?.lockTimeoutMs === 50).length, 1);
+  const disk = readConversationHistory(vault.root);
+  assert.equal(disk.revision, 1);
+  assert.equal(disk.conversations.size, 2);
+  for (const id of ["A", "B"]) {
+    assert.deepEqual(disk.conversations.get(id).entries.map(item => item.sha256), [ref]);
+    assert.deepEqual(consumption.history(vault.physicalKey, id).map(row => row.persisted), [true]);
+  }
+});
+
 test("App bridge and PillSet silently reconcile the exact stdio read, without replaying a re-added image", async t => {
   const { ref, vault } = fixture(t);
   const image = { ...vault.loadIndexRaw().items[ref], pixelOpsSupported: true };
@@ -283,9 +336,9 @@ test("history snapshots are scoped, newest by delivery then start, and do not ad
   const peer = tracker.start();
   tracker.record("other", "A", peer, [{ sha256 }]);
   const expected = [
-    { sha256: other, region: null, consumedAt: 11, startedSeq: late },
-    { sha256, region: box, consumedAt: 10, startedSeq: roi },
-    { sha256, region: null, consumedAt: 10, startedSeq: full },
+    { sha256: other, region: null, consumedAt: 11, startedSeq: late, persisted: false, clearEpoch: 0 },
+    { sha256, region: box, consumedAt: 10, startedSeq: roi, persisted: false, clearEpoch: 0 },
+    { sha256, region: null, consumedAt: 10, startedSeq: full, persisted: false, clearEpoch: 0 },
   ];
   assert.deepEqual(tracker.history("vault", null), []);
   assert.deepEqual(tracker.history("vault", "A", 0), []);
@@ -297,10 +350,76 @@ test("history snapshots are scoped, newest by delivery then start, and do not ad
 
   const pending = tracker.start();
   tracker.invalidateForSha("vault", sha256);
+  assert.equal(tracker.allows("vault", sha256, pending), false);
+  assert.equal(tracker.allows("other", sha256, pending), true);
   tracker.record("vault", "A", pending, [{ sha256 }]);
   assert.deepEqual(tracker.history("vault", "A"), [expected[0]]);
   assert.deepEqual(tracker.history("vault", "B"), []);
   assert.equal(tracker.history("other", "A")[0].startedSeq, peer);
+});
+
+test("clear floors hide late history without advancing, suppressing or deleting pending queue credits", () => {
+  let now = 0;
+  const tracker = new ConsumptionTracker(() => now);
+  const item = { sha256: "a".repeat(64) }, other = { sha256: "b".repeat(64) };
+  const first = tracker.start();
+  for (const [vault, conversation] of [["vault", "A"], ["vault", "B"], ["other", "A"]]) {
+    tracker.record(vault, conversation, first, [item]);
+  }
+  const pending = tracker.start();
+  const poll = () => tracker.query("vault", "A", [item, other]);
+  const before = poll();
+  now++;
+  tracker.clearHistory("vault", "A");
+  assert.deepEqual(poll(), before);
+  assert.deepEqual(tracker.history("vault", "A"), []);
+  assert.equal(tracker.history("vault", "B").length, 1);
+  assert.equal(tracker.allows("vault", other.sha256, pending), true);
+  tracker.record("vault", "A", pending, [other]);
+  assert.deepEqual(poll(), { ...before, consumed: [first, pending] });
+  assert.deepEqual(tracker.history("vault", "A"), []);
+
+  const next = tracker.start();
+  assert.equal(next, pending + 1);
+  tracker.record("vault", "A", next, [item], undefined, { clearEpoch: 3 });
+  assert.deepEqual(tracker.history("vault", "A").map(row => row.clearEpoch), [3]);
+  tracker.clearHistory("vault");
+  tracker.record("vault", "C", next, [other]);
+  for (const id of ["A", "B", "C"]) assert.deepEqual(tracker.history("vault", id), []);
+  assert.deepEqual(poll(), { ...before, seq: next, consumed: [next, pending] });
+  assert.deepEqual(tracker.query("vault", "C", [other]).consumed, [next]);
+  assert.equal(tracker.history("other", "A").length, 1);
+  tracker.record("vault", "C", tracker.start(), [other], undefined, { clearEpoch: 4 });
+  assert.equal(tracker.history("vault", "C")[0].clearEpoch, 4);
+  now = 45 * 60 * 1000;
+  assert.deepEqual(tracker.query("vault", "B", [item]).consumed, [null]);
+  assert.deepEqual(poll().consumed, [next, pending]);
+  now++;
+  assert.deepEqual(poll().consumed, [null, null]);
+});
+
+test("persistence marks only matching pointers, never a newer delivery, and a resend becomes a fresh fallback", () => {
+  const tracker = new ConsumptionTracker(() => 10);
+  const full = { sha256: "a".repeat(64) };
+  const crop = { ...full, region: { x: 1, y: 2, w: 3, h: 4 } };
+  const fallback = () => tracker.history("vault", "A", 64, { includePersisted: false });
+  const first = tracker.start();
+  assert.equal(tracker.record("vault", "A", first, [full, crop], undefined, { clearEpoch: 1 }), 10);
+  tracker.record("vault", "B", first, [full]);
+  tracker.markPersisted("vault", "A", [full], first);
+  assert.deepEqual(fallback().map(row => row.region), [crop.region]);
+  assert.deepEqual(tracker.history("vault", "A").map(row => row.persisted), [true, false]);
+  assert.equal(tracker.history("vault", "B")[0].persisted, false);
+  const second = tracker.start();
+  tracker.record("vault", "A", second, [full], undefined, { clearEpoch: 2 });
+  tracker.markPersisted("vault", "A", [full, crop], first);
+  assert.deepEqual(fallback(), [{ ...full, region: null, consumedAt: 10, startedSeq: second,
+    clearEpoch: 2, persisted: false }]);
+  tracker.markPersisted("vault", "A", [full], second);
+  assert.deepEqual(fallback(), []);
+  tracker.markPersisted("vault", "B", [full], second);
+  assert.equal(tracker.history("vault", "B")[0].persisted, true);
+  assert.deepEqual(tracker.query("vault", "A", [full, crop]).consumed, [second, first]);
 });
 
 test("history defaults to 64 raw entries so many crops leave room for earlier images", () => {

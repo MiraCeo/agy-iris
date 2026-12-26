@@ -14,6 +14,7 @@ const governanceEvents = new Map([
   ["metadata.patch", { ref: true }],
   ["record.delete", { ref: true, bytes: true }],
   ["cache.clear", { bytes: true }],
+  ["history.clear", {}],
 ]);
 const events = new Set(["inspect", "overview", "crop", "note", "ingest.commit", "ingest.cancel",
   "reveal", "verify", "recover", "rebuild-index", ...governanceEvents.keys()]);
@@ -183,7 +184,8 @@ export function inspectTotalBytes(rows) {
 
 export function recordResult(vault, event, started, result, error, opts = false) {
   if (!events.has(event) || error?.details?.lockReleased === false || result?.lockReleased === false) return;
-  if ((event === "metadata.patch" || event === "alias.set") && !error && result?.changed === false) return; // Zero-write no-op.
+  if ((event === "metadata.patch" || event === "alias.set" || event === "history.clear") &&
+      !error && result?.changed === false) return; // Zero-write no-op.
   const { source, ref, cached, strategy, defer = false } = typeof opts === "boolean" ? { defer: opts } : opts;
   // Governance receipts are not inspect batches. Never traverse an unrelated
   // items property or derive log fields from it after a write has committed.

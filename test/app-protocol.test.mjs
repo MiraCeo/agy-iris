@@ -17,6 +17,7 @@ import { createThumbnails, imageTitle, previewTier } from "../app/gallery.mjs";
 import { makePill } from "../app/pills.mjs";
 import { APP_TOOLS } from "../src/app-router.mjs";
 import { consumption } from "../src/consumption.mjs";
+import { HISTORY_FILE, appendConversationHistoryLocked, readConversationHistory } from "../src/conversation-history.mjs";
 import { IndexQueries } from "../src/index-query.mjs";
 import { MODEL_TOOLS, createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
@@ -175,7 +176,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.5.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.5.2", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -248,7 +249,7 @@ test("dedicated prewarm control is gated, strict, bounded and never takes a queu
   const open = (await run(app("open", {}))).result;
   assert.deepEqual(open._meta, { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1,
     "agy-iris/delete-gen": 0,
-    "agy-iris/governance": { aliases: 1, metadata: 1, delete: 1, cacheClear: 1 } });
+    "agy-iris/governance": { aliases: 1, metadata: 1, delete: 1, cacheClear: 1, historyClear: 1 } });
   assert.ok(size(open.structuredContent) <= 512 && !("vaultDir" in open.structuredContent.data));
   const spec = tools.find(t => t.name === "iris_app_prewarm");
   assert.equal(spec.name, "iris_app_prewarm");
@@ -446,6 +447,37 @@ test("App history returns the latest 64 raw reads before per-image grouping", as
   assert.equal(history.at(-1).region, null);
 });
 
+test("consumption fits whole newest history rows into 256 KiB including escaped titles, id, meta and record checks", async t => {
+  const { vault, run, ingest } = setup(t);
+  const { sha256 } = ingest(64);
+  const conversationId = '"'.repeat(4096);
+  const items = Array.from({ length: 64 }, (_, x) => ({ sha256, region: { x, y: 0, w: 1, h: 1 } }));
+  vault.withLock(() => appendConversationHistoryLocked(vault.root, [{
+    conversationId, items: items.map((row, i) => ({ ...row, consumedAt: i })), capturedClearEpoch: 0,
+  }]));
+  const index = vault.loadIndexRaw();
+  const poll = async title => {
+    index.items[sha256].userTitle = title;
+    fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+    const reply = await run(tool('猫"'.repeat(2000), "iris_app_consumption", {
+      items: items.slice(0, 8), checkRecords: true, includeHistory: true,
+    }, conversationId));
+    const { ok, data, error } = reply.result.structuredContent;
+    assert.equal(ok, true, JSON.stringify(error));
+    assert.ok(size(reply) <= 256 * 1024 - 512);
+    assert.equal(data.deleteGen, 0);
+    assert.equal(data.recordIds.length, 8);
+    assert.ok(data.recordIds.every(id => /^[a-f0-9]{64}$/.test(id)));
+    assert.deepEqual(data.consumed, Array(8).fill(null));
+    assert.ok(data.history.every((row, i) => row.userTitle === title && row.region.x === 63 - i));
+    return data.history;
+  };
+  const rows = await poll('标题"🙂'.repeat(1000));
+  assert.ok(rows.length > 0 && rows.length < 64);
+  assert.deepEqual(await poll("猫".repeat(100000)), []);
+  assert.equal(readConversationHistory(vault.root).conversations.get(conversationId).entries.length, 64);
+});
+
 test("App history reflects delivered reads, not a deleted record or a fresh import of identical bytes", async t => {
   const { call, vault, tmp } = setup(t);
   const file = path.join(tmp, "native.gif");
@@ -463,10 +495,24 @@ test("App history reflects delivered reads, not a deleted record or a fresh impo
   assert.equal(rows[0].pillNameHint, null);
   assert.equal(rows[0].pixelOpsSupported, false);
   assert.equal(rows[0].browserPreviewEligible, true);
+  assert.equal(readConversationHistory(vault.root).conversations.get("A").entries[0].sha256, sha256);
   const target = { sha256, vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a" };
   const { confirmToken, noteRev } = await call("manage", { ...target, action: "previewDelete" });
+  // A transient failure during intent cleanup gets another chance after
+  // releasing the thumbnail lock, but never outside the vault lock.
+  const rename = fs.renameSync, publications = [];
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === path.join(vault.root, HISTORY_FILE)) {
+      const thumbs = fs.existsSync(path.join(vault.thumbsDir, ".cache.lock"));
+      if (thumbs) throw Object.assign(new Error(), { code: "EIO" });
+      publications.push(fs.existsSync(vault.lockPath));
+    }
+    return rename(from, to);
+  });
   const deleted = await call("manage", { ...target, action: "confirmDelete", confirmToken, expectedRev: noteRev });
   assert.equal(deleted.deleteCommitted, true);
+  assert.deepEqual(publications, [true]);
+  assert.equal(readConversationHistory(vault.root).conversations.size, 0);
   assert.deepEqual(await history(), []);
   assert.equal(vault.ingestFile(file).sha256, sha256);
   assert.deepEqual(await history(), []);
@@ -1161,7 +1207,11 @@ test("App verify rejects locks and mutations across the yield and after the raw 
   mutate = () => fs.mkdirSync(vault.lockPath);
   await busy(verify());
   fs.rmdirSync(vault.lockPath);
-  for (const file of [vault.indexPath, blobPath, note]) {
+  const history = path.join(vault.root, HISTORY_FILE);
+  vault.withLock(() => appendConversationHistoryLocked(vault.root, [
+    { conversationId: "verify", items: [{ sha256 }], capturedClearEpoch: 0 },
+  ]));
+  for (const file of [vault.indexPath, blobPath, note, history]) {
     // In-place edits don't change the parent directory or start a writer lock.
     mutate = () => fs.utimesSync(file, 2, 2);
     await busy(verify());

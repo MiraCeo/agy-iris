@@ -23,6 +23,7 @@ export const release046Rev = "bcd4a721cbabd19104ed26c86ed2b045ab794aa6";
 export const release047Rev = "a50d89c65db46259b6a7ae2a560775a0fb23740d";
 export const release048Rev = "f1d1c8a846368be21e9f29c460d9fefedb12c943";
 export const release050Rev = "388657c42ece691e9e8d5adae604ac2472d5d7df";
+export const release051Rev = "6a71f77ba35d5f6823c2eeb464f8367bcf8caa80";
 export const release050Files = [...release041Files, "src/canvas-pack.mjs"];
 export const upgradeCases = [
   { version: "0.3.2", rev: release032Rev, load: release032 },
@@ -42,6 +43,8 @@ export const upgradeCases = [
     historicalInstaller(t, tmp, vault, release048Rev, release041Files, options) },
   { version: "0.5.0", rev: release050Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release050Rev, release050Files, options) },
+  { version: "0.5.1", rev: release051Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release051Rev, release050Files, options) },
 ];
 
 const read = file => fs.readFileSync(file);
@@ -93,7 +96,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
   }
   const edit = archive(2100), untouched = archive(23, previous !== "0.3.2"), remove = archive(25);
   const vault = new IrisVault(vaultDir);
-  for (const name of ["conversation-aliases.json", ".iris-generations.json"]) {
+  for (const name of ["conversation-aliases.json", "conversation-history.json", ".iris-generations.json"]) {
     assert.equal(fs.existsSync(path.join(vaultDir, name)), false);
   }
   const before = snapshot(vaultDir);
@@ -115,7 +118,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.5.1");
+  assert.equal(version, "0.5.2");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });
@@ -151,8 +154,14 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
   assert.equal(await observation(), "unverified");
   const batch = await rpc("crop", { ref: edit.sha256, boxes: [region] }, { deferBatch: true });
   assert.equal(batch.finish().result.isError, false);
-  batch.confirmDelivery();
+  await batch.confirmDelivery();
   batch.log();
+  const history = () => app("consumption", { items: [], includeHistory: true });
+  assert.deepEqual((await history()).history.map(({ sha256, region }) => ({ sha256, region })), [{ sha256: edit.sha256, region }]);
+  assert.deepEqual(await manage("clearHistory", { scope: "current" }), {
+    ok: true, action: "clearHistory", scope: "current", changed: true, clearedConversations: 1, clearedEntries: 1, revision: 2,
+  });
+  assert.deepEqual((await history()).history, []);
   assert.equal(await observation(), "covered");
   const changed = vault.loadNoteDoc(edit.sha256);
   assert.equal(changed.summary, patch.summary);

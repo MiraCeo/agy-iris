@@ -1,4 +1,4 @@
-import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
+import { bind, errorLabel, key, msg, setText, t } from "./i18n.mjs";
 import { albumGroup, createThumbnails, folderCard, folderName, imageCard } from "./gallery.mjs";
 import { createAliasEditor } from "./governance.mjs";
 import { createDesktop } from "./desktop.mjs";
@@ -6,20 +6,20 @@ import { dismissPreview } from "./hover-preview.mjs";
 import { scrollState } from "./scroll-state.mjs";
 import { composing as isComposing, el, icon } from "./ui.mjs";
 
-const root = { kind: "root", name: "资料库" };
-const CURRENT = { kind: "current", name: "当前对话" };
+const root = { kind: "root", name: key("资料库") };
+const CURRENT = { kind: "current", name: key("当前对话") };
 // A server-issued conversation (even one marked current) can be a project
 // intersection. Never reinterpret its id or infer a parent for CURRENT.
 const issued = ({ nodeId, name, nameKey, nameMs, kind, alias }) => ({ kind: "issued", type: kind, nodeId, name, nameKey, nameMs, alias });
 const nodeName = node => node.kind === "issued" ? folderName(node) : t(node.name);
-const groups = { projects: "项目", conversations: "对话", unlinked: "未关联对话" };
+const groups = { projects: key("项目"), conversations: key("对话"), unlinked: key("未关联对话") };
 const filters = ["project", "client", "tag", "noteStatus"];
 const imageFields = {
-  lastSeenAt: "最近更新", firstSeenAt: "入库时间", fileMtime: "文件修改时间",
-  bytes: "文件大小", name: "名称", pixels: "分辨率",
+  lastSeenAt: key("最近更新"), firstSeenAt: key("入库时间"), fileMtime: key("文件修改时间"),
+  bytes: key("文件大小"), name: key("名称"), pixels: key("分辨率"),
 };
-const folderFields = { activity: "最近活跃", count: "图片数量", name: "名称" };
-const dateFields = { firstSeenAt: "入库时间", fileMtime: "修改时间" };
+const folderFields = { activity: key("最近活跃"), count: key("图片数量"), name: key("名称") };
+const dateFields = { firstSeenAt: key("入库时间"), fileMtime: key("修改时间") };
 const page = () => ({ stack: [{ offset: 0, before: 0 }] });
 const pages = album => album ? { images: page() } : { images: page(), folders: page() };
 const searchState = album => ({
@@ -145,15 +145,15 @@ export function createGallery(options) {
     pressed("local", !world);
     pressed("world", world);
     setText(get("local"), msg(current() || browseNode?.type === "conversation"
-      ? "此对话" : browseNode?.type === "project" ? "此项目" : "此目录"));
+      ? key("此对话") : browseNode?.type === "project" ? key("此项目") : key("此目录")));
     bind(search, "placeholder", world || album() ? msg("搜索全部图片") : current() ? msg("搜索当前对话")
       : browseNode.kind === "root" ? msg("搜索文件夹、对话 ID 或图片") : msg("搜索“{0}”", () => nodeName(browseNode)));
     deep.disabled = !state.draft;
     deep.checked = state.deep;
     get("run-search").hidden = !state.deep && state.draft === query;
-    setText(get("run-search"), msg(state.draft === query ? "搜索" : "按 Enter 搜索"));
+    setText(get("run-search"), msg(state.draft === query ? key("搜索") : key("按 Enter 搜索")));
     const fields = groupBy === "date" ? dateFields : view() === "folders" ? folderFields : inThread()
-      ? { ...imageFields, conversationActivity: "本对话最近记录" } : imageFields;
+      ? { ...imageFields, conversationActivity: key("本对话最近记录") } : imageFields;
     const activeSort = sorting();
     if (!album() && !Object.hasOwn(fields, activeSort.sortBy)) activeSort.sortBy = "lastSeenAt";
     sort.replaceChildren(...Object.entries(fields).map(([key, label]) => {
@@ -164,7 +164,7 @@ export function createGallery(options) {
     sort.value = activeSort.sortBy;
     const asc = activeSort.order === "asc";
     order.textContent = asc ? "↑" : "↓";
-    const instruction = msg(asc ? "升序 · 切换到降序" : "降序 · 切换到升序");
+    const instruction = msg(asc ? key("升序 · 切换到降序") : key("降序 · 切换到升序"));
     bind(order, "title", instruction);
     bind(order, "aria-label", instruction);
     get("back").disabled = !folders.backStack.length;
@@ -304,7 +304,7 @@ export function createGallery(options) {
     for (const forward of [false, true]) {
       const btn = el("button", "btn icon-only");
       btn.append(icon(forward ? "chevron-right" : "chevron-left"));
-      const label = msg(forward ? "下一页文件夹" : "上一页文件夹");
+      const label = msg(forward ? key("下一页文件夹") : key("上一页文件夹"));
       bind(btn, "title", label);
       bind(btn, "aria-label", label);
       btn.disabled = forward ? cursor.next == null : cursor.stack.length === 1;
@@ -408,22 +408,22 @@ export function createGallery(options) {
     previous.disabled = !hasPrevious;
     previous.hidden = continued && !hasPrevious;
     more.disabled = cursor.next == null;
-    setText(more, msg(continued ? "继续检查" : "下一页"));
+    setText(more, msg(continued ? key("继续检查") : key("下一页")));
     more.append(icon("chevron-right"));
     if (data.items.length) return;
     if (current() && !state.world && !linked) {
-      message("尚未关联对话", "可返回资料库浏览历史图片", () => go([root]), "返回资料库");
+      message(key("尚未关联对话"), key("可返回资料库浏览历史图片"), () => go([root]), key("返回资料库"));
     } else if (state.deep && before) {
-      message("检查完成", "后续没有更多匹配图片。");
+      message(key("检查完成"), key("后续没有更多匹配图片。"));
     } else if (state.query && local() && !state.world) {
-      message("此范围没有匹配的图片", "保留关键词，扩大搜索范围。", () => changeScope(true), "搜索全部图片");
+      message(key("此范围没有匹配的图片"), key("保留关键词，扩大搜索范围。"), () => changeScope(true), key("搜索全部图片"));
     } else if (state.query || Object.keys(state.filters).length) {
-      message("没有匹配的图片", "尝试其他关键词，或清除当前筛选条件。", reset, "清除筛选");
+      message(key("没有匹配的图片"), key("尝试其他关键词，或清除当前筛选条件。"), reset, key("清除筛选"));
     } else if (current()) {
-      message("当前对话还没有图片", "拖入图片或粘贴截图即可添加");
+      message(key("当前对话还没有图片"), key("拖入图片或粘贴截图即可添加"));
     } else if (type === "folders" && unresolved) {
-      message("没有可进入的目录", "总览包含无法解析笔记的原件。", () => switchTab(true), "总览");
-    } else message("这里还没有图片", "在对话辅栏投递图片，或使用 iris_inspect 归档本地原件。");
+      message(key("没有可进入的目录"), key("总览包含无法解析笔记的原件。"), () => switchTab(true), key("总览"));
+    } else message(key("这里还没有图片"), key("在对话辅栏投递图片，或使用 iris_inspect 归档本地原件。"));
   }
 
   function invalidate(nextRead) {
@@ -525,8 +525,8 @@ export function createGallery(options) {
       }
       clearResults();
       if (options.hostUnconfirmed?.()) {
-        message("尚未确认当前对话", "请重新确认对话后再浏览图库。", () => refresh(true), "重新确认");
-      } else message("无法读取图库", () => errorLabel(err.code, "请检查资料库连接后重试。"), () => refresh(true), "重新加载");
+        message(key("尚未确认当前对话"), key("请重新确认对话后再浏览图库。"), () => refresh(true), key("重新确认"));
+      } else message(key("无法读取图库"), () => errorLabel(err.code, "请检查资料库连接后重试。"), () => refresh(true), key("重新加载"));
     } finally {
       if (signal === listing?.signal) {
         listing = resume = undefined;

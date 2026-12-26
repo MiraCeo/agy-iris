@@ -1,6 +1,6 @@
 import { resolvePillName } from "../src/pill-source.mjs";
 import { timestamp } from "../src/timestamp.mjs";
-import { t } from "./i18n.mjs";
+import { key, t } from "./i18n.mjs";
 
 export { classifyPlaceholder, resolvePillName } from "../src/pill-source.mjs";
 
@@ -40,7 +40,7 @@ export function formatPlaceholder(item, options = {}) {
   const { nameKind, title } = resolvePillName(item);
   if (nameKind === "name" || nameKind === "sha") return title;
   const { showDimensions = true } = options;
-  const source = t(nameKind === "screenshot" ? "截图" : "剪贴板");
+  const source = t(nameKind === "screenshot" ? key("截图") : key("剪贴板"));
   const when = formatLabelTime(resolveLabelTime(item), { showSeconds: options.showSeconds ?? getShowSeconds() });
   const label = source + (when ? " " + when : "");
   if (!showDimensions) return label;

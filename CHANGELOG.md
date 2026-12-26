@@ -2,6 +2,18 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2] - 2026-12-26
+
+### Added
+
+- **Local sent history (Route A):** After confirmed delivery, IRIS saves per-conversation references to whole images and regions in the vault’s optional `conversation-history.json`. Up to 64 distinct entries per conversation and 256 conversations fit within a 4 MiB limit. Restarting restores history, not queue receipts. The file stores neither image bytes nor chat messages.
+- **Clear sent history:** With `historyClear: 1`, **Clear this chat** in the side pane and **Clear all sent history** in Health & Log call the App-only `clearHistory` action with scope `current` or `all`. Both prevent earlier in-flight reads from restoring cleared entries. The `history.clear` log event omits conversation IDs and image references. Clearing history leaves drafts, originals, notes and caches intact.
+
+### Changed
+
+- **Smaller App bundle (Tier 2):** Build-time pruning of unused MCP SDK and Zod code reduced the single-file App from **471.97 KiB to 427.6 KiB**. The integrated bundle with shared receipt validation, focus recovery and bilingual recovery messages is **428.33 KiB**, below the **436 KiB** regression cap. Runtime validation and dependency versions are unchanged.
+- **Verification and upgrades:** Read-only `verify` warns on malformed history (`HISTORY_INVALID`) without rewriting it. Only an explicit vault-wide clear can reset a malformed regular file. Deployment includes the new history module, checks all five governance capabilities and protects the history file. Upgrade tests now include v0.5.1 without a Vault v1 migration.
+
 ## [0.5.1] - 2026-12-26
 
 ### Changed
@@ -305,6 +317,7 @@ First public open-source release, licensed under [MIT](LICENSE).
 
 - Serialized vault writes with a lock and provided `verify` and `rebuild-index` for non-destructive checks and recovery.
 
+[0.5.2]: https://github.com/MiraCeo/agy-iris/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MiraCeo/agy-iris/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MiraCeo/agy-iris/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/MiraCeo/agy-iris/compare/v0.4.7...v0.4.8

@@ -32,7 +32,6 @@ const paths = {
   search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Zm-2 5.5 5 5",
   grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   list: "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12",
-  filter: "M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z",
   play: "M6 4l14 8-14 8Z",
   check: "m5 12 5 5 9-10",
   sort: "M4 5h11M4 11h8M4 17h5m9-7v11m-4-4 4 4 4-4",
