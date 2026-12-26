@@ -145,7 +145,7 @@ export async function openFileView(app, { blobUri }) {
 }
 
 const MiB = 1024 * 1024;
-const limits = { thumb: MiB / 2, original: 4 * MiB, preview: 20 * MiB, region: 16 * MiB };
+const limits = { thumb: MiB / 2, original: 4 * MiB, preview: 20 * MiB, region: 16 * MiB, model: 20 * MiB };
 export async function readImage(call, request, signal) {
   const chunks = [];
   let first, offset = 0;
@@ -159,6 +159,9 @@ export async function readImage(call, request, signal) {
         meta.totalBytes !== first.totalBytes || meta.mimeType !== first.mimeType ||
         !/^image\/(png|jpeg|webp|gif|bmp)$/.test(meta.mimeType) ||
         typeof base64 !== "string" || base64.length > 699052) throw new Error(t("图像分片信息无效"));
+    if (meta.tier === "model" && meta.totalBytes === 0 && meta.eof === true && base64 === "") {
+      return { blob: null, ...first };
+    }
     const raw = atob(base64);
     if (!raw.length || raw.length > MiB / 2 || meta.bytes !== raw.length || meta.nextOffset !== offset + raw.length ||
         meta.nextOffset > meta.totalBytes || meta.eof !== (meta.nextOffset === meta.totalBytes)) {

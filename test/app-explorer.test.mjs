@@ -1976,7 +1976,16 @@ for (const aux of [false, true]) {
 }
 
 test("aux history never redirects selection or watermark; a genuine A → B → A resets the explorer and cancels the older list", async t => {
-  const { n, lists, updates, reads, cancelled, change, barriers } = await mountApp(t, { aux: true });
+  const reads = [], history = [];
+  const { n, lists, updates, cancelled, change, barriers } = await mountApp(t, { aux: true, server: {
+    version: "0.4.8",
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_consumption") (args.includeHistory ? history : reads).push({
+        host: result._meta["antigravity.google/conversation_id"], items: args.items,
+      });
+      return result;
+    },
+  } });
   assert.equal(lists.at(-1).scope, "conversation");
   await n.up.onclick();
   const folder = find(n.images, "tile-open");
@@ -1986,6 +1995,7 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   assert.equal(n["send-hint"], undefined);
   assert.deepEqual(lists.slice(-3).map(req => req.nodeId), [undefined, "p", "pc"]);
   assert.ok(lists.every(req => !Object.hasOwn(req, "conversationId")));
+  assert.deepEqual(history, [{ host: "A", items: [] }]);
   assert.deepEqual([updates.length, reads.length], [0, 0]);
   const card = find(n.images, "tile-queue");
   selectCard(n.images);
@@ -2016,6 +2026,8 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   assert.equal(n.folders.attributes["aria-pressed"], "true");
   assert.equal(n.home.disabled, true);
   assert.ok(reads.every(read => read.host === "A"));
+  assert.ok(history.some(read => read.host === "B"));
+  assert.equal(history.at(-1).host, "A");
   assert.equal(updates.length, 1, "host switches must not replay the draft");
 });
 

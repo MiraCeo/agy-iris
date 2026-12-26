@@ -7,8 +7,8 @@ import { appIndex } from "./app-catalog.mjs";
 import { THUMB_RE, tryThumbLock } from "./cache-maintenance.mjs";
 import { readGenerations } from "./governance.mjs";
 import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
-import { planAppScale, saveCacheBytes, validCache } from "./imaging.mjs";
-import { checkNode, sourceFileIdentity } from "./shared.mjs";
+import { fitsDirect, planAppScale, planOverviewArtifact, saveCacheBytes, validCache } from "./imaging.mjs";
+import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, TRANSIENT_FS_CODES, checkNode, sourceFileIdentity } from "./shared.mjs";
 
 export { nativePreviewEligible, tryThumbLock };
 
@@ -347,6 +347,65 @@ async function original(file, { bytes, sha256 }, offset, maxBytes, signal) {
   return { chunk, totalBytes: bytes };
 }
 
+// Only project display geometry. The artifact (including its cache basename
+// and strip coordinates) stays inside the renderer.
+export function modelViewFor(item, artifact) {
+  const renderedSize = { width: item.width, height: item.height };
+  if (!artifact) return {
+    strategy: "unsupported", layout: "unsupported", ruler: false, strips: 0, renderedSize,
+    maxNoteLevel: "overview", pixelExact: false, cached: false,
+    pixelOpsSupported: false, browserPreviewEligible: nativePreviewEligible(item),
+  };
+  const { plan, width, height } = artifact;
+  if (plan.directBlob) {
+    const pixelExact = fitsDirect(item);
+    return {
+      strategy: "direct", layout: "single", ruler: false, strips: 1, renderedSize, scale: { p: 1, q: 1 },
+      maxNoteLevel: pixelExact ? "verified-1:1" : "overview", pixelExact, cached: false, pixelOpsSupported: true,
+    };
+  }
+  return {
+    strategy: plan.layout, layout: plan.layout, scaleStrategy: plan.strategy,
+    ruler: Boolean(plan.ruler), strips: plan.layout === "fold" ? plan.foldCount : 1,
+    renderedSize: { width, height },
+    scale: plan.layout === "single" && plan.ratio ? { ...plan.ratio } : { p: 1, q: 1 },
+    maxNoteLevel: "overview", pixelExact: false, cached: false, pixelOpsSupported: true,
+  };
+}
+
+// No writer lock: a peer can evict or replace the PNG during validation.
+// Only serve a range from the same file, otherwise fall back to the worker.
+function readModelCache(vault, artifact, offset, maxBytes) {
+  const file = path.join(vault.cropsDir, artifact.name);
+  try {
+    const before = fs.lstatSync(vault.absPath(file), { bigint: true, throwIfNoEntry: false });
+    if (!before?.isFile() || before.nlink !== 1n || !validCache(vault, file, artifact.width, artifact.height)) return;
+    const fd = fs.openSync(file, "r");
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino ||
+          opened.size !== before.size || opened.mtimeNs !== before.mtimeNs ||
+          opened.ctimeNs !== before.ctimeNs || opened.nlink !== 1n) return;
+      const totalBytes = Number(opened.size);
+      if (offset > totalBytes) throw failure("INVALID_PARAMS");
+      const chunk = Buffer.allocUnsafe(Math.min(maxBytes, totalBytes - offset));
+      for (let pos = 0; pos < chunk.length;) {
+        const n = fs.readSync(fd, chunk, pos, chunk.length - pos, offset + pos);
+        if (!n) return;
+        pos += n;
+      }
+      const after = fs.fstatSync(fd, { bigint: true });
+      if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+          after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || after.nlink !== 1n) return;
+      return { chunk, totalBytes };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT" && !TRANSIENT_FS_CODES.has(err.code)) throw err;
+  }
+}
+
 function planImage(item, tier, region) {
   if (tier === "region") {
     const { x, y, w, h } = region ?? {};
@@ -355,6 +414,13 @@ function planImage(item, tier, region) {
     return { region: { x, y, w, h }, scale: { p: 1, q: 1 }, renderedSize: { width: w, height: h } };
   }
   if (region !== undefined) throw failure("INVALID_PARAMS");
+  if (tier === "model") {
+    const artifact = !pixelOpsSupported(item) ? null
+      : fitsDirect(item) ? planOverviewArtifact(item, { ruler: false, maxSide: ANTIGRAVITY_LOSSLESS_MAX_SIDE })
+      : planOverviewArtifact(item);
+    const modelView = modelViewFor(item, artifact);
+    return { artifact, modelView, renderedSize: modelView.renderedSize, scale: modelView.scale ?? { p: 1, q: 1 } };
+  }
   return planAppScale(item, tier === "thumb" ? 320 : tier === "preview" ? 2000 : Infinity);
 }
 
@@ -362,7 +428,7 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
   signal, acceptedThumbGen, acceptedDeleteGen) {
   signal?.throwIfAborted();
   if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
-      !["thumb", "preview", "original", "region"].includes(tier) ||
+      !["thumb", "preview", "original", "region", "model"].includes(tier) ||
       !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(maxBytes) ||
       maxBytes < 1 || maxBytes > MAX_CHUNK) throw failure("INVALID_PARAMS");
   let item = appIndex(vault).items[sha256];
@@ -376,12 +442,19 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
   const thumbGen = tier === "thumb" ? acceptedThumbGen ?? readGenerations(vault.root).thumbGen : undefined;
   if (needsImageProbe(item)) item = { ...item, ...await probeAppImage(vault, item, signal) };
   signal?.throwIfAborted();
-  const plan = planImage(item, tier, region);
+  const { artifact, ...plan } = planImage(item, tier, region);
+  let mimeType = tier === "original" ? item.mimeType : "image/png";
   let chunk, totalBytes;
   if (tier === "original") {
     ({ chunk, totalBytes } = await original(file, item, offset, maxBytes, signal));
+  } else if (tier === "model" && (!artifact || artifact.plan.directBlob)) {
+    if (offset > 0) throw failure("INVALID_PARAMS");
+    // The viewer already owns the original. No second image transfer.
+    mimeType = item.mimeType || "image/png";
+    chunk = Buffer.alloc(0);
+    offset = totalBytes = 0;
   } else {
-    if (!pixelOpsSupported(item)) {
+    if (!artifact && !pixelOpsSupported(item)) {
       // A legacy projection may only have learned about Adam7 in the worker.
       // Return the verified eligibility with the refusal; never rewrite the index.
       const { format, mimeType, width, height, bytes, exifOrientation } = item;
@@ -392,7 +465,8 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
     }
     const { width, height, format, bytes } = item;
     const expected = { sha256, width, height, format, bytes, deleteGen: pin.deleteGen };
-    const job = { root: vault.root, vaultEpoch: vault.vaultEpoch, ...pin, expected, plan, tier, offset, maxBytes };
+    const job = { root: vault.root, vaultEpoch: vault.vaultEpoch, ...pin, expected,
+      ...(artifact ? { artifact } : { plan }), tier, offset, maxBytes };
     if (tier === "thumb") {
       job.thumbGen = thumbGen;
       const key = JSON.stringify([tier, vault.physicalKey, vault.vaultEpoch, thumbGen, expected, pin.source]);
@@ -401,15 +475,19 @@ export async function getAppImage(vault, { sha256, tier, region, offset = 0, max
       chunk = png.subarray(offset, offset + maxBytes);
       totalBytes = png.length;
     } else {
-      ({ chunk, totalBytes } = await enqueue(job, signal));
+      const hit = artifact && readModelCache(vault, artifact, offset, maxBytes);
+      if (hit) {
+        if (offset === 0) await original(job.file, job.expected, 0, 0, signal);
+        plan.modelView.cached = true;
+      }
+      ({ chunk, totalBytes } = hit ?? await enqueue(job, signal));
     }
   }
   signal?.throwIfAborted();
   checkImage(vault, pin);
   const nextOffset = offset + chunk.length;
   return {
-    sha256, tier, mimeType: tier === "original" ? item.mimeType : "image/png",
-    ...plan, exifOrientation: item.exifOrientation, totalBytes, bytes: chunk.length,
+    sha256, tier, mimeType, ...plan, exifOrientation: item.exifOrientation ?? 1, totalBytes, bytes: chunk.length,
     offset, nextOffset, eof: nextOffset === totalBytes, base64: chunk.toString("base64"),
   };
 }

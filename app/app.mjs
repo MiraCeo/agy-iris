@@ -1,4 +1,4 @@
-import { errorLabel, msg, refreshBindings, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
+import { bind, errorLabel, msg, refreshBindings, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
 import { createSettings, versionNotice } from "./settings.mjs";
 import { dismissPreview, suppressPreview } from "./hover-preview.mjs";
 import { createPointer } from "./pointer.mjs";
@@ -10,7 +10,7 @@ import { createDeleteCoordinator } from "./delete.mjs";
 import { createGallery } from "./gallery.mjs";
 import { createHealth } from "./health.mjs";
 import { createViewer } from "./viewer.mjs";
-import { composing, el, icon } from "./ui.mjs";
+import { button, composing, el, icon } from "./ui.mjs";
 
 const app = new App({ name: "IRIS Vault", version: IRIS_APP_VERSION }, {}, { autoResize: false, webMcpBridge: false });
 const get = name => document.getElementById(name);
@@ -74,7 +74,7 @@ async function start() {
 function mount(aux, postNotice = null) {
   const scope = new AbortController();
   let vaultEpoch, initialSettings, aliases = false, metadata = false, canDelete = false;
-  let observedDeleteGen, appliedDeleteGen;
+  let observedDeleteGen, appliedDeleteGen, firstListEmpty;
   function reload(notice = null) {
     if (disposed) return;
     dispose();
@@ -88,6 +88,8 @@ function mount(aux, postNotice = null) {
     try {
       const data = await invoke(name, bound, abort, observe);
       (isCommit(name, args) ? scope.signal : abort).throwIfAborted();
+      // The gallery also reports zero cards on failures or unresolved folders.
+      if (name === "list") firstListEmpty ??= data.total === 0 && data.items?.length === 0 && !data.unresolvedCount;
       return data;
     } catch (err) {
       scope.signal.throwIfAborted();
@@ -139,6 +141,7 @@ function mount(aux, postNotice = null) {
       conversation: ["会话 ID 已复制", "请按 Ctrl+C 复制会话 ID"],
       shortId: ["短 ID 已复制", "请按 Ctrl+C 复制短 ID"],
       ref: ["ref= 已复制", "请按 Ctrl+C 复制 ref="],
+      modelText: ["模型提示文本已复制", "请按 Ctrl+C 复制模型提示文本"],
     }[kind === true ? "conversation" : kind || "path"];
     const origin = page, revision = pageRevision;
     try {
@@ -382,6 +385,30 @@ function mount(aux, postNotice = null) {
   const settings = createSettings({ aux, call, blocked: () => !!capture?.busy, reload, hostLocale: () => locale, notify,
     onDisplayChange: () => { refreshBindings(); gallery?.refreshDisplay?.(); },
     onBack: back, onHealth: () => navigate("health", { cache: true }), onChange: settingsChanged });
+  function showGuide(onclose) {
+    if (document.querySelector("dialog[open]")) return;
+    const guide = el("dialog", "onboarding-dialog"), panel = el("div"), tips = el("ul");
+    const header = el("header", "workspace-header"), title = msg("欢迎使用 IRIS Vault");
+    const start = el("button", "btn primary", msg("开始使用"));
+    const close = () => guide.close();
+    guide.id = guide.className;
+    bind(guide, "aria-label", title);
+    header.append(el("h2", "", title), button("x", msg("关闭"), close));
+    for (const text of [
+      msg("点击辅栏上传区、拖入或按 Ctrl+V 粘贴截图，原像素无损入库。"),
+      msg("点卡片左上角加入整图，或在详情中框选局部，按 1:1 发给模型。"),
+      msg("切换文件夹与总览，慢单击或按 F2 重命名，右键打开菜单，框选批量操作。"),
+    ]) tips.append(el("li", "", text));
+    start.autofocus = true;
+    start.onclick = close;
+    panel.append(header, tips, start);
+    guide.append(panel);
+    guide.onclick = e => { if (e.target === guide) close(); };
+    guide.onclose = () => { guide.remove(); onclose?.(); };
+    document.body.append(guide);
+    guide.showModal();
+  }
+  get("replay-guide").onclick = () => showGuide();
 
   function renderTop() {
     const locked = disposed || booting || settings.pending;
@@ -527,7 +554,7 @@ function mount(aux, postNotice = null) {
     health?.destroy();
     gallery?.destroy();
     settings.destroy();
-    for (const dialog of document.querySelectorAll(".copy-dialog")) dialog.remove();
+    for (const dialog of document.querySelectorAll(".copy-dialog, .onboarding-dialog")) dialog.remove();
     for (const id of ["query", "project", "client", "tag", "noteStatus"]) get(id).value = "";
     get("filters").hidden = true;
     get("filter-toggle").setAttribute("aria-expanded", "false");
@@ -593,8 +620,9 @@ function mount(aux, postNotice = null) {
       await opening;
       if (!disposed && pageRevision === revision && page === "viewer") view.scrollIntoView({ block: "start" });
     }
+    let hasItems;
     gallery = createGallery({ aux, call, loadImage, open, notify, aliases, metadata, edits, canDelete, deletion, confirmedHost: confirmBrowseHost,
-      onHasItems: has => capture?.setCompact?.(has),
+      onHasItems(has) { hasItems = has; capture?.setCompact?.(has); },
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
       selection: capture?.selection, toggleFull: capture?.toggleFull, setFull: capture?.setFull });
@@ -621,7 +649,12 @@ function mount(aux, postNotice = null) {
     renderPage();
     setText(get("status"), msg(aux ? "对话辅栏" : "本地资料库"));
     if (postNotice) notify(postNotice);
-    await gallery.refresh();
+    const initial = gallery.refresh(), revision = gallery.revision;
+    await initial;
+    if (!firstListEmpty || hasItems !== false || settings.onboardingDismissed !== false) return;
+    // An empty conversation in the aux pane need not mean an empty vault.
+    if (aux && (await call("list", { scope: "all", view: "images", limit: 1 }).catch(() => null))?.total !== 0) return;
+    if (!disposed && page === "gallery" && revision === gallery.revision) showGuide(settings.dismissOnboarding);
   }
 }
 start().catch(connectionFailed);

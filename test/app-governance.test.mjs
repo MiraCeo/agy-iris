@@ -14,7 +14,7 @@ import { dom, find, fire, image, mountApp, project, root, selectCard, thread } f
 import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
 for (const release of upgradeCases) {
-  test(`${release.version} vault → 0.4.7 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+  test(`${release.version} vault → 0.4.8 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
     t => upgradeVault(t, release));
 }
 

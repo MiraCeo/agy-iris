@@ -10,7 +10,8 @@ import { PNG } from "pngjs";
 import { createCaller } from "../app/bridge.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { executeAppTool } from "../src/app-router.mjs";
-import { ConsumptionTracker } from "../src/consumption.mjs";
+import { tryThumbLock } from "../src/cache-maintenance.mjs";
+import { consumption, ConsumptionTracker } from "../src/consumption.mjs";
 import { createMcpHandler, startStdioServer } from "../src/mcp-server.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
@@ -26,11 +27,14 @@ const call = (name, args, id) => ({ jsonrpc: "2.0", id: ++rpcId, method: "tools/
 
 function fixture(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-consumption-"));
-  const old = process.env.AGY_IRIS_VAULT;
+  const old = { AGY_IRIS_VAULT: process.env.AGY_IRIS_VAULT, AGY_IRIS_CONFIG: process.env.AGY_IRIS_CONFIG };
   process.env.AGY_IRIS_VAULT = path.join(tmp, "vault");
+  process.env.AGY_IRIS_CONFIG = path.join(tmp, "config.json");
   t.after(() => {
-    if (old === undefined) delete process.env.AGY_IRIS_VAULT;
-    else process.env.AGY_IRIS_VAULT = old;
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
   });
   const vault = new IrisVault(), source = path.join(tmp, "source.png");
@@ -42,7 +46,7 @@ function fixture(t) {
     assert.equal(result.structuredContent.ok, true);
     return result.structuredContent.data;
   };
-  return { ref, tmp, vault, item, query };
+  return { ref, tmp, vault, source, item, query };
 }
 
 const writeOk = (output, done) => { queueMicrotask(done); return true; };
@@ -85,7 +89,7 @@ test("inspect counts only successful rows; overview respects exact host id, argu
 });
 
 test("crop consumes only original normalized boxes, never auto-tiles, grid boxes or the full image", async t => {
-  const { ref, item, query } = fixture(t);
+  const { ref, vault, item, query } = fixture(t);
   const large = { x: 1, y: 2, w: 2100, h: 58 };
   const edge = { x: -0.4, y: 3.1, w: 13.5, h: 6.5, label: "partial" };
   const [response] = await send(call("crop", { ref, boxes: [large, edge] }, "A"));
@@ -100,6 +104,27 @@ test("crop consumes only original normalized boxes, never auto-tiles, grid boxes
   const [grid] = await send(call("crop", { ref, grid: { cols: 2, rows: 1 } }, "A"));
   const tiles = JSON.parse(grid.result.content[0].text).crops.map(({ region }) => item(region));
   assert.deepEqual((await query([...items, ...tiles])).consumed, [...consumed, null, null]);
+  assert.deepEqual(consumption.history(vault.physicalKey, "A").map(row => row.region),
+    [large, { x: 0, y: 3, w: 14, h: 7 }]);
+});
+
+test("history checks the original stdio source even after a peer deletes and re-imports the same bytes", async t => {
+  const { ref, vault, source } = fixture(t);
+  const read = () => send(call("inspect", { paths: [ref], overview: false }, "A"));
+  const history = () => consumption.history(vault.physicalKey, "A");
+  await read();
+  const [original] = history();
+  assert.equal(original.sha256, ref);
+  // Bypass local invalidation, just as a delete in another process would.
+  const writer = new IrisVault(vault.root);
+  const { noteRev, blobIdentity } = writer.readDeleteTarget(ref);
+  const result = writer.withLock(() => tryThumbLock(writer, () =>
+    writer.deleteLocked({ sha256: ref, expectedRev: noteRev, blobIdentity })));
+  assert.equal(result.deleteCommitted, true);
+  assert.equal(writer.ingestFile(source).sha256, ref);
+  assert.deepEqual(history(), []);
+  await read();
+  assert.ok(history()[0].startedSeq > original.startedSeq);
 });
 
 test("no App, index, note, unscoped, failed or non-stdio model call marks an item consumed", async t => {
@@ -122,7 +147,8 @@ test("no App, index, note, unscoped, failed or non-stdio model call marks an ite
 });
 
 test("stdout callback and drain must both succeed; a late delivery keeps its pre-reattachment start sequence", async t => {
-  const { ref, item, query } = fixture(t);
+  const { ref, vault, item, query } = fixture(t);
+  const history = () => consumption.history(vault.physicalKey, "A");
   const request = call("inspect", { paths: [ref], overview: false }, "A");
   const initial = await query([]);
   let callback;
@@ -136,9 +162,11 @@ test("stdout callback and drain must both succeed; a late delivery keeps its pre
   callback();
   await tick();
   assert.deepEqual((await query([item()])).consumed, [null]);
+  assert.deepEqual(history(), []);
   output.emit("drain");
   await finished;
   assert.deepEqual((await query([item()])).consumed, [pending.seq]);
+  assert.equal(history()[0].startedSeq, pending.seq);
   const legacy = { ...init, params: { ...init.params, protocolVersion: "2025-03-26" } };
   await deliver([[request]], writeOk, legacy).finished;
   assert.ok((await query([item()])).consumed[0] > rebound.seq);
@@ -233,6 +261,41 @@ test("failed review of inspect, overview or crop and failed stdout never publish
   assert.deepEqual((await query([item(), item(box)])).consumed, [null, null]);
 });
 
+test("history snapshots are scoped, newest by delivery then start, and do not advance the fence", () => {
+  let now = 10;
+  const tracker = new ConsumptionTracker(() => now);
+  const sha256 = "a".repeat(64), other = "b".repeat(64);
+  const box = { x: 1, y: 2, w: 3, h: 4 }, region = { ...box, label: "private" };
+  const late = tracker.start(), full = tracker.start(), roi = tracker.start();
+  tracker.record("vault", "A", full, [{ sha256 }]);
+  tracker.record("vault", "A", roi, [{ sha256, region }]);
+  region.x = 99;
+  now++;
+  tracker.record("vault", "A", late, [{ sha256 }, { sha256: other }]);
+  tracker.record("vault", "B", tracker.start(), [{ sha256 }]);
+  const peer = tracker.start();
+  tracker.record("other", "A", peer, [{ sha256 }]);
+  const expected = [
+    { sha256: other, region: null, consumedAt: 11, startedSeq: late },
+    { sha256, region: box, consumedAt: 10, startedSeq: roi },
+    { sha256, region: null, consumedAt: 10, startedSeq: full },
+  ];
+  assert.deepEqual(tracker.history("vault", null), []);
+  assert.deepEqual(tracker.history("vault", "A", 0), []);
+  const recent = tracker.history("vault", "A", 2);
+  assert.deepEqual(recent, expected.slice(0, 2));
+  recent[1].region.y = 99;
+  assert.deepEqual(tracker.history("vault", "A"), expected);
+  assert.equal(tracker.start(), peer + 1);
+
+  const pending = tracker.start();
+  tracker.invalidateForSha("vault", sha256);
+  tracker.record("vault", "A", pending, [{ sha256 }]);
+  assert.deepEqual(tracker.history("vault", "A"), [expected[0]]);
+  assert.deepEqual(tracker.history("vault", "B"), []);
+  assert.equal(tracker.history("other", "A")[0].startedSeq, peer);
+});
+
 test("4096-entry LRU, absolute 45-minute TTL, out-of-order deliveries and process epochs", () => {
   let now = 0;
   const tracker = new ConsumptionTracker(() => now);
@@ -242,11 +305,13 @@ test("4096-entry LRU, absolute 45-minute TTL, out-of-order deliveries and proces
   tracker.record("vault", "A", second, Array.from({ length: 4096 }, (_, i) => item(i)));
   tracker.record("vault", "A", first, [item(0)]);
   assert.deepEqual(read(0).consumed, [second]);
+  assert.equal(tracker.history("vault", "A").length, 20);
   tracker.record("vault", "A", tracker.start(), [item(4096)]);
   assert.deepEqual(read(0, 1, 2).consumed, [second, null, second]);
   now = 45 * 60 * 1000 - 1;
   assert.deepEqual(read(0).consumed, [second]);
   now++;
+  assert.deepEqual(tracker.history("vault", "A"), []);
   assert.deepEqual(read(0).consumed, [null]);
   tracker.record("vault", "A", tracker.start(), [item(0)]);
   now++;

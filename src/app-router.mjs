@@ -76,10 +76,11 @@ export const APP_TOOLS = [
     vaultDir: { ...string, pattern: "\\S" }, createIfMissing: { type: "boolean" },
     locale: choice("auto", "zh", "en"), hoverDwellMs: { type: "integer", enum: [0, 200, 400, 800] },
     gridSizeGlobal: choice(...gridSizes), gridSizeAux: choice(...gridSizes), showSeconds: { type: "boolean" },
+    onboardingDismissed: { type: "boolean" },
   }, ["action"]), false),
   tool("consumption", "Check delivered image and selection reads in this conversation.", object({
     vaultDir: { ...string, pattern: "\\S" },
-    checkRecords: { type: "boolean" },
+    checkRecords: { type: "boolean" }, includeHistory: { type: "boolean" },
     items: { type: "array", minItems: 0, maxItems: 8, items: object({
       sha256: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
       region: { ...selection, type: ["object", "null"] },
@@ -98,7 +99,7 @@ export const APP_TOOLS = [
     sha256, obsOffset: offset, obsLimit: integer(1, 100),
   }, ["sha256"])),
   tool("image", "Read a bounded image chunk.", object({
-    sha256, tier: choice("thumb", "preview", "original", "region"), region, offset,
+    sha256, tier: choice("thumb", "preview", "original", "region", "model"), region, offset,
     maxBytes: { ...integer(1, 524288), default: 524288 },
   }, ["sha256", "tier"])),
   tool("ingest_begin", "Reserve a lossless upload.", object({
@@ -751,6 +752,7 @@ function settings(args, options) {
     cachePolicy: resolveCachePolicy(options),
     locale: result.locale, hoverDwellMs: result.hoverDwellMs, reloadRequired: !!result.reloadRequired,
     gridSizeGlobal: result.gridSizeGlobal, gridSizeAux: result.gridSizeAux, showSeconds: result.showSeconds,
+    onboardingDismissed: Boolean(result.onboardingDismissed),
     ...(result.vaultError && { vaultError: result.vaultError.code ?? "VAULT_INVALID" }),
     ...(result.lockReleased === false && {
       lockReleased: false, lockRecovery: result.lockRecovery ?? "offline-lock-recovery", retryable: false,
@@ -797,17 +799,55 @@ function recordId(vault, item) {
   }
 }
 
-function checkRecords(vault, items) {
+// Older indexes may have retained a full path instead of a display name.
+// win32 accepts both slash styles, including paths from a different host.
+function historyLabel(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  return path.win32.isAbsolute(text) || /^file:\/\//i.test(text) ? path.win32.basename(text) : value;
+}
+
+function historyRow({ sha256, region, consumedAt }, item) {
+  const hint = item.pillNameHint;
+  return {
+    sha256, region, consumedAt,
+    userTitle: historyLabel(item.userTitle), aiTitle: historyLabel(item.aiTitle),
+    originalNames: Array.isArray(item.originalNames) ? item.originalNames.slice(0, 3).map(historyLabel) : [],
+    pillNameHint: hint && typeof hint === "object" ? {
+      nameKind: historyLabel(hint.nameKind), title: historyLabel(hint.title),
+      ...(hint.filenameTitle === true && { filenameTitle: true }),
+    } : historyLabel(hint),
+    width: item.width, height: item.height, format: item.format, bytes: item.bytes,
+    firstSeenAt: item.firstSeenAt ?? null, fileMtime: item.fileMtime ?? null,
+    pixelOpsSupported: needsImageProbe(item) ? null : pixelOpsSupported(item),
+    browserPreviewEligible: nativePreviewEligible(item),
+  };
+}
+
+// Both opt-ins share a single read-only index snapshot and deletion fence.
+function consumptionDetails(vault, { items, checkRecords, includeHistory }, conversationId) {
   const { deleteGen } = readGenerations(vault.root);
-  const index = appIndex(vault);
-  const recordIds = items.map(({ sha256 }) => recordId(vault, index.items[sha256.toLowerCase()]));
+  const entries = includeHistory === true && conversationId ? consumption.history(vault.physicalKey, conversationId, 20) : null;
+  const index = checkRecords || entries?.length ? appIndex(vault) : null;
+  const result = {};
+  if (checkRecords) {
+    result.deleteGen = deleteGen;
+    result.recordIds = items.map(({ sha256 }) => recordId(vault, index.items[sha256.toLowerCase()]));
+  }
+  if (entries) {
+    result.history = [];
+    for (const entry of entries) {
+      const item = index.items[entry.sha256];
+      if (item) result.history.push(historyRow(entry, item));
+    }
+  }
   vault.assertNoDeletePending();
   if (deleteGen !== readGenerations(vault.root).deleteGen) throw fault("CATALOG_CHANGED");
-  return { deleteGen, recordIds };
+  return result;
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.7", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.8", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";
@@ -881,7 +921,9 @@ export async function executeAppTool(name, args = {}, {
       selection?.assertNoDeletePending();
       const key = selection?.physicalKey ?? null;
       const result = consumption.query(key, conversationId, args.items);
-      if (args.checkRecords) Object.assign(result, checkRecords(selection, args.items));
+      if (args.checkRecords || (args.includeHistory === true && conversationId)) {
+        Object.assign(result, consumptionDetails(selection, args, conversationId));
+      }
       return serializeAppResult(name, result, id,
         { [conversationField]: conversationId, ...(key && { "agy-iris/vault": sha256Buffer(key) }) });
     }

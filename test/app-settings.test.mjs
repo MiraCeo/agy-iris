@@ -84,6 +84,7 @@ test("Settings advertises optional display preferences without adding MCP tools"
     assert.deepEqual(properties[key].enum, ["small", "medium", "large"]);
   }
   assert.equal(properties.showSeconds.type, "boolean");
+  assert.deepEqual(properties.onboardingDismissed, { type: "boolean" });
 });
 
 test("Settings is action-strict, app-only and does not put paths into open", async t => {
@@ -101,11 +102,14 @@ test("Settings is action-strict, app-only and does not put paths into open", asy
   assert.equal(settings.gridSizeGlobal, "medium");
   assert.equal(settings.gridSizeAux, "medium");
   assert.equal(settings.showSeconds, true);
+  assert.equal(settings.onboardingDismissed, false);
   for (const args of [
     {}, null, { action: "set" }, { action: "get", vaultDir: a }, { action: "get", locale: "en" },
     { action: "get", vaultEpoch: 0 }, { action: "get", extra: false }, { action: "preview" },
     { action: "preview", vaultDir: b, createIfMissing: true }, { action: "preview", vaultDir: " " },
     { action: "get", showSeconds: false }, { action: "preview", vaultDir: b, gridSizeGlobal: "small" },
+    { action: "get", onboardingDismissed: true }, { action: "preview", vaultDir: b, onboardingDismissed: false },
+    { action: "update", onboardingDismissed: true },
     { action: "update", gridSizeAux: "medium" },
     { action: "update", locale: "en" }, { action: "update", expectedRevision: 1 },
     ...[{ hoverDwellMs: "0" }, { hoverDwellMs: 1 }, { locale: "fr" }, { locale: "zh", createIfMissing: true },
@@ -147,10 +151,31 @@ test("v0.4.7 Settings round-trips display patches on v0.4.6 config without switc
   assert.deepEqual(await get(), current);
 });
 
+test("Settings persists onboarding dismissal and reset with revision checks and no vault switch", async t => {
+  const { file, call, expect } = fixture(t);
+  const saved = JSON.parse(fs.readFileSync(file));
+  const get = () => call("settings", { action: "get" });
+  const initial = await get();
+  assert.equal(initial.onboardingDismissed, false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), saved);
+  const update = { action: "update", expectedRevision: 1, onboardingDismissed: true };
+  const dismissed = await call("settings", update);
+  assert.deepEqual(dismissed, { ...initial, revision: 2, onboardingDismissed: true });
+  await expect("settings", { ...update, onboardingDismissed: false }, "CONFIG_CONFLICT");
+  assert.deepEqual(await get(), dismissed);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...saved, revision: 2, onboardingDismissed: true });
+  const reset = await call("settings", { ...update, expectedRevision: 2, onboardingDismissed: false });
+  assert.deepEqual(reset, { ...initial, revision: 3 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...saved, revision: 3, onboardingDismissed: false });
+});
+
 test("Settings accepts one CAS update for a vault switch and all preferences", async t => {
   const { b, call } = fixture(t);
   const current = await call("settings", { action: "get" });
-  const prefs = { locale: "en", hoverDwellMs: 800, gridSizeGlobal: "small", gridSizeAux: "large", showSeconds: false };
+  const prefs = {
+    locale: "en", hoverDwellMs: 800, gridSizeGlobal: "small", gridSizeAux: "large",
+    showSeconds: false, onboardingDismissed: true,
+  };
   const next = await call("settings", { ...change(b), ...prefs });
   assert.deepEqual(next, { ...current, ...prefs, vaultDir: b, revision: 2, vaultEpoch: 2, reloadRequired: true });
   assert.deepEqual(await call("settings", { action: "get" }), { ...next, reloadRequired: false });
@@ -163,6 +188,7 @@ test("Settings rejects invalid display parameters and never repairs corrupt pref
   const invalid = [
     { gridSizeGlobal: "Small" }, { gridSizeGlobal: null }, { gridSizeAux: "extra-large" }, { gridSizeAux: ["large"] },
     { showSeconds: 0 }, { showSeconds: "false" }, { showSeconds: null },
+    { onboardingDismissed: 0 }, { onboardingDismissed: "true" }, { onboardingDismissed: null },
   ];
   for (const patch of invalid) {
     const frame = await app("settings", { ...update, ...patch });

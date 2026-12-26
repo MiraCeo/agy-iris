@@ -483,6 +483,7 @@ for (const mode of ["ack", "stale", "length", "unknown", "VAULT_CHANGED", "APP_O
   test("real SDK: terminal wait ignores " + mode + " without a badge, reload, toast, consumption or poll", async t => {
     const server = { ...serverWithSettings(), prewarmResult: 1 }, clock = debounce(t);
     const { n, barriers, updates, reads, lists } = await mountApp(t, { aux: true, server });
+    assert.deepEqual(reads.splice(0), [{ host: "A", items: [] }], "initial history read");
     await select(n);
     const before = lists.length;
     n.toast.hidden = true;
@@ -532,6 +533,7 @@ for (const error of [null, "VAULT_CHANGED", "APP_OPERATION_FAILED"]) {
   test("real SDK: silent " + (error ?? "ACK") + " cannot reload, toast, edit or consume; real reads still prune", async t => {
     const clock = debounce(t);
     const { n, barriers, updates, change, reads, lists } = await mountApp(t, { aux: true, server: serverWithSettings() });
+    assert.deepEqual(reads.splice(0), [{ host: "A", items: [] }], "initial history read");
     barriers.prewarmError = error;
     await select(n);
     const before = lists.length;

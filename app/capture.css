@@ -2,7 +2,7 @@
   --stage: 216px;
   --tray: 160px;
   container: capture / inline-size;
-  display: grid; grid-template-columns: minmax(0, 1fr);
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
   color: var(--fg); font-size: 13px;
 }
 .capture-drop {
@@ -33,14 +33,25 @@
    stage as the invitation, rather than pushing the navigator down a row. */
 [data-queued=false]:has(.capture-tray:not([hidden])) .capture-drop { height: calc(var(--stage) - 36px); }
 [data-queued=true] .capture-drop { height: calc(var(--stage) - var(--tray)); }
-.capture-tray { min-width: 0; }
+.capture-tray, .capture-jobs { grid-column: 1/-1; min-width: 0; }
+.capture-history-toggle {
+  grid-area: 1/2; align-self: center; margin-left: 6px; padding: 6px 8px;
+  border-radius: 20px; background: var(--soft); color: var(--muted); font-size: 12px;
+}
+.capture-history-toggle:hover { color: var(--accent); }
+.capture-history { display: flex; gap: 10px; overflow: auto; scrollbar-width: thin; --frame-h: 54px; }
+.capture-history .queue-cover img.swap { width: var(--frame-h); height: 120px; }
+.capture-history > div { flex: 0 0 120px; min-width: 0; text-align: center; }
+.capture-history .queue-region { top: 4px; bottom: auto; }
+.capture-heading > div { display: contents; }
+.capture-heading .switch button { min-height: 24px; font-size: 12px; padding: 2px 5px; white-space: nowrap; }
 [data-queued=true] .capture-tray { min-height: var(--tray); }
 .capture-heading {
   display: flex; gap: 6px; align-items: center; min-height: 36px;
   flex-wrap: wrap; row-gap: 0; font-size: 12px;
 }
 .capture-heading strong { font-size: 13px; font-weight: 600; }
-.capture-info, .capture-count, .capture-state { color: var(--muted); }
+.capture-info, .capture-count, .capture-state, .capture-tray small { color: var(--muted); }
 .capture-count { font-variant-numeric: tabular-nums; }
 .capture-info { font-size: 15px; width: 20px; height: 26px; }
 .capture-info:hover { color: var(--accent); }
@@ -66,7 +77,7 @@
   [data-queued=true] .capture-state:is([data-status=syncing],[data-status=attached]) {
     overflow: hidden; width: 0; height: 0;
   }
-  .capture-heading:has([data-status=pending]) {
+  .capture-heading:has([data-status=pending]):not(:has(.switch:not([hidden]))) {
     flex-wrap: nowrap; gap: 2px;
   }
   .capture-heading:has([data-status=pending]) :is(strong,.capture-state) {

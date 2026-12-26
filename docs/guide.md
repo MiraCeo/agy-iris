@@ -1,12 +1,14 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.7 — User Guide, CLI & Recovery
+# agy-iris v0.4.8 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
 
-## What changed in v0.4.7
+## What changed in v0.4.8
 
-The current release, **v0.4.7**, lets you rename a selected image by clicking its title again, choose separate Grid sizes for the full page and side pane, and hide seconds. The compact upload strip and bottom selection bar leave more room for results. **v0.4.8** is planned as the final feature release in the 0.4 series.
+You can now requeue images and regions the model has read in this conversation, preview the model’s view in Details and copy the prompt for your selection.
+
+**First-run guide (3A).** The welcome dialog introduces uploading, selecting regions and browsing the gallery. It opens automatically only when the vault is empty and you haven’t dismissed it. An empty conversation in a populated vault doesn’t trigger it. Choose **Get started** or close the dialog to save `onboardingDismissed: true`. **Settings → Interface & Display → Show welcome guide again** reopens it without changing that preference.
 
 ## Using IRIS Vault
 
@@ -14,7 +16,25 @@ The current release, **v0.4.7**, lets you rename a selected image by clicking it
 - **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Log** to inspect storage, `crops/` slot occupancy (`used / limit`) and 5-second protection counts, warnings, and recent operations (annotated with zero-privacy `ref`, `source`, `cached`, `strategy` tags); both Health summary and on-demand App verification are strictly zero-write.
 - **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
 
-With a conversation connected, the side pane shows a **44px upload strip** when the gallery has cards, the queue is empty and no uploads or retries need attention. Click the strip to pick files. An empty gallery, queued items or an upload restores the full area (216px, or 194px in windows under 600px high), with progress rows below it as needed. Dragging a gallery image to an empty queue expands the strip only after you drop it.
+With a conversation connected and the queue empty and idle, the side pane shows a **44px upload strip** if there are gallery cards or sent items. Click the strip to pick files. Without cards or history, or while uploading, viewing history or queuing items, the area expands to 216px (194px in windows under 600px high), plus any progress rows. Dragging a gallery image to an empty queue expands the strip only after you drop it.
+
+### Reuse sent items (1A)
+
+When history is available, click **Sent here (n) ▾** beside the compact strip. With items in the queue, switch between **Queued** and **Sent here**. Click a thumbnail to revisit the image or region, or **Queue again** to put it back in the queue. This does not send a message.
+
+History shows up to 20 recent whole images and regions read by the model in the current vault and conversation, newest first. A whole image and each distinct region count separately. The App requests this list with the optional `includeHistory: true` on `iris_app_consumption`. Entries live only in server process memory, expire after 45 minutes and disappear on restart. No history is written to the vault or `localStorage`.
+
+### Model view in Details (2A)
+
+Open an image and click **Model view**. The route and dimensions describe the whole image. The monospace prompt updates live as you select, change or clear a region of interest (ROI). Click **Copy text** to copy the prompt body without the display label. Previewing or copying does not queue the image.
+
+| Route | What you see |
+| --- | --- |
+| `direct` | The original image, with selection still available. |
+| `single` / `fold` | A single overview or a canvas of folded strips. Toggle Model view off to draw a box on the original; the viewer restores its previous controls and selection. |
+| `unsupported` | Path and metadata only for the model. A browser preview does not imply pixel operations are supported. |
+
+The App calls `iris_app_image` with `tier: "model"`. It reuses a valid overview cache entry read-only or renders the overview in worker memory on a miss. Model view never writes to `crops/`, unlike [background pre-warming](#background-pre-warming).
 
 ### Selecting and opening cards
 
@@ -114,7 +134,7 @@ Leaving Settings cancels directory checks and clears creation confirmation. Afte
 
 ### `config.json` v1
 
-v0.4.7 reads v0.4.6 files without migration. Missing display fields use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.6 cannot read a file saved with new fields.
+v0.4.8 reads v0.4.7 files without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
 
 | Field | Values and defaults |
 | --- | --- |
@@ -126,6 +146,7 @@ v0.4.7 reads v0.4.6 files without migration. Missing display fields use the defa
 | `gridSizeGlobal` (optional) | Full-page Grid: `"small"`, `"medium"` (default), `"large"`. |
 | `gridSizeAux` (optional) | Side-pane Grid: `"small"`, `"medium"` (default), `"large"`. |
 | `showSeconds` (optional) | `true` (default) or `false` for gallery times and generated names. |
+| `onboardingDismissed` (optional) | `false` (default) allows the guide to open on an empty vault. `true` disables automatic opening. |
 
 The CLI, MCP server, and App share `~/.agy-iris/config.json`. Set `AGY_IRIS_CONFIG` to an absolute file path to isolate configuration. Vault resolution order (highest priority first):
 
@@ -172,7 +193,7 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
-- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A keeps `node_modules` unmodified and `Other vendor: 0 B`. The v0.4.7 target is **≤ 464 KiB**; `npm test` enforces a **≤ 466 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A compaction keeps `node_modules` unmodified and `Other vendor: 0 B`. For v0.4.8, `npm test` enforces a **≤ 474 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
 ### Offline browser tests
@@ -184,9 +205,9 @@ Set `IRIS_PLAYWRIGHT` to an existing Playwright package directory and `IRIS_CHRO
 ```sh
 npm run build:app
 npm run build:app -- --check
-node test/browser/edge-gallery.mjs       # layouts, display settings, selection and rename
 node test/browser/edge-pointer.mjs       # marquee, stable drag, expansion on drop and reordering
 node test/browser/delete-governance.mjs  # single and batch deletion, queue sync
+node test/browser/edge-gallery.mjs       # gallery, settings, sent history, Model view and onboarding
 ```
 
 ## Recovery and troubleshooting
@@ -202,7 +223,7 @@ node test/browser/delete-governance.mjs  # single and batch deletion, queue sync
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.6`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.7`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

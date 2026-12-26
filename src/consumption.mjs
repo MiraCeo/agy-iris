@@ -16,6 +16,12 @@ function key(vault, conversation, { sha256, region }) {
   return JSON.stringify([vault, conversation, sha256.toLowerCase(), area]);
 }
 
+function cloneRegion(region) {
+  if (!region) return null;
+  const { x, y, w, h } = region;
+  return { x, y, w, h };
+}
+
 // Peers do not share sequence fences. A watermark from stdio also carries
 // the original file identity, never the identity of a later re-import.
 function current(vault, source) {
@@ -94,10 +100,28 @@ export class ConsumptionTracker {
       // A slow, earlier delivery cannot supersede a later start.
       if (this.#recent.get(id)?.startedSeq >= startedSeq) continue;
       this.#recent.delete(id);
-      this.#recent.set(id, { vault, sha256: item.sha256, startedSeq, consumedAt, source });
+      this.#recent.set(id, { vault, conversation, sha256: item.sha256, region: cloneRegion(item.region),
+        startedSeq, consumedAt, source });
       this.#nextExpiry = Math.min(this.#nextExpiry, consumedAt + ttl);
       if (this.#recent.size > limit) this.#recent.delete(this.#recent.keys().next().value);
     }
+  }
+
+  history(vault, conversation, max = 20) {
+    if (!conversation) return [];
+    this.#expire(this.#now());
+    // Don't refresh LRU order or advance the delivery fence. Check identities
+    // newest first so a short history needn't stat the entire conversation.
+    const entries = [...this.#recent.values()]
+      .filter(entry => entry.vault === vault && entry.conversation === conversation)
+      .sort((a, b) => b.consumedAt - a.consumedAt || b.startedSeq - a.startedSeq);
+    const history = [];
+    for (const { sha256, region, consumedAt, startedSeq, source } of entries) {
+      if (history.length >= max) break;
+      if (source && !current(vault, source)) continue;
+      history.push({ sha256, region: cloneRegion(region), consumedAt, startedSeq });
+    }
+    return history;
   }
 
   query(vault, conversation, items) {

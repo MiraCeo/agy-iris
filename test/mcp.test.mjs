@@ -354,7 +354,7 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     } } : {};
     const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
-    assert.equal(init.result.serverInfo.version, "0.4.7");
+    assert.equal(init.result.serverInfo.version, "0.4.8");
     run({ jsonrpc: "2.0", method: "notifications/initialized" });
     const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
     assert.equal(tools.length, ui ? 20 : 5);

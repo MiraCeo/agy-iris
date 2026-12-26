@@ -9,7 +9,7 @@ import {
   getShowSeconds, makePill, MAX_LABEL_POINTS, pillLabel, PillSet, resolveLabelTime, resolvePillName, setShowSeconds,
 } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
-import { createCapture, monitorConsumption } from "../app/capture.mjs";
+import { createCapture as mountCapture, monitorConsumption } from "../app/capture.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { msg, setLocale, setText } from "../app/i18n.mjs";
 import { dom } from "./app-fixture.mjs";
@@ -1564,6 +1564,13 @@ test("P1-04: an uncertain CAS publication neither triggers upload cancellation n
   }), error => error.details === info);
   assert.deepEqual(calls, ["ingest_begin", "ingest_chunk", "ingest_commit"]);
 });
+
+// These v0.4.7 stubs model only the upload / delivery protocol. A history
+// read is not the empty post-ACK watermark that some of them await.
+function createCapture({ call, ...options }) {
+  return mountCapture({ ...options, call: (name, args, ...rest) =>
+    name === "consumption" && args.includeHistory && !args.items.length ? {} : call(name, args, ...rest) });
+}
 
 function captureFixture(t) {
   const element = () => ({

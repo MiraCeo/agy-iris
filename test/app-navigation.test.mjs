@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createViewer } from "../app/viewer.mjs";
+import { makePill } from "../app/pills.mjs";
 import { clipboard, dom, find, fire, image, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
 
 const ok = data => ({ content: [], structuredContent: { ok: true, data } });
@@ -12,7 +13,7 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.7", gen: 1, replyDetail: true,
+    version: "0.4.8", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);
@@ -168,6 +169,82 @@ test("boot disables every page entry; Health is global-only and lazy", async t =
   page(n, "health");
   assert.equal(calls.filter(name => name === "iris_app_health").length, 1);
 });
+
+function onboarding(t, reason, aux = false) {
+  const prefs = { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "auto",
+    hoverDwellMs: 400, onboardingDismissed: reason === "dismissed" };
+  if (reason === "legacy") delete prefs.onboardingDismissed;
+  return workspace(t, {
+    aux, settings: prefs,
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_settings" && args.onboardingDismissed && !result.isError) {
+        result.structuredContent.data.onboardingDismissed = prefs.onboardingDismissed = true;
+      }
+      if (name !== "iris_app_list") return result;
+      if (reason === "failure") return { content: [], isError: true };
+      if (reason === "populated" && args.scope === "all") return result;
+      if (reason === "modal") {
+        const other = document.createElement("dialog");
+        document.body.append(other);
+        other.showModal();
+      }
+      return ok({ items: [], total: 0, nextOffset: null, unresolvedCount: Number(reason === "unresolved") });
+    },
+  });
+}
+
+for (const reason of ["dismissed", "legacy", "failure", "populated", "unresolved", "modal"]) {
+  test("Onboarding requires confirmed first-run settings, an empty vault and no modal: " + reason, async t => {
+    const { barriers } = await onboarding(t, reason);
+    assert.equal(document.querySelector("#onboarding-dialog"), null);
+    assert.deepEqual(barriers.settings.map(a => a.action), ["get"]);
+  });
+}
+
+test("Onboarding distinguishes an empty conversation from an empty vault", async t => {
+  const { lists } = await onboarding(t, "populated", true);
+  assert.deepEqual(lists.map(row => row.scope), ["conversation", "all"]);
+  assert.equal(lists[1].limit, 1);
+  assert.equal(document.querySelector("#onboarding-dialog"), null);
+});
+
+for (const conflict of [false, true]) {
+  test("Onboarding closes once, tolerates conflicts and replays from Display without writing, conflict=" + conflict, async t => {
+    const { n, settings, server, barriers, hostLocale } = await onboarding(t, "empty", conflict);
+    const guide = document.querySelector("#onboarding-dialog");
+    assert.equal(guide.open, true);
+    assert.equal(guide.querySelector("h2").textContent, "欢迎使用 IRIS Vault");
+    assert.equal(guide.querySelectorAll("li").length, 3);
+    assert.equal(guide.querySelector(".primary").textContent, "开始使用");
+    hostLocale("en");
+    assert.equal(guide.querySelector("h2").textContent, "Welcome to IRIS Vault");
+    assert.equal(guide.querySelector(".primary").textContent, "Get started");
+    for (const tip of guide.querySelectorAll("li")) assert.doesNotMatch(tip.textContent, /\p{Script=Han}/u);
+    hostLocale("zh-CN");
+    await tick();
+    if (conflict) server.settings.revision++;
+    if (conflict) guide.click(); // backdrop
+    else guide.querySelector(".icon-only").click();
+    assert.equal(document.querySelector("#onboarding-dialog"), null);
+    await tick();
+    assert.deepEqual(barriers.settings[1], { action: "update", expectedRevision: 9, vaultEpoch: 3, onboardingDismissed: true });
+    assert.ok(!n.toast.textContent && !n["settings-status"].textContent);
+    await n.refresh.onclick();
+    assert.equal(document.querySelector("#onboarding-dialog"), null);
+    await settings();
+    n["settings-nav-display"].click();
+    n["replay-guide"].click();
+    const replay = document.querySelector("#onboarding-dialog");
+    assert.equal(replay.open, true);
+    assert.equal(press(), false, "Escape belongs to the native dialog");
+    replay.close();
+    page(n, "settings");
+    n["replay-guide"].click();
+    document.querySelector("#onboarding-dialog").querySelector(".primary").click();
+    assert.equal(document.querySelector("#onboarding-dialog"), null);
+    assert.equal(barriers.settings.filter(a => a.action === "update").length, 1);
+  });
+}
 
 test("aux Settings hides both panes and fences deferred Gallery focus/scroll", async t => {
   const { n, settings, health, lists, calls } = await workspace(t, { aux: true });
@@ -346,6 +423,39 @@ test("refresh preflight and a rejected clipboard promise cannot reopen Viewer th
   assert.equal(n.viewer.children.length, 0);
   assert.equal(document.activeElement, opener);
   assert.equal(lists.length, count);
+});
+
+test("Model View: metadata-only hint keeps the model prompt copyable with a manual fallback", async t => {
+  const { n, viewer, updates } = await workspace(t, {
+    replyImage: true,
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_detail") return ok(detail);
+      if (name === "iris_app_image") return ok({ ...args, mimeType: "image/bmp",
+        base64: "", totalBytes: 0, bytes: 0, nextOffset: 0, eof: true,
+        modelView: { strategy: "unsupported", renderedSize: image } });
+      return result;
+    },
+  });
+  await viewer();
+  const hint = find(n.viewer, "viewer-hint");
+  const toolbar = find(n.viewer, "viewer-toolbar");
+  assert.match(hint.textContent, /超出预览范围/);
+  await toolbar.querySelector("button").click();
+  assert.equal(find(n.viewer, "viewer-hint"), hint);
+  const copy = find(n.viewer, "viewer-model").querySelector("button"), text = makePill(detail).text;
+  const writes = [];
+  clipboard(t, async value => {
+    if (writes.length) throw new Error("denied");
+    writes.push(value);
+  });
+  await copy.click();
+  assert.deepEqual(writes, [text]);
+  assert.equal(n.toast.textContent, "模型提示文本已复制");
+  await copy.click();
+  const dialog = document.querySelector(".copy-dialog");
+  assert.equal(dialog.querySelector("label").textContent, "请按 Ctrl+C 复制模型提示文本");
+  assert.equal(dialog.querySelector("textarea").value, text);
+  assert.deepEqual(updates, []);
 });
 
 test("path, conversation and both SHA anchors have distinct copy receipts and selected manual fallbacks", async t => {

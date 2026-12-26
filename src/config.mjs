@@ -22,7 +22,9 @@ const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const MAX_BYTES = 64 * 1024;
 const initial = { schemaVersion: 1, revision: 0, locale: "auto", hoverDwellMs: 400 };
 export const gridSizes = Object.freeze(["small", "medium", "large"]);
-export const preferenceKeys = Object.freeze(["locale", "hoverDwellMs", "gridSizeGlobal", "gridSizeAux", "showSeconds"]);
+export const preferenceKeys = Object.freeze([
+  "locale", "hoverDwellMs", "gridSizeGlobal", "gridSizeAux", "showSeconds", "onboardingDismissed",
+]);
 const keys = new Set(["schemaVersion", "revision", "vaultDir", ...preferenceKeys]);
 const MANAGED_DIRS = ["blobs", "notes", "crops", "thumbs", ".uploads", "logs", ".pending", ".vault.lock"];
 const MANAGED_ENTRIES = new Set(["index.json", GENERATIONS_FILE, ALIASES_FILE, ...MANAGED_DIRS]);
@@ -76,6 +78,7 @@ function validate(doc) {
       (Object.hasOwn(doc, "gridSizeGlobal") && !gridSizes.includes(doc.gridSizeGlobal)) ||
       (Object.hasOwn(doc, "gridSizeAux") && !gridSizes.includes(doc.gridSizeAux)) ||
       (Object.hasOwn(doc, "showSeconds") && typeof doc.showSeconds !== "boolean") ||
+      (Object.hasOwn(doc, "onboardingDismissed") && typeof doc.onboardingDismissed !== "boolean") ||
       (Object.hasOwn(doc, "vaultDir") && !absolute(doc.vaultDir))) throw invalid();
   return doc;
 }
@@ -436,7 +439,7 @@ function metadata(ctx, { doc, epoch }, root, source, vaultError) {
   return {
     root, physicalKey: physicalKey(root), source, overridden: !!ctx.override,
     revision: doc.revision, configPath: ctx.configPath, locale: doc.locale, hoverDwellMs: doc.hoverDwellMs,
-    gridSizeGlobal, gridSizeAux, showSeconds,
+    gridSizeGlobal, gridSizeAux, showSeconds, onboardingDismissed: Boolean(doc.onboardingDismissed),
     vaultEpoch: epoch, ...(vaultError && { vaultError }),
   };
 }

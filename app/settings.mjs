@@ -42,7 +42,7 @@ export function createSettings({
   const budget = get("settings-budget");
   const locale = get("locale"), dwell = get("hover-dwell");
   const globalSize = get("grid-size-global"), auxSize = get("grid-size-aux"), seconds = get("show-seconds");
-  const displayControls = [locale, dwell, globalSize, auxSize, seconds];
+  const displayControls = [locale, dwell, globalSize, auxSize, seconds, get("replay-guide")];
   let enabled = false, pending = false, disposed = false, saved, checked, pref = "auto", timer, check;
   // A suspended edit owns both its draft and its original config revision.
   // Directory confirmation, unlike the draft, only lives while visible.
@@ -306,6 +306,15 @@ export function createSettings({
     show, hide,
     get enabled() { return enabled; },
     get pending() { return visible && pending; },
+    get onboardingDismissed() { return enabled && saved ? saved.onboardingDismissed : undefined; },
+    async dismissOnboarding() {
+      const initial = saved;
+      if (disposed || !enabled || initial?.onboardingDismissed !== false) return;
+      try {
+        const data = await call("settings", { action: "update", expectedRevision: initial.revision, onboardingDismissed: true });
+        if (saved === initial) saved = data;
+      } catch { /* Closing the guide never blocks navigation or retries a conflict. */ }
+    },
     observe(data) {
       const available = data.capabilities?.settings === true;
       if (enabled !== available) {

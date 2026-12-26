@@ -367,7 +367,7 @@ test("manifest exactly covers staged runtime; missing files heal, local changes 
     });
   }
   const files = Object.fromEntries(list(target).filter(([rel]) => rel !== manifest));
-  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.4.7", files });
+  assert.deepEqual(data, { schemaVersion: 1, plugin: "agy-iris", version: "0.4.8", files });
   assert.equal(files["src/prewarm.mjs"], digest(fs.readFileSync(path.join(root, "src", "prewarm.mjs"))));
   assert.ok(files["node_modules/pngjs/lib/png.js"]);
   fs.unlinkSync(path.join(target, "src", "cli.mjs"));
@@ -455,7 +455,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     pkg.scripts.test = "node --test test/*.test.mjs";
     writeJSON(pkgFile, pkg);
     const server = path.join(base, "src", "mcp-server.mjs");
-    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.4.7"', 'version: "0.1.2"'));
+    fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('version: "0.4.8"', 'version: "0.1.2"'));
   }
   // Actual hidden lock from an offline npm ci of 7e41dea, not the current
   // development node_modules or the root package-lock.json.
@@ -483,7 +483,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
     assert.equal(fs.existsSync(path.join(target, hidden)), false);
     assert.deepEqual(fs.readFileSync(path.join(result.backupPath, hidden)), fs.readFileSync(path.join(base, hidden)));
     assert.deepEqual(snapshot(result.backupPath), before);
-    assert.equal(readJSON(path.join(target, manifest)).version, "0.4.7");
+    assert.equal(readJSON(path.join(target, manifest)).version, "0.4.8");
     assert.equal(readJSON(path.join(target, "package.json")).dependencies["jpeg-js"], "0.4.4");
     assert.equal(deployRuntime(root, target).backupPath, undefined);
     assert.deepEqual(snapshot(result.backupPath), before);
@@ -491,7 +491,7 @@ test("7e41dea v0.1.2: both upgrade modes retain the entire original runtime and 
 });
 
 for (const { rev, version, load } of upgradeCases) {
-  test(`${rev.slice(0, 7)} v${version} → v0.4.7: both publish paths roll back byte-for-byte and retry with a complete manifest`,
+  test(`${rev.slice(0, 7)} v${version} → v0.4.8: both publish paths roll back byte-for-byte and retry with a complete manifest`,
     t => rollbackUpgrade(t, version, load));
 }
 
@@ -523,7 +523,7 @@ async function rollbackUpgrade(t, version, load) {
     mock.mock.restore();
     assert.equal(result.mode, mode);
     assert.equal(result.published, true);
-    assert.equal(result.version, "0.4.7");
+    assert.equal(result.version, "0.4.8");
     const control = readJSON(path.join(target, manifest));
     assert.equal(control.version, result.version);
     assert.notEqual(control.files["assets/app.html"], before.assets["app.html"]);
@@ -554,7 +554,7 @@ test("only complete v0.1.2 deployments migrate, retaining a verified backup outs
   assert.equal(path.dirname(backupPath), path.join(tmp, ".agy-iris-backups"));
   assert.deepEqual(snapshot(backupPath), before);
   assert.deepEqual(fs.readdirSync(path.dirname(target)), ["agy-iris"]);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.7");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.8");
   assert.equal(deployRuntime(root, target).backupPath, undefined);
   assert.deepEqual(snapshot(backupPath), before);
 });
@@ -578,7 +578,7 @@ test("migration stops on backup integrity failure, then supports a busy Windows 
   const result = deployRuntime(root, target);
   assert.equal(result.mode, "in-place");
   assert.deepEqual(snapshot(result.backupPath), before);
-  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.7");
+  assert.equal(readJSON(path.join(target, manifest)).version, "0.4.8");
 });
 
 test("physical deployment lock rejects re-entry via junction, never steals and checks ownership on release", t => {

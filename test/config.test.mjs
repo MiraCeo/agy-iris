@@ -69,7 +69,7 @@ test("non-Windows uses home paths and never probes a Windows legacy directory", 
   assert.deepEqual(current, {
     root: path.join(home, ".agy-iris-vault"), physicalKey: physicalKey(path.join(home, ".agy-iris-vault")),
     source: "default", revision: 0, locale: "auto", hoverDwellMs: 400, overridden: false,
-    ...displayDefaults,
+    ...displayDefaults, onboardingDismissed: false,
     configPath: path.join(home, ".agy-iris", "config.json"), vaultEpoch: 1,
   });
   assert.deepEqual(fs.readdirSync(home), ["legacy"]);
@@ -89,6 +89,20 @@ test("v0.4.7 defaults only missing display fields in v0.4.6 and partial v1 prefe
     assert.deepEqual(read(), doc);
     const next = updateSettings({ expectedRevision: 1, locale: "en" }, opts);
     assert.deepEqual(display(next), display(current));
+    assert.deepEqual(read(), { ...doc, revision: 2, locale: "en" });
+  }
+});
+
+test("onboarding defaults only in metadata and preserves sparse v0.4.7 preferences across unrelated edits", t => {
+  const { opts, write, read } = fixture(t);
+  for (const saved of [{}, { onboardingDismissed: true }, { onboardingDismissed: false }]) {
+    const doc = { ...prefs, gridSizeAux: "small", showSeconds: false, ...saved };
+    write(doc);
+    const expected = saved.onboardingDismissed ?? false;
+    assert.equal(readSettings(opts).onboardingDismissed, expected);
+    assert.deepEqual(read(), doc);
+    const next = updateSettings({ expectedRevision: 1, locale: "en" }, opts);
+    assert.equal(next.onboardingDismissed, expected);
     assert.deepEqual(read(), { ...doc, revision: 2, locale: "en" });
   }
 });
@@ -126,6 +140,7 @@ test("invalid display values fail both updates and disk validation without chang
     { gridSizeGlobal: "SMALL" }, { gridSizeGlobal: 0 }, { gridSizeGlobal: null },
     { gridSizeAux: "tiny" }, { gridSizeAux: ["medium"] }, { gridSizeAux: null },
     { showSeconds: 1 }, { showSeconds: "false" }, { showSeconds: null },
+    { onboardingDismissed: 1 }, { onboardingDismissed: "false" }, { onboardingDismissed: null },
   ]) {
     write();
     assert.throws(() => updateConfig({ expectedRevision: 1, locale: "en", ...patch }, opts), { code: "CONFIG_INVALID" });

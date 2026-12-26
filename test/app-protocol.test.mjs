@@ -16,6 +16,7 @@ import { createCaller, readImage } from "../app/bridge.mjs";
 import { createThumbnails, imageTitle, previewTier } from "../app/gallery.mjs";
 import { makePill } from "../app/pills.mjs";
 import { APP_TOOLS } from "../src/app-router.mjs";
+import { consumption } from "../src/consumption.mjs";
 import { IndexQueries } from "../src/index-query.mjs";
 import { MODEL_TOOLS, createMcpHandler, executeTool, startStdioServer } from "../src/mcp-server.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
@@ -64,7 +65,8 @@ function session(...args) {
 
 function setup(t) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "iris-protocol-"));
-  const old = { AGY_IRIS_VAULT: process.env.AGY_IRIS_VAULT, IRIS_APP_HTML: process.env.IRIS_APP_HTML };
+  const old = { AGY_IRIS_VAULT: process.env.AGY_IRIS_VAULT, AGY_IRIS_CONFIG: process.env.AGY_IRIS_CONFIG,
+    IRIS_APP_HTML: process.env.IRIS_APP_HTML };
   t.after(() => {
     for (const [k, v] of Object.entries(old)) {
       if (v === undefined) delete process.env[k];
@@ -73,6 +75,7 @@ function setup(t) {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   process.env.AGY_IRIS_VAULT = path.join(tmp, "vault");
+  process.env.AGY_IRIS_CONFIG = path.join(tmp, "config.json");
   delete process.env.IRIS_APP_HTML;
   const vault = new IrisVault();
   const ingest = (n, opts = {}) => {
@@ -172,7 +175,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.4.7", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.8", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -220,6 +223,7 @@ test("P2-05: strict App schemas reject forged arguments and never fall back to C
   for (const [name, args] of [
     ["open", null], ["edit", {}], ["delete", {}], ["detail", { sha256: sha256.slice(0, 12) }],
     ["reveal", { sha256: "../image.png" }], ["image", { sha256, tier: "preview", region }],
+    ["image", { sha256, tier: "model", region }], ["image", { sha256, tier: "model", ruler: false }],
     ["image", { sha256, tier: "region", region: { ...region, command: "cmd" } }],
     ["image", { sha256, tier: "original", maxBytes: 524289 }], ["list", { limit: 101 }],
     ["health", { mode: "recover" }], ["logs", { limit: 201 }], ["ingest_cancel", { uploadId: ".." }],
@@ -329,12 +333,15 @@ test("consumption validates an exact 0..8 item projection and binds the host wit
   assert.deepEqual(schema._meta, { ui: { visibility: ["app"] } });
   assert.equal(schema.annotations.readOnlyHint, true);
   assert.equal(schema.inputSchema.properties.items.maxItems, 8);
+  assert.deepEqual(schema.inputSchema.properties.includeHistory, { type: "boolean" });
+  assert.deepEqual(schema.inputSchema.required, ["items"]);
   const sha256 = "a".repeat(64);
   const region = { x: 0, y: 1, w: 9999, h: 4 };
   const full = { sha256, region: null };
   const roi = { sha256, region };
   for (const args of [
     {}, { items: null }, { items: {} }, { items: Array(9).fill(full) },
+    ...[null, 1, "true"].map(includeHistory => ({ items: [], includeHistory })),
     { items: [], conversationId: "here" }, { items: [], vaultDir: " " }, { items: [], vaultDir: false },
     ...[null, { sha256 }, { region }, { ...full, sha256: "f".repeat(63) },
       { ...full, sha256: "q".repeat(64) }, { ...full, path: "file" },
@@ -364,7 +371,90 @@ test("consumption validates an exact 0..8 item projection and binds the host wit
   });
   const other = await run(app("consumption", { items, vaultDir: path.join(tmp, "other") }, "here"));
   assert.notEqual(result._meta["agy-iris/vault"], other.result._meta["agy-iris/vault"]);
+  assert.deepEqual((await call("consumption", { items: [], includeHistory: true }, "here")).history, []);
+  assert.deepEqual(await call("consumption", { items: [], includeHistory: true }), { epoch: null, seq: 0, consumed: [] });
   assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+test("history is opt-in, scoped and projected from the current read-only index without paths or missing rows", async t => {
+  const { call, vault, ingest, tmp } = setup(t);
+  const { sha256 } = ingest(1);
+  const region = { x: 1, y: 2, w: 3, h: 4 };
+  const full = { sha256, region: null }, roi = { sha256, region };
+  const record = item => consumption.record(vault.physicalKey, "A", consumption.start(), [item]);
+  record(full);
+  record(roi);
+  record({ sha256: "f".repeat(64), region: null }); // no longer in the projection
+
+  const index = vault.loadIndexRaw(), item = index.items[sha256];
+  Object.assign(item, {
+    userTitle: "Renamed", aiTitle: "Caption", summary: "not for history",
+    originalNames: ["first.png", "C:\\private\\second.png", "/private/third.png", "fourth.png"],
+    pillNameHint: { nameKind: "name", title: "first.png", filenameTitle: true, path: vault.root },
+  });
+  const snapshot = JSON.stringify(index);
+  fs.writeFileSync(vault.indexPath, snapshot);
+  t.mock.method(IrisVault.prototype, "withLock", () => assert.fail("history must not take a writer lock"));
+  t.mock.method(IrisVault.prototype, "loadNoteDoc", () => assert.fail("history must not read notes"));
+  const items = [full, roi];
+  const basic = await call("consumption", { items }, "A");
+  assert.deepEqual(Object.keys(basic).sort(), ["consumed", "epoch", "seq"]);
+  assert.deepEqual(await call("consumption", { items, includeHistory: false }, "A"), basic);
+  const args = { items, includeHistory: true };
+  const { history, ...poll } = await call("consumption", args, " A ");
+  assert.deepEqual(poll, basic);
+  assert.equal(history.length, 2);
+  const expected = {
+    sha256, userTitle: "Renamed", aiTitle: "Caption", originalNames: ["first.png", "second.png", "third.png"],
+    pillNameHint: { nameKind: "name", title: "first.png", filenameTitle: true },
+    width: 26, height: 9, format: "png", bytes: item.bytes, firstSeenAt: item.firstSeenAt, fileMtime: item.fileMtime,
+    pixelOpsSupported: true, browserPreviewEligible: false,
+  };
+  assert.ok(history.every(row => Number.isSafeInteger(row.consumedAt)));
+  assert.deepEqual(history, [
+    { ...expected, region, consumedAt: history[0].consumedAt },
+    { ...expected, region: null, consumedAt: history[1].consumedAt },
+  ]);
+  const checked = await call("consumption", { ...args, checkRecords: true }, "A");
+  assert.deepEqual(checked.history, history);
+  assert.equal(checked.deleteGen, 0);
+  // Legacy v1 index rows without interlace must project pixelOpsSupported as null so thumbnails can probe on demand.
+  delete item.interlace;
+  fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+  const legacy = await call("consumption", { items: [], includeHistory: true }, "A");
+  assert.equal(legacy.history[0].pixelOpsSupported, null);
+  fs.writeFileSync(vault.indexPath, snapshot);
+  assert.match(checked.recordIds[0], /^[a-f0-9]{64}$/);
+  assert.equal(checked.recordIds[0], checked.recordIds[1]);
+  assert.deepEqual((await call("consumption", args, "a")).history, []);
+  assert.deepEqual((await call("consumption", { ...args, vaultDir: path.join(tmp, "other") }, "A")).history, []);
+  assert.equal(fs.readFileSync(vault.indexPath, "utf8"), snapshot);
+});
+
+test("App history reflects delivered reads, not a deleted record or a fresh import of identical bytes", async t => {
+  const { call, vault, tmp } = setup(t);
+  const file = path.join(tmp, "native.gif");
+  fs.writeFileSync(file, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+  const { sha256 } = vault.ingestFile(file);
+  const history = async () => (await call("consumption", { items: [], includeHistory: true }, "A")).history;
+  const read = tool(2, "iris_inspect", { paths: [sha256], overview: false }, "A");
+  const input = Readable.from([[init(), ready, read].map(msg => JSON.stringify(msg)).join("\n") + "\n"]);
+  const output = new Writable({ write(chunk, encoding, done) { done(); } });
+  await startStdioServer({ input, output, vaultDir: vault.root });
+  const rows = await history();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].sha256, sha256);
+  assert.equal(rows[0].region, null);
+  assert.equal(rows[0].pillNameHint, null);
+  assert.equal(rows[0].pixelOpsSupported, false);
+  assert.equal(rows[0].browserPreviewEligible, true);
+  const target = { sha256, vaultEpoch: 1, paneId: "3dcca113-0cd0-42ca-868a-2025a395187a" };
+  const { confirmToken, noteRev } = await call("manage", { ...target, action: "previewDelete" });
+  const deleted = await call("manage", { ...target, action: "confirmDelete", confirmToken, expectedRev: noteRev });
+  assert.equal(deleted.deleteCommitted, true);
+  assert.deepEqual(await history(), []);
+  assert.equal(vault.ingestFile(file).sha256, sha256);
+  assert.deepEqual(await history(), []);
 });
 
 test("conversation filtering is exact, missing scope cannot become all; detail separates sources and verification records", async t => {
@@ -613,6 +703,33 @@ test("App list and detail agree on thumbnail decoding and browser preview eligib
     assert.equal(detail.nativePreviewEligible, item.browserPreviewEligible);
     assert.equal(detail.pixelOpsSupported, item.pixelOpsSupported);
   }
+});
+
+test("the App model tier reuses exactly iris_overview's default PNG, not the model's path or write route", async t => {
+  const { tools, call, run, tmp, vault } = setup(t);
+  const spec = tools.find(t => t.name === "iris_app_image");
+  assert.deepEqual(spec.inputSchema.properties.tier.enum, ["thumb", "preview", "original", "region", "model"]);
+  assert.equal(spec.annotations.readOnlyHint, true);
+  // Exceed the 2000 px direct limit but stay below the 2:1 auto-fold threshold.
+  const file = path.join(tmp, "single.png");
+  const png = new PNG({ width: 2048, height: 1080 });
+  png.data.fill(128);
+  fs.writeFileSync(file, PNG.sync.write(png));
+  const { sha256 } = vault.ingestFile(file);
+  const args = { sha256, tier: "model" };
+  const first = await call("image", args, "A");
+  assert.equal(first.modelView.strategy, "single");
+  assert.equal(first.modelView.ruler, true);
+  assert.equal(first.modelView.cached, false);
+  assert.equal(first.eof, true);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+  assert.deepEqual((await call("consumption", { items: [], includeHistory: true }, "A")).history, []);
+  const model = await run(tool("overview", "iris_overview", { ref: sha256 }));
+  const { outputPath } = JSON.parse(model.result.content[0].text);
+  assert.deepEqual(Buffer.from(first.base64, "base64"), fs.readFileSync(path.resolve(vault.root, outputPath)));
+  const cached = await call("image", args, "A");
+  assert.deepEqual(cached, { ...first, modelView: { ...first.modelView, cached: true } });
+  assert.doesNotMatch(JSON.stringify(cached), /outputPath|blobPath|cropsDir|artifact|_ov_/);
 });
 
 test("P2-10: actual legacy Adam7 worker probe → router → gallery → native bytes, with no index rewrite", async t => {

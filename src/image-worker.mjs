@@ -4,13 +4,15 @@ import { cacheDigest, decodeImageFile, encodePng, renderAreaWindow, renderCropPi
 import { managedPath, sourceFileIdentity } from "./shared.mjs";
 import { IrisVault } from "./vault.mjs";
 
-// Retain at most one encoded preview/region for continuation reads. Never
+// Retain at most one encoded PNG for continuation reads. Never
 // retain decoded pixels. Recheck physical identity after waiting in the
 // queue; a new first chunk always rechecks the CAS digest.
 let continuation, warm;
 
-function render({ file, expected, plan }) {
+function render(job) {
+  const { file, expected, plan } = job;
   const src = decodeImageFile(file, expected.format, expected);
+  if (job.tier === "model") return encodePng(renderOverviewPixels(src, job.artifact));
   const { scale, renderedSize, region } = plan;
   const image = renderAreaWindow(src, {
     ...scale, dstX: region?.x, dstY: region?.y,
@@ -57,7 +59,7 @@ parentPort.on("message", job => {
       return;
     }
     const version = [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].map(String);
-    const key = JSON.stringify([root, job.vaultEpoch, file, version, expected, tier, plan]);
+    const key = JSON.stringify([root, job.vaultEpoch, file, version, expected, tier, job.artifact ?? plan]);
     const png = offset && continuation?.key === key ? continuation.png : render(job);
     if (offset > png.length) {
       send({ error: "INVALID_PARAMS" });

@@ -9,7 +9,8 @@ import { Worker } from "node:worker_threads";
 import { inflateSync } from "node:zlib";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { getAppImage, nativePreviewEligible, probeAppImage } from "../src/app-images.mjs";
+import { getAppImage, modelViewFor, nativePreviewEligible, probeAppImage } from "../src/app-images.mjs";
+import { encodePng, generateOverview, planOverviewArtifact, renderOverviewPixels } from "../src/imaging.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
 function fixture(t) {
@@ -112,14 +113,17 @@ test("legacy v1 header verification and cold decoding share one worker; no main-
 
 test("continuation chunks are bound to the canonical vault and the current original's file identity", async t => {
   const a = fixture(t), b = fixture(t);
-  const bytes = png(12, 32);
-  const first = a.ingest(bytes), second = b.ingest(bytes);
-  const { nextOffset } = await a.get(first, "preview", { maxBytes: 9 });
-  bytes[bytes.length - 1] ^= 1;
-  for (const [fixture, source] of [[b, second], [a, first]]) {
-    fs.writeFileSync(source.blobPath, bytes);
-    fs.utimesSync(source.blobPath, 1, 1);
-    await assert.rejects(fixture.get(source, "preview", { offset: nextOffset }), { code: "IMAGE_CORRUPT" });
+  for (const [tier, bytes] of [["preview", png(12, 32)], ["model", png(2040, 20)]]) {
+    const first = a.ingest(bytes), second = b.ingest(bytes);
+    const { nextOffset } = await a.get(first, tier, { maxBytes: 9 });
+    const corrupted = Buffer.from(bytes);
+    corrupted[corrupted.length - 1] ^= 1;
+    for (const [fixture, source] of [[b, second], [a, first]]) {
+      fs.writeFileSync(source.blobPath, corrupted);
+      fs.utimesSync(source.blobPath, 1, 1);
+      await assert.rejects(fixture.get(source, tier, { offset: nextOffset }), { code: "IMAGE_CORRUPT" });
+      fs.writeFileSync(source.blobPath, bytes);
+    }
   }
 });
 
@@ -221,20 +225,197 @@ test("large transformed PNG and CAS originals reassemble from bounded chunks wit
   }
 });
 
+test("model direct plans describe a 1:1 original without an overview artifact", async t => {
+  const { vault, ingest, get } = fixture(t);
+  const item = ingest(png(13, 7));
+  const mid = ingest(png(1000, 800));
+  const row = vault.loadIndexRaw().items[item.sha256];
+  const direct = planOverviewArtifact(row, { ruler: false });
+  assert.equal(direct.plan.directBlob, true);
+  const expectedModelView = {
+    strategy: "direct", layout: "single", ruler: false, strips: 1,
+    renderedSize: { width: 13, height: 7 }, scale: { p: 1, q: 1 },
+    maxNoteLevel: "verified-1:1", pixelExact: true, cached: false, pixelOpsSupported: true,
+  };
+  assert.deepEqual(modelViewFor(row, direct), expectedModelView);
+  t.mock.method(vault, "withLock", () => assert.fail("direct model view took the vault lock"));
+  const post = t.mock.method(Worker.prototype, "postMessage");
+  assert.deepEqual(await get(item, "model"), {
+    sha256: item.sha256, tier: "model", mimeType: "image/png",
+    renderedSize: { width: 13, height: 7 }, scale: { p: 1, q: 1 }, exifOrientation: 1,
+    totalBytes: 0, bytes: 0, offset: 0, nextOffset: 0, eof: true, base64: "",
+    modelView: expectedModelView,
+  });
+  await assert.rejects(get(item, "model", { offset: 1 }), { code: "INVALID_PARAMS" });
+  assert.equal(post.mock.callCount(), 0);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+  // Lowering AGY_IRIS_OVERVIEW_MAX_SIDE must not override fitsDirect(<=2000) direct routing.
+  const previous = process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+  process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = "512";
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+    else process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = previous;
+  });
+  const midRes = await get(mid, "model");
+  assert.equal(midRes.modelView.strategy, "direct");
+  assert.equal(midRes.modelView.pixelExact, true);
+  assert.equal(midRes.totalBytes, 0);
+  assert.equal(post.mock.callCount(), 0);
+});
+
+test("model single and fold chunks match the ruled overview byte-for-byte without publishing it", async t => {
+  const { vault, ingest, get } = fixture(t);
+  const previous = process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+  process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = "512";
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGY_IRIS_OVERVIEW_MAX_SIDE;
+    else process.env.AGY_IRIS_OVERVIEW_MAX_SIDE = previous;
+  });
+  const cases = [
+    { width: 2040, height: 1020, layout: "single", scale: { p: 1, q: 1 } },
+    { width: 41, height: 2051, layout: "fold", scale: { p: 1, q: 1 } },
+  ].map(({ width, height, ...expected }) => {
+    const src = new PNG({ width, height });
+    src.data = randomBytes(src.data.length);
+    const { sha256 } = ingest(PNG.sync.write(src));
+    return { src, sha256, ...expected };
+  });
+  const index = fs.readFileSync(vault.indexPath, "utf8");
+  const items = JSON.parse(index).items;
+  t.mock.method(vault, "withLock", () => assert.fail("model took the vault lock"));
+  const post = t.mock.method(Worker.prototype, "postMessage");
+  for (const { src, sha256, layout, scale } of cases) {
+    const item = items[sha256];
+    const artifact = planOverviewArtifact(item);
+    const expected = encodePng(renderOverviewPixels(src, artifact));
+    const renderedSize = { width: artifact.width, height: artifact.height };
+    const first = await get(item, "model", { maxBytes: 23 });
+    const job = post.mock.calls.at(-1).arguments[0];
+    assert.equal(job.tier, "model");
+    assert.deepEqual(job.artifact, artifact);
+    assert.deepEqual(first, {
+      sha256, tier: "model", mimeType: "image/png", renderedSize, scale, exifOrientation: 1,
+      totalBytes: expected.length, bytes: 23, offset: 0, nextOffset: 23, eof: false,
+      base64: expected.subarray(0, 23).toString("base64"),
+      modelView: {
+        strategy: layout, layout, scaleStrategy: artifact.plan.strategy, ruler: true,
+        strips: layout === "fold" ? artifact.plan.strips.length : 1, renderedSize, scale,
+        maxNoteLevel: "overview", pixelExact: false, cached: false, pixelOpsSupported: true,
+      },
+    });
+    const last = await get(item, "model", { offset: first.nextOffset });
+    assert.deepEqual(last.modelView, first.modelView);
+    assert.equal(last.eof, true);
+    assert.equal(last.nextOffset, expected.length);
+    assert.deepEqual(Buffer.concat([decode(first), decode(last)]), expected);
+    await assert.rejects(get(item, "model", { offset: expected.length + 1 }), { code: "INVALID_PARAMS" });
+    await assert.rejects(get(item, "model", { region: { x: 0, y: 0, w: 1, h: 1 } }), { code: "INVALID_PARAMS" });
+  }
+  assert.equal(fs.readFileSync(vault.indexPath, "utf8"), index);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
+  assert.equal(fs.existsSync(vault.thumbsDir), false);
+});
+
+test("model cache reads are bounded, recheck the original and never repair or refresh crops", async t => {
+  const { vault, ingest, get } = fixture(t);
+  const item = ingest(png(2040, 1200));
+  const { outputPath } = generateOverview(vault, vault.resolveRef(item.sha256));
+  const pngBytes = fs.readFileSync(outputPath);
+  const sidecar = outputPath + ".sha256";
+  const validSidecar = fs.readFileSync(sidecar, "utf8");
+  fs.utimesSync(outputPath, 1, 1);
+  const mtime = fs.statSync(outputPath).mtimeMs;
+  const index = fs.readFileSync(vault.indexPath, "utf8");
+  t.mock.method(vault, "withLock", () => assert.fail("model took the vault lock"));
+  const post = t.mock.method(Worker.prototype, "postMessage");
+  const head = await get(item, "model", { maxBytes: 11 });
+  assert.equal(head.modelView.strategy, "single");
+  assert.equal(head.modelView.ruler, true);
+  assert.equal(head.modelView.cached, true);
+  assert.equal(head.totalBytes, pngBytes.length);
+  const tail = await get(item, "model", { offset: head.nextOffset });
+  assert.deepEqual(tail.modelView, head.modelView);
+  assert.deepEqual(Buffer.concat([decode(head), decode(tail)]), pngBytes);
+  assert.equal(tail.eof, true);
+  const end = await get(item, "model", { offset: pngBytes.length });
+  assert.deepEqual([end.bytes, end.eof, end.base64], [0, true, ""]);
+  await assert.rejects(get(item, "model", { offset: pngBytes.length + 1 }), { code: "INVALID_PARAMS" });
+  const read = fs.readFileSync;
+  const race = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const result = read(file, ...args);
+    if (file === sidecar) fs.utimesSync(item.blobPath, 1, 1);
+    return result;
+  });
+  await assert.rejects(get(item, "model"), { code: "IMAGE_NOT_FOUND" });
+  race.mock.restore();
+  assert.equal(post.mock.callCount(), 0, "a cache hit must not dispatch a render");
+
+  fs.writeFileSync(sidecar, "0".repeat(64));
+  const cold = await get(item, "model");
+  assert.deepEqual(cold.modelView, { ...head.modelView, cached: false });
+  assert.deepEqual(decode(cold), pngBytes);
+  assert.equal(post.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(sidecar, "utf8"), "0".repeat(64));
+  assert.equal(fs.statSync(outputPath).mtimeMs, mtime);
+  assert.equal(fs.readFileSync(vault.indexPath, "utf8"), index);
+
+  // Restore valid sidecar, then verify transient FS contention falls back to worker
+  // and bit-flipped CAS originals are still rejected on a valid cache hit.
+  fs.writeFileSync(sidecar, validSidecar);
+  const openSync = fs.openSync;
+  let injected = false;
+  const busyOpen = t.mock.method(fs, "openSync", (p, ...args) => {
+    if (!injected && p === outputPath) {
+      injected = true;
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    }
+    return openSync(p, ...args);
+  });
+  const fallback = await get(item, "model");
+  busyOpen.mock.restore();
+  assert.equal(fallback.modelView.cached, false);
+  assert.deepEqual(decode(fallback), pngBytes);
+
+  const blob = fs.readFileSync(item.blobPath);
+  const flipped = Buffer.from(blob);
+  flipped[flipped.length - 1] ^= 1;
+  fs.writeFileSync(item.blobPath, flipped);
+  await assert.rejects(get(item, "model"), { code: "IMAGE_CORRUPT" });
+});
+
 test("fallback eligibility is limited to small WebP / GIF / BMP / Adam7 and never implies pixel operations", async t => {
   const { vault, ingest, get } = fixture(t);
   const webp = Buffer.from("5249464612000000574542505650384c050000002f0000000000", "hex");
   const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
   const adam7 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAFoEvQfAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==", "base64");
-  for (const bytes of [webp, gif, adam7]) {
+  const png16 = PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(8) }, { bitDepth: 16 });
+  for (const bytes of [webp, gif, adam7, png16]) {
     const item = ingest(bytes);
-    const info = vault.loadIndexRaw().items[item.sha256];
-    assert.equal(nativePreviewEligible(info), true);
+    const index = vault.loadIndexRaw();
+    const info = index.items[item.sha256];
+    assert.equal(nativePreviewEligible(info), bytes !== png16);
     assert.equal(nativePreviewEligible({ ...info, bytes: 4194305 }), false);
     assert.equal(nativePreviewEligible({ ...info, width: 4001, height: 2000 }), false);
     assert.deepEqual(decode(await get(item, "original")), bytes);
     await assert.rejects(get(item, "preview"), { code: "IMAGE_UNSUPPORTED" });
+    if (bytes === adam7) {
+      delete info.interlace; // An older v1 row requires a probe to establish browser eligibility.
+      fs.writeFileSync(vault.indexPath, JSON.stringify(index));
+    }
+    const renderedSize = { width: 1, height: 1 };
+    assert.deepEqual(await get(item, "model"), {
+      sha256: item.sha256, tier: "model", mimeType: info.mimeType, renderedSize,
+      scale: { p: 1, q: 1 }, exifOrientation: 1,
+      totalBytes: 0, bytes: 0, offset: 0, nextOffset: 0, eof: true, base64: "",
+      modelView: {
+        strategy: "unsupported", layout: "unsupported", ruler: false, strips: 0, renderedSize,
+        maxNoteLevel: "overview", pixelExact: false, cached: false,
+        pixelOpsSupported: false, browserPreviewEligible: bytes !== png16,
+      },
+    });
+    if (bytes === adam7) assert.equal(fs.readFileSync(vault.indexPath, "utf8"), JSON.stringify(index));
   }
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), []);
   const limit = { bytes: 4194304, width: 4000, height: 2000 };
   assert.equal(nativePreviewEligible({ ...limit, format: "bmp" }), true);
   assert.equal(nativePreviewEligible({ ...limit, format: "png", interlace: 0 }), false);

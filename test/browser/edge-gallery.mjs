@@ -23,7 +23,8 @@ console.log(out);
 
 // Synthetic MCP host and generated fixtures only. Use the shipped script,
 // CSP, iframe transport, decoders and layout without opening any local file.
-function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false, provenance }) {
+function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false, provenance,
+  historyROI, model, emptyVault, emptyThread }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:none";
   const colors = ["#2b628c", "#267e7a", "#df9852", "#9d685f", "#667ac6"];
@@ -47,6 +48,10 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     width: 640, height: 360, bytes: 6144, lastSeenAt: date, pixelOpsSupported: true,
     noteStatus: ["overview", "verified-1:1", "none"][i % 3],
   }));
+  if (model === "unsupported") Object.assign(images[0], { pixelOpsSupported: false, browserPreviewEligible: true });
+  const history = historyROI ? [historyROI, null].map((region, i) => ({
+    ...images[i], userTitle: images[i].title, region, consumedAt: Date.now() - i * 1000,
+  })) : [];
   if (matrix) {
     const local = year => new Date(year, 11, 26, 0, 19, 49).toISOString(), year = new Date().getFullYear();
     const filename = title => ({ title, originalNames: [title] });
@@ -74,8 +79,11 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
   };
   const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
     health: 0, logs: 0, detail: 0, manage: 0 };
-  const settings = { revision: 1, vaultEpoch: 1, vaultSource: "default", cachePolicy,
+  const settings = window.savedSettings = { revision: 1, vaultEpoch: 1, vaultSource: "default", cachePolicy, onboardingDismissed: false,
     vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" };
+  window.emptyThread = emptyThread;
+  window.modelRequests = [];
+  window.settingsWrites = [];
   window.imageCalls = 0;
   window.conversation = provenance?.source.conversationId ?? "A";
   if (provenance) images[0].sha256 = provenance.sha256;
@@ -96,6 +104,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     }
     if (method === "ui/update-model-context") {
       calls.updateModelContext++;
+      if (historyROI) window.draft = params.content.map(item => item.text);
       if (matrix) window.labels = params.content.map(item => item._meta["com.google.antigravity/ui"].label);
       return reply({});
     }
@@ -115,8 +124,9 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         if (a.action === "preview") return ok({ kind: "missing", needsCreate: true, vaultDir: a.vaultDir });
         if (a.action === "get") return ok(settings);
         if (a.action === "update" && a.expectedRevision === settings.revision) {
-          const keys = ["gridSizeGlobal", "gridSizeAux", "showSeconds"].filter(k => k in a);
+          const keys = ["gridSizeGlobal", "gridSizeAux", "showSeconds", "onboardingDismissed"].filter(k => k in a);
           if (keys.length === 1) {
+            window.settingsWrites.push(a);
             settings[keys[0]] = a[keys[0]];
             settings.revision++;
             return ok(settings);
@@ -148,7 +158,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         }));
         return ok({ items, nextCursor: a.cursor ? null : "next-page", total: 102, invalid: 0 });
       }
-      case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null) });
+      case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null),
+        ...(a.includeHistory === true && { history }) });
       case "iris_app_reveal":
         window.revealed = a.sha256;
         return ok({});
@@ -164,7 +175,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         }
         const scoped = a.scope === "conversation";
         const data = {
-          items: a.query === "empty" || scoped && (!window.conversation || window.emptyThread) ? [] : a.view === "folders" ? folders :
+          items: emptyVault || a.query === "empty" || scoped && (!window.conversation || window.emptyThread) ? [] : a.view === "folders" ? folders :
             a.groupBy ? album.slice(0, 48) : images,
           nextOffset: null, conversationScoped: scoped && !!window.conversation, aliasRevision: 1,
           breadcrumbs: [{ kind: "root", nodeId: "root" }, ...folders.filter(folder => folder.nodeId === a.nodeId)],
@@ -190,10 +201,22 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
           if (!window.stalled) { window.stalled = true; return; }
           Object.assign(data, { scanned: 48, totalCandidates: 48, scanComplete: true });
         }
-        return ok({ ...data, total: data.items.length });
+        const total = data.items.length;
+        if (a.limit === 1) data.items = data.items.slice(0, 1);
+        return ok({ ...data, total });
       }
       case "iris_app_image": {
         window.imageCalls++;
+        if (a.tier === "model") {
+          window.modelRequests.push(a);
+          const rendered = model === "single" || model === "fold";
+          const base64 = rendered ? thumbs[3] : "", bytes = atob(base64).length;
+          const renderedSize = rendered ? { width: 320, height: 180 } : { width: 640, height: 360 };
+          return ok({ ...a, base64, bytes, totalBytes: bytes, nextOffset: bytes, eof: true, mimeType: "image/png",
+            renderedSize, scale: { p: 1, q: model === "single" ? 2 : 1 },
+            modelView: { strategy: model, renderedSize, strips: model === "fold" ? 3 : 1,
+              pixelExact: model === "direct", cached: model === "fold" } });
+        }
         const base64 = thumbs[parseInt(a.sha256, 16) % thumbs.length], bytes = atob(base64).length;
         return ok({ ...a, base64, bytes, totalBytes: bytes, nextOffset: bytes, eof: true, mimeType: "image/png",
           renderedSize: { width: 320, height: 180 }, scale: { p: 1, q: 2 },
@@ -217,8 +240,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         return ok({ ...image, image, userTitle: matrix ? image.userTitle : image.title,
           recordId: image.sha256, noteRev: image.noteRev ?? "a".repeat(64), metadataTruncated: {},
           sources: [{ client: "test", originalName: "底部.png" }],
-          obsTotal: 6, observations: images.slice(0, 6).map(it => ({
-            level: "overview", region: "full", recordedAt: date, text: it.title,
+          obsTotal: 6, observations: images.slice(0, 6).map((it, i) => ({
+            level: "overview", region: model && !i ? { x: 80, y: 40, w: 120, h: 60 } : "full", recordedAt: date, text: it.title,
           })) });
       }
       default: window.failures.push(method + ":" + params.name);
@@ -234,13 +257,28 @@ const browser = await chromium.launch({
   args: ["--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"],
 });
 const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"),
-  http: [], cases: [], touch: [], workspaces: [], matrix: [], provenance: [], desktop: [] };
+  http: [], storage: [], cases: [], touch: [], workspaces: [], matrix: [], provenance: [], desktop: [], release: [] };
 
 async function offlineContext(width, height, hasTouch = false) {
   const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height }, hasTouch });
   await context.route(/^https?:/i, route => { report.http.push(route.request().url()); return route.abort(); });
+  // Keep a record in the synthetic parent even across a fresh App mount.
+  await context.addInitScript(() => {
+    if (window === top) { window.storageAccess = []; return; }
+    for (const key of ["localStorage", "sessionStorage", "indexedDB", "caches"]) {
+      Object.defineProperty(window, key, { get() { top.storageAccess.push(key); } });
+    }
+  });
   context.setDefaultTimeout(4500);
   return context;
+}
+
+async function closeOffline(context) {
+  try {
+    for (const page of context.pages()) report.storage.push(...await page.evaluate(() => window.storageAccess));
+    assert.deepEqual(await context.storageState(), { cookies: [], origins: [] });
+    assert.deepEqual(report.storage, []);
+  } finally { await context.close(); }
 }
 
 const openCard = tile => tile.locator(".tile-open").dblclick();
@@ -288,7 +326,7 @@ const provenance = {
 
 async function checkCopies(f, zh) {
   const { sha256, source, first } = provenance;
-  const anchors = f.locator(".viewer-anchors");
+  const anchors = f.locator(".viewer-info .viewer-anchors");
   const shortId = anchors.locator(".copy-short-id"), ref = anchors.locator(".copy-ref");
   assert.ok((await f.textContent(".viewer-specs dd:last-child")).includes(sha256));
   assert.equal(await shortId.innerText(), zh ? "复制短 ID" : "Copy short ID");
@@ -404,7 +442,7 @@ async function checkProvenance(aux, locale, dark) {
     for (const width of widths) {
       await page.setViewportSize({ width, height: 800 });
       await paint();
-      await noOverflow(f, ["#viewer", ".viewer-body", ".viewer-info", ".viewer-specs", ".viewer-anchors", ".viewer-cards"]);
+      await noOverflow(f, ["#viewer", ".viewer-body", ".viewer-info", ".viewer-specs", ".viewer-info .viewer-anchors", ".viewer-cards"]);
       const overflow = await f.evaluate(() => [...document.querySelectorAll(
         ".viewer-specs dd,.viewer-anchors button,.viewer-source,.viewer-review,.viewer-sub,.viewer-folder,.copy-id"
       )].filter(el => el.clientWidth && (el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth + 1))
@@ -436,7 +474,7 @@ async function checkProvenance(aux, locale, dark) {
     console.error(tag, errors, await page.evaluate(() => [window.calls, window.lastList, window.failures]));
     await page.screenshot({ path: join(out, tag + "-failure.png") });
     throw error;
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
 }
 
 function actionLabels(aux, zh, canDelete) {
@@ -499,7 +537,7 @@ async function checkTouch({ aux, locale, canDelete, tag }) {
     assert.deepEqual(errors, []);
     report.touch.push({ tag, buttons });
     console.log(tag, "hover:none", buttons);
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
 }
 
 // Reuse the same live page while resizing: this also exercises CSS breakpoints
@@ -866,7 +904,7 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
     await page.screenshot({ path: join(out, tag + "-failure.png") });
     throw error;
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
 }
 
 async function checkDesktop(aux) {
@@ -965,7 +1003,7 @@ async function checkDesktop(aux) {
     console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
     await page.screenshot({ path: join(out, tag + "-failure.png") });
     throw error;
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
 }
 
 async function check(width, height, aux) {
@@ -1463,7 +1501,7 @@ async function check(width, height, aux) {
     console.error(tag, errors, await measure().catch(() => null));
     await shot("failure");
     throw error;
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
 }
 
 async function checkWorkspace(width, height) {
@@ -1625,10 +1663,189 @@ async function checkWorkspace(width, height) {
     console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
     await shot("failure");
     throw error;
-  } finally { await context.close(); }
+  } finally { await closeOffline(context); }
+}
+
+// Use a fresh host per scenario. Only the synthetic settings object survives
+// reloading the iframe; the App never receives a browser storage backend.
+async function checkRelease(tag, options, check) {
+  const context = await offlineContext(options.model || !options.aux ? 1280 : 360, 900);
+  const page = await context.newPage(), errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.evaluate(host, { source: html, ...options });
+    await page.frameLocator("iframe").locator(options.emptyVault || options.emptyThread ? "#empty" : ".tile").first().waitFor();
+    const f = page.frames()[1];
+    assert.equal(await page.evaluate(() => window.version), version);
+    await check(page, f, options);
+    assert.deepEqual(await page.evaluate(() => window.failures), []);
+    assert.deepEqual(errors, []);
+    report.release.push(tag);
+    console.log(tag, "ok");
+  } catch (error) {
+    console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
+    await page.screenshot({ path: join(out, tag + "-failure.png") });
+    throw error;
+  } finally { await closeOffline(context); }
+}
+
+async function checkHistory(page, f, { historyROI }) {
+  const toggle = f.locator(".capture-history-toggle"), rail = f.locator(".capture-history");
+  const tabs = f.locator(".capture-heading .switch button"), queued = f.locator(".queue-rail .queue-card");
+  await toggle.waitFor();
+  assert.equal(await toggle.innerText(), "本对话已发 (2) ▾");
+  assert.equal(await f.locator("#capture[data-queued=false] .capture-drop").evaluate(el => el.offsetHeight), 44);
+  assert.ok(await f.isHidden(".capture-tray") && await f.isVisible(".capture-more"));
+  await noOverflow(f, ["#capture"]);
+  await toggle.click();
+  await rail.locator("img").first().waitFor();
+  assert.deepEqual(await rail.locator(".queue-name").allTextContents(), ["水岸 · 色彩提案 1", "水岸 · 色彩提案 2"]);
+  assert.equal(await rail.locator(".queue-region").innerText(), "ROI");
+  assert.deepEqual(await tabs.allTextContents(), ["待发送 (0)", "本对话已发 (2)"]);
+  assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
+  await rail.getByRole("button", { name: "↺ 再次加入" }).first().click();
+  await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
+  assert.deepEqual(await tabs.allTextContents(), ["待发送 (1)", "本对话已发 (2)"]);
+  await tabs.first().click();
+  assert.equal(await tabs.first().getAttribute("aria-pressed"), "true");
+  assert.ok(await rail.isHidden() && await toggle.isHidden() && await queued.isVisible());
+  assert.equal(await queued.getAttribute("data-sha256"), "1".padStart(64, "0"));
+  assert.equal(await queued.locator(".queue-region").innerText(), "区域 1");
+  const [text] = await page.evaluate(() => window.draft);
+  assert.ok(text.endsWith("iris_crop boxes=" + JSON.stringify([historyROI])));
+  await tabs.last().click();
+  assert.equal(await tabs.last().getAttribute("aria-pressed"), "true");
+  assert.ok(await rail.isVisible() && await queued.isHidden());
+  await tabs.first().click();
+  assert.ok(await queued.isVisible());
+  assert.equal(await page.evaluate(() => window.calls.updateModelContext), 1, "switching tabs must not resend");
+}
+
+async function checkModel(page, f, { model }) {
+  const tile = f.locator("#images .tile:not(.folder)").first();
+  await tile.hover();
+  await tile.getByRole("button", { name: "查看详情", exact: true }).click();
+  const stage = f.locator(".viewer-stage"), image = stage.locator("img:visible");
+  const button = name => f.getByRole("button", { name, exact: true });
+  const toggle = button("模型视角"), strip = f.locator(".viewer-model"), prompt = strip.locator("pre");
+  const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await image.waitFor();
+  const original = await image.getAttribute("src");
+  assert.ok(await strip.isHidden());
+  if (model !== "unsupported") await button("框选").click();
+  await toggle.click();
+  await prompt.waitFor();
+  await paint();
+  assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+  const routes = {
+    direct: ["原图直读 · 模型直接无损查看", "640×360", "1:1"],
+    single: ["单图概览", "320×180", "按需渲染", "仅概览"],
+    fold: ["折叠概览 · 3段", "320×180", "已命中缓存", "仅概览"],
+    unsupported: ["不支持像素裁切 · 仅提供路径与元数据", "640×360", "仅概览"],
+  };
+  assert.deepEqual(await strip.locator(".viewer-tag").allTextContents(), routes[model]);
+  await noOverflow(f, [".viewer-model", ".viewer-model .viewer-anchors"]);
+  assert.match(await prompt.evaluate(el => getComputedStyle(el).fontFamily), /monospace/i);
+  const full = await prompt.textContent(), sha = "1".padStart(64, "0");
+  assert.ok(full.includes("[agy-iris] Original image 640×360.\nref=" + sha + "\nUse iris_inspect"));
+  const rendered = model === "single" || model === "fold";
+  assert.equal(await image.getAttribute("src") !== original, rendered);
+  await f.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: { async writeText(text) { window.copied = text; } } });
+  });
+  const copy = async () => {
+    await button("复制文本").click();
+    const value = await prompt.textContent();
+    assert.equal(await f.evaluate(() => window.copied), value.slice(value.indexOf("\n") + 1));
+  };
+  if (model === "direct") {
+    // Inspect the live prompt twice *before* pointerup, in original pixels.
+    const box = await image.boundingBox();
+    await page.mouse.move(box.x + 100, box.y + 60);
+    await page.mouse.down();
+    const drag = async (x, y) => {
+      await page.mouse.move(box.x + x, box.y + y, { steps: 3 });
+      const text = await prompt.textContent();
+      assert.ok(text.includes("ref=" + sha + "\niris_crop boxes="));
+      const [region] = JSON.parse(text.split("boxes=")[1]);
+      await paint();
+      assert.equal(await f.innerText(".viewer-status"), `选区 (${region.x}, ${region.y}) · ${region.w} × ${region.h}`);
+      return region;
+    };
+    const a = await drag(180, 120), b = await drag(290, 200);
+    await page.mouse.up();
+    assert.ok(a.x === b.x && a.y === b.y && a.w < b.w && a.h < b.h);
+    await copy();
+    await button("取消选区").click();
+    assert.equal(await prompt.textContent(), full);
+  } else if (rendered) {
+    // An overview has its own pixel space. Only original-coordinate
+    // observations, not gestures on the mosaic, can change this ROI.
+    assert.ok(await button("框选").isDisabled() && await f.isHidden(".viewer-marks"));
+    const cards = f.locator(".viewer-card");
+    await cards.first().click();
+    assert.ok((await prompt.textContent()).endsWith('iris_crop boxes=[{"x":80,"y":40,"w":120,"h":60}]'));
+    await copy();
+    await cards.nth(1).click();
+    assert.equal(await prompt.textContent(), full);
+  } else await copy();
+  await toggle.click();
+  await paint();
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.ok(await strip.isHidden() && await f.isHidden(".viewer-outline"));
+  assert.equal(await image.getAttribute("src"), original);
+  if (model !== "unsupported") {
+    assert.equal(await stage.getAttribute("data-mode"), "box");
+    assert.ok(await button("框选").isEnabled() && await f.isVisible(".viewer-marks"));
+  }
+  assert.deepEqual(await page.evaluate(() => window.modelRequests.map(a => [a.sha256, a.tier, a.offset])), [[sha, "model", 0]]);
+  assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
+}
+
+async function checkGuide(page, f, { aux, emptyVault, emptyThread }) {
+  const dialog = f.locator("#onboarding-dialog[open]");
+  assert.equal(await page.evaluate(() => window.savedSettings.onboardingDismissed), false);
+  if (emptyVault || emptyThread) {
+    // An empty thread is not proof of an empty vault.
+    await page.waitForFunction(() => window.lastList.scope === "all" && window.lastList.limit === 1);
+  }
+  if (emptyVault) {
+    await dialog.waitFor();
+    assert.equal(await dialog.locator("li").count(), 3);
+    await dialog.getByRole("button", { name: "开始使用" }).click();
+    await page.waitForFunction(() => window.savedSettings.onboardingDismissed === true);
+    assert.deepEqual(await page.evaluate(() => window.settingsWrites), [
+      { action: "update", expectedRevision: 1, onboardingDismissed: true, vaultEpoch: 1 },
+    ]);
+    const reads = await page.evaluate(() => {
+      const frame = document.querySelector("iframe");
+      frame.srcdoc = frame.srcdoc;
+      return window.calls.list;
+    });
+    await page.waitForFunction(n => window.calls.list > n, reads);
+    await f.waitForSelector("#empty");
+  }
+  await f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.ok(await dialog.isHidden());
+  await f.click("#settings-toggle");
+  if (!aux) await f.click("#settings-nav-display");
+  await f.getByRole("button", { name: "重新查看使用引导" }).click();
+  await dialog.waitFor();
+  assert.equal(await dialog.locator("h2").innerText(), "欢迎使用 IRIS Vault");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.ok(await f.isVisible("#settings"));
+  assert.equal(await page.evaluate(() => window.settingsWrites.length), emptyVault ? 1 : 0);
 }
 
 try {
+  await checkRelease("1A-history", { aux: true, historyROI: { x: 12, y: 24, w: 120, h: 80 } }, checkHistory);
+  for (const model of ["direct", "single", "fold", "unsupported"]) {
+    await checkRelease("2A-" + model, { aux: true, model }, checkModel);
+  }
+  await checkRelease("3A-empty", { aux: true, emptyVault: true }, checkGuide);
+  await checkRelease("3A-nonempty", { aux: false }, checkGuide);
+  await checkRelease("3A-empty-thread", { aux: true, emptyThread: true }, checkGuide);
   for (const aux of [true, false]) await checkDesktop(aux);
   for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
     for (const aux of [true, false]) await check(w, h, aux);
@@ -1645,7 +1862,8 @@ try {
   for (const [w, h] of [[1440, 900], [1920, 1080], [1280, 500]]) await checkWorkspace(w, h);
   assert.deepEqual(report.http, []);
   console.log("Passed:", report.provenance.length, "provenance,", report.matrix.length, "matrix,", report.cases.length, "gallery,", report.touch.length,
-    "touch,", report.workspaces.length, "workspace,", report.desktop.length, "desktop;", report.http.length, "HTTP requests");
+    "touch,", report.workspaces.length, "workspace,", report.desktop.length, "desktop,", report.release.length, "release;",
+    report.http.length, "HTTP requests,", report.storage.length, "storage accesses");
 } finally {
   writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));
   await browser.close();

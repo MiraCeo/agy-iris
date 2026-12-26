@@ -71,7 +71,7 @@ h1 { font-size: 19px; letter-spacing: -.55px; white-space: nowrap; }
 #settings-toggle, #dismiss-update { font-size:19px; line-height:1; }
 #update-notice { background:var(--tint); color:var(--accent); display:flex; align-items:center; gap:12px; padding-block:6px; font-size:13px; }
 #dismiss-update { flex:none; margin-left:auto; }
-.alias-dialog::backdrop { background:#0004; }
+.alias-dialog::backdrop, .onboarding-dialog::backdrop { background:#0004; }
 .workspace-header {
   display:flex; align-items:center; flex-wrap:wrap; gap:12px; flex-shrink:0; padding-bottom:14px;
 }
@@ -119,7 +119,7 @@ h1 { font-size: 19px; letter-spacing: -.55px; white-space: nowrap; }
 #vault-dir { flex:1; }
 #create-option { display:block; margin:12px 0; }
 #vault-switch { margin-top:8px; }
-#settings-health { margin-top:20px; color:var(--accent); }
+#settings-health, #replay-guide { margin-top:20px; color:var(--accent); }
 body[data-surface=aux_pane] .settings-workspace { display:flex; }
 body[data-surface=aux_pane] #settings-content { max-width:none; }
 body[data-surface=aux_pane] #settings-content > section + section { margin-top:12px; }
@@ -226,7 +226,11 @@ body.fixed[data-page=gallery] #gallery-scroll { flex:1; min-height:0; overflow:a
   #empty { gap:4px; padding-block:0; }
 }
 #images[aria-busy=true] { background:linear-gradient(100deg,transparent,var(--soft),transparent); border-radius:var(--r); }
-.copy-dialog, .alias-dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:var(--r); box-shadow:var(--shadow); width:min(450px,95%); }
+.copy-dialog, .alias-dialog, .onboarding-dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:var(--r); box-shadow:var(--shadow); width:min(450px,95%); }
+.onboarding-dialog { padding:0; }
+.onboarding-dialog > div { padding:20px; }
+.onboarding-dialog ul { margin:0 0 20px; padding-left:20px; }
+.onboarding-dialog li + li { margin-top:10px; }
 .alias-dialog[open] { display:grid; gap:8px; grid-template-columns:minmax(0,1fr); padding:20px; }
 .alias-dialog strong { font-size:16px; }
 .alias-current, .alias-dialog small { color:var(--muted); }

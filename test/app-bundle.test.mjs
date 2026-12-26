@@ -14,8 +14,8 @@ const assets = new URL("../assets/", import.meta.url);
 const file = new URL("app.html", assets);
 const shipped = fs.readFileSync(file);
 
-test("v0.4.7 App stays within the 466 KiB release regression budget", () => {
-  assert.ok(shipped.length <= 466 * 1024, `App: ${shipped.length} B`);
+test("v0.4.8 App stays within the 474 KiB release regression budget", () => {
+  assert.ok(shipped.length <= 474 * 1024, `App: ${shipped.length} B`);
 });
 
 test("T-P2-09: attribution groups repository, SDK and Zod inputs by path boundary", () => {
