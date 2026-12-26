@@ -2,30 +2,12 @@ import assert from "node:assert/strict";
 import { setImmediate as tick } from "node:timers/promises";
 import test from "node:test";
 import { createThumbnails, folderCard, imageCard } from "../app/gallery.mjs";
+import { dom as fixture, selectCard, openCard } from "./app-fixture.mjs";
 
 function dom(t, decode = async () => {}) {
-  function element() {
-    return {
-      children: [], style: {}, dataset: {}, attrs: {}, classList: { add() {} }, decode,
-      append(...children) {
-        for (const child of children) if (typeof child === "object") child.parentNode = this;
-        this.children.push(...children);
-      },
-      prepend(...children) { this.children.unshift(...children); },
-      replaceChildren(...children) {
-        for (const child of this.children) if (typeof child === "object") child.parentNode = null;
-        this.children = [];
-        this.append(...children);
-      },
-      setAttribute(key, value) { this.attrs[key] = value; },
-      removeAttribute(key) { delete this.attrs[key]; },
-      remove() { this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1); },
-      querySelector(sel) { return this.children.find(c => c.className?.split(" ").includes(sel.slice(1))); },
-    };
-  }
-  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
-  globalThis.document = { createElement: element, createElementNS: element };
-  t.after(() => saved ? Object.defineProperty(globalThis, "document", saved) : delete globalThis.document);
+  fixture(t);
+  const make = document.createElement;
+  document.createElement = tag => Object.assign(make(tag), { decode });
 }
 const descendants = node => [node, ...(node.children ?? []).flatMap(descendants)];
 const part = (card, cls) => descendants(card.tile).find(e => e.className === cls);
@@ -38,7 +20,7 @@ const bitmap = () => ({ renderedSize: { width: 320, height: 180 }, scale: { p: 1
   exifOrientation: 6, blob: new Blob(["preview"]) });
 const folder = (...ids) => folderCard({ name: "项目", count: ids.length, covers: ids.map(image) }, {});
 
-test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only enter the folder", t => {
+test("folder cards build 1–4 cell mosaics, expose short and full IDs, and enter only on double-click", t => {
   dom(t);
   for (let count = 1; count <= 5; count++) {
     const item = {
@@ -63,8 +45,11 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and only
     assert.equal(part(card, "folder-current").textContent, "当前对话");
     assert.equal(card.refreshSelection, undefined);
     const button = part(card, "tile-open");
-    assert.equal(button.attrs["aria-pressed"], undefined);
-    button.onclick();
+    assert.equal(button.attributes["aria-pressed"], undefined);
+    selectCard(card.tile);
+    assert.equal(card.tile.dataset.selected, "true");
+    assert.deepEqual(entered, []);
+    openCard(card.tile);
     assert.deepEqual(entered, [item]);
   }
   const project = folderCard({ nodeId: "opaque-token", name: "项目", count: 1 }, {});

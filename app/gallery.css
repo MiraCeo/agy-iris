@@ -1,6 +1,6 @@
 .tile { position: relative; min-width: 0; }
-.tile-open { text-align: left; height: 100%; border-radius: inherit; }
-.tile-open[aria-pressed=true]::after {
+.tile-open { text-align: left; height: 100%; border-radius: inherit; touch-action:manipulation; }
+.tile[data-selected]::after {
   content: ""; position: absolute; inset: 0; pointer-events: none;
   border-radius: inherit; box-shadow: inset 0 0 0 2px var(--accent);
 }
@@ -18,17 +18,18 @@
   width: 100%; height: 100%; object-fit: contain; translate: -50% -50%;
 }
 .tile-cover img.swap { width: 100cqh; height: 100cqw; }
-.tile-selection { position: absolute; display: flex; align-items: center; gap: 5px; left: 8px; top: 8px; }
-.tile-number, .tile-regions {
+.tile-queue, .tile-regions {
   position: absolute; font-size: 12px; font-weight: 650;
   color: var(--on-accent); background: var(--accent);
   box-shadow: 0 0 0 1px var(--on-accent), 0 1px 4px #0003;
 }
-.tile-number {
+.tile-queue {
+  touch-action: none;
   left: 8px; top: 8px; display: grid; place-items: center;
   width: 23px; height: 23px; border-radius: 50%;
 }
-.tile-regions { padding: 1px 6px; border-radius: 5px; }
+.tile-queue[aria-pressed=false] { color:var(--accent); background:var(--panel); }
+.tile-regions { padding: 1px 6px; border-radius: 5px; left:36px; top:9px; pointer-events:none; }
 .tile-meta {
   display: grid; min-width: 0; font-size: 12px; color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -78,53 +79,53 @@
   justify-content: start;
   align-items: stretch;
 }
-[data-layout=grid] .tile { border-radius: var(--r); }
-[data-layout=grid] .tile:not(.folder) {
+.grid .tile { border-radius: var(--r); }
+.grid .tile:not(.folder) {
   display: grid; grid-template: auto 1fr / minmax(0,1fr); background: var(--panel); border: 1px solid var(--line);
 }
-[data-layout=grid] .tile:is(:hover,:focus-within) { box-shadow: var(--shadow); }
-[data-layout=grid] .tile-open {
+.grid .tile:is(:hover,:focus-within) { box-shadow: var(--shadow); }
+.grid .tile-open {
   display: grid; width: 100%; grid-template-columns: minmax(0,1fr); align-content: start;
 }
 /* The GIF control is a sibling button, not nested in .tile-open. Share the
    frame's grid row so variable-height titles and match snippets never move it. */
-[data-layout=grid] .tile:not(.folder) .tile-open { grid-area: 1/1/3/2; grid-template-rows: subgrid; }
-[data-layout=grid] .tile-load { grid-area: 1/1/2/2; left: 50%; top: 50%; box-shadow: var(--shadow); }
-[data-layout=grid] .tile-frame > .tile-cover {
+.grid .tile:not(.folder) .tile-open { grid-area: 1/1/3/2; grid-template-rows: subgrid; }
+.grid .tile-load { grid-area: 1/1/2/2; left: 50%; top: 50%; box-shadow: var(--shadow); }
+.grid .tile-frame > .tile-cover {
   width: 100%; aspect-ratio: 4/3; border-radius: var(--r) var(--r) 0 0;
 }
-[data-layout=grid] .tile-selection > * { position: static; }
-[data-layout=grid] :is(.tile-extra,.tile-badge) {
+.grid :is(.tile-extra,.tile-badge) {
   position: absolute; bottom: 7px; padding: 2px 6px; border-radius: 5px; line-height: 16px;
   background: var(--panel); box-shadow: 0 1px 4px #0003;
 }
-[data-layout=grid] .tile-badge { left: 7px; }
-[data-layout=grid] .tile-extra { right: 7px; font-size: 11px; font-weight: 550; }
-[data-layout=grid] .tile-meta { gap: 3px; padding: 9px; align-content: start; }
-[data-layout=grid] .folder-thread { display: none; }
-[data-layout=grid] :is(.tile-title,.tile-hit) {
+.grid .tile-badge { left: 7px; }
+.grid .tile-extra { right: 7px; font-size: 11px; font-weight: 550; }
+.grid .tile-meta { gap: 3px; padding: 9px; align-content: start; }
+.grid .folder-thread { display: none; }
+.grid :is(.tile-title,.tile-hit) {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal;
   overflow-wrap: anywhere;
 }
-[data-layout=grid] .folder .tile-frame { padding: 17px 6px 6px; isolation: isolate; }
-[data-layout=grid] .folder .tile-frame::before,
-[data-layout=grid] .folder .tile-frame::after {
+.tile[data-expanded] .tile-title { display:block; white-space:normal; overflow-wrap:anywhere; }
+.grid .folder .tile-frame { padding: 17px 6px 6px; isolation: isolate; }
+.grid .folder .tile-frame::before,
+.grid .folder .tile-frame::after {
   content: ""; position: absolute; z-index: -1; border-radius: 9px;
 }
-[data-layout=grid] .folder .tile-frame::before {
+.grid .folder .tile-frame::before {
   inset: 0 3px;
   clip-path: polygon(0 0,34% 0,calc(34% + 11px) 11px,94% 11px,100% 21px,100% 100%,0 100%);
   background: color-mix(in srgb,var(--accent) 55%,var(--panel));
 }
-[data-layout=grid] .folder .tile-frame::after {
+.grid .folder .tile-frame::after {
   inset: 11px 0 0; background: color-mix(in srgb,var(--accent) 23%,var(--panel));
 }
-[data-layout=grid] .tile-mosaic { aspect-ratio: 16/10; }
-[data-layout=grid] .folder .tile-meta { grid-template-columns: minmax(0,1fr) auto; padding-inline: 5px; }
-[data-layout=grid] .folder :is(.tile-title,.tile-info) { grid-column: 1/-1; }
-[data-layout=grid] .tile-actions { position: absolute; right: 8px; top: 8px; }
-[data-layout=list] .tile-actions .btn.icon-only,
-[data-layout=grid] .tile-actions .btn.icon-only { min-width: 30px; min-height: 30px; padding: 5px; }
+.grid .tile-mosaic { aspect-ratio: 16/10; }
+.grid .folder .tile-meta { grid-template-columns: minmax(0,1fr) auto; padding-inline: 5px; }
+.grid .folder :is(.tile-title,.tile-info) { grid-column: 1/-1; }
+.grid .tile-actions { position: absolute; right: 8px; top: 8px; }
+.list .tile-actions .btn.icon-only,
+.grid .tile-actions .btn.icon-only { min-width: 30px; min-height: 30px; padding: 5px; }
 @media (hover:hover) {
   #address:not(:hover,:focus-within) #crumbs .alias-rename,
   [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions,
@@ -144,85 +145,102 @@
   gap: 4px; --min-tile: 88px;
   max-width: max(88px, round(down, (100% + 4px) / 92, 1px) * 100 - 4px);
 }
-[data-layout=album] .group { min-width: 0; color: var(--fg); font-weight: 600; }
-[data-layout=album] .tile { aspect-ratio: 1; border-radius: 6px; }
-[data-layout=album] .tile-open { display: block; width: 100%; }
-[data-layout=album] .tile-frame { display: block; height: 100%; border-radius: inherit; }
-[data-layout=album] .tile-cover { height: 100%; border-radius: inherit; }
-[data-layout=album] .tile-cover img { object-fit: cover; }
-[data-layout=album] .tile-number { top: 4px; left: 4px; width: 18px; height: 18px; font-size: 11px; }
-[data-layout=album] .tile-regions {
-  bottom: 4px; right: 4px; min-width: 22px; padding: 0 3px; font-size: 10px; line-height: 15px; text-align: center;
+.album .group { min-width: 0; color: var(--fg); font-weight: 600; }
+.album .tile { aspect-ratio: 1; border-radius: 6px; }
+.album .tile-open { display: block; width: 100%; }
+.album .tile-frame { display: block; height: 100%; border-radius: inherit; }
+.album .tile-cover { height: 100%; border-radius: inherit; }
+.album .tile-cover img { object-fit: cover; }
+.album .tile-queue { top: 4px; left: 4px; width: 18px; height: 18px; font-size: 11px; }
+.album .tile-regions {
+  left: 25px; top: 5px; padding: 0 3px; font-size: 10px; line-height: 15px;
 }
-[data-layout=album] .tile-actions { position: absolute; right: 4px; top: 4px; gap: 2px; }
-[data-layout=album] .tile-actions .btn.icon-only {
+.tile-chip { display:none; }
+[data-expanded] .tile-chip {
+  display:block; position:absolute; inset:auto 31px 3px 3px; background:var(--panel); border-radius:4px;
+  font:11px/13px system-ui; max-height:26px; padding-inline:3px; overflow:hidden; pointer-events:none;
+}
+.album .tile-actions { position: absolute; right: 4px; top: 4px; gap: 2px; }
+.album .tile-actions .btn.icon-only {
   min-width: 24px; min-height: 24px; width: 24px; height: 24px; padding: 0; border-radius: 5px;
 }
-[data-layout=album] .tile-load { left: 50%; top: 50%; min-height: 24px; padding: 2px 6px; gap: 2px; font-size: 11px; }
+.album .tile-load { left: 50%; top: 50%; min-height: 24px; padding: 2px 6px; gap: 2px; font-size: 11px; }
 /* Three actions occupy a 24 × 76 strip. Keep both badges on the left
    and the labelled play icon centered even on an 88px square. */
-[data-layout=album] .tile-actions:has(> :nth-child(3)) { flex-direction: column; }
-[data-layout=album] .tile:has(.tile-actions > :nth-child(3)) .tile-regions { left: 4px; right: auto; }
-[data-layout=album] .tile-actions:has(> :nth-child(3)) ~ .tile-load { width: 24px; padding: 0; font-size: 0; gap: 0; }
+.album .tile-actions:has(> :nth-child(3), ~ .tile-regions:not([hidden])) { flex-direction: column; }
+.album .tile-actions:has(> :nth-child(3), ~ .tile-regions:not([hidden])) ~ .tile-load { width: 24px; padding: 0; font-size: 0; gap: 0; }
 
 /* Explorer rows use the actual results width, not the host viewport. */
 #images[data-layout=list] { container: rows / inline-size; gap: 0; }
-[data-layout=list] .group { min-height: 28px; }
-[data-layout=list] .tile {
+.list .group { min-height: 28px; }
+.list .tile {
   display: flex; align-items: center; height: 46px; border-bottom: 1px solid var(--line);
 }
-[data-layout=list] .folder { height: 52px; }
-[data-layout=list] .tile:is(:hover,:focus-within) { background: var(--soft); }
-[data-layout=list] .tile:is(:hover,:focus-within) .tile-format { background: var(--panel); }
-[data-layout=list] .tile-open { display: flex; align-items: center; flex: 1; gap: 9px; padding-inline: 6px; }
-[data-layout=list] .tile-frame > .tile-cover { width: 36px; height: 36px; border-radius: 5px; }
-[data-layout=list] .tile-mosaic { width: 40px; height: 40px; gap: 1px; font-size: 7px; }
-[data-layout=list] .tile-selection { left: 6px; top: 50%; translate: 0 -50%; width: 36px; height: 36px; }
-[data-layout=list] .tile-number { top: -2px; left: -2px; width: 16px; height: 16px; font-size: 10px; }
-[data-layout=list] .tile-regions { bottom: -2px; right: -2px; font-size: 10px; padding: 0 3px; }
-[data-layout=list] .tile-actions { padding-right: 3px; }
-[data-layout=list] .tile-actions .btn { border-color: transparent; background: transparent; }
+.list .folder { height: 52px; }
+.list .tile:is(:hover,:focus-within) { background: var(--soft); }
+.list .tile:is(:hover,:focus-within) .tile-format { background: var(--panel); }
+.list .tile-open { display: flex; align-items: center; flex: 1; gap: 9px; padding-inline: 6px; }
+.list .tile-frame > .tile-cover { width: 36px; height: 36px; border-radius: 5px; }
+.list .tile-mosaic { width: 40px; height: 40px; gap: 1px; font-size: 7px; }
+.list .tile[data-expanded] { height:auto; min-height:46px; }
+.list .tile-queue { top: calc(50% - 20px); left: 4px; width: 16px; height: 16px; font-size: 10px; }
+.list .tile-regions { top: 50%; left: 4px; font-size: 10px; padding: 0 3px; }
+.list .tile-queue:not([hidden]) ~ .tile-load { left:33px; min-width:18px; padding:0; }
+.list .tile-actions { padding-right: 3px; }
+.list .tile-actions .btn { border-color: transparent; background: transparent; }
 [data-layout=list] .tile:not(:hover,:focus-within) .tile-actions { opacity: .62; }
-[data-layout=list] .tile-load { top: 50%; left: 24px; min-height: 28px; padding: 6px; }
-[data-layout=list] :is(.tile-load,.tile-placeholder) { gap: 0; font-size: 0; }
-[data-layout=list] :is(.tile-placeholder svg,.folder-id) { display: none; }
-[data-layout=list] .tile-placeholder b { font-size: 10px; }
+.list .tile-load { top: 50%; left: 24px; min-height: 28px; padding: 6px; }
+.list :is(.tile-load,.tile-placeholder) { gap: 0; font-size: 0; }
+.list :is(.tile-placeholder svg,.folder-id) { display: none; }
+.list .tile-placeholder b { font-size: 10px; }
 /* Reflow the same nodes (and decoded cover) into list columns. */
-[data-layout=list] .tile:not(.folder) .tile-open {
+.list .tile:not(.folder) .tile-open {
   display: grid; gap: 0 6px; color: var(--muted); font-size: 12px;
   grid-template: "cover name badge" "cover metric size" / 36px minmax(0,1fr) auto;
 }
-[data-layout=list] .tile:not(.folder) :is(.tile-frame,.tile-meta) { display: contents; }
-[data-layout=list] .tile-frame > .tile-cover { grid-area: cover; }
-[data-layout=list] .tile-extra { grid-area: size; }
-[data-layout=list] .tile-title-row, [data-layout=list] .folder .tile-title { grid-area: name; }
-[data-layout=list] .folder .tile-meta {
+.list .tile:not(.folder) :is(.tile-frame,.tile-meta) { display: contents; }
+.list .tile-frame > .tile-cover { grid-area: cover; }
+.list .tile-extra { grid-area: size; }
+.list .tile-title-row, .list .folder .tile-title { grid-area: name; }
+.list .folder .tile-meta {
   flex: 1; align-items: center; column-gap: 8px;
   grid-template: "name metric current" "thread thread thread" / minmax(0,1fr) auto auto;
 }
-[data-layout=list] .tile-title { font-size: 13px; }
-[data-layout=list] .tile-badge { grid-area: badge; }
-[data-layout=list] .tile-stats, [data-layout=list] .folder .tile-info { grid-area: metric; }
-[data-layout=list] .tile-hit { grid-area: hit; }
-[data-layout=list] .folder-thread { grid-area: thread; }
-[data-layout=list] .folder-current { grid-area: current; }
+.list .tile-title { font-size: 13px; }
+.list .tile-badge { grid-area: badge; }
+.list .tile-stats, .list .folder .tile-info { grid-area: metric; }
+.list .tile-hit { grid-area: hit; }
+.list .folder-thread { grid-area: thread; }
+.list .folder-current { grid-area: current; }
 @container rows (width < 520px) {
-  [data-layout=list] .tile-actions { gap: 2px; }
-  [data-layout=list] .tile-actions .btn.icon-only { min-width: 28px; min-height: 28px; padding: 4px; }
-  .tile-meta, [data-layout=list] .tile:not(.folder) .tile-open { font-size: 11px; }
-  [data-layout=list] .tile:not(.folder) .tile-open:has(.tile-hit) { grid-template-columns: 36px minmax(0,1fr) minmax(60px,.8fr); }
-  [data-layout=list] .tile-hit { grid-area: size; }
+  .list .tile-actions { gap: 2px; }
+  .list .tile-actions .btn.icon-only { min-width: 28px; min-height: 28px; padding: 4px; }
+  .tile-meta, .list .tile:not(.folder) .tile-open { font-size: 11px; }
+  .list .tile:not(.folder) .tile-open:has(.tile-hit) { grid-template-columns: 36px minmax(0,1fr) minmax(60px,.8fr); }
+  .list .tile-hit { grid-area: size; }
   .tile-open:has(.tile-hit) .tile-extra { display: none; }
 }
 @container rows (min-width:520px) {
-  [data-layout=list] .tile:not(.folder) .tile-open {
+  .list .tile:not(.folder) .tile-open {
     grid-template: "cover name metric badge" "cover hit size badge" / 36px minmax(0,1fr) 145px 64px;
   }
-  [data-layout=list] .tile-meta:not(:has(.tile-hit)) .tile-title-row { grid-row: 1/-1; }
+  .list .tile-meta:not(:has(.tile-hit)) .tile-title-row { grid-row: 1/-1; }
 }
 @container rows (min-width:760px) {
-  [data-layout=list] .tile:not(.folder) .tile-open {
+  .list .tile:not(.folder) .tile-open {
     grid-template: "cover name metric size badge" "cover hit metric size badge" / 36px minmax(0,1fr) 150px 120px 70px;
   }
-  [data-layout=list] .folder .tile-meta { grid-template: "name thread metric current" / minmax(0,1fr) minmax(330px,1fr) 130px 60px; }
+  .list .folder .tile-meta { grid-template: "name thread metric current" / minmax(0,1fr) minmax(330px,1fr) 130px 60px; }
 }
+
+.selection-bar, .tile-menu {
+  z-index:8; background:var(--panel); border:1px solid var(--line); border-radius:9px;
+  box-shadow:var(--shadow); padding:5px; font-size:13px;
+}
+.selection-bar { position:sticky; top:0; display:flex; align-items:center; flex-wrap:wrap; gap:4px; margin-bottom:6px; }
+.tile-menu { position:fixed; z-index:100; max-width:100vw; max-height:100vh; overflow:auto; }
+.tile-menu button, .selection-bar button { padding:5px 7px; border-radius:5px; }
+.tile-menu button { display:block; width:100%; text-align:left; }
+.tile-menu span, .selection-bar span { color:var(--muted); padding:4px; }
+button[aria-keyshortcuts=Delete] { color:var(--red); }
+:is(.tile-menu,.selection-bar) button:is(:hover,:focus-visible) { background:var(--tint); color:var(--accent); }

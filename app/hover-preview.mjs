@@ -15,7 +15,16 @@ export const PREVIEW_MAX_HEIGHT = 240;
 
 // Exactly one candidate across both surfaces and the queue dialog. A late
 // unload of another instance (even the same SHA) must not cancel this one.
-let active;
+let active, suppressed = 0;
+export function suppressPreview() {
+  dismissPreview();
+  suppressed++;
+  let released = false;
+  return () => {
+    if (!released) suppressed--;
+    released = true;
+  };
+}
 export function dismissPreview(anchor) {
   if (!active || (anchor && active.anchor !== anchor)) return;
   clearTimeout(active.timer);
@@ -53,7 +62,7 @@ export function bindPreview(anchor, item, title, source) {
   const cancel = () => dismissPreview(anchor);
   function ready() {
     const job = active;
-    if (job?.anchor !== anchor || !job.elapsed || job.popup) return;
+    if (suppressed || job?.anchor !== anchor || !job.elapsed || job.popup) return;
     if (job.pointer ? !anchor.contains(document.elementFromPoint(job.x, job.y)) : !anchor.matches(":focus-visible")) {
       return cancel();
     }
@@ -73,7 +82,7 @@ export function bindPreview(anchor, item, title, source) {
   }
   function start(pointer) {
     dismissPreview();
-    if (delay === 0) return;
+    if (suppressed || delay === 0) return;
     const listeners = new AbortController();
     const options = { signal: listeners.signal, capture: true };
     for (const name of ["scroll", "wheel", "resize", "blur", "pointerdown", "pointercancel"]) {

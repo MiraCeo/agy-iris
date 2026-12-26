@@ -7,6 +7,7 @@ import { formatPillLabel, formatPlaceholder, formatQueueName } from "./pills.mjs
 const warmLabels = {
   warming: msg("预热中"), ready: msg("就绪"), cold: msg("冷回退"), direct: msg("直读"),
 };
+const focus = node => node.focus({ preventScroll: true });
 
 // The strip and dialog share a single small URL per live instance. The
 // gallery and viewer may release their own URLs independently at any time.
@@ -19,7 +20,7 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
   right.className = "queue-arrow queue-right";
   left.hidden = right.hidden = true;
   root.append(rail, left, right);
-  let revealLast = false, dialog, grid, warmPaused = false;
+  let revealLast = false, dialog, grid, warmPaused = false, ids = new Set();
 
   function edges() {
     if (!rail.clientWidth) return;
@@ -43,6 +44,8 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
   function card(entry, parent) {
     const { item } = entry;
     const tile = el("div", "queue-card");
+    tile.dataset.instanceId = String(item.instanceId);
+    tile.dataset.sha256 = item.sha256;
     const main = el("button", "queue-open");
     main.type = "button";
     main.onclick = () => {
@@ -89,7 +92,7 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
       const hint = state === "skip" && item.pixelOpsSupported === false ? msg("此图片不支持预热") : "";
       bind(main, "title", hint);
       bind(main, "aria-description", text ?? hint);
-      if ((state !== "cold" || warmPaused) && document.activeElement === retry) main.focus({ preventScroll: true });
+      if ((state !== "cold" || warmPaused) && document.activeElement === retry) focus(main);
       retry.hidden = state !== "cold";
       retry.disabled = warmPaused;
     }
@@ -115,6 +118,14 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     return { tile, main, refresh, refreshWarm };
   }
 
+  function refreshWarm({ compact, expanded }) {
+    compact.refreshWarm();
+    expanded?.refreshWarm();
+  }
+  function refresh({ compact, expanded }, renamed) {
+    compact.refresh(renamed);
+    expanded?.refresh(renamed);
+  }
   // Keep only the current presentation on the live entry so a dialog
   // opened after delivery starts with the same state as the strip.
   function setWarm(instanceId, state) {
@@ -122,18 +133,14 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     if (state !== "skip" && !Object.hasOwn(warmLabels, state)) state = undefined;
     if (!entry || entry.warm === state) return;
     entry.warm = state;
-    entry.compact.refreshWarm();
-    entry.expanded?.refreshWarm();
+    refreshWarm(entry);
   }
 
   function setWarmPaused(paused) {
     const next = Boolean(paused);
     if (warmPaused === next) return;
     warmPaused = next;
-    for (const entry of entries.values()) {
-      entry.compact.refreshWarm();
-      entry.expanded?.refreshWarm();
-    }
+    entries.forEach(refreshWarm);
   }
 
   function expand() {
@@ -154,8 +161,11 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
         if (event.clientX < rect.left || event.clientX > rect.right ||
             event.clientY < rect.top || event.clientY > rect.bottom) close();
       };
+      for (const id of ids) {
+        const entry = entries.get(id);
+        entry.expanded = card(entry, grid);
+      }
     }
-    for (const entry of entries.values()) entry.expanded ??= card(entry, grid);
     dialog.showModal();
   }
   function close() {
@@ -168,29 +178,44 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     const entry = { item, index, controller };
     entries.set(item.instanceId, entry);
     entry.compact = card(entry, rail);
-    if (dialog?.open) entry.expanded = card(entry, grid);
+    if (grid) entry.expanded = card(entry, grid);
     revealLast = true;
     queuePreview(item, preview, loadImage, controller.signal).then(({ blob, located }) => {
       if (controller.signal.aborted) return;
       entry.located = located;
       entry.url = URL.createObjectURL(blob);
-      entry.compact.refresh();
-      entry.expanded?.refresh();
+      refresh(entry);
     }).catch(() => {
       if (controller.signal.aborted) return;
       entry.failed = true;
-      entry.compact.refresh();
-      entry.expanded?.refresh();
+      refresh(entry);
     });
   }
+  // Leave a longest increasing subsequence of destination indices in place.
+  // With at most eight cards we can keep each candidate path in full.
+  function align(parent, view) {
+    const tiles = Array.from(ids, id => entries.get(id)[view].tile);
+    const paths = [[]];
+    for (const tile of parent.children) {
+      const i = tiles.indexOf(tile);
+      if (i < 0) continue;
+      let n = paths.length - 1;
+      while (n && paths[n].at(-1) > i) n--;
+      paths[n + 1] = [...paths[n], i];
+    }
+    for (let i = tiles.length; i--;) {
+      if (!paths.at(-1).includes(i)) parent.insertBefore(tiles[i], tiles[i + 1] ?? null);
+    }
+  }
   function render(items) {
-    const ids = new Set(items.map(item => item.instanceId));
+    ids = new Set(items.map(item => item.instanceId));
+    const focused = globalThis.document?.activeElement;
     let focusIndex;
     for (const [id, entry] of entries) {
       if (ids.has(id)) continue;
       const visible = dialog?.open ? entry.expanded : entry.compact;
       dismissPreview(visible.main);
-      if (document.activeElement && visible.tile.contains(document.activeElement)) focusIndex = entry.index - 1;
+      if (focused && visible.tile.contains(focused)) focusIndex = entry.index - 1;
       entry.controller.abort();
       entry.compact.tile.remove();
       entry.expanded?.tile.remove();
@@ -202,8 +227,6 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
       revealLast = false;
       focusIndex = undefined;
     }
-    // PillSet is append-only except for removals. Never detach surviving
-    // nodes on a host ACK, poll, upload progress event or renumbering.
     items.forEach((item, i) => {
       const entry = entries.get(item.instanceId);
       if (!entry) return add(item, i + 1);
@@ -212,12 +235,14 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
       entry.item.title = item.title;
       entry.item.nameKind = item.nameKind;
       entry.index = i + 1;
-      entry.compact.refresh(renamed);
-      entry.expanded?.refresh(renamed);
+      refresh(entry, renamed);
     });
+    align(rail, "compact");
+    if (grid) align(grid, "expanded");
+    if (focusIndex == null && focused && focused !== document.activeElement) focus(focused);
     if (focusIndex != null && items.length) {
       const entry = entries.get(items[Math.min(focusIndex, items.length - 1)].instanceId);
-      (dialog?.open ? entry.expanded : entry.compact).main.focus({ preventScroll: true });
+      focus((dialog?.open ? entry.expanded : entry.compact).main);
     }
     edges();
   }
@@ -227,5 +252,6 @@ export function createQueue({ root, loadImage, remove, open, retryWarm }) {
     dialog?.remove();
     root.replaceChildren();
   }
-  return { render, setWarm, setWarmPaused, expand, close, destroy };
+  return { render, setWarm, setWarmPaused, expand, close, destroy, rail,
+    getDialogGrid: () => grid, isDialogOpen: () => Boolean(dialog?.open), cardOrder: () => [...ids] };
 }

@@ -117,7 +117,6 @@ export class PillSet {
   #onChange;
   #status = "idle";
   #sends = 0;
-  #pendingEdits = 0;
   #retired = false;
 
   constructor({ updateModelContext, syncConversation, pendingHost, readConsumption, sendQueue, onChange = () => {} }) {
@@ -237,7 +236,7 @@ export class PillSet {
     }
   }
   get busy() {
-    if (this.#pendingEdits || this.#sends || this.#waitingAdds.size) return true;
+    if (this.#sends || this.#waitingAdds.size) return true;
     for (const draft of this.#drafts.values()) {
       if (draft.pills.size || draft.removalPending) return true;
     }
@@ -310,10 +309,40 @@ export class PillSet {
     return ["idle", "attached"].includes(result) ? "removed" : result;
   }
 
+  get #verified() {
+    return !!this.#draft && !this.#retired && !this.#lostGeneration && !this.#unverified;
+  }
+
+  get canReorder() {
+    if (!this.#verified) return false;
+    const pending = this.#pendingHost?.();
+    pending?.catch?.(() => {});
+    return !pending;
+  }
+
+  async reorder(instanceIds) {
+    const ticket = this.ticket(), gen = this.#deleteGen;
+    if (!this.canReorder || !Array.isArray(instanceIds) || instanceIds.length !== this.size ||
+        new Set(instanceIds).size !== this.size) return "superseded";
+    const { pills } = this.#draft;
+    const live = [...pills.values()];
+    const next = Array.from(instanceIds, id => live.find(item => item.instanceId === id));
+    if (next.includes(undefined) || this.blocked(ticket) || gen !== this.#deleteGen) return "superseded";
+    if (next.every((item, i) => item === live[i])) return this.#status;
+    // The Map order is the send order. Never replace the record witnesses,
+    // ROI numbers, or objects that a pending ACK is about to bind.
+    pills.clear();
+    for (const item of next) pills.set(item.key, item);
+    return this.#send(ticket);
+  }
+
   // Receipt detail and capacity checks may overlap. Only an explicit remove
   // invalidates earlier waits for this key, never a poll or an unrelated edit.
   watchRemoval(sha256, regionKey) {
-    const key = pillKey(sha256, regionKey);
+    return this.#watch(pillKey(sha256, regionKey));
+  }
+
+  #watch(key) {
     const wasBusy = this.busy;
     const edits = this.#waitingAdds.get(key) ?? { waiters: 0, removals: 0 };
     const version = edits.removals;
@@ -332,42 +361,52 @@ export class PillSet {
     };
   }
 
-  async add(item, region = null, ticket = this.ticket(), receipt, preview) {
-    // Keep the click-time ticket, but do not put an unverified edit into
-    // the draft. A later edit sends the entire draft, not just its delta.
-    const pending = this.#pendingHost?.();
-    // A failed check is a hard stop, not a promise that can be awaited.
+  // One admission boundary per user edit, even for a multi-card drop. Keep
+  // watches across both awaits, then mutate synchronously before the send.
+  async #edit(ticket, apply, keys = [], adding = false) {
+    const gen = this.#deleteGen, pending = this.#pendingHost?.();
     if (pending === true) return "changed";
-    const gen = this.#deleteGen;
-    let counted = false;
-    if (pending) {
-      const wasBusy = this.busy;
-      this.#pendingEdits++;
-      counted = true;
-      if (!wasBusy) this.#onChange();
-    }
+    let waits;
+    const blocked = () => this.blocked(ticket) ??
+      (gen !== this.#deleteGen || waits?.some(wait => wait.removed) ? "superseded" : null);
+    // A consumed item must not occupy the last slot or block a manual re-add.
+    const needsRead = () => adding && this.#read && this.size &&
+      (this.size + keys.length > MAX_PILLS || keys.some(key => this.#draft.pills.has(key)));
+    if (!pending && !needsRead()) return blocked() ?? apply(gen);
+    // Keyless edits also own a busy lease while waiting for the host.
+    waits = (keys.length ? keys : [""]).map(key => this.#watch(key));
     try {
       if (pending) {
-        const wait = this.watchRemoval(item.sha256, region ? "roi:" + [region.x, region.y, region.w, region.h].join(",") : "full");
-        try { await pending; } catch { return "failed"; }
-        finally { wait.release(); }
-        if (wait.removed || gen !== this.#deleteGen) return "superseded";
+        try {
+          const host = await pending;
+          if (typeof host === "string" && host !== ticket.conversationId) return "changed";
+        } catch { return "failed"; }
       }
-      const reason = this.blocked(ticket, receipt);
-      if (reason) return reason;
-      if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
-      const { pills, nextRegion } = this.#draft;
-      const pill = makePill(item, region, nextRegion);
-      // A consumed item must not occupy the last slot or block a manual re-add.
-      // Ordinary edits are checked in #send, just before the actual dispatch.
-      if (this.#read && (pills.has(pill.key) || pills.size >= MAX_PILLS)) {
-        const wait = this.watchRemoval(pill.sha256, pill.regionKey);
+      if (!blocked() && needsRead()) {
         try { await this.checkConsumption(); } catch { /* retain on uncertain delivery */ }
-        finally { wait.release(); }
-        const changed = this.blocked(ticket, receipt);
-        if (changed) return changed;
-        if (wait.removed) return "superseded";
       }
+      return blocked() ?? apply(gen);
+    } finally {
+      for (const wait of waits) wait.release();
+    }
+  }
+
+  #insert(pill, item, preview, gen, receipt) {
+    const entry = { ...pill, instanceId: ++this.#nextInstance,
+      attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
+    // A late upload detail might already describe a different import.
+    this.#recordIds.set(entry, { gen, id: receipt ? undefined : item.recordId });
+    this.#draft.pills.set(pill.key, entry);
+    if (receipt) this.#autoPending.add(pill.key);
+  }
+
+  async add(item, region = null, ticket = this.ticket(), receipt, preview) {
+    const reason = this.blocked(ticket, receipt);
+    if (reason) return reason;
+    if (region !== null && item.pixelOpsSupported !== true) return "unsupported";
+    const { pills, nextRegion } = this.#draft;
+    const pill = makePill(item, region, nextRegion);
+    return this.#edit(ticket, gen => {
       if (pills.has(pill.key)) return "duplicate";
       if (pills.size >= MAX_PILLS) return "full";
       if (region) {
@@ -375,87 +414,77 @@ export class PillSet {
         pill.number = this.#draft.nextRegion++;
         if (pill.number !== nextRegion) pill.label = formatPillLabel(pill);
       }
-      const entry = { ...pill, instanceId: ++this.#nextInstance,
-        attachedSeq: null, serverEpoch: null, vaultKey: null, preview };
-      // A late upload detail might already describe a different import.
-      this.#recordIds.set(entry, { gen, id: receipt ? undefined : item.recordId });
-      pills.set(pill.key, entry);
-      if (receipt) this.#autoPending.add(pill.key);
-      const sent = this.#send(ticket, receipt);
-      // The first synchronous render hands the source to the preview cache.
-      // Never retain a File or decoded bitmap in a conversation draft.
-      delete entry.preview;
-      return sent;
-    } finally {
-      if (counted) {
-        this.#pendingEdits--;
-        if (!this.#retired && !this.busy) this.#onChange();
-      }
-    }
+      this.#insert(pill, item, preview, gen, receipt);
+      return this.#send(ticket, receipt);
+    }, [pill.key], true);
   }
 
-  async remove(key) {
-    const pending = this.#pendingHost?.();
-    if (pending === true) return "changed";
-    let counted = false;
-    if (pending) {
-      const wasBusy = this.busy;
-      this.#pendingEdits++;
-      counted = true;
-      if (!wasBusy) this.#onChange();
+  async setFull(entries, add) {
+    const ticket = this.ticket(), unique = new Map(), addedItems = [];
+    const result = { ok: false, changed: false, added: 0, already: 0, skipped: 0, removed: 0, capped: false, addedItems };
+    if (!this.#verified) return result;
+    const { pills } = this.#draft;
+    for (const entry of entries) {
+      const item = entry.item ?? entry, key = pillKey(item.sha256);
+      if (!unique.has(key)) unique.set(key, { item, preview: entry.preview, before: pills.get(key) });
     }
-    try {
-      if (pending) {
-        const ticket = this.ticket(), item = this.#draft?.pills.get(key);
-        try { await pending; } catch { return "failed"; }
-        if (this.blocked(ticket)) return "changed";
-        if (this.#draft?.pills.get(key) !== item) return "superseded";
+    const status = await this.#edit(ticket, gen => {
+      if (!this.#verified) return "superseded";
+      for (const [key, { item, preview, before }] of unique) {
+        if (!add) {
+          if (before && before === pills.get(key)) {
+            this.#drop(key);
+            result.removed++;
+          } else result.skipped++;
+        } else if (pills.has(key)) result.already++;
+        else if (pills.size >= MAX_PILLS) {
+          result.skipped++;
+          result.capped = true;
+        } else {
+          let pill;
+          try { pill = makePill(item); } catch { result.skipped++; continue; }
+          this.#insert(pill, item, preview, gen);
+          addedItems.push(item);
+        }
       }
-      if (!this.#draft?.pills.delete(key)) return "absent";
-      const waiting = this.#waitingAdds.get(key);
-      if (waiting) waiting.removals++;
-      this.#autoPending.delete(key);
-      if (!this.size) return this.clear();
-      this.#draft.removalPending = true;
-      return this.#send();
-    } finally {
-      if (counted) {
-        this.#pendingEdits--;
-        if (!this.#retired && !this.busy) this.#onChange();
-      }
-    }
+      result.added = addedItems.length;
+      result.changed = !!(result.added || result.removed);
+      if (!result.changed) return "idle";
+      return add ? this.#send(ticket) : this.#submitRemoval();
+    }, [...unique.keys()], add);
+    result.ok = status === "idle" || status === "attached" || (status === "superseded" && result.changed);
+    return result;
   }
 
-  async clear() {
-    const pending = this.#pendingHost?.();
-    if (pending === true) return "changed";
-    let counted = false;
-    if (pending) {
-      const wasBusy = this.busy;
-      this.#pendingEdits++;
-      counted = true;
-      if (!wasBusy) this.#onChange();
-    }
-    try {
-      if (pending) {
-        const ticket = this.ticket();
-        try { await pending; } catch { return "failed"; }
-        const reason = this.blocked(ticket);
-        if (reason) return reason;
-      }
+  #drop(key) {
+    this.#draft.pills.delete(key);
+    const waiting = this.#waitingAdds.get(key);
+    if (waiting) waiting.removals++;
+    this.#autoPending.delete(key);
+  }
+
+  remove(key) {
+    const item = this.#draft?.pills.get(key);
+    return this.#edit(this.ticket(), () => {
+      if (this.#draft?.pills.get(key) !== item) return "superseded";
+      if (!item) return "absent";
+      this.#drop(key);
+      return this.#submitRemoval();
+    });
+  }
+
+  clear() { return this.#edit(this.ticket(), () => this.#submitRemoval(true)); }
+
+  #submitRemoval(clear = !this.size) {
+    if (clear) {
       ++this.#generation;
       if (!this.#draft) return "missing";
       this.#draft.pills.clear();
       this.#autoPending.clear();
       this.#draft.nextRegion = 1;
-      this.#draft.removalPending = true;
-      return this.#send();
-    } finally {
-      if (counted) {
-        this.#pendingEdits--;
-        if (!this.#retired && !this.busy) this.#onChange();
-      }
     }
+    this.#draft.removalPending = true;
+    return this.#send();
   }
 
   retry() { return this.#draft ? this.#send() : Promise.resolve("missing"); }
@@ -500,10 +529,9 @@ export class PillSet {
   checkConsumption() {
     if (!this.#read || !this.size) return Promise.resolve();
     const ticket = this.ticket();
-    const items = this.items.filter(item => item.attachedSeq !== null);
+    const items = this.items.filter(item => item.attachedSeq !== null).sort((a, b) => a.instanceId - b.instanceId);
     if (!items.length) return Promise.resolve();
-    // Instance IDs are unique, immutable and always in insertion order.
-    // Only identical nonempty projections share a read and its one prune.
+    // Stable request and result order across reorders of the same instances.
     const key = JSON.stringify([ticket.conversationId, ticket.generation, items.map(item => item.instanceId)]);
     if (!this.#checks.has(key)) {
       const flight = this.#checkItems(ticket, items).finally(() => this.#checks.delete(key));
@@ -544,6 +572,8 @@ export class PillSet {
     const revision = ++this.#revision;
     const snapshot = Array.from(this.#draft.pills.values());
     this.#publish("syncing");
+    // Only the first synchronous render may hand off a File or bitmap.
+    for (const item of snapshot) delete item.preview;
     let decremented = false;
     const finishSend = () => {
       if (decremented) return;

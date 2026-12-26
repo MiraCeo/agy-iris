@@ -263,10 +263,25 @@ function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, 
   return img;
 }
 
-export function folderCard(item, { enter }) {
+// A touch double tap may open the card before a synthetic dblclick.
+function bindOpen(tile, main, select, open) {
+  let handled;
+  main.onclick = (event = {}) => {
+    if (!select) {
+      tile.dataset.selected = "true";
+      return;
+    }
+    handled = select(tile, event);
+    if (handled) return open();
+  };
+  main.ondblclick = () => { if (!handled) return open(); };
+}
+
+export function folderCard(item, { enter, select }) {
   const tile = el("article", "tile folder"), main = el("button", "tile-open");
   tile.dataset.id = item.nodeId;
-  main.onclick = () => enter(item);
+  const open = () => enter(item);
+  bindOpen(tile, main, select, open);
   const frame = el("span", "tile-frame"), mosaic = el("span", "tile-mosaic");
   const cells = (item.covers ?? []).slice(0, 4).map((image, slot) => {
     const cover = el("span", "tile-cover");
@@ -303,7 +318,7 @@ export function folderCard(item, { enter }) {
   if (item.current) info.append(el("span", "folder-current", msg("当前对话")));
   main.append(frame, info);
   tile.append(main);
-  return { tile, cells };
+  return { tile, cells, opener: main, item, open, id: tile.dataset.id };
 }
 
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览" };
@@ -319,49 +334,42 @@ export function imageTitle(item) {
 }
 
 export function imageCard(item, {
-  aux, open, call, notify, selection, toggleFull, thumbs, deletion, canDelete,
+  aux, open, call, notify, select, selection, toggleFull, thumbs, deletion, canDelete,
   sortBy = "lastSeenAt", album, groupKey = item.groupKey,
 }) {
   const { sha256, format, width, height, noteStatus } = item;
   const name = () => imageTitle(item);
   const tile = el("article", "tile"), main = el("button", "tile-open");
-  // A single CAS can occur in multiple projects. Only navigation uses the
-  // occurrence key; queue membership and thumbnail sharing stay SHA-based.
+  // Navigation and selection are per occurrence, the queue and cache per SHA.
   tile.dataset.id = groupKey ? groupKey + "\0" + sha256 : sha256;
   // The thumbnail may be released while the selection stays active. Keep
   // both indicators outside the replaceable bitmap, not in the URL cache.
   const frame = el("span", "tile-frame");
   const cover = el("span", "tile-cover");
-  const number = el("span", "tile-number"), regions = el("span", "tile-regions");
+  const queue = aux && el("button", "tile-queue"), regions = aux && el("span", "tile-regions");
   frame.append(cover);
-  if (aux) {
-    const indicators = album ? frame : el("span", "tile-selection");
-    indicators.append(number, regions);
-    if (!album) frame.append(indicators);
-  }
   let preview, retired = false;
   const ready = bindPreview(main, item, name, () => preview);
   function refreshSelection() {
     const { canAttach, fullIndex, regionCount } = aux ? selection(sha256) : {};
-    const action = !canAttach ? "查看详情" : fullIndex ? "取消整图" : "加入整图";
-    number.hidden = !fullIndex;
-    number.textContent = fullIndex ? String(fullIndex) : "";
-    regions.hidden = !regionCount;
-    setText(regions, regionCount ? msg("{0}区", regionCount) : "");
-    bind(main, "aria-label", () => [t(action), name(), titles[noteStatus] && t(titles[noteStatus]),
+    if (aux) {
+      queue.hidden = queue.disabled = !canAttach;
+      queue.textContent = String(fullIndex || "＋");
+      queue.setAttribute("aria-pressed", String(!!fullIndex));
+      bind(queue, "aria-label", () => t(fullIndex ? "取消整图" : "加入整图") + " · " + name());
+      regions.hidden = !regionCount;
+      setText(regions, regionCount ? msg("{0}区", regionCount) : "");
+    }
+    bind(main, "aria-label", () => [name(), titles[noteStatus] && t(titles[noteStatus]),
       regionCount && t("{0} 个区域", regionCount)].filter(Boolean).join(" · "));
-    if (canAttach) main.setAttribute("aria-pressed", String(!!fullIndex));
-    else main.removeAttribute("aria-pressed");
   }
   refreshSelection();
-  main.onclick = async () => {
-    if (retired) return;
-    if (!aux || !selection(sha256).canAttach) return open(sha256);
-    try { await toggleFull(item, preview); }
-    catch { notify(t("添加失败，请重试")); }
-  };
+  const view = () => { if (!retired) return open(sha256); };
+  bindOpen(tile, main, select, view);
   main.append(frame);
-  if (!album) {
+  const titleEl = el("bdi", album ? "tile-chip" : "tile-title", name);
+  if (album) main.append(titleEl);
+  else {
     if (titles[noteStatus]) {
       const badge = el("span", "tile-badge", noteStatus === "overview" ? msg("概览") : "1:1");
       badge.dataset.level = noteStatus;
@@ -371,7 +379,7 @@ export function imageCard(item, {
     frame.append(el("span", "tile-extra", width + "×" + height));
     const info = el("span", "tile-meta");
     const row = el("span", "tile-title-row"), stats = el("span", "tile-stats");
-    row.append(el("bdi", "tile-title", name), el("span", "tile-format", format === "jpeg" ? "JPG" : format.toUpperCase()));
+    row.append(titleEl, el("span", "tile-format", format === "jpeg" ? "JPG" : format.toUpperCase()));
     stats.append(el("span", "tile-info", () => metric(item, sortBy)));
     if (Number.isSafeInteger(item.seenCount) && item.seenCount > 0) {
       stats.append(el("span", "tile-usage", msg("引用 {0} 次", item.seenCount)));
@@ -397,8 +405,8 @@ export function imageCard(item, {
     actions.append(control);
     return control;
   }
-  if (aux) shortcut("maximize", "查看详情", () => open(sha256));
-  shortcut("folder", "打开原图位置", async () => {
+  if (aux) shortcut("maximize", "查看详情", view);
+  const reveal = shortcut("folder", "打开原图位置", async () => {
     const response = await call("reveal", { sha256 });
     notify(t(response?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
   });
@@ -424,6 +432,15 @@ export function imageCard(item, {
   }
   setDelete(canDelete);
   tile.append(main, actions);
+  if (aux) {
+    queue.type = "button";
+    queue.onclick = async () => {
+      if (retired || !selection(sha256).canAttach) return;
+      try { await toggleFull(item, preview); }
+      catch { notify(t("添加失败，请重试")); }
+    };
+    tile.append(queue, regions);
+  }
   function placeholder(text) {
     const note = el("span", "tile-placeholder");
     if (album) note.textContent = format.toUpperCase();
@@ -431,7 +448,10 @@ export function imageCard(item, {
     cover.replaceChildren(note);
   }
   const card = {
-    item, tile, refreshSelection, setDelete, tier: previewTier(item),
+    item, tile, id: tile.dataset.id, sha256, opener: main, titleEl, album, open: view, reveal,
+    refreshSelection, setDelete, tier: previewTier(item),
+    get preview() { return preview; },
+    remove: () => quick?.opener.click(),
     dismiss: () => dismissPreview(main),
     retire() {
       retired = true;

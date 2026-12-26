@@ -172,7 +172,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.4.4", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.4.5", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;

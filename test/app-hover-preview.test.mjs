@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  bindPreview, dismissPreview, HOVER_DWELL_MS, HOVER_SLOP_PX, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT, setHoverDwellMs,
+  bindPreview, dismissPreview, HOVER_DWELL_MS, HOVER_SLOP_PX, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT, setHoverDwellMs, suppressPreview,
 } from "../app/hover-preview.mjs";
 
 const item = { width: 640, height: 320, bytes: 6144, title: "完整标题".repeat(20) };
@@ -64,6 +64,46 @@ function fixture(t) {
   }
   return { bind, advance, draws, popups, timers };
 }
+
+test("gesture suppression dismisses, blocks late decodes and nests across pointer and keyboard", t => {
+  const { bind, advance, popups, timers } = fixture(t);
+  const main = bind();
+  main.onpointerenter(pointer());
+  advance(400);
+  assert.equal(popups.length, 1);
+  suppressPreview()();
+  assert.equal(popups.length, 0);
+
+  let source;
+  const slow = bind(() => source);
+  slow.onpointerenter(pointer());
+  advance(400);
+  const release = suppressPreview(), other = suppressPreview();
+  t.after(release);
+  t.after(other);
+  release();
+  release();
+  source = frame;
+  slow.ready();
+  document.focusVisible = slow;
+  slow.onfocus();
+  slow.onpointerenter(pointer());
+  slow.onpointermove(pointer(20, 40));
+  assert.equal(timers.size, 0);
+  advance(500);
+  assert.equal(popups.length, 0);
+  other();
+  other();
+  slow.ready();
+  assert.equal(popups.length, 0);
+  slow.onfocus();
+  advance(400);
+  assert.equal(popups.length, 1);
+  slow.onpointerenter(pointer());
+  assert.equal(timers.size, 1);
+  suppressPreview()();
+  assert.equal(timers.size, 0);
+});
 
 test("hover preference changes dismiss old previews and Off never schedules a timer", t => {
   const { bind, advance, popups, timers } = fixture(t);

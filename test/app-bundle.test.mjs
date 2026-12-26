@@ -11,6 +11,12 @@ const assets = new URL("../assets/", import.meta.url);
 const file = new URL("app.html", assets);
 const shipped = fs.readFileSync(file);
 
+test("v0.4.5 App grows by at most 22 KiB over v0.4.4 (477,895 B total)", () => {
+  const baseline = 455_367;
+  assert.ok(shipped.length <= baseline + 22 * 1024,
+    `App: ${shipped.length} B; net growth since v0.4.4: ${shipped.length - baseline} B`);
+});
+
 test("CI requires < 480 KiB; normal build warns from 480 KiB through 512 KiB inclusive", () => {
   for (const [bytes, build, check] of [
     [491519, "pass", "pass"],

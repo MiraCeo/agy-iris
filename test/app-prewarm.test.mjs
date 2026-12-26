@@ -73,6 +73,56 @@ function terminalSetup(t, overrides) {
   return { ...session, calls, cards: find(session.root, "queue-rail").children };
 }
 
+test("batch reorder keeps debounce, outstanding attempts and terminal badges on the same instances", async t => {
+  const { capture, clock, cards, calls, updates } = terminalSetup(t);
+  const { rail, canReorder } = capture.queueSnapshot();
+  rail.insertBefore = (node, before) => {
+    cards.splice(cards.indexOf(node), 1);
+    cards.splice(before ? cards.indexOf(before) : cards.length, 0, node);
+  };
+  const batch = Array.from("abc", s => ({ ...detail, sha256: s.repeat(64) }));
+  const summary = await capture.setFull([batch[0], ...batch], true);
+  assert.deepEqual(summary.addedItems, batch);
+  assert.equal(updates.length, 1);
+  const debounce = clock.current;
+  const [a, b, c] = capture.queueSnapshot().items.map(item => item.instanceId);
+  assert.equal(canReorder(), true);
+  assert.equal(await capture.reorder([b, a, c]), "attached");
+  assert.equal(clock.current, debounce);
+  await clock.fire();
+  assert.deepEqual(calls[0].items.map(item => item.sha256), batch.map(item => item.sha256));
+  await capture.reorder([c, b, a]);
+  assert.equal(calls[0].signal.aborted, false);
+  calls[0].finish(["ready", "cold", "direct"]);
+  await tick();
+  const badges = () => cards.map(card => find(card, "queue-warm").textContent);
+  assert.deepEqual(badges(), ["直读", "冷回退", "就绪"]);
+  await capture.reorder([b, c, a]);
+  assert.deepEqual(badges(), ["冷回退", "直读", "就绪"]);
+  assert.equal((await capture.setFull(batch, true)).already, 3);
+  assert.equal(updates.length, 4);
+  assert.equal(calls.length, 1);
+  assert.equal(clock.size, 0);
+});
+
+test("batch addition allocates attempts only to new instances, after successful attachment", async t => {
+  const { capture, clock, calls } = terminalSetup(t);
+  await capture.attach(detail);
+  await clock.fire();
+  calls[0].finish(["ready"]);
+  await tick();
+  const other = { ...detail, sha256: "2".repeat(64) };
+  const result = await capture.setFull([detail, other, { item: other }], true);
+  assert.deepEqual(result.addedItems, [other]);
+  await clock.fire();
+  assert.equal(calls.length, 2);
+  // Prewarm replaces the entire subscription. The old attempt is retained.
+  const [old, fresh] = calls[1].items;
+  assert.deepEqual(old, calls[0].items[0]);
+  assert.ok(fresh.attempt > old.attempt);
+  assert.equal(fresh.sha256, other.sha256);
+});
+
 test("eight attachments use one ordered terminal request; retry only changes the cold item's attempt", async t => {
   let renders = 0, reads = 0;
   const { capture, cards, clock, calls, updates } = terminalSetup(t, {
@@ -336,7 +386,7 @@ test("bridge: four shared slots, open > normal > replaceable prewarm, at most on
 
 async function select(n) {
   await n.overview.onclick();
-  await find(n.images, "tile-open").onclick();
+  await (find(n.images, "tile-queue") ?? find(n.images, "tile-open")).onclick();
 }
 
 test("real SDK: terminal opt-in is independent, strictly negotiated and withdrawn on downgrade", async t => {

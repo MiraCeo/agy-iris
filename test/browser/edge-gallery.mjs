@@ -224,6 +224,17 @@ async function offlineContext(width, height, hasTouch = false) {
   return context;
 }
 
+const openCard = tile => tile.locator(".tile-open").dblclick();
+const toggleQueue = tile => tile.locator(".tile-queue").click();
+
+async function selectCard(page, tile, target = ".tile-open") {
+  const effects = () => page.evaluate(() => [window.calls.list, window.calls.detail, window.calls.updateModelContext]);
+  const before = await effects();
+  await tile.locator(target).click();
+  assert.equal(await tile.getAttribute("data-selected"), "true");
+  assert.deepEqual(await effects(), before, "selection alone does not navigate or send a queue update");
+}
+
 // Visibility alone misses opacity:0 and a sibling blocking pointer events.
 async function checkPencil(folder, expected) {
   const state = await folder.locator(".alias-rename").evaluate(button => {
@@ -309,12 +320,12 @@ async function checkProvenance(aux, locale, dark) {
       if (aux) {
         await tile.hover();
         await tile.getByRole("button", { name: zh ? "查看详情" : "View details", exact: true }).click();
-      } else await tile.locator(".tile-open").click();
+      } else await openCard(tile);
       await f.waitForSelector(".viewer-stage img");
     };
     const queue = () => f.locator(".queue-rail .queue-name").allTextContents();
     if (aux) {
-      await tiles.first().locator(".tile-open").click();
+      await toggleQueue(tiles.first());
       await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
     }
     const draft = await queue();
@@ -334,7 +345,7 @@ async function checkProvenance(aux, locale, dark) {
       assert.equal(await f.locator("#gallery-scroll").evaluate(el => el.scrollTop), 0);
       assert.deepEqual(await queue(), draft);
       assert.equal(await page.evaluate(() => window.calls.updateModelContext), sends);
-      if (aux) assert.equal(await tiles.first().locator(".tile-number").textContent(), "1");
+      if (aux) assert.equal(await tiles.first().locator(".tile-queue").textContent(), "1");
     };
     await f.click("#overview");
     await f.fill("#query", "色彩 提案");
@@ -432,6 +443,8 @@ async function checkTouch({ aux, locale, canDelete, tag }) {
     await folder.locator(".alias-rename").tap();
     await f.locator(".alias-cancel").tap();
     await f.locator(".alias-dialog").waitFor({ state: "hidden" });
+    await folder.locator(".tile-open").tap();
+    assert.equal(await folder.getAttribute("data-selected"), "true");
     await folder.locator(".tile-open").tap();
     await f.locator("#crumbs .alias-rename").waitFor();
     await checkPencil(f.locator("#address"), true);
@@ -535,7 +548,7 @@ function layoutProbe({ mode, aux, labels }) {
       extra.bottom <= cover.bottom && extra.bottom > cover.bottom - 14 && extra.right > cover.right - 14 &&
       badge.right < extra.left, "bottom badges");
     if (aux) {
-      const num = box(".tile-selection .tile-number"), region = box(".tile-selection .tile-regions");
+      const num = box(".tile-queue"), region = box(".tile-regions");
       verify(num.left < cover.left + 14 && num.top < cover.top + 14 && num.width && region.width &&
         num.right < region.left && sameRow(num, region) && region.right < actions.left, "selection collision");
     }
@@ -689,8 +702,12 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     if (aux) await f.click("#up");
     await f.waitForSelector(".folder");
     await sweep("folders");
+    await selectCard(page, f.locator(".folder").first());
     await f.click("#overview");
     await f.waitForSelector("[data-layout=album] .tile img");
+    const square = await first.boundingBox();
+    await selectCard(page, first);
+    assert.deepEqual(await first.boundingBox(), square, "the selection chip must not shift the album");
     await sweep("album");
     // Combine the two English selects with an unsubmitted deep-search hint.
     await f.selectOption("#groupBy", "none");
@@ -704,7 +721,7 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     await sweep("albumDraft");
     assert.equal(await page.evaluate(() => window.lastList.query), "Overview");
     await f.click("#folders");
-    await f.click(".folder .tile-open");
+    await openCard(f.locator(".folder").first());
     await f.waitForSelector("#crumbs .alias-rename");
     const address = f.locator("#address"), pencil = address.locator(".alias-rename");
     await page.mouse.move(0, 0);
@@ -739,12 +756,13 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
       ["011", "wrong.jpg", "image.png", "photo"]);
     await first.locator("img").waitFor();
     await checkWhiteMat(first);
+    await selectCard(page, first);
     if (aux) {
-      await first.locator(".tile-open").click();
+      await toggleQueue(first);
       await f.waitForSelector(".queue-rail .queue-name");
       await first.hover();
       await first.locator(".tile-actions button").first().click();
-    } else await first.locator(".tile-open").click();
+    } else await openCard(first);
     await f.waitForSelector(".viewer-stage img");
     assert.equal(await f.textContent(".viewer-header h2"), title);
     assert.equal(await f.getAttribute(".viewer-stage img", "alt"), title);
@@ -756,8 +774,8 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
       const label = title + " · 640×360";
       assert.equal(await f.textContent(".queue-rail .queue-name"), label);
       assert.equal(await page.evaluate(() => window.labels[0]), "🖼 " + label);
-      assert.equal(await text(0, ".tile-selection .tile-number"), "1");
-      assert.equal(await text(0, ".tile-selection .tile-regions"), zh ? "2区" : "2R");
+      assert.equal(await text(0, ".tile-queue"), "1");
+      assert.equal(await text(0, ".tile-regions"), zh ? "2区" : "2R");
     }
     await sweep("grid");
     await first.hover();
@@ -765,14 +783,23 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     if (aux) {
       await retryQueue(page, f, zh, tag);
       await resize();
-      await tiles.nth(2).locator(".tile-open").click();
+      await toggleQueue(tiles.nth(2));
       await page.waitForFunction(() => window.labels.length === 4);
       assert.equal(await f.locator(".queue-rail .queue-name").last().textContent(), "011.png");
       assert.equal(await page.evaluate(() => window.labels.at(-1)), "🖼 011.png");
     }
     await switchLayout(f);
     await sweep("list");
-    await f.click("#grid");
+    const long = tiles.nth(1);
+    await selectCard(page, long, ".tile-title");
+    for (const layout of ["list", "grid"]) {
+      if (layout === "grid") await f.click("#grid");
+      assert.equal(await long.getAttribute("data-selected"), "true");
+      assert.ok(await long.locator(".tile-title").evaluate(title =>
+        title.clientHeight >= title.scrollHeight - 1 && title.clientWidth >= title.scrollWidth - 1),
+        "selected " + layout + " title expands in place");
+    }
+    assert.equal((await long.boundingBox()).width, 200);
     await f.selectOption("#sortBy", "bytes");
     await first.locator('.tile-info:text("6 KiB")').waitFor();
     await f.fill("#query", "Deep");
@@ -944,18 +971,20 @@ async function check(width, height, aux) {
         await page.setViewportSize({ width: chrome + 364, height });
         await paint();
         const before = await measure();
-        await first.click();
+        await selectCard(page, copies.first());
+        assert.notEqual(await copies.last().getAttribute("data-selected"), "true");
+        await toggleQueue(copies.first());
         await f.waitForSelector(".queue-rail img:not([hidden])");
         await paint();
         const after = await measure();
         assert.deepEqual([before.stage, after.stage, after.toolbar], [216, 216, before.toolbar]);
-        assert.deepEqual(await copies.locator(".tile-number").allTextContents(), ["1", "1"]);
+        assert.deepEqual(await copies.locator(".tile-queue").allTextContents(), ["1", "1"]);
         assert.equal(await copies.locator('[aria-pressed=true]').count(), 2);
         assert.equal(await f.locator(".queue-rail .queue-open").count(), 1);
         await first.hover();
         const dimensions = await copies.first().evaluate(tile => {
           const rect = el => el.getBoundingClientRect();
-          const badge = rect(tile.querySelector(".tile-number")), actions = tile.querySelector(".tile-actions");
+          const badge = rect(tile.querySelector(".tile-queue")), actions = tile.querySelector(".tile-actions");
           return [rect(tile).width, rect(tile).height, badge.width, badge.height, badge.left - rect(tile).left,
             rect(actions).left > badge.right, rect(actions).bottom <= rect(tile).bottom, rect(actions).height,
             getComputedStyle(actions).flexDirection, getComputedStyle(actions).opacity,
@@ -969,7 +998,7 @@ async function check(width, height, aux) {
         assert.equal(await f.locator("#images [title]").count(), 0);
         size.minimum = dimensions;
         await shot("album-selected-88");
-        await copies.last().locator(".tile-open").click();
+        await toggleQueue(copies.last());
         await f.waitForSelector("#capture[data-queued=false]");
         assert.equal(await copies.locator('[aria-pressed=true]').count(), 0);
         await page.setViewportSize({ width, height });
@@ -984,7 +1013,8 @@ async function check(width, height, aux) {
         await paint();
         const position = (await measure()).y;
         assert.ok(position > 90);
-        await second.locator(aux ? ".tile-actions button" : ".tile-open").first().click();
+        if (aux) await second.locator(".tile-actions button").first().click();
+        else await openCard(second);
         await f.waitForSelector(".viewer-stage img");
         await f.click("#refresh");
         await f.waitForSelector("#refresh:enabled");
@@ -1088,7 +1118,8 @@ async function check(width, height, aux) {
     const id = await f.locator(".folder-thread").first().evaluate(el => [el.textContent, el.scrollWidth <= el.clientWidth]);
     assert.deepEqual(id, ["会话 ID：00000000-1234-4123-8888-e1e210abcdef", width > 360]);
     await shot("threads");
-    await f.click(aux ? "#home" : ".tile-open");
+    if (aux) await f.click("#home");
+    else await openCard(f.locator(".folder").first());
     await f.waitForSelector(".tile:not(.folder) img");
     await paint();
     if (width === 360) await noOverflow(f, ["#nav", "#address", "#crumbs"]);
@@ -1103,7 +1134,7 @@ async function check(width, height, aux) {
     await shot("images");
     if (aux) {
       assert.equal(rows.stage, height < 600 ? 194 : 216);
-      await f.click(".tile-open");
+      await toggleQueue(f.locator(".tile").first());
       await f.waitForSelector(".queue-rail img:not([hidden])");
       await paint();
       const queued = await measure();
@@ -1130,8 +1161,9 @@ async function check(width, height, aux) {
     assert.equal(scrolled.y, 360);
     assert.equal(scrolled.toolbar, rows.toolbar - (rows.fixed ? 0 : 360));
     // Use a fully visible target so automation doesn't scroll before pointerdown.
-    const button = f.locator(aux ? '.tile-actions [aria-label="查看详情"]' : ".tile-open").nth(8);
-    await button.click();
+    const target = f.locator(".tile").nth(8);
+    const inspect = () => aux ? target.locator('.tile-actions [aria-label="查看详情"]').click() : openCard(target);
+    await inspect();
     await f.waitForSelector(".viewer-stage img");
     await paint();
     const detail = await f.evaluate(() => {
@@ -1203,7 +1235,7 @@ async function check(width, height, aux) {
       }
     }
     if (width === 900) {
-      await button.click();
+      await inspect();
       await f.waitForSelector(".viewer-stage img");
       await page.evaluate(() => { window.holdDetail = true; });
       await f.click("#refresh");
@@ -1297,13 +1329,13 @@ async function checkWorkspace(width, height) {
         roi: get(".viewer-status").textContent, outline: get(".viewer-outline").style.cssText,
         draft: get(".metadata-userTitle").value, scroll: get(".viewer-info").scrollTop };
     });
-    assert.equal(await page.evaluate(() => window.version), "0.4.4");
+    assert.equal(await page.evaluate(() => window.version), "0.4.5");
     assert.ok(await f.isHidden("#boot"));
     assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
     let before, settingsCalls;
     if (desktop) {
-      await f.click(".folder .tile-open");
-      await f.click(".tile:not(.folder) .tile-open");
+      await openCard(f.locator(".folder").first());
+      await openCard(f.locator(".tile:not(.folder)").first());
       await f.waitForSelector(".viewer-stage img");
       await f.click('.viewer-toolbar [aria-label="放大"]');
       await f.click('.viewer-toolbar [aria-label="框选"]');

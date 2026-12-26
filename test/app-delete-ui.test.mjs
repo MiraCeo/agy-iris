@@ -71,6 +71,25 @@ async function setup(t, canDelete = true) {
 const ordinary = { ...valid, observationCount: 0, noteStatus: "none", userTitle: "", aiTitle: "",
   conversationIds: ["single"], conversationAliases: ["Alias"], projects: ["Group A"] };
 
+test("the Viewer and batch delete cannot replace each other's active review", async t => {
+  const { calls, deletion, entry, dialog, btn } = await setup(t);
+  const opener = entry(), items = [{ sha256, recordId: "f".repeat(64) }];
+  await opener.onclick();
+  const single = dialog();
+  await deletion.openMany({ items, opener });
+  assert.equal(dialog(), single);
+  assert.equal(calls.length, 1);
+  btn("cancel").onclick();
+  await deletion.openMany({ items, opener });
+  const batch = dialog();
+  assert.ok(batch.open && batch !== single);
+  await opener.onclick();
+  assert.equal(dialog(), batch);
+  assert.deepEqual(calls.map(c => c.action), ["previewDelete", "previewDelete"]);
+  btn("cancel").onclick();
+  assert.equal(document.activeElement, opener);
+});
+
 test("ordinary: one click without inputs; AI title, dimensions, byte size, sightings and blank title do not upgrade", async t => {
   const { paneId, entry, dialog, get, btn, inputs, calls, removed, state } = await setup(t);
   state.data = { ...ordinary, aiTitle: "Auto", userTitle: " \t\n", width: 17000, bytes: 10 ** 10, seenCount: 555 };

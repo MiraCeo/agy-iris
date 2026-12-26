@@ -9,6 +9,7 @@ import { createAliasEditor } from "../app/governance.mjs";
 import { setLocale } from "../app/i18n.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { createViewer } from "../app/viewer.mjs";
+import { dom, openCard, selectCard, toggleQueue } from "./app-fixture.mjs";
 
 test("fileView: the installed SDK accepts the lightweight extension schema, validates replies and handles -32601", async t => {
   const app = new App({ name: "IRIS test", version: "1" }, {}, { autoResize: false, webMcpBridge: false });
@@ -265,46 +266,20 @@ test("P2-R02: a dense gallery leaves the fourth slot for the intermediate B in A
 });
 
 function galleryDOM(t) {
-  const nodes = {};
-  const element = () => ({
-    value: "", dataset: {}, lastChild: {}, classList: { add() {}, toggle() {} },
-    attributes: {}, children: [], style: {}, clientWidth: 384, clientHeight: 304,
-    setAttribute(key, value) { this.attributes[key] = value; },
-    removeAttribute(key) { delete this.attributes[key]; },
-    append(...children) {
-      this.children.push(...children);
-      for (const child of children) if (typeof child === "object") child.parentNode = this;
-    },
-    prepend(...children) { this.children.unshift(...children); },
-    replaceChildren(...children) {
-      for (const child of this.children) if (typeof child === "object") child.parentNode = null;
-      this.children = [];
-      this.append(...children);
-    },
-    focus() {}, scrollIntoView() {}, setPointerCapture() {}, closest() {}, async decode() {},
-    contains(node) { return descendants(this).includes(node); },
-    querySelector(sel) { return this.children.find(child => child.className?.split(" ").includes(sel.slice(1))); },
-    remove() { this.parentNode?.children.splice(this.parentNode.children.indexOf(this), 1); },
-    getBoundingClientRect() { return { left: 0, top: 0, bottom: this.clientHeight }; },
-  });
-  const document = {
-    body: element(), documentElement: element(), getElementById: id => nodes[id] ??= element(),
-    addEventListener() {}, removeEventListener() {}, createElement: element, createElementNS: element,
-  };
-  for (const [key, value] of Object.entries({
-    document, window: Object.assign(new EventTarget(), { innerWidth: 384, innerHeight: 720 }),
+  const nodes = dom(t, undefined, {
     IntersectionObserver: class {
       constructor(callback) { nodes.visibility = (target, isIntersecting) => callback([{ target, isIntersecting }]); }
       disconnect() {} observe() {}
     },
-    ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: callback => { queueMicrotask(callback); return 1; },
     cancelAnimationFrame: () => {},
-  })) {
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true });
-    t.after(() => descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key]);
-  }
+  });
+  window.innerWidth = 384;
+  const make = document.createElement;
+  document.createElement = tag => Object.assign(make(tag), {
+    clientWidth: 384, clientHeight: 304, style: {}, async decode() {},
+    rect: { width: 384, height: 304 },
+  });
   return nodes;
 }
 
@@ -335,7 +310,7 @@ test("P2-04: only hover-capable devices hide idle grid and album shortcuts", t =
   const tile = document.createElement("article");
   const create = document.createElement;
   t.mock.method(document, "createElement", tag => Object.assign(create(), { tag }));
-  createAliasEditor().add(tile, { nodeId: "conversation" }, 0);
+  createAliasEditor().add(tile, { nodeId: "conversation", kind: "conversation" }, 0);
   const [rename] = tile.children;
   assert.equal(rename.tag, "button");
   assert.equal(rename.type, "button");
@@ -399,8 +374,9 @@ test("grid metadata has only two rows; badges and dimensions belong to the frame
     document.body.append(card.tile);
     const part = name => descendants(card.tile).find(node => node.className === "tile-" + name);
     assert.deepEqual(part("meta").children.map(node => node.className), ["tile-title-row", "tile-stats"]);
-    assert.equal(part("selection").parentNode, part("frame"));
-    assert.deepEqual(part("selection").children.map(node => node.textContent), ["1", "2区"]);
+    assert.equal(part("queue").parentNode, card.tile);
+    assert.equal(part("regions").parentNode, card.tile);
+    assert.deepEqual([part("queue").textContent, part("regions").textContent], ["1", "2区"]);
     assert.equal(part("extra").parentNode, part("frame"));
     assert.equal(part("usage").textContent, "引用 17 次");
     if (noteStatus === "none") {
@@ -483,28 +459,39 @@ test("album: two project occurrences share one URL and one queue selection, not 
   const [a, b] = cards;
   const url = part(a, "cover").children[0].src;
   assert.equal(url, part(b, "cover").children[0].src);
-  await part(a, "open").onclick();
+  selectCard(a.tile);
+  assert.equal(a.tile.dataset.selected, "true");
+  assert.notEqual(b.tile.dataset.selected, "true");
+  assert.equal(part(a, "meta"), undefined);
+  assert.equal(pills.size, 0);
+  assert.deepEqual(opened, []);
+  await toggleQueue(a.tile);
   assert.equal(pills.size, 1);
   assert.equal(pills.items[0].key, image.sha256 + ":full");
   await pills.add(image, region);
   await pills.add(image, { ...region, x: 0 });
   for (const card of cards) {
-    assert.equal(part(card, "open").attributes["aria-pressed"], "true");
-    assert.equal(part(card, "number").textContent, "1");
+    assert.equal(part(card, "queue").attributes["aria-pressed"], "true");
+    assert.equal(part(card, "queue").textContent, "1");
     assert.equal(part(card, "regions").textContent, "2区");
   }
   thumbs.observe(a, false);
   assert.deepEqual(revoked, []);
   await part(b, "actions").children[0].onclick();
   assert.deepEqual(opened, [image.sha256]);
-  await part(b, "open").onclick();
+  await toggleQueue(b.tile);
   assert.equal(pills.size, 2);
   assert.ok(pills.items.every(item => item.region));
   for (const card of cards) {
-    assert.equal(part(card, "open").attributes["aria-pressed"], "false");
-    assert.ok(part(card, "number").hidden);
+    assert.equal(part(card, "queue").attributes["aria-pressed"], "false");
+    assert.equal(part(card, "queue").textContent, "＋");
+    assert.equal(part(card, "queue").hidden, false);
     assert.equal(part(card, "regions").textContent, "2区");
   }
+  assert.equal(a.tile.dataset.selected, "true");
+  assert.notEqual(b.tile.dataset.selected, "true");
+  await openCard(b.tile);
+  assert.deepEqual(opened, [image.sha256, image.sha256]);
   thumbs.observe(b, false);
   assert.deepEqual(revoked, [url]);
 });
@@ -554,6 +541,7 @@ test("P2-R02: the production album scheduler bounds 48 intersecting cards to thr
 
 test("gallery: dwell snapshots outlive LRU eviction, not intersection loss; GIFs and action controls never trigger reads", async t => {
   galleryDOM(t);
+  document.body.replaceChildren();
   const calls = [], revoked = [], draws = [];
   let show, hovered, urls = 0;
   t.mock.method(globalThis, "setTimeout", (fn, delay) => {
@@ -638,21 +626,31 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   await gallery.refresh();
   const tile = nodes.images.children[0];
   const part = name => descendants(tile).find(el => el.className === "tile-" + name);
-  const main = part("open"), order = part("number"), regions = part("regions");
+  const main = part("open"), order = part("queue"), regions = part("regions");
   assert.equal(tile.dataset.id, image.sha256);
-  assert.match(main.attributes["aria-label"], /加入整图 · 测试图片/);
+  assert.match(main.attributes["aria-label"], /测试图片/);
+  assert.match(order.attributes["aria-label"], /加入整图 · 测试图片/);
+  assert.equal(order.type, "button");
+  assert.equal(order.parentNode, tile);
+  assert.equal(main.attributes["aria-pressed"], undefined);
   for (const name of ["open", "meta", "title"]) assert.equal(part(name).title, undefined);
   assert.ok(descendants(part("actions")).every(node => !node.onpointerenter));
   assert.equal(part("badge").parentNode, part("frame"));
-  assert.equal(order.hidden, true);
+  assert.equal(order.hidden, false);
+  assert.equal(order.textContent, "＋");
   assert.equal(regions.textContent, "1区");
-  assert.equal(main.attributes["aria-pressed"], "false");
+  assert.equal(order.attributes["aria-pressed"], "false");
   nodes.visibility(tile, true);
   await tick();
   const img = part("cover").children[0];
   img.onload();
-  await main.onclick();
-  assert.equal(main.attributes["aria-pressed"], "true");
+  const before = attached.length;
+  selectCard(tile);
+  assert.equal(tile.dataset.selected, "true");
+  assert.equal(attached.length, before);
+  assert.deepEqual([opened.length, sources.length], [0, 0]);
+  await toggleQueue(tile);
+  assert.equal(order.attributes["aria-pressed"], "true");
   assert.equal(String(order.textContent), "2");
   assert.equal(order.hidden, false);
   assert.equal(sources[0].item, image);
@@ -662,8 +660,11 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   nodes.visibility(tile, false);
   assert.equal(part("cover").children.length, 0);
   assert.equal(order.hidden, false);
-  await main.onclick();
-  assert.equal(order.hidden, true);
+  assert.equal(tile.dataset.selected, "true");
+  await toggleQueue(tile);
+  assert.equal(tile.dataset.selected, "true");
+  assert.equal(order.hidden, false);
+  assert.equal(order.textContent, "＋");
   assert.equal(sources[1].source, undefined);
   assert.equal(regions.hidden, false);
   assert.deepEqual(attached.at(-1), attached[0]);
@@ -678,13 +679,16 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   pills.setConversation(null);
   assert.equal(regions.hidden, true);
   assert.equal(main.attributes["aria-pressed"], undefined);
-  await main.onclick();
+  assert.ok(order.disabled || order.hidden);
+  selectCard(tile);
+  assert.deepEqual(opened, [image.sha256]);
+  await openCard(tile);
   assert.deepEqual(opened, [image.sha256, image.sha256]);
   assert.equal(sources.length, 2);
   gallery.destroy();
 });
 
-test("global gallery cards only open details and have one location shortcut", async t => {
+test("global gallery cards open details on double-click and have one location shortcut", async t => {
   const nodes = galleryDOM(t), opened = [];
   const gallery = createGallery({
     aux: false, open: sha => opened.push(sha),
@@ -692,7 +696,11 @@ test("global gallery cards only open details and have one location shortcut", as
   });
   await nodes.overview.onclick();
   const [main, actions] = nodes.images.children.find(node => node.className === "tile").children;
-  await main.onclick();
+  selectCard(main);
+  assert.equal(main.parentNode.dataset.selected, "true");
+  assert.equal(main.parentNode.querySelector(".tile-queue"), null);
+  assert.deepEqual(opened, []);
+  await openCard(main);
   assert.deepEqual(opened, [image.sha256]);
   assert.deepEqual(actions.children.map(b => b.attributes["aria-label"]), ["打开原图位置"]);
   assert.equal(main.attributes["aria-pressed"], undefined);

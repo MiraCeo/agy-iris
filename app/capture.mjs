@@ -87,24 +87,23 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   // even if a replacement context ACK is still pending. The Viewer hides the
   // tray but does not change its draft, so visibility is deliberately absent.
   let prewarm, timer, attachedGeneration, sent = [], serverDirty = false, needsRecoveryClear = false, prewarmSeq = 0;
-  let withResult = false, waiter, warmGeneration, cropGen = 0;
+  let withResult = false, waiter, warmGeneration, wanted, cropGen = 0;
   const warmStates = new Map();
   // makePill freezes the canonical region and snapshot() retains its identity.
-  const sameItem = (a, b) => a.instanceId === b.instanceId && a.sha256 === b.sha256 &&
-    a.region === b.region && a.serverEpoch === b.serverEpoch;
+  const member = items => a => items.some(b => a.instanceId === b.instanceId && a.sha256 === b.sha256 &&
+    a.region === b.region && a.serverEpoch === b.serverEpoch);
+  const attached = item => item.attachedSeq !== null && item.serverEpoch;
+  const cold = id => warmStates.get(id)?.state === "cold";
+  const uploading = () => active.size > 0 || checks.size > 0;
   function forgetWarm(id) {
     warmStates.delete(id);
     queue.setWarm(id, undefined);
   }
   function pruneWarm(liveItems, generation) {
-    if (warmGeneration !== generation) {
-      warmGeneration = generation;
-      for (const id of [...warmStates.keys()]) forgetWarm(id);
-      return;
+    for (const id of warmStates.keys()) {
+      if (warmGeneration !== generation || !liveItems.some(item => item.instanceId === id)) forgetWarm(id);
     }
-    for (const id of [...warmStates.keys()]) {
-      if (!liveItems.some(item => item.instanceId === id)) forgetWarm(id);
-    }
+    warmGeneration = generation;
   }
   function clearWarming() {
     for (const [id, entry] of warmStates) {
@@ -142,7 +141,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (!items.length && reply?.accepted === true) serverDirty = false;
     if (!request || request.signal.aborted || disposed || pills.blocked(ticket)) return;
     const current = pills.snapshot().items;
-    if (!items.every(item => current.some(now => sameItem(item, now)))) return;
+    if (!items.every(member(current))) return;
     const states = reply?.states;
     const terminal = reply?.accepted === true && reply.revision === revision &&
       Array.isArray(states) && states.length === items.length &&
@@ -158,32 +157,36 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     });
   }
   function retryWarm(instanceId) {
-    if (disposed || !withResult || active.size || checks.size || warmStates.get(instanceId)?.state !== "cold") return;
+    if (disposed || !withResult || uploading() || !cold(instanceId)) return;
     const snapshot = pills.snapshot();
     if (attachedGeneration !== snapshot.generation) return;
-    const live = snapshot.items.filter(item => item.attachedSeq !== null && item.serverEpoch);
+    const live = snapshot.items.filter(attached);
     if (!live.some(item => item.instanceId === instanceId)) return;
-    const next = live.filter(item => item.instanceId === instanceId || warmStates.get(item.instanceId)?.state !== "cold");
+    const next = live.filter(item => item.instanceId === instanceId || !cold(item.instanceId));
     replacePrewarm(next, instanceId);
   }
   function reconcilePrewarm() {
     if (!prewarm) return;
-    clearTimeout(timer);
-    timer = undefined;
     const snapshot = pills.snapshot();
     // A restored A draft after A → B → A has an old baseline, but is not
     // attached in the new generation until the host accepts it again.
     if (pills.status === "attached") attachedGeneration = snapshot.generation;
-    const live = disposed || attachedGeneration !== snapshot.generation ? []
-      : snapshot.items.filter(item => item.attachedSeq !== null && item.serverEpoch);
+    const live = disposed || attachedGeneration !== snapshot.generation ? [] : snapshot.items.filter(attached);
     pruneWarm(live, snapshot.generation);
-    const paused = active.size > 0 || checks.size > 0;
+    const paused = uploading();
     queue.setWarmPaused(paused);
     if (paused) clearWarming();
+    // A subscription is a set. Reordering must neither restart the debounce
+    // nor resend a terminal batch just because one of its results was cold.
+    const next = paused ? [] : live;
+    if (next.length && wanted?.length === next.length && next.every(member(wanted))) return;
+    wanted = next;
+    clearTimeout(timer);
+    timer = undefined;
     // Preserve terminal "cold" entries across unrelated upload pauses so
     // resuming never auto-retries failed items without explicit user action.
-    const items = paused ? [] : live.filter(item => warmStates.get(item.instanceId)?.state !== "cold");
-    const retained = items.filter(item => sent.some(old => sameItem(item, old)));
+    const items = next.filter(item => !cold(item.instanceId));
+    const retained = items.filter(member(sent));
     // Supersede a terminal wait immediately, even if the SDK host ignores
     // cancellation. The server can retain compute for overlapping items.
     if (waiter && (retained.length !== sent.length || retained.length !== items.length)) {
@@ -194,7 +197,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (retained.length === items.length) return;
     const armedSeq = prewarmSeq;
     const pending = timer = setTimeout(() => {
-      if (timer !== pending || prewarmSeq !== armedSeq || disposed || active.size || checks.size || pills.blocked(snapshot)) return;
+      if (timer !== pending || prewarmSeq !== armedSeq || disposed || uploading() || pills.blocked(snapshot)) return;
       timer = undefined;
       replacePrewarm(items);
     }, 200);
@@ -558,6 +561,13 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   render();
   return {
     attach, toggleFull, close: queue.close,
+    setFull: (entries, add) => pills.setFull(entries, add),
+    reorder: ids => pills.reorder(ids),
+    queueSnapshot: () => ({
+      items: pills.items, captureRoot: root, rail: queue.rail,
+      getDialogGrid: queue.getDialogGrid, isDialogOpen: queue.isDialogOpen,
+      canReorder: () => visible() && pills.size > 1 && pills.canReorder,
+    }),
     deleteRecord(sha256) {
       invalidateCandidates(sha256);
       return pills.deleteRecord(sha256);
@@ -573,7 +583,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       pills.refreshTitle(detail);
       queue.render(pills.items);
     },
-    get busy() { return !!(active.size || checks.size || pills.busy); },
+    get busy() { return uploading() || pills.busy; },
     get conversationId() { return pills.conversationId; },
     selection: sha256 => pills.selection(sha256),
     checkConsumption: monitor.check,
@@ -596,6 +606,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       waiter = undefined;
       for (const id of warmStates.keys()) forgetWarm(id);
       sent = [];
+      wanted = undefined;
       if (serverDirty) needsRecoveryClear = true;
       prewarm = send;
       withResult = results;

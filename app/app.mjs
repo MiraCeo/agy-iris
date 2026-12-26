@@ -1,6 +1,8 @@
 import { errorLabel, msg, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
 import { createSettings, versionNotice } from "./settings.mjs";
-import { dismissPreview } from "./hover-preview.mjs";
+import { dismissPreview, suppressPreview } from "./hover-preview.mjs";
+import { createPointer } from "./pointer.mjs";
+import { createEdits } from "./edits.mjs";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { applyTheme, canRename, createCaller, openFileView, readImage } from "./bridge.mjs";
 import { createCapture } from "./capture.mjs";
@@ -111,7 +113,7 @@ function mount(aux, postNotice = null) {
   const loadImage = (args, signal) => readImage(call, args, signal);
   const view = get("viewer"), refresh = get("refresh");
   const healthToggle = get("health-toggle"), settingsToggle = get("settings-toggle");
-  let toastTimer, capture, gallery, viewer, health, active, disposed = false;
+  let toastTimer, capture, gallery, viewer, health, active, pointer, disposed = false;
   let page = "gallery", pageRevision = 0, booting = true, refreshing = false;
   const backStack = [];
   // This value is owned exclusively by iris_app_open. Explorer nodes never
@@ -195,7 +197,28 @@ function mount(aux, postNotice = null) {
     if (!sha256 || active?.sha256 === sha256) retireViewer();
   }
 
-  const deletion = createDeleteCoordinator({ call, paneId: paneKey(), canDelete, onDeleted, notify });
+  const { signal } = scope;
+  const edits = createEdits({ call, notify, onMetadataSaved, suppressPreview, isEnabled: () => metadata, signal });
+  function onMetadataSaved(result) {
+    if (disposed) return;
+    invalidateGalleryReturn();
+    // A committed save whose detail refresh failed only returns { sha256 }.
+    // Don't replace a known queue label with the short SHA in that case.
+    const fresh = result?.noteRev && result;
+    if (fresh) capture?.refreshTitle(fresh);
+    return gallery.metadataChanged();
+  }
+  const focusQuery = () => { if (!disposed && page === "gallery") get("query").focus({ preventScroll: true }); };
+  const deletion = createDeleteCoordinator({ call, paneId: paneKey(), canDelete, onDeleted, notify,
+    fallbackFocus: focusQuery,
+    onRecordDeleted: sha256 => capture?.deleteRecord(sha256),
+    onBatchFinished(summary) {
+      if (disposed || !summary.committed) return;
+      retirePages();
+      if (!summary.open) focusQuery();
+      syncConversation().catch(() => {});
+    },
+  });
   function onDeleted(sha256, receipt) {
     if (disposed || !receipt.deleteCommitted) return;
     const replacement = capture?.deleteRecord(sha256);
@@ -261,15 +284,17 @@ function mount(aux, postNotice = null) {
     }
     const next = meta?.["agy-iris/delete-gen"];
     const generation = Number.isSafeInteger(next) && next >= 0 ? next : undefined;
+    const deferRefresh = deletion.observeDeleteGen(generation);
     if (generation !== undefined && deleteGen !== generation) {
       const initial = deleteGen === undefined;
       deleteGen = generation;
-      if (!initial) retirePages();
+      if (!initial && !deferRefresh) retirePages();
     }
     health?.setCacheClear(bound && meta?.["agy-iris/governance"]?.cacheClear === 1);
     if (editable !== metadata) {
       metadata = editable;
       viewer?.setMetadata(editable);
+      gallery?.setMetadata(editable);
     }
     if (canPrewarm && serial >= prewarmSerial) {
       prewarmControl ??= new AbortController();
@@ -295,6 +320,7 @@ function mount(aux, postNotice = null) {
     // Cover only samples up to the one that caused this reset. Neither the
     // latest issued request nor a later same-ID ACK proves a reset occurred.
     resetThrough = serial;
+    deletion.cancel();
     hostEpoch++;
     // Rebinding the same ID must still retire outstanding pill/receipt tickets.
     if (hostUnconfirmed || capture?.conversationId === hostConversationId) capture?.setConversation(null);
@@ -482,6 +508,8 @@ function mount(aux, postNotice = null) {
     document.removeEventListener("keydown", keydown);
     clearTimeout(toastTimer);
     get("toast").hidden = true;
+    pointer?.destroy();
+    edits.destroy();
     deletion.destroy();
     resetNavigation();
     scope.abort();
@@ -545,13 +573,7 @@ function mount(aux, postNotice = null) {
         return navigate("gallery", { folder: current ? { kind: "current" } : target });
       },
       fileView: detail => openFileView(app, detail),
-      attach: capture?.attach, metadata, canDelete, deletion,
-      onMetadataSaved(detail) {
-        if (disposed) return;
-        invalidateGalleryReturn();
-        gallery.metadataChanged();
-        if (detail.image) capture?.refreshTitle(detail);
-      },
+      attach: capture?.attach, metadata, canDelete, deletion, onMetadataSaved,
     });
 
     async function open(sha256, region = null) {
@@ -563,10 +585,12 @@ function mount(aux, postNotice = null) {
       await opening;
       if (!disposed && pageRevision === revision && page === "viewer") view.scrollIntoView({ block: "start" });
     }
-    gallery = createGallery({ aux, call, loadImage, open, notify, aliases, canDelete, deletion, confirmedHost: confirmBrowseHost,
+    gallery = createGallery({ aux, call, loadImage, open, notify, aliases, metadata, edits, canDelete, deletion, confirmedHost: confirmBrowseHost,
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
-      selection: capture?.selection, toggleFull: capture?.toggleFull });
+      selection: capture?.selection, toggleFull: capture?.toggleFull, setFull: capture?.setFull });
+    pointer = createPointer({ gallery: gallery.pointer, capture, suppressPreview, signal });
+    gallery.setGesture(pointer);
     document.addEventListener("keydown", keydown);
     refresh.onclick = async () => {
       if (disposed || refresh.disabled) return;

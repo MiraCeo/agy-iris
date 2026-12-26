@@ -13,16 +13,19 @@ import { historicalInstaller, release032, release032Files, release032Rev } from 
 
 export const release040Files = [...release032Files, "src/governance.mjs", "src/conversation-aliases.mjs",
   "src/crop-evidence.mjs", "src/cache-maintenance.mjs"];
-// 0.4.2 and 0.4.3 changed the shipped bytes, not the 0.4.1 runtime file set.
+// 0.4.2 through 0.4.4 changed the shipped bytes, not the 0.4.1 runtime file set.
 export const release041Files = [...release040Files, "src/pill-source.mjs", "src/timestamp.mjs"];
 export const release042Rev = "00f6112a0e74d0b0b38fd175ec5968948c8f0a16";
 export const release043Rev = "31f0475f24927c71ad24915f139a7ddde5295bd5";
+export const release044Rev = "af70dbd4d8e22a859ce0b5402b71d03115e4cbf8";
 export const upgradeCases = [
   { version: "0.3.2", rev: release032Rev, load: release032 },
   { version: "0.4.2", rev: release042Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release042Rev, release041Files, options) },
   { version: "0.4.3", rev: release043Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release043Rev, release041Files, options) },
+  { version: "0.4.4", rev: release044Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release044Rev, release041Files, options) },
 ];
 
 const read = file => fs.readFileSync(file);
@@ -72,7 +75,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     else assert.doesNotMatch(note.toString(), /"summaryOwner"|"cropEvidence"/);
     return { ...item, file, note, blob: read(item.blobPath) };
   }
-  const edit = archive(2100), untouched = archive(23, previous === "0.4.2" || previous === "0.4.3"), remove = archive(25);
+  const edit = archive(2100), untouched = archive(23, ["0.4.2", "0.4.3", "0.4.4"].includes(previous)), remove = archive(25);
   const vault = new IrisVault(vaultDir);
   for (const name of ["conversation-aliases.json", ".iris-generations.json"]) {
     assert.equal(fs.existsSync(path.join(vaultDir, name)), false);
@@ -96,7 +99,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.4.4");
+  assert.equal(version, "0.4.5");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });

@@ -93,15 +93,23 @@ function fixture(t) {
       return canvas;
     }
     return {
-      tag, children: [], style: {}, offsetWidth: 330, offsetHeight: 250, scrollLeft: 0,
+      tag, children: [], style: {}, dataset: {}, moves: 0, offsetWidth: 330, offsetHeight: 250, scrollLeft: 0,
       complete: true, naturalWidth: 103, naturalHeight: 102,
       matches(query) { return query === ":focus-visible" && document.activeElement === this; },
       closest(query) { return this.open && query === "dialog[open]" ? this : this.parent?.closest(query); },
       append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } },
+      insertBefore(node, before) {
+        this.moves++;
+        assert.equal(node.parent, this);
+        if (node.contains(document.activeElement)) document.activeElement = document.body;
+        node.remove();
+        assert.ok(before === null || this.children.includes(before));
+        this.children.splice(before === null ? this.children.length : this.children.indexOf(before), 0, node);
+      },
       remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
       contains(n) { return n === this || this.children.some(child => child.contains(n)); },
       replaceChildren() { this.children = []; }, setAttribute(key, value) { this[key] = value; },
-      focus() { document.activeElement = this; this.onfocus?.(); },
+      focus(options) { this.focusOptions = options; document.activeElement = this; this.onfocus?.(); },
       getBoundingClientRect() { return { top: 100, bottom: 200, left: 100, width: 120, right: 220 }; },
       showModal() { this.open = true; }, close() { this.open = false; this.onclose(); },
     };
@@ -272,6 +280,91 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   assert.equal(revoked[1], url);
   assert.equal(revoked.length, 2);
   assert.equal(document.body.children.length, 0);
+});
+
+test("queue: reorder moves only displaced cards, including across dialog lifetimes, without reloading previews", async t => {
+  const { root, urls, revoked } = fixture(t);
+  const loads = [];
+  const queue = createQueue({ root, loadImage: ({ tier }) => {
+    loads.push(tier);
+    return { tier, blob: new Blob(), ...transform };
+  } });
+  const { rail, cardOrder, getDialogGrid, isDialogOpen } = queue;
+  const c = { ...item, instanceId: 3, sha256: "c".repeat(64) };
+  const d = { ...item, instanceId: 4, sha256: "d".repeat(64) };
+  queue.render([item, roi, c, d]);
+  queue.setWarm(2, "cold");
+  const compact = [...rail.children];
+  queue.render([roi, c, d, item]); // first to last, while thumbnails are pending
+  assert.equal(rail.moves, 1);
+  assert.deepEqual(cardOrder(), [2, 3, 4, 1]);
+  assert.equal(isDialogOpen(), false);
+  assert.equal(getDialogGrid(), undefined);
+  await tick();
+  queue.expand();
+  assert.equal(isDialogOpen(), true);
+  const grid = getDialogGrid(), expanded = [grid.children[3], ...grid.children.slice(0, 3)];
+  const views = [[rail, compact], [grid, expanded]];
+  const src = card => card.children[0].children[0].children[1].src;
+  const original = compact.map(src);
+  function check() {
+    for (const [parent, cards] of views) {
+      assert.equal(parent.children.length, 4);
+      cardOrder().forEach((id, i) => {
+        const card = parent.children[i], cover = card.children[0].children[0];
+        assert.equal(card, cards[id - 1]);
+        assert.equal(card.dataset.instanceId, String(id));
+        assert.equal(card.dataset.sha256, [item, roi, c, d][id - 1].sha256);
+        assert.equal(cover.children[2].textContent, String(i + 1));
+        assert.equal(cover.children[1].draggable, false);
+        assert.equal(src(card), original[id - 1]);
+        assert.equal(card.children[2].hidden, id !== roi.instanceId);
+        if (id === roi.instanceId) assert.equal(cover.children[3].textContent, "区域 7");
+      });
+    }
+  }
+  check();
+  const retry = expanded[1].children[2];
+  retry.focus();
+  rail.scrollLeft = 70;
+  queue.render([c, d, item, roi]);
+  assert.equal(document.activeElement, retry);
+  assert.deepEqual(retry.focusOptions, { preventScroll: true });
+  assert.equal(rail.scrollLeft, 70);
+  assert.deepEqual(cardOrder(), [3, 4, 1, 2]);
+  queue.render([c, d, item, roi]); // an ACK moves nothing
+  assert.deepEqual([rail.moves, grid.moves], [2, 1]);
+  check();
+  queue.close();
+  const remove = compact[1].children[1];
+  remove.focus();
+  queue.render([roi, c, d, item]); // last to first, grid already exists
+  assert.equal(document.activeElement, remove);
+  assert.deepEqual(remove.focusOptions, { preventScroll: true });
+  queue.expand();
+  assert.equal(getDialogGrid(), grid);
+  assert.deepEqual([rail.moves, grid.moves], [3, 2]);
+  check();
+  queue.render([item, d, c, roi]); // reverse
+  assert.deepEqual([rail.moves, grid.moves], [6, 5]);
+  check();
+  await tick();
+  assert.equal(loads.length, 4);
+  assert.equal(urls.length, 4);
+  assert.deepEqual(revoked, []);
+  queue.close();
+  queue.render([d, c, roi]); // replace a removed instance while the dialog is closed
+  queue.render([d, { ...item, instanceId: 5 }, c, roi]);
+  queue.expand();
+  await tick();
+  assert.deepEqual(cardOrder(), [4, 5, 3, 2]);
+  for (const parent of [rail, grid]) {
+    assert.deepEqual(parent.children.map(card => Number(card.dataset.instanceId)), cardOrder());
+    assert.equal(src(parent.children[1]), "blob:5");
+  }
+  assert.deepEqual(revoked, [original[0]]);
+  queue.destroy();
+  assert.deepEqual(revoked.sort(), [...original, "blob:5"].sort());
 });
 
 test("queue: placeholder names and accessible labels follow locale and order in both live views", async t => {

@@ -1,6 +1,7 @@
 import { bind, errorLabel, msg, setText, t } from "./i18n.mjs";
 import { albumGroup, createThumbnails, folderCard, folderName, imageCard } from "./gallery.mjs";
 import { createAliasEditor } from "./governance.mjs";
+import { createDesktop } from "./desktop.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { scrollState } from "./scroll-state.mjs";
 import { el, icon } from "./ui.mjs";
@@ -51,7 +52,7 @@ export function createGallery(options) {
   const thumbs = createThumbnails(loadImage, { maxConcurrent: 3 });
   const cards = new Map();
   const editor = createAliasEditor(call, notify, refresh);
-  let { aliases, canDelete } = options;
+  let { aliases } = options;
   const scroll = scrollState(get, cards, positionPanel);
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
@@ -62,6 +63,9 @@ export function createGallery(options) {
   let { folders, overview } = tabs(aux);
   let state = folders.current, linked = false, revision = 0;
   let hidden = false, paused = false, busy = false, composing = false, timer, listing, resume;
+  const desktopOptions = { ...options, paused: () => paused };
+  const desktop = createDesktop(desktopOptions, cards, get("gallery-scroll"), editor, () => navRefresh.onclick());
+  const { select } = desktop;
   const album = () => !!state.groupBy;
   const directory = () => !album() && (state.browseNode.kind === "root" || state.browseNode.type === "project");
   const view = () => directory() && !state.query ? "folders" : "images";
@@ -88,6 +92,7 @@ export function createGallery(options) {
     paused = next;
     thumbs.pause(paused);
     if (paused) {
+      desktop.reset();
       dismissPreview();
       cancelRead();
     }
@@ -133,7 +138,8 @@ export function createGallery(options) {
     get("groupBy").value = groupBy ?? "date";
     get("sort-field").hidden = groupBy === "size" || groupBy === "project";
     order.hidden = groupBy === "project";
-    images.dataset.layout = album() ? "album" : state.layout;
+    // Keep the layout descriptor and its compact tile-style scope together.
+    images.className = images.dataset.layout = album() ? "album" : state.layout;
     for (const key of ["grid", "list"]) pressed(key, state.layout === key);
     get("search-scope").hidden = !query || !local();
     pressed("local", !world);
@@ -254,6 +260,7 @@ export function createGallery(options) {
     }
   }
   function clearCards() {
+    desktop.reset();
     observer.disconnect();
     for (const card of cards.values()) card.retire?.();
     thumbs.clear();
@@ -280,9 +287,12 @@ export function createGallery(options) {
         group = item.group;
         images.append(el("h3", "group", () => t(groups[item.group]) + " " + counts[item.group]));
       }
-      const card = item.nodeId ? folderCard(item, { enter })
-        : imageCard(item, { ...options, canDelete, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
-      if (aliases && item.kind === "conversation") editor.add(card.tile, item, aliasRevision);
+      const card = item.nodeId ? folderCard(item, { enter, select })
+        : imageCard(item, { ...desktopOptions, select, sortBy: sorting("images").sortBy, thumbs, album: album(), groupKey: key });
+      if (aliases && item.nodeId && item.kind === "conversation" && Number.isSafeInteger(aliasRevision) && aliasRevision >= 0) {
+        card.aliasRevision = aliasRevision;
+        editor.add(card.tile, item, aliasRevision);
+      }
       cards.set(card.tile, card);
       images.append(card.tile);
       observer.observe(card.tile);
@@ -541,7 +551,10 @@ export function createGallery(options) {
         state.deep = false;
       }
       // Sorting, faceting, history and refresh read only the committed query.
-      if (state.deep) return controls();
+      if (state.deep) {
+        desktop.reset();
+        return controls();
+      }
       state.query = state.draft;
     }
     if (!album()) state.alternate = null;
@@ -591,9 +604,11 @@ export function createGallery(options) {
   get("reset").onclick = reset;
   for (const key of ["grid", "list"]) get(key).onclick = () => {
     if (album() || key === state.layout) return;
+    options.edits?.cancel();
+    desktop.close();
     dismissPreview();
     const position = scroll.save();
-    images.dataset.layout = state.layout = key;
+    images.className = images.dataset.layout = state.layout = key;
     pressed("grid", key === "grid");
     pressed("list", key === "list");
     if (!busy) scroll.restore(position);
@@ -662,13 +677,13 @@ export function createGallery(options) {
       event.preventDefault();
       return filterPanel(false, true);
     }
-    if (event.ctrlKey || event.metaKey) return;
+    if (desktop.keyboard(event) || event.ctrlKey || event.metaKey) return;
     if (!album() && event.altKey && ["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) {
       event.preventDefault();
       if (event.key !== "ArrowUp") return travel(event.key === "ArrowRight");
       return openPath(state.path.length - 2);
     }
-    if (event.key === "/" && !event.altKey && !event.target.matches("input, textarea, select, [contenteditable]")) {
+    if (event.key === "/" && !event.altKey) {
       event.preventDefault();
       search.focus();
     }
@@ -682,6 +697,8 @@ export function createGallery(options) {
   document.addEventListener("pointerdown", outside);
   window.addEventListener("scroll", positionPanel);
   return {
+    pointer: desktop.pointer,
+    setGesture(value) { desktopOptions.gesture = value; },
     get revision() { return revision; },
     refresh(force) {
       // An upload refreshes live results only. The other scope may own
@@ -736,9 +753,15 @@ export function createGallery(options) {
       return load(false, saveScroll());
     },
     setDelete(enabled) {
-      if (canDelete === enabled) return;
-      canDelete = enabled;
+      if (desktopOptions.canDelete === enabled) return;
+      desktopOptions.canDelete = enabled;
       for (const card of cards.values()) card.setDelete?.(enabled);
+      desktop.update();
+    },
+    setMetadata(enabled) {
+      desktopOptions.metadata = enabled;
+      if (!enabled) options.edits?.cancel();
+      desktop.update();
     },
     hostChanged() {
       editor.close();
@@ -746,7 +769,10 @@ export function createGallery(options) {
       linked = false;
       return show(folders.current);
     },
-    refreshSelection() { for (const card of cards.values()) card.refreshSelection?.(); },
+    refreshSelection() {
+      for (const card of cards.values()) card.refreshSelection?.();
+      desktop.update();
+    },
     setHidden(value, previous) {
       get("gallery").hidden = hidden = value;
       if (hidden) filterPanel(false);
@@ -767,6 +793,7 @@ export function createGallery(options) {
       document.removeEventListener("pointerdown", outside);
       window.removeEventListener("scroll", positionPanel);
       clearCards();
+      desktop.destroy();
     },
   };
 }

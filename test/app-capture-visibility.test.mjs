@@ -3,12 +3,13 @@ import { File } from "node:buffer";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createCapture } from "../app/capture.mjs";
+import { createPointer } from "../app/pointer.mjs";
 
 function setup(t, call) {
   function element() {
     const flags = new Set();
     return {
-      children: [], hidden: false, dataset: {}, setAttribute() {}, remove() {},
+      children: [], hidden: false, dataset: {}, style: {}, setAttribute() {}, remove() {},
       append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
       classList: {
         toggle(name, value) { if (value) flags.add(name); else flags.delete(name); },
@@ -127,6 +128,88 @@ test("P2-05: document paste and file drops cannot create invisible upload jobs w
   assert.ok(dispatch("drop"));
   await tick();
   assert.deepEqual(starts, [["ingest_begin", "app-picker"], ["ingest_begin", "app-paste"], ["ingest_begin", "app-drop"]]);
+});
+
+test("queue snapshot tracks live visibility and exposes draft order independently of capture.busy", async t => {
+  const { root, capture, doc } = setup(t, async (_, { items }) => ({
+    epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: items.map(() => null),
+  }));
+  const first = capture.queueSnapshot();
+  assert.equal(first.captureRoot, root);
+  assert.equal(first.rail.className, "queue-rail");
+  assert.equal(first.getDialogGrid(), undefined);
+  assert.equal(first.isDialogOpen(), false);
+  assert.equal(first.canReorder(), false);
+  const entries = Array.from("ab", s => ({ sha256: s.repeat(64), width: 1, height: 2, pixelOpsSupported: false }));
+  assert.equal((await capture.setFull(entries, true)).added, 2);
+  assert.deepEqual(first.items, []);
+  assert.deepEqual(capture.queueSnapshot().items.map(item => item.instanceId), [1, 2]);
+  assert.equal(capture.busy, true);
+  assert.equal(first.canReorder(), true);
+  doc.hidden = true;
+  assert.equal(first.canReorder(), false);
+  doc.hidden = false;
+  capture.setHidden(true);
+  assert.equal(first.canReorder(), false);
+  await capture.setHidden(false);
+  assert.equal(first.canReorder(), true);
+  assert.equal((await capture.setFull(entries, false)).removed, 2);
+  assert.equal(first.canReorder(), false);
+  assert.equal(capture.busy, false);
+});
+
+test("an internal drag uses neither OS drag events nor file jobs; OS drop remains independent", async t => {
+  const calls = [];
+  const { root, capture, doc } = setup(t, async (name, args) => {
+    calls.push([name, args.via]);
+    throw new Error("stop before transfer");
+  });
+  const [, drop, jobs] = root.children;
+  doc.scrollingElement = { scrollTop: 0 };
+  doc.body.append = () => {};
+  doc.elementFromPoint = () => drop;
+  root.contains = node => node === drop;
+  root.classList.remove = name => root.classList.toggle(name, false);
+  const source = { id: "src", sha256: "f".repeat(64) }, batches = [];
+  const gallery = {
+    getCards: () => [source], getSelectedIds: () => new Set(), getCardByElement: () => source,
+    canDragToQueue: () => true, isBlocked: () => false, onGestureStart() {}, onGestureEnd() {},
+    onDropToQueue: items => batches.push(items),
+  };
+  const engine = createPointer({ gallery, capture, suppressPreview: () => () => {} });
+  t.after(() => engine.destroy());
+  const target = { closest: () => null, setPointerCapture() {}, releasePointerCapture() {} };
+  const file = new File(["test"], "demo.png", { type: "image/png" });
+  const data = { types: ["Files"], files: [file] };
+  function send(type, clientY) {
+    const event = new Event(type, { cancelable: true });
+    if (type.startsWith("pointer")) {
+      Object.assign(event, { pointerId: 1, button: 0, isPrimary: true, clientY, clientX: 20 });
+      Object.defineProperty(event, "target", { value: target });
+      Object.defineProperty(event, "dataTransfer", { get() { assert.fail("unexpected file drag access"); } });
+    } else event.dataTransfer = data;
+    doc.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  const globals = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
+  for (const [name, value] of Object.entries(globals)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]);
+  }
+  send("pointerdown", 200);
+  send("pointermove", 50);
+  assert.ok(send("dragover"));
+  assert.equal(data.dropEffect, "copy");
+  send("pointerup", 40);
+  assert.deepEqual(batches, [[source]]);
+  assert.equal(jobs.children.length, 0);
+  assert.ok(drop.classList.contains("is-dragging"));
+  assert.ok(send("drop"));
+  await tick();
+  assert.equal(drop.classList.contains("is-dragging"), false);
+  assert.deepEqual(calls, [["ingest_begin", "app-drop"]]);
+  assert.equal(batches.length, 1);
 });
 
 test("navigating away after commit leaves the upload receipt intact and never replays or cancels it", async t => {

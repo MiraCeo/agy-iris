@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate as tick } from "node:timers/promises";
 import test from "node:test";
-import { root, project, thread, unlinked, image, find, rows, dom, mountApp } from "./app-fixture.mjs";
+import { root, project, thread, unlinked, image, find, rows, dom, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
 import { createGallery } from "../app/explorer.mjs";
 
 function setup(t, reply, options = {}) {
@@ -63,8 +63,12 @@ test("aux opens virtual CURRENT, never infers a project and keeps the issued cur
   assert.equal(pathText(n), "资料库");
   assert.equal(n.up.disabled, true);
   assert.equal(n.home.disabled, false);
-  await find(n.images, "tile-open").onclick();
-  await find(n.images, "tile-open").onclick();
+  const beforeClick = calls.length;
+  selectCard(n.images);
+  assert.equal(find(n.images, "tile-open").parentNode.dataset.selected, "true");
+  assert.equal(calls.length, beforeClick, "a single click selects without entering the project");
+  await openCard(n.images);
+  await openCard(n.images);
   assert.equal(pathText(n), "资料库›品牌›样稿");
   assert.equal(calls.at(-1).nodeId, "pc");
   assert.equal(calls.at(-1).scope, "all");
@@ -100,7 +104,7 @@ test("symmetric history keeps layout, alternate, pagination, filters and draft i
       nextOffset: a.offset < 2 ? a.offset + 1 : null });
   });
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   n.list.onclick();
   n.client.value = "iris";
   await type(n, "封面");
@@ -183,7 +187,7 @@ test("both history stacks cap at 50; new navigation after a back discards the fo
   const { nodes: n, gallery } = setup(t, a => rows(a.view === "folders" ? [thread] : [image]));
   await gallery.refresh();
   for (let i = 0; i < 27; i++) {
-    await find(n.images, "tile-open").onclick();
+    await openCard(n.images);
     await n.up.onclick();
   }
   for (const key of ["back", "forward"]) {
@@ -317,7 +321,7 @@ test("missing issued jump walks canonical parents, evicted jump falls back once,
   assert.deepEqual(calls.slice(start).map(a => a.nodeId), [thread.nodeId, undefined]);
   assert.equal(pathText(n), "资料库");
   assert.match(notices.pop(), /文件夹.*不可用/);
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.equal(calls.at(-1).nodeId, thread.nodeId);
   assert.equal(n.empty.children[1].textContent, "无法读取图库");
   assert.equal(notices.length, 0);
@@ -615,7 +619,7 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   await n.order.onclick();
   assert.equal(calls.at(-1).order, "asc");
   assert.equal(calls.at(-1).sortBy, "count");
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.equal(calls.at(-1).nodeId, "p");
   assert.match(n.query.placeholder, /品牌/);
   n.tag.value = "插画";
@@ -629,7 +633,7 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   await n.more.onclick();
   assert.equal(n.range.textContent, "2–2 / 2");
   n["gallery-scroll"].scrollTop = 435;
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.equal(calls.at(-1).nodeId, "pc");
   assert.equal(n.query.value, "");
   assert.equal(n["all-in-thread"].textContent, "查看此对话全部 6 张 →");
@@ -641,7 +645,7 @@ test("folders: root groups, per-view sorting, path parent vs history, independen
   assert.equal(n.sortBy.value, "bytes");
   assert.equal(n.query.value, "样稿");
   assert.equal(n["gallery-scroll"].scrollTop, 435);
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   document.dispatchEvent(Object.assign(new Event("keydown"), { altKey: true, key: "ArrowUp" }));
   await tick();
   assert.equal(calls.at(-1).nodeId, "p");
@@ -664,7 +668,7 @@ test("P2-03: refreshed breadcrumb and search hint follow the current node name, 
     return rows([image], { breadcrumbs: [root, { ...thread, name }] });
   });
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.match(n.query.placeholder, /样稿/);
   await gallery.refresh(true);
   assert.equal(n.crumbs.children.at(-1).textContent, "更新后的名称");
@@ -831,7 +835,7 @@ test("P2-01: a forced mixed search waits for exactly one catalog generation befo
 test("P2-06: deep draft stays private through ordering, filters, widening, history, visibility and refresh until explicitly submitted", async t => {
   const { nodes: n, calls, gallery } = setup(t, args => rows(args.view === "folders" ? [thread] : [image]));
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   await type(n, "已提交");
   n.deep.checked = true;
   await n.deep.onchange();
@@ -909,7 +913,7 @@ test("IME suppresses intermediate requests, local/world retains the query and di
     });
   });
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.equal(n.deep.disabled, true);
   n.query.oncompositionstart();
   n.query.value = "xiang";
@@ -1017,7 +1021,7 @@ test("address refresh restarts a stopped deep scan without committing IME text; 
   });
   const button = n["nav-refresh"];
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   await type(n, "已提交");
   n.deep.checked = true;
   const old = n.deep.onchange();
@@ -1062,7 +1066,7 @@ test("a stopped folder scan and unsubmitted text survive up/back/forward, tab sw
     return rows([image], { scanned: 5, totalCandidates: 5, scanComplete: true, snapshotId: "scan" });
   });
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   await type(n, "原词");
   n.deep.checked = true;
   const old = n.deep.onchange();
@@ -1102,7 +1106,7 @@ for (const world of [false, true]) {
       return rows([image], { scanned: 12, totalCandidates: 12, scanComplete: true, snapshotId: "held" });
     });
     await gallery.refresh();
-    await find(n.images, "tile-open").onclick();
+    await openCard(n.images);
     await type(n, "原词");
     if (world) await n.world.onclick();
     n.deep.checked = true;
@@ -1137,7 +1141,7 @@ test("scope-specific order survives widening, expired snapshots restart once, an
   });
   window.innerWidth = 384;
   await gallery.refresh();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   document.dispatchEvent(Object.assign(new Event("keydown"), { key: "/" }));
   assert.equal(n.query.focused, true);
   await type(n, "稿");
@@ -1169,7 +1173,9 @@ test("address refresh is list-only with a live queue and supersedes a pending to
   const server = { settings: { vaultDir: "/fixture", revision: 1, vaultEpoch: 1, locale: "auto", hoverDwellMs: 400 } };
   const { n, samples, barriers, reads, updates, lists } = await mountApp(t, { aux: true, server });
   await n.up.onclick();
-  for (let i = 0; i < 3; i++) await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
+  await openCard(n.images);
+  await toggleQueue(n.images);
   assert.equal(n.capture.dataset.queued, "true");
   const effects = () => [samples.length, barriers.settings.length, reads.length, updates.length];
   const before = effects(), count = lists.length;
@@ -1184,7 +1190,7 @@ test("address refresh is list-only with a live queue and supersedes a pending to
   assert.equal(lists.length, count + 1);
   assert.equal(lists.at(-1).nodeId, "pc");
   assert.equal(lists.at(-1).refresh, true);
-  assert.equal(find(n.images, "tile-open").attributes["aria-pressed"], "true");
+  assert.equal(find(n.images, "tile-queue").attributes["aria-pressed"], "true");
   barriers.holdOpen = true;
   const top = n.refresh.onclick();
   await tick();
@@ -1299,11 +1305,11 @@ hostMatrix("6.3 P1-R03: a settled failed B check cannot leave B's second image i
   await tick(); // no held requests: the failure is already settled
   const afterFailure = { samples: [...samples], lists: lists.length, home: n.home.hidden };
   await n.overview.onclick();
-  await find(albumTiles(n)[1], "tile-open").onclick();
+  await toggleQueue(albumTiles(n)[1]);
   change("A");
   await tick();
   await n.overview.onclick();
-  await find(albumTiles(n)[2], "tile-open").onclick();
+  await toggleQueue(albumTiles(n)[2]);
   const a = updates.filter(update => update.host === "A");
   assert.deepEqual(a.map(update => update.params.content.length), [1]);
   assert.ok(a[0].params.content[0].text.includes("2".repeat(64)), "only the third image belongs to A");
@@ -1318,7 +1324,7 @@ for (const clear of [false, true]) {
     barriers.batch = true;
     if (clear) {
       await n.overview.onclick();
-      await find(albumTiles(n)[0], "tile-open").onclick();
+      await toggleQueue(albumTiles(n)[0]);
       assert.equal(n.capture.dataset.queued, "true");
     }
     const clearButton = find(n.capture, "capture-heading").children.find(child => child.title === "清空队列");
@@ -1332,7 +1338,7 @@ for (const clear of [false, true]) {
     await tick();
     assert.equal(barriers.reveals.length, 4);
     const before = samples.length;
-    const edit = clear ? clearButton.onclick() : find(tiles[1], "tile-open").onclick();
+    const edit = clear ? clearButton.onclick() : toggleQueue(tiles[1]);
     await tick();
     change("A");
     assert.equal(samples.length, before, "both preflights are behind four occupied slots");
@@ -1343,8 +1349,8 @@ for (const clear of [false, true]) {
     assert.equal(detached, "false", "never expose the old A draft during a failed B check");
     assert.equal(n.capture.dataset.queued, String(clear));
     await n.overview.onclick();
-    assert.equal(find(albumTiles(n)[0], "tile-open").attributes["aria-pressed"], String(clear));
-    assert.equal(find(albumTiles(n)[1], "tile-open").attributes["aria-pressed"], "false");
+    assert.equal(find(albumTiles(n)[0], "tile-queue").attributes["aria-pressed"], String(clear));
+    assert.equal(find(albumTiles(n)[1], "tile-queue").attributes["aria-pressed"], "false");
     assert.deepEqual(mismatches, []);
     if (clear) {
       // Even previously bound controls must reject edits *before* any
@@ -1416,7 +1422,7 @@ hostMatrix("an in-flight B holds the click until the newer context A and late B 
   change("B", source);
   await tick();
   assert.deepEqual(samples, ["A", "B"]);
-  const edit = find(albumTiles(n)[1], "tile-open").onclick();
+  const edit = toggleQueue(albumTiles(n)[1]);
   const during = n.capture.dataset.queued;
   change("A", "context");
   await tick();
@@ -1430,7 +1436,7 @@ hostMatrix("an in-flight B holds the click until the newer context A and late B 
   assert.equal(n.capture.dataset.queued, "false");
   assert.deepEqual(updates, []);
   await n.overview.onclick();
-  await find(albumTiles(n)[2], "tile-open").onclick();
+  await toggleQueue(albumTiles(n)[2]);
   assert.deepEqual(updates.map(u => [u.host, u.params.content.length]), [["A", 1]]);
   assert.ok(updates[0].params.content[0].text.includes("2".repeat(64)));
   assert.deepEqual(mismatches, []);
@@ -1442,7 +1448,7 @@ hostMatrix("a single same-ID check delays but preserves the edit, navigation and
   await n.overview.onclick();
   barriers.holdOpen = true;
   change("A", source);
-  const edit = find(n.images, "tile-open").onclick();
+  const edit = toggleQueue(n.images);
   await tick();
   const during = [n.capture.dataset.queued, updates.length, samples.length];
   barriers.release();
@@ -1469,9 +1475,9 @@ for (const last of hostSignals) {
       await n.up.onclick();
       await n.overview.onclick();
       const tiles = albumTiles(n);
-      if (clear) await find(tiles[0], "tile-open").onclick();
+      if (clear) await toggleQueue(tiles[0]);
       const control = clear ? find(n.capture, "capture-heading").children.find(b => b.title === "清空队列")
-        : find(tiles[1], "tile-open");
+        : find(tiles[1], "tile-queue");
       const reveals = tiles.map(revealTile);
       await tick();
       assert.equal(barriers.reveals.length, 4);
@@ -1495,7 +1501,7 @@ for (const last of hostSignals) {
       assert.equal(lists.at(-1).snapshotId, undefined);
       await n.overview.onclick();
       assert.equal(lists.at(-1).snapshotId, undefined);
-      assert.equal(find(albumTiles(n)[0], "tile-open").attributes["aria-pressed"], String(clear));
+      assert.equal(find(albumTiles(n)[0], "tile-queue").attributes["aria-pressed"], String(clear));
     });
   }
 }
@@ -1531,7 +1537,7 @@ test("6.3 P1-R01: a late B still fences the draft and both B cursors after a que
   assert.deepEqual(lists.map(a => [a.host, a.scope]), [
     ["A", "conversation"], ["A", "all"], ["B", "conversation"], ["B", "all"],
   ]);
-  const click = find(n.images, "tile-open").onclick();
+  const click = toggleQueue(n.images);
   await tick();
   change("A"); // #4 succeeds before #3. It does not prove continuity.
   await tick();
@@ -1571,7 +1577,7 @@ test("6.3 P1-R02: failure of a directly dispatched B cannot be masked by a later
     change("B");
     await tick();
     assert.equal(samples.at(-1), "B", "B dispatched before releasing any slot");
-    const click = find(tiles[3], "tile-open").onclick();
+    const click = toggleQueue(tiles[3]);
     await tick();
     change("A");
     if (occupied) barriers.reveals[0].finish();
@@ -1596,7 +1602,7 @@ test("6.3 P2-R01: clear between two unsampled switches preserves A's local and d
   barriers.batch = true;
   await n.overview.onclick();
   const tiles = albumTiles(n);
-  await find(tiles[0], "tile-open").onclick();
+  await toggleQueue(tiles[0]);
   assert.equal(n.capture.dataset.queued, "true");
   const clear = find(n.capture, "capture-heading").children.find(child => child.title === "清空队列");
   const reveals = tiles.map(revealTile);
@@ -1616,7 +1622,7 @@ test("6.3 P2-R01: clear between two unsampled switches preserves A's local and d
   assert.deepEqual(updates.map(u => [u.host, u.params.content.length]), [["A", 1]]);
   assert.equal(n.capture.dataset.queued, "true");
   await n.overview.onclick();
-  assert.equal(find(n.images, "tile-open").attributes["aria-pressed"], "true");
+  assert.equal(find(n.images, "tile-queue").attributes["aria-pressed"], "true");
   // Waiting on a normal theme update must postpone a clear, not drop it.
   barriers.holdOpen = true;
   change("A", "theme");
@@ -1632,7 +1638,7 @@ test("6.3 P2-R01: clear between two unsampled switches preserves A's local and d
 test("6.3 P1-01: both opens miss B under full saturation; a click in B cannot be delivered or retained in A", async t => {
   const { n, lists, samples, updates, barriers, change } = await mountApp(t, { aux: true });
   await n.up.onclick();
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   await n.back.onclick();
   assert.ok(!n.back.disabled && !n.forward.disabled);
   barriers.dense = true;
@@ -1642,7 +1648,7 @@ test("6.3 P1-01: both opens miss B under full saturation; a click in B cannot be
   await tick();
   assert.deepEqual([barriers.images.length, barriers.reveals.length], [3, 1]);
   change("B");
-  const clicked = find(tiles[1], "tile-open").onclick();
+  const clicked = toggleQueue(tiles[1]);
   await tick();
   assert.deepEqual(samples, ["A"]);
   barriers.dense = false;
@@ -1660,7 +1666,7 @@ test("6.3 P1-01: both opens miss B under full saturation; a click in B cannot be
   assert.equal(lists.at(-1).snapshotId, undefined);
   await n.overview.onclick();
   assert.equal(lists.at(-1).snapshotId, undefined);
-  await find(n.images, "tile-open").onclick();
+  await toggleQueue(n.images);
   assert.deepEqual(updates.map(u => [u.host, u.params.content.length]), [["A", 1]]);
   assert.ok(updates[0].params.content[0].text.includes(image.sha256));
 });
@@ -1673,7 +1679,7 @@ for (const overlap of [false, true]) {
     barriers.batch = true;
     await n.overview.onclick();
     const tiles = albumTiles(n);
-    const toggle = find(tiles[0], "tile-open");
+    const toggle = find(tiles[0], "tile-queue");
     await toggle.onclick();
     await toggle.onclick();
     assert.deepEqual(updates.map(u => u.params.content.length), [1, 0]);
@@ -1711,7 +1717,7 @@ test("6.3 P1-01: an unsampled switch invalidates a queued detail and its return 
   const reveals = tiles.slice(0, 4).map(revealTile);
   await tick();
   assert.equal(barriers.reveals.length, 4);
-  const pending = find(tiles[0], "tile-open").onclick();
+  const pending = openCard(tiles[0]);
   await tick();
   assert.equal(n.viewer.hidden, false);
   change("B");
@@ -1763,7 +1769,7 @@ for (const aux of [false, true]) {
     (aux ? "aux" : "global"), async t => {
     const { n, change, lists, samples, barriers, cancelled } = await mountApp(t, { aux });
     if (aux) await n.up.onclick();
-    await find(n.images, "tile-open").onclick();
+    await openCard(n.images);
     await n.back.onclick();
     assert.equal(n.forward.disabled, false);
     barriers.dense = true;
@@ -1814,14 +1820,17 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   await n.up.onclick();
   const folder = find(n.images, "tile-open");
   assert.equal(folder.attributes["aria-pressed"], undefined);
-  await folder.onclick();
-  await find(n.images, "tile-open").onclick();
+  await openCard(folder);
+  await openCard(n.images);
   assert.equal(n["send-hint"], undefined);
   assert.deepEqual(lists.slice(-3).map(req => req.nodeId), [undefined, "p", "pc"]);
   assert.ok(lists.every(req => !Object.hasOwn(req, "conversationId")));
   assert.deepEqual([updates.length, reads.length], [0, 0]);
-  const card = find(n.images, "tile-open");
-  await card.onclick();
+  const card = find(n.images, "tile-queue");
+  selectCard(n.images);
+  assert.equal(find(n.images, "tile-open").parentNode.dataset.selected, "true");
+  assert.deepEqual([updates.length, reads.length], [0, 0]);
+  await toggleQueue(n.images);
   assert.equal(card.attributes["aria-pressed"], "true");
   assert.equal(updates.length, 1);
   assert.equal(updates[0].host, "A");
@@ -1882,12 +1891,12 @@ test("P1-01: global A → B → A invalidates pending detail, late responses and
   pane.scrollTop = 473;
   document.activeElement = n.order;
   const button = find(n.images, "tile-open");
-  const first = button.onclick();
+  const first = openCard(button);
   await tick();
   document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
   await first;
   assert.ok(frames.length, "detail return has not painted yet");
-  const second = button.onclick();
+  const second = openCard(button);
   await tick();
   assert.equal(n.viewer.hidden, false);
   change("B");
@@ -1957,7 +1966,7 @@ for (const aux of [false, true]) {
     change("A");
     await tick();
     assert.deepEqual(samples, ["A", "B", "A"]);
-    const action = find(n.images, "tile-open").onclick();
+    const action = aux ? toggleQueue(n.images) : openCard(n.images);
     await tick();
     assert.equal(updates.length, 0);
     barriers.release();

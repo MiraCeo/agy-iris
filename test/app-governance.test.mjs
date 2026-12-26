@@ -11,7 +11,7 @@ import { dom, find, image, mountApp, project, root, thread } from "./app-fixture
 import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
 for (const release of upgradeCases) {
-  test(`${release.version} vault → 0.4.4 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+  test(`${release.version} vault → 0.4.5 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
     t => upgradeVault(t, release));
 }
 
@@ -332,7 +332,13 @@ async function mount(t, aux = true) {
   return { ...app, commands, state, server, erase };
 }
 
-const click = n => find(n.images, "tile-open").onclick();
+function openCard(n) {
+  const button = find(n.images, "tile-open");
+  return button.ondblclick ? button.ondblclick({ detail: 2, preventDefault() {}, stopPropagation() {} }) : button.onclick();
+}
+const queue = node => node.className?.split(" ").includes("tile-queue") ? node : node.children?.map(queue).find(Boolean);
+const queueButton = n => queue(n.images) ?? find(n.images, "tile-open");
+const toggleQueue = (n, button = queueButton(n)) => button.onclick({ detail: 1, preventDefault() {}, stopPropagation() {} });
 const quick = n => find(n.images, "tile-actions")?.children.find(b => b.attributes["aria-haspopup"] === "dialog");
 async function preview(opener) {
   await opener.onclick();
@@ -360,11 +366,11 @@ function holdReply(t, action) {
 
 test("aux SDK: A3 committed receipt closes viewer, expires cards and sends a single empty replacement", async t => {
   const { n, updates, lists, erase } = await mount(t);
-  const stale = find(n.images, "tile-open");
-  await click(n);
+  const stale = queueButton(n);
+  await toggleQueue(n, stale);
   await find(n.capture, "queue-open").onclick();
   await erase();
-  await stale.onclick();
+  await toggleQueue(n, stale);
   assert.deepEqual(updates.map(r => r.params.content.length), [1, 0]);
   assert.equal(n.capture.dataset.queued, "false");
   assert.equal(find(n.images, "tile-open"), undefined);
@@ -373,9 +379,9 @@ test("aux SDK: A3 committed receipt closes viewer, expires cards and sends a sin
 
 test("global SDK: return to nearest surviving ancestor after delete and retain recovery advice", async t => {
   const { n, lists, state, erase } = await mount(t, false);
-  await click(n);
-  await click(n);
-  await click(n);
+  await openCard(n);
+  await openCard(n);
+  await openCard(n);
   state.partial = true;
   await erase();
   assert.equal(lists.at(-1).nodeId, project.nodeId);
@@ -385,7 +391,7 @@ test("global SDK: return to nearest surviving ancestor after delete and retain r
 test("aux SDK: Gallery and Viewer share one modal and the same committed deletion path", async t => {
   const { n, commands, updates, erase } = await mount(t);
   const opener = quick(n);
-  await click(n);
+  await toggleQueue(n);
   await find(n.capture, "queue-open").onclick();
   const dialog = await preview(find(n.viewer, "btn delete-record"));
   await opener.onclick();
@@ -438,7 +444,7 @@ for (const reason of ["card retirement", "host switch", "vault switch", "capabil
 
 test("aux SDK: a late commit retires a suspended Viewer without interrupting Settings", async t => {
   const { n, commands, updates, lists } = await mount(t);
-  await click(n);
+  await toggleQueue(n);
   await find(n.capture, "queue-open").onclick();
   const dialog = await preview(find(n.viewer, "btn delete-record"));
   find(dialog, "btn delete-continue").onclick();
@@ -465,10 +471,10 @@ test("aux SDK: a late commit retires a suspended Viewer without interrupting Set
 
 test("real SDK: older servers or nonnumeric capabilities retire every open governance editor", async t => {
   const { n, change, state, commands } = await mount(t, false);
-  await click(n);
+  await openCard(n);
   assert.ok(find(n.images, "btn icon-only alias-rename"));
-  await click(n);
-  await click(n);
+  await openCard(n);
+  await openCard(n);
   const dialog = await preview(find(n.viewer, "btn delete-record"));
   assert.ok(find(n.viewer, "btn metadata-edit") && dialog.open);
   for (const value of [0, true, "1", undefined]) {
@@ -485,10 +491,10 @@ test("real SDK: older servers or nonnumeric capabilities retire every open gover
 for (const event of ["focus", "visible", "tool"]) {
   test("peer delete/re-import cannot restore another draft or send the old queue on " + event, async t => {
     const { n, updates, state, change } = await mount(t);
-    await click(n);
+    await toggleQueue(n);
     change("B");
     await tick();
-    await click(n);
+    await toggleQueue(n);
     state.gen++;
     state.record = digest("f");
     change("B", event);
@@ -498,14 +504,14 @@ for (const event of ["focus", "visible", "tool"]) {
     await tick();
     assert.equal(n.capture.dataset.queued, "false");
     assert.deepEqual(updates.map(r => [r.host, r.params.content.length]), [["A", 1], ["B", 1], ["B", 0]]);
-    await click(n); // a deliberate selection of the new record is allowed
+    await toggleQueue(n); // a deliberate selection of the new record is allowed
     assert.equal(updates.at(-1).params.content.length, 1);
   });
 }
 
 test("pre-send proof rejects a replaced record even without a focus notification", async t => {
   const { n, updates, state, change } = await mount(t);
-  await click(n);
+  await toggleQueue(n);
   change("B");
   await tick();
   change("A");

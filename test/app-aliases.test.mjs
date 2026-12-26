@@ -1,12 +1,40 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { createAliasEditor } from "../app/governance.mjs";
 import { setLocale } from "../app/i18n.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { dom, find, image, mountApp, project, root, thread, unlinked } from "./app-fixture.mjs";
 
 const rename = node => find(node, "btn icon-only alias-rename");
 const save = dialog => find(dialog, "btn primary alias-save");
+function openCard(n) {
+  const button = find(n.images, "tile-open");
+  return button.ondblclick ? button.ondblclick({ detail: 2, preventDefault() {}, stopPropagation() {} }) : button.onclick();
+}
+
+test("direct folder rename uses the same issued conversation and revision checks as the pencil", async t => {
+  dom(t);
+  const writes = [];
+  const editor = createAliasEditor(async (name, args) => {
+    writes.push([name, args]);
+    return args;
+  }, null, () => {});
+  for (const item of [project, unlinked, { kind: "current" }, { ...thread, nodeId: undefined }]) {
+    editor.edit(item, 1);
+  }
+  for (const rev of [undefined, -1, "1"]) editor.edit(thread, rev);
+  assert.equal(find(document.body, "alias-dialog"), undefined);
+  editor.edit({ ...thread, alias: "Original" }, 0);
+  const dialog = find(document.body, "alias-dialog");
+  const input = find(dialog, "alias-input");
+  assert.equal(input.value, "Original");
+  input.value = "Renamed";
+  await save(dialog).onclick();
+  assert.deepEqual(writes, [["manage", { action: "setAlias", nodeId: thread.nodeId,
+    expectedAliasRevision: 0, label: "Renamed" }]]);
+  assert.equal(dialog.open, false);
+});
 
 // Run the actual open → SDK bridge → Explorer pipeline. The simulated writer
 // has a different revision from Settings and targets a non-host conversation.
@@ -50,7 +78,7 @@ async function mount(t, aliases) {
     return el;
   });
   assert.equal(rename(mounted.n.images), undefined, "project nodes are not renameable");
-  await find(mounted.n.images, "tile-open").onclick();
+  await openCard(mounted.n);
   return { ...mounted, state, writes, dialog: () => dialog };
 }
 
@@ -111,7 +139,7 @@ test("alias dialog keeps a conflicting draft, refreshes the issued node, resaves
   assert.equal(edit.open, false);
   assert.deepEqual(writes[1], { ...writes[0], expectedAliasRevision: 4 });
   assert.equal(find(n.images, "tile-title").textContent, label);
-  await find(n.images, "tile-open").onclick();
+  await openCard(n);
   const header = () => n.crumbs.children.find(el => el.attributes?.["aria-current"] === "page");
   assert.equal(header().textContent, label);
   assert.ok(n.crumbs.children.includes(rename(n.crumbs)));

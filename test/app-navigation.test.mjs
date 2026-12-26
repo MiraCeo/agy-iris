@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createViewer } from "../app/viewer.mjs";
-import { clipboard, dom, find, image, mountApp } from "./app-fixture.mjs";
+import { clipboard, dom, find, image, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
 
 const ok = data => ({ content: [], structuredContent: { ok: true, data } });
 const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, blobPath: "/fixture/picture.bmp",
@@ -11,7 +11,7 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.4", gen: 1, replyDetail: true,
+    version: "0.4.5", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);
@@ -38,7 +38,11 @@ async function workspace(t, options = {}) {
       await n.overview.onclick();
       const opener = find(n.images, "tile-open");
       opener.focus();
-      await opener.onclick();
+      const before = calls.length;
+      selectCard(opener);
+      assert.equal(opener.parentNode.dataset.selected, "true");
+      assert.equal(calls.length, before);
+      await openCard(opener);
       return opener;
     },
   };
@@ -246,9 +250,13 @@ for (const [aux, conversationId, current] of [[true, "A", true], [true, "a", fal
     const nodeId = "n".repeat(24);
     const { n, viewer, barriers, change, lists, updates, mismatches } =
       await workspace(t, { aux, detail: { sources: [{ conversationId, nodeId }] } });
-    await viewer();
+    if (!aux) await viewer();
     if (aux) {
-      assert.equal(updates.length, 1, "the aux tile attaches the image");
+      await n.overview.onclick();
+      selectCard(n.images);
+      assert.equal(updates.length, 0);
+      await toggleQueue(n.images);
+      assert.equal(updates.length, 1, "the independent aux queue button attaches the image");
       await find(n.capture, "queue-open").onclick();
     }
     page(n, "viewer");
@@ -374,7 +382,7 @@ test("vault switch locks Back, shortcuts and page entries and remounts at fresh 
 
 test("Escape and Alt+Left respect native dialogs, IME, repeat, preventDefault, filters and folder history", async t => {
   const { n, settings } = await workspace(t);
-  await find(n.images, "tile-open").onclick();
+  await openCard(n.images);
   assert.equal(n.back.disabled, false);
   n["filter-toggle"].onclick();
   assert.ok(press("ArrowLeft"));
@@ -406,8 +414,8 @@ test("Escape and Alt+Left respect native dialogs, IME, repeat, preventDefault, f
 test("Viewer clears ROI before Back even when the canvas does not own focus", async t => {
   const { n, viewer } = await workspace(t, { replyImage: true });
   const make = document.createElement;
-  document.createElement = () => Object.assign(make(), { clientWidth: 400, decode: async () => {},
-    setPointerCapture() {}, closest: () => null, getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+  document.createElement = tag => Object.assign(make(tag), { clientWidth: 400, decode: async () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0 }) });
   await viewer();
   await tick();
   const stage = find(n.viewer, "viewer-stage"), outline = find(n.viewer, "viewer-outline");

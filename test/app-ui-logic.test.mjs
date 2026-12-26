@@ -568,6 +568,260 @@ function deferred() {
 
 const secondPill = { ...sourcePill, sha256: "2".repeat(64) };
 
+test("reorder: only an exact permutation changes send positions, never ROI identity or counters", async () => {
+  const sent = [], pills = drafts(({ content }) => sent.push(content.map(block => block.text)));
+  await pills.add(sourcePill);
+  const [whole] = pills.items;
+  assert.equal(await pills.reorder([whole.instanceId]), "attached");
+  await pills.add(sourcePill, pixelBox);
+  await pills.add(sourcePill, { ...pixelBox, x: 4 });
+  await pills.add(secondPill);
+  const before = pills.items, [a, b, c, d] = before.map(pill => pill.instanceId);
+  assert.equal(pills.busy, true);
+  for (const ids of [null, {}, [], [b, c, d], [b, a, c, d, 33], [b, b, c, d], [a, c, d, 33], [a, b, , d], [a, b, c, String(d)]]) {
+    assert.equal(await pills.reorder(ids), "superseded");
+  }
+  assert.equal(await pills.reorder([a, b, c, d]), "attached");
+  assert.deepEqual(pills.items, before);
+  assert.equal(sent.length, 4);
+  const ticket = pills.ticket();
+  assert.equal(await pills.reorder([c, d, b, a]), "attached");
+  assert.deepEqual(pills.ticket(), ticket);
+  assert.deepEqual(pills.items, [before[2], before[3], before[1], whole]);
+  assert.deepEqual(sent.at(-1), pills.items.map(pill => pill.text));
+  assert.deepEqual(pills.selection(sourcePill.sha256), { fullIndex: 4, regionCount: 2, canAttach: true });
+  assert.equal(pills.selection(secondPill.sha256).fullIndex, 2);
+  await pills.add(sourcePill, { ...pixelBox, x: 5 });
+  assert.deepEqual(pills.items.map(pill => pill.number), [2, 0, 1, 0, 3]);
+  await pills.remove(whole.key);
+  await pills.add(sourcePill);
+  assert.equal(await pills.reorder([a, b, c, d, pills.items[3].instanceId]), "superseded");
+  pills.setConversation(null);
+  assert.equal(await pills.reorder([]), "superseded");
+});
+
+test("reorder: host fences and delete-generation scans preserve pinned record witnesses", async () => {
+  const server = watermarks(), sent = [], host = deferred();
+  const ids = new Map([[sourcePill.sha256, "a".repeat(64)], [secondPill.sha256, "b".repeat(64)]]);
+  let pending, deleteGen = 0;
+  const pills = drafts(({ content }) => sent.push(content), {
+    pendingHost: () => pending,
+    readConsumption(args) {
+      return { ...server.read(args), deleteGen, recordIds: args.items.map(item => ids.get(item.sha256)) };
+    },
+  });
+  pills.setDeleteGen(0);
+  await pills.add(sourcePill);
+  await pills.add(secondPill);
+  const before = pills.items, next = before.map(item => item.instanceId).reverse();
+  for (pending of [true, host.promise]) {
+    assert.equal(pills.canReorder, false);
+    assert.equal(await pills.reorder(next), "superseded");
+  }
+  pending = null;
+  host.resolve("A");
+  pills.setDeleteGen(undefined);
+  assert.equal(await pills.reorder(next), "superseded");
+  const checking = pills.setDeleteGen(++deleteGen);
+  assert.equal(await pills.reorder(next), "superseded");
+  await checking;
+  assert.deepEqual(pills.items, before);
+  assert.equal(sent.length, 2);
+  assert.equal(await pills.reorder(next), "attached");
+  assert.deepEqual(pills.items, before.slice().reverse());
+  ids.set(sourcePill.sha256, "c".repeat(64)); // same SHA, different import
+  await pills.setDeleteGen(++deleteGen);
+  await tick();
+  assert.deepEqual(pills.items, [before[1]]);
+  assert.deepEqual(sent.map(content => content.length), [1, 2, 2, 1]);
+});
+
+test("reorder: a queued order inherits in-flight ACKs, retries a NACK and never duplicates a baseline", async () => {
+  const sent = [], gate = deferred(), server = watermarks();
+  const pills = drafts(({ content }) => {
+    sent.push(content.map(block => block.text));
+    if (sent.length === 2) return gate.promise;
+    return { isError: sent.length === 3 };
+  }, { readConsumption: server.read });
+  await pills.add(sourcePill);
+  const adding = pills.add(secondPill, null, pills.ticket(), { beginConversationId: "A", attachAllowed: true });
+  await tick();
+  const [a, b] = pills.items;
+  const changing = pills.reorder([b.instanceId, a.instanceId]);
+  await tick();
+  assert.equal(sent.length, 2);
+  gate.resolve({});
+  assert.deepEqual(await Promise.all([adding, changing]), ["superseded", "failed"]);
+  const after = pills.items;
+  assert.deepEqual(after[1], a);
+  assert.equal(after[0].attachedSeq, 2);
+  assert.equal(pills.status, "failed");
+  assert.equal(await pills.retry(), "attached");
+  assert.deepEqual(sent, [[a.text], [a.text, b.text], [b.text, a.text], [b.text, a.text]]);
+  assert.deepEqual(pills.items, after);
+  pills.setConversation("B");
+  pills.setConversation("A");
+  assert.deepEqual(pills.items, after);
+});
+
+test("reorder: a switched ticket withdraws unacked uploads; retired mounts cannot overtake pending sends", async () => {
+  const sent = [], first = deferred(), second = deferred(), sendQueue = { tail: Promise.resolve() };
+  const pills = drafts(({ content }) => {
+    sent.push(content.length);
+    if (sent.length === 2) return first.promise;
+    if (sent.length === 4) return second.promise;
+  }, { sendQueue });
+  await pills.add(sourcePill);
+  const upload = pills.add(secondPill, null, pills.ticket(), { beginConversationId: "A", attachAllowed: true });
+  await tick();
+  const reverse = () => pills.reorder(pills.items.map(item => item.instanceId).reverse());
+  const pending = reverse();
+  pills.setConversation("B");
+  pills.setConversation("A");
+  first.resolve({});
+  assert.deepEqual(await Promise.all([upload, pending]), ["changed", "changed"]);
+  assert.deepEqual(pills.items.map(pill => pill.sha256), [sourcePill.sha256]);
+  await pills.add(secondPill);
+  const moving = reverse();
+  await tick();
+  pills.retire();
+  const replacement = drafts(() => { sent.push("fresh"); }, { sendQueue });
+  const fresh = replacement.add(sourcePill);
+  await tick();
+  assert.deepEqual(sent, [1, 2, 2, 2]);
+  second.resolve({});
+  assert.deepEqual(await Promise.all([moving, fresh]), ["changed", "attached"]);
+  assert.equal(sent.at(-1), "fresh");
+});
+
+test("reorder: one ID-sorted poll spans a reorder while only the matching ROI is consumed", async () => {
+  const server = watermarks(), gate = deferred(), sent = [], reads = [];
+  let hold = false;
+  const pills = drafts(({ content }) => sent.push(content.map(block => block.text)), {
+    readConsumption(args) {
+      if (!hold) return server.read(args);
+      reads.push(args);
+      return gate.promise;
+    },
+  });
+  await pills.add(sourcePill);
+  await pills.add(sourcePill, pixelBox);
+  await pills.add(secondPill);
+  const [a, b, c] = pills.items;
+  await pills.reorder([c.instanceId, a.instanceId, b.instanceId]);
+  hold = true;
+  const poll = pills.checkConsumption();
+  const moving = pills.reorder([b.instanceId, c.instanceId, a.instanceId]);
+  assert.equal(pills.checkConsumption(), poll);
+  await tick();
+  assert.deepEqual(reads, [{ items: [a, b, c].map(({ sha256, region }) => ({ sha256, region })) }]);
+  server.delivered.set(b.key, server.start());
+  hold = false;
+  gate.resolve(server.read(reads[0]));
+  await poll;
+  assert.equal(await moving, "attached");
+  assert.deepEqual(pills.items, [c, a]);
+  assert.deepEqual(sent.at(-1), [c.text, a.text]);
+});
+
+test("setFull: deduplicated visual order, previews, eight-slot cap and full-only removal share one send", async () => {
+  const sent = [], seen = [], preview = {};
+  const pills = new PillSet({
+    updateModelContext: ({ content }) => sent.push(content.length),
+    onChange() { for (const p of pills.items) if (p.preview) seen.push(p.preview); },
+  });
+  pills.setConversation("A");
+  await pills.add(sourcePill, pixelBox);
+  await pills.add(sourcePill);
+  const [roi] = pills.items;
+  const batch = Array.from("23456789", c => ({ ...sourcePill, sha256: c.repeat(64) }));
+  const result = await pills.setFull([{ item: batch[0], preview }, sourcePill, ...batch, sourcePill], true);
+  assert.deepEqual(result, { ok: true, changed: true, added: 6, already: 1, skipped: 2, removed: 0, capped: true,
+    addedItems: batch.slice(0, 6) });
+  assert.deepEqual(seen, [preview]);
+  assert.equal(pills.items.some(item => "preview" in item), false);
+  assert.deepEqual(pills.items.slice(2).map(item => item.sha256), result.addedItems.map(item => item.sha256));
+  assert.equal((await pills.setFull([batch[0], batch[0]], true)).changed, false);
+  assert.deepEqual(sent, [1, 2, 8]);
+  const ticket = pills.ticket();
+  const removed = await pills.setFull([sourcePill, { item: sourcePill }, ...batch], false);
+  assert.equal(removed.removed, 7);
+  assert.deepEqual(removed.addedItems, []);
+  assert.deepEqual(pills.items, [roi]);
+  assert.deepEqual(pills.ticket(), ticket);
+  assert.equal((await pills.setFull([sourcePill], false)).changed, false);
+  assert.deepEqual(sent, [1, 2, 8, 1]);
+});
+
+test("setFull: removing the last full pills invalidates uploads and keeps a failed empty context retryable", async () => {
+  const sent = [], pills = drafts(({ content }) => {
+    sent.push(content.length);
+    return { isError: sent.length === 2 };
+  });
+  const entries = [sourcePill, secondPill], ticket = pills.ticket();
+  await pills.setFull(entries, true);
+  const result = await pills.setFull(entries, false);
+  assert.equal(result.removed, 2);
+  assert.equal(result.ok, false);
+  assert.equal(pills.generation, ticket.generation + 1);
+  assert.equal(pills.status, "failed");
+  assert.equal(await pills.add(sourcePill, null, ticket), "cleared");
+  assert.equal(await pills.retry(), "idle");
+  assert.equal(pills.busy, false);
+  assert.deepEqual(sent, [2, 0, 0]);
+});
+
+test("setFull: one host fence and removal watches prevent stale partial additions", async () => {
+  for (const cause of ["switch", "deleteGen", "delete", "reject", "success"]) {
+    const gate = deferred(), sent = [];
+    let pending = true;
+    const pills = drafts(({ content }) => sent.push(content.length), { pendingHost: () => pending && gate.promise });
+    const adding = pills.setFull([sourcePill, secondPill], true);
+    assert.equal(pills.size, 0);
+    assert.equal(pills.busy, true);
+    pending = false;
+    if (cause === "switch") {
+      pills.setConversation("B");
+      pills.setConversation("A");
+    }
+    if (cause === "deleteGen") pills.setDeleteGen(1);
+    if (cause === "delete") pills.deleteRecord(secondPill.sha256);
+    if (cause === "reject") gate.reject(new Error("offline"));
+    else gate.resolve("A");
+    const result = await adding;
+    const success = cause === "success";
+    assert.equal(result.ok, success);
+    assert.equal(result.changed, success);
+    assert.equal(pills.busy, success);
+    assert.deepEqual(sent, success ? [2] : []);
+  }
+});
+
+test("setFull: consumed duplicates free slots before admission and manual removal wins a late preflight", async () => {
+  const server = watermarks(), gate = deferred(), sent = [];
+  let hold = false;
+  const pills = drafts(({ content }) => sent.push(content.length), {
+    readConsumption: args => hold ? gate.promise : server.read(args),
+  });
+  const batch = Array.from("12345678", c => ({ ...sourcePill, sha256: c.repeat(64) }));
+  await pills.setFull(batch, true);
+  const [a, b] = pills.items;
+  server.delivered.set(a.key, server.start());
+  server.delivered.set(b.key, server.start());
+  const fresh = { ...sourcePill, sha256: "9".repeat(64) };
+  assert.deepEqual((await pills.setFull([batch[1], fresh], true)).addedItems, [batch[1], fresh]);
+  assert.notEqual(pills.items[6].instanceId, b.instanceId);
+  const poll = server.read({ items: pills.items });
+  hold = true;
+  const stale = pills.setFull([fresh, batch[0]], true);
+  hold = false;
+  await pills.remove(makePill(fresh).key);
+  gate.resolve(poll);
+  assert.equal((await stale).changed, false);
+  assert.deepEqual(sent, [8, 8, 7]);
+  assert.equal(pills.size, 7);
+});
+
 test("6.3 P1-01: removing Y still submits [] when the preflight silently consumes X", async () => {
   const server = watermarks(), sent = [];
   const pills = drafts(({ content }) => sent.push(content.map(c => c.text)), { readConsumption: server.read });
@@ -2074,4 +2328,25 @@ test("P1-F01, P2-F01 & P2-F05: post-commit abort keeps recovery in active Captur
     assert.equal(busyEvents.at(-1), false);
     capture.destroy();
   }
+});
+
+test("pills: post-mutation supersession on setFull still resolves ok:true while pre-mutation supersession stays ok:false", async () => {
+  let firstSend;
+  const pills = drafts(() => {
+    if (!firstSend) {
+      return new Promise(resolve => { firstSend = () => resolve({}); });
+    }
+    return {};
+  });
+  const a = { ...screenshot, sha256: "a".repeat(64) };
+  const b = { ...screenshot, sha256: "b".repeat(64) };
+  const c = { ...screenshot, sha256: "c".repeat(64) };
+  const pending = pills.setFull([a, b], true);
+  await tick();
+  const newer = pills.add(c);
+  firstSend();
+  const [r1, r2] = await Promise.all([pending, newer]);
+  assert.equal(r1.changed, true);
+  assert.equal(r1.ok, true, "superseded send after mutating draft must not surface a spurious error toast");
+  assert.equal(r2, "attached");
 });

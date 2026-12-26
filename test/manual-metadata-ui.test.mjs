@@ -11,7 +11,15 @@ const edit = n => find(n.viewer, "btn metadata-edit");
 const save = n => find(n.viewer, "btn primary metadata-save");
 const field = (n, key) => find(n.viewer, "metadata-" + key);
 const title = n => find(n.viewer, "viewer-header").children[1].textContent;
-const open = n => find(n.images, "tile-open").onclick();
+function open(n) {
+  const button = find(n.images, "tile-open");
+  return button.ondblclick ? button.ondblclick({ detail: 2, preventDefault() {}, stopPropagation() {} }) : button.onclick();
+}
+function toggleQueue(n) {
+  const queue = node => node.className?.split(" ").includes("tile-queue") ? node : node.children?.map(queue).find(Boolean);
+  const button = queue(n.images) ?? find(n.images, "tile-open");
+  return button.onclick({ detail: 1, preventDefault() {}, stopPropagation() {} });
+}
 const crumbs = n => n.crumbs.children.map(node => node.textContent ?? node).join("");
 const text = node => [node.textContent, ...Array.from(node.children ?? [], text)].join(" ");
 function type(n, key, value) {
@@ -457,7 +465,7 @@ test("localized Gallery and Viewer headings omit dimensions while Queue and Pill
     userTitle: "", aiTitle: "", originalNames: [originalName, "image.png"], firstSeenAt,
     sources: [{ originalName, path: "/fixture/ignored.png" }, { path: "/fixture/image.png" }],
   } });
-  await open(n);
+  await toggleQueue(n);
   const smart = "截图 12-26 18:30:15", dimensions = " · 40×20";
   assert.equal(updates[0].params.content[0]._meta["com.google.antigravity/ui"].label, "🖼 " + smart + dimensions);
   assert.equal(reads.length, 0, "attaching a card does not require a detail lookup");
@@ -491,7 +499,7 @@ test("localized Gallery and Viewer headings omit dimensions while Queue and Pill
 
 test("aux rename and clear refresh the local queue and gallery without a new model context delivery", async t => {
   const { n, updates, note, change } = await mount(t, { aux: true });
-  await open(n);
+  await toggleQueue(n);
   assert.equal(updates.length, 1);
   assert.equal(find(n.capture, "queue-name").textContent, image.title);
   for (const [next, aiTitle, names, expected, heading = expected] of [

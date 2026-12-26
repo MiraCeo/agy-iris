@@ -3,8 +3,12 @@ import { folderName } from "./gallery.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { button, el, formatBytes } from "./ui.mjs";
 
-const invalid = /[\x00-\x1f\x7f\x85\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u;
+const invalid = /[\p{Cc}\p{Bidi_Control}\u2028\u2029\ud800-\udfff]/u;
 const pathOrWildcard = /^(?:[a-zA-Z]:[\\/]|(?:\.{1,2})?[\\/]|[?*]+$)/;
+const invalidText = msg("请检查长度、空行、换行或控制字符。");
+const lockFailure = "资料库锁释放失败 · 需离线恢复";
+export const refreshFailed = msg("已保存，详情刷新失败。请重新打开图片。");
+export const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 const sourceNames = { default: "默认值", config: "配置文件", env: "环境变量", explicit: "显式指定", legacy: "旧版资料库" };
 export const sourceLabel = source => msg(sourceNames[source] ?? "未知");
@@ -27,7 +31,7 @@ export function cachePolicyBlock(policy) {
 }
 
 export function cacheReceipt(root, receipt, target) {
-  const problem = receipt.lockReleased === false ? "资料库锁释放失败 · 需离线恢复" :
+  const problem = receipt.lockReleased === false ? lockFailure :
     receipt.partial ? "部分缓存未清理" : "缓存清理完成";
   root.dataset.tone = receipt.lockReleased === false ? "error" : receipt.partial ? "notice" : "ok";
   root.replaceChildren(el("strong", "", msg(problem)));
@@ -41,15 +45,34 @@ export function cacheReceipt(root, receipt, target) {
   }
 }
 
+export function editDialog(dialog, title, fields, close, ...controls) {
+  dialog.className = "alias-dialog";
+  bind(dialog, "aria-label", title);
+  const status = el("div", "alias-status");
+  status.setAttribute("role", "alert");
+  const actions = el("div", "alias-actions");
+  const cancel = el("button", "btn alias-cancel", msg("取消"));
+  const save = el("button", "btn primary alias-save", msg("保存"));
+  actions.append(...controls, cancel, save);
+  dialog.append(el("strong", "", title), ...fields, status, actions);
+  cancel.onclick = () => { if (!cancel.disabled) close(); };
+  dialog.oncancel = e => { e.preventDefault(); cancel.onclick(); };
+  document.body.append(dialog);
+  dialog.showModal();
+  return { status, cancel, save };
+}
+
 // Keep each draft tied to the issued node and the revision of the page that
 // displayed it, not the host's current conversation or a later page.
 export function createAliasEditor(call, notify, refresh) {
   let active;
+  const revisionValid = n => Number.isSafeInteger(n) && n >= 0;
+  const conversation = item => item.nodeId && (item.kind === "issued" ? item.type : item.kind) === "conversation";
   function close() {
     active?.abort();
   }
   function add(target, item, revision) {
-    if (!Number.isSafeInteger(revision) || revision < 0) return;
+    if (!revisionValid(revision) || item.kind && !conversation(item)) return;
     const rename = button("pencil", msg("重命名对话"), () => edit(item, revision));
     rename.className += " alias-rename";
     rename.setAttribute("aria-haspopup", "dialog");
@@ -57,62 +80,47 @@ export function createAliasEditor(call, notify, refresh) {
   }
 
   function edit(item, expectedAliasRevision) {
-    if (active) return;
+    if (active || !conversation(item) || !revisionValid(expectedAliasRevision)) return;
     dismissPreview();
     const { nodeId } = item;
     const controller = active = new AbortController();
     const { signal } = controller;
-    const dialog = el("dialog", "alias-dialog");
-    const title = msg("重命名对话");
-    bind(dialog, "aria-label", title);
     const current = el("bdi", "alias-current", () => folderName(item));
     const input = el("input", "alias-input");
     input.autocomplete = "off";
     input.value = item.alias ?? "";
     bind(input, "aria-label", msg("对话别名"));
     bind(input, "placeholder", msg("留空恢复自动命名"));
-    const status = el("div", "alias-status");
-    status.setAttribute("role", "alert");
-    const actions = el("div", "alias-actions");
     const clear = el("button", "btn alias-clear", msg("清空"));
     const latest = el("button", "btn alias-refresh", msg("刷新"));
-    const cancel = el("button", "btn alias-cancel", msg("取消"));
-    const save = el("button", "btn primary alias-save", msg("保存"));
-    actions.append(clear, latest, cancel, save);
     latest.hidden = true;
-    dialog.append(el("strong", "", title), current, input, el("small", "", msg("仅用于此资料库，最多 80 个字符。")),
-      status, actions);
+    const dialog = el("dialog");
+    const { status, cancel, save } = editDialog(dialog, msg("重命名对话"),
+      [current, input, el("small", "", msg("仅用于此资料库，最多 80 个字符。"))], close, clear, latest);
     signal.onabort = () => {
       active = null;
       dialog.close();
       dialog.remove();
     };
-    cancel.onclick = close;
-    dialog.oncancel = e => { e.preventDefault(); if (!save.disabled) close(); };
     clear.onclick = () => { input.value = ""; input.focus(); };
     latest.onclick = () => run(true);
     save.onclick = () => run(false);
     input.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) return run(false); };
-    document.body.append(dialog);
-    dialog.showModal();
     input.select();
 
     async function run(read) {
       if (signal.aborted || save.disabled) return;
       const label = input.value.trim();
       // 80 Unicode scalar values imply at most 320 UTF-8 bytes.
-      if (!read && (invalid.test(input.value) || Array.from(label).length > 80)) {
-        return setText(status, msg("请使用不超过 80 个字符的单行名称，不含控制字符。"));
-      }
-      if (!read && pathOrWildcard.test(label)) {
-        return setText(status, msg("请使用名称，而非路径或通配符。"));
-      }
-      save.disabled = cancel.disabled = latest.disabled = clear.disabled = input.readOnly = true;
+      const problem = !read && invalidField(input.value, 80, msg("请使用不超过 80 个字符的单行名称，不含控制字符。"));
+      if (problem) return setText(status, problem);
+      const busy = value => { save.disabled = cancel.disabled = latest.disabled = clear.disabled = input.readOnly = value; };
+      busy(true);
       try {
         if (read) {
           const page = await call("list", { scope: "all", view: "images", nodeId, limit: 1 }, signal);
           const last = page.breadcrumbs.at(-1);
-          if (last.nodeId !== nodeId || !Number.isSafeInteger(page.aliasRevision)) throw new Error();
+          if (last.nodeId !== nodeId || !revisionValid(page.aliasRevision)) throw new Error();
           expectedAliasRevision = page.aliasRevision;
           setText(current, () => folderName(last));
           return;
@@ -121,8 +129,7 @@ export function createAliasEditor(call, notify, refresh) {
         if (signal.aborted) return;
         if (result.nodeId !== nodeId || result.label !== label) throw new Error();
         close();
-        notify?.(result.lockReleased === false ? msg("资料库锁释放失败 · 需离线恢复") :
-          msg(label ? "对话别名已保存" : "已恢复自动命名"));
+        notify?.(msg(result.lockReleased === false ? lockFailure : label ? "对话别名已保存" : "已恢复自动命名"));
         return refresh();
       } catch (err) {
         if (signal.aborted) return;
@@ -130,16 +137,48 @@ export function createAliasEditor(call, notify, refresh) {
           // A conflict never resubmits. The user may inspect the current
           // name without losing the draft, then explicitly save again.
           latest.hidden = false;
-          if (Number.isSafeInteger(err.details?.aliasRevision)) expectedAliasRevision = err.details.aliasRevision;
+          if (revisionValid(err.details?.aliasRevision)) expectedAliasRevision = err.details.aliasRevision;
           setText(save, msg("重新保存"));
         }
         setText(status, () => errorLabel(err.code));
       } finally {
-        save.disabled = cancel.disabled = latest.disabled = clear.disabled = input.readOnly = false;
+        busy(false);
       }
     }
   }
-  return { add, close };
+  return { add, edit, close };
+}
+
+// Snapshot witnesses, never cards or their signals. The first occurrence
+// of a record in visual order owns the operation across duplicate groups.
+export function targets(items) {
+  const unique = new Map();
+  for (const { sha256, item, recordId = item?.recordId } of items) {
+    if (!unique.has(sha256)) unique.set(sha256, { sha256, recordId });
+  }
+  return [...unique.values()];
+}
+
+export function mustStop(r, code = r.code) {
+  return r.pendingRecovery || r.lockReleased === false ||
+    /RECOVERY|LOCK_|VAULT_CHANGED|HOST_CHANGED|GOVERNANCE_DISABLED|CAPABILITY_|DELETE_PENDING|UNSUPPORTED_ACTION/.test(code);
+}
+
+export function invalidField(raw, length, problem = invalidText) {
+  const value = raw.trim();
+  if (invalid.test(raw) || value.length > 2 * length || [...value].length > length) return problem;
+  if (pathOrWildcard.test(value)) return msg("请使用名称，而非路径或通配符。");
+}
+
+export async function patchMetadata(call, sha256, expectedRev, patch, signal) {
+  try {
+    const r = await call("manage", { action: "patchMetadata", sha256, expectedRev, patch }, signal);
+    if (r?.noteCommitted === true || r?.ok === true || r?.changed === false) return r;
+    throw r ?? new Error();
+  } catch (err) {
+    if (err.details?.noteCommitted !== true) throw err;
+    return { code: err.code, ...err.details };
+  }
 }
 
 const metadataFields = [
@@ -244,14 +283,10 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
         }
         const parts = !count ? [value] : value ? value.split("\n", count + 1) : [];
         const trimmed = parts.map(s => s.trim());
-        if ((count && parts.length > count) || parts.some(s => invalid.test(s) || /[\x80-\x9f]/.test(s)) ||
-            trimmed.some(s => (count && !s) || s.length > 2 * length || Array.from(s).length > length)) {
-          setText(status, msg("请检查长度、空行、换行或控制字符。"));
-          input.focus();
-          return;
-        }
-        if (trimmed.some(s => pathOrWildcard.test(s))) {
-          setText(status, msg("请使用名称，而非路径或通配符。"));
+        const problem = count && (parts.length > count || trimmed.includes("")) ?
+          invalidText : parts.map(s => invalidField(s, length)).find(Boolean);
+        if (problem) {
+          setText(status, problem);
           input.focus();
           return;
         }
@@ -263,15 +298,10 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
       try {
         let receipt;
         if (!read) {
-          try {
-            receipt = await call("manage", { action: "patchMetadata", sha256, expectedRev, patch: changes }, active);
-          } catch (err) {
-            if (!err.details?.noteCommitted) throw err;
-            receipt = err.details;
-          }
+          receipt = await patchMetadata(call, sha256, expectedRev, changes, active);
           if (receipt.indexUpdated === false || receipt.pendingRecovery) {
             notice = msg("笔记已保存，索引待恢复。请重建索引，无需再次保存。");
-          } else if (receipt.lockReleased === false) notice = msg("资料库锁释放失败 · 需离线恢复");
+          } else if (receipt.lockReleased === false) notice = msg(lockFailure);
         }
         let fresh;
         try {
@@ -283,7 +313,7 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
         } catch (err) {
           if (read) throw err;
           // Never offer to replay a successful write after a failed read.
-          notice ??= msg("已保存，详情刷新失败。请重新打开图片。");
+          notice ??= refreshFailed;
         }
         if (!active.aborted) {
           if (fresh) {

@@ -7,10 +7,12 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
 
 const { chromium } = createRequire(import.meta.url)(process.env.IRIS_PLAYWRIGHT || "playwright");
 const html = readFileSync(new URL("../../assets/app.html", import.meta.url), "utf8");
+const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
 const out = mkdtempSync(join(tmpdir(), "iris-delete-ui-"));
 console.log(out);
 // A local blank host gives the iframe a secure context for Web Crypto.
@@ -21,7 +23,7 @@ const scratch = "9".repeat(64);
 const conversationIds = ["source-" + "abcdef0123456789".repeat(15), "review-only"];
 const rev = "c".repeat(64);
 
-function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev, narrow }) {
+function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev, narrow, version, batch }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:0";
   const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
@@ -39,17 +41,18 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
   const alias = zh ? "灯塔图集" : "Lighthouse collection";
   const date = "2026-12-01T00:00:00Z";
   const image = { width: 320, height: 180, format: "png", bitDepth: 8, bytes, exifOrientation: 1 };
-  const item = { ...image, sha256, title, userTitle: title, aiTitle: zh ? "海上日落" : "Sunset at sea",
+  const item = { ...image, sha256, recordId: "e".repeat(64), title, userTitle: title, aiTitle: zh ? "海上日落" : "Sunset at sea",
     originalNames: ["tides.png", "map-final.png"], projects: ["Ocean", "Atlas"], pixelOpsSupported: true,
     noteStatus: "overview", lastSeenAt: date };
-  const survivor = { ...item, sha256: other, title: "Kelp", userTitle: "Kelp" };
-  const discard = { ...item, sha256: scratch, title: "Scratch", userTitle: "", noteStatus: "none",
+  const survivor = { ...item, sha256: other, recordId: "d".repeat(64), title: "Kelp", userTitle: "Kelp" };
+  const discard = { ...item, sha256: scratch, recordId: "a".repeat(64), title: "Scratch", userTitle: "", noteStatus: "none",
     aiTitle: "AI only", originalNames: ["scratch.png"], projects: ["Ocean"], seenCount: 42 };
   const folder = { kind: "conversation", group: "conversations", nodeId: "a".repeat(24), name: alias,
     conversationId: conversationIds[0], shortId: "source-a", activity: date };
   const audit = window.audit = { updates: [], requests: [], errors: [], gen: 0, lists: 0, canDelete: true };
   const deleted = new Set();
-  let previews = 0, busy = true;
+  const rows = [discard, item, survivor];
+  let previews = 0, busy = !batch;
   window.addEventListener("message", ({ data, source }) => {
     const { id, method, params } = data;
     if (source !== frame.contentWindow || id === undefined) return;
@@ -67,7 +70,7 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
     }
     const a = params.arguments;
     switch (params.name) {
-      case "iris_app_open": return ok({ conversationId: "A", version: "0.4.4", appProtocol: 1,
+      case "iris_app_open": return ok({ conversationId: "A", version, appProtocol: 1,
         capabilities: { settings: true }, vaultEpoch: 3, settingsRevision: 1 }, {
         "agy-iris/governance": { aliases: 1, metadata: 1, delete: Number(audit.canDelete), cacheClear: 1 },
         "agy-iris/delete-gen": audit.gen,
@@ -76,12 +79,12 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
         vaultDir: "/fixture", locale: "auto", hoverDwellMs: 0, vaultOverridden: false });
       case "iris_app_consumption": return ok({ epoch: "fixture", seq: 1, consumed: a.items.map(() => null),
         ...(a.checkRecords && { deleteGen: audit.gen,
-          recordIds: a.items.map(i => deleted.has(i.sha256) ? null : i.sha256 === other ? "d".repeat(64) : "e".repeat(64)) }) },
+          recordIds: a.items.map(i => deleted.has(i.sha256) ? null : rows.find(r => r.sha256 === i.sha256)?.recordId) }) },
         { "antigravity.google/conversation_id": "A", "agy-iris/vault": "f".repeat(64) });
       case "iris_app_list": {
         audit.lists++;
-        const rows = [discard, item, survivor].filter(row => !deleted.has(row.sha256));
-        const items = a.view === "folders" ? [{ ...folder, covers: rows, count: rows.length }] : rows;
+        const live = rows.filter(row => !deleted.has(row.sha256));
+        const items = a.view === "folders" ? [{ ...folder, covers: live, count: live.length }] : live;
         return ok({ items, total: items.length, nextOffset: null, aliasRevision: 1,
           groupCounts: { projects: 0, conversations: 1, unlinked: 0 }, conversationScoped: a.scope === "conversation",
           breadcrumbs: [{ kind: "root", nodeId: "root" }, ...(a.nodeId ? [folder] : [])] });
@@ -94,6 +97,7 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
       case "iris_app_manage": {
         audit.requests.push(a);
         if (a.action === "previewDelete") {
+          if (batch && a.sha256 === other) return ok({ truncated: true });
           const ordinary = a.sha256 === scratch;
           return ok({ ...(ordinary ? discard : item), action: a.action, ok: true,
             shortId: a.sha256.slice(0, 8), confirmShortId: a.sha256.slice(0, 12),
@@ -114,7 +118,7 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
           ok({ action: a.action, ok: true, sha256: a.sha256, deleteCommitted: true, noteRemoved: !pendingRecovery,
             indexUpdated: true, cacheCleared: true, pendingRecovery, retryable: false });
         };
-        if (audit.hold) { window.releaseCommit = commit; return; }
+        if (audit.hold || (batch && a.sha256 === sha256)) { window.releaseCommit = commit; return; }
         return commit();
       }
     }
@@ -140,10 +144,20 @@ async function check(width, height, aux, locale) {
   const shot = name => page.screenshot({ path: join(out, tag + "-" + name + ".png") });
   try {
     await page.goto(pathToFileURL(blank).href);
-    await page.evaluate(host, { html, aux, locale, sha256, other, scratch, conversationIds, rev, narrow });
+    await page.evaluate(host, { html, aux, locale, sha256, other, scratch, conversationIds, rev, narrow, version });
     const f = page.frameLocator("iframe");
     const card = digest => f.locator('.tile[data-id="' + digest + '"]');
     const tile = digest => card(digest).locator(".tile-open");
+    const openCard = async button => {
+      await button.waitFor();
+      if (await button.evaluate(el => !!el.ondblclick)) await button.dblclick();
+      else await button.click();
+    };
+    const toggleQueue = async digest => {
+      const queue = card(digest).locator(".tile-queue");
+      await tile(digest).hover();
+      await (await queue.count() ? queue : tile(digest)).click();
+    };
     const quick = digest => card(digest).locator('.tile-actions button[aria-haspopup="dialog"]');
     const entry = f.locator(".delete-record"), modal = f.locator(".delete-dialog");
     const submit = modal.locator(".delete-confirm"), cancel = modal.locator(".delete-cancel");
@@ -163,7 +177,7 @@ async function check(width, height, aux, locale) {
       await quick(other).waitFor({ state: value ? "attached" : "detached" });
     };
     const updates = n => page.waitForFunction(n => window.audit.updates.length >= n, n);
-    if (!aux) await f.locator(".folder .tile-open").click();
+    if (!aux) await openCard(f.locator(".folder .tile-open"));
     await tile(scratch).locator("img").waitFor();
     assert.equal(await f.locator("html").getAttribute("lang"), zh ? "zh-CN" : "en");
     // An AI title and repeated sightings do not require a second confirmation.
@@ -199,11 +213,11 @@ async function check(width, height, aux, locale) {
     assert.deepEqual(await page.evaluate(() => window.audit.updates), []);
     const keep = aux && !narrow;
     if (aux) {
-      await tile(sha256).click();
+      await toggleQueue(sha256);
       await updates(1);
-      if (keep) { await tile(other).click(); await updates(2); }
+      if (keep) { await toggleQueue(other); await updates(2); }
       await f.locator(".queue-open").first().click();
-    } else await tile(sha256).click();
+    } else await openCard(tile(sha256));
     await f.locator(".viewer-stage img").waitFor();
     if (aux) {
       await f.locator(".viewer-card").click();
@@ -295,7 +309,7 @@ async function check(width, height, aux, locale) {
     await f.locator("#images .tile").first().waitFor();
     assert.equal(await tile(sha256).count(), 0);
     const audit = await page.evaluate(() => window.audit);
-    assert.equal(audit.version, "0.4.4");
+    assert.equal(audit.version, version);
     assert.equal(audit.gen, 2);
     assert.deepEqual(audit.requests.map(r => r.action), [
       "previewDelete", "previewDelete", "previewDelete", "confirmDelete",
@@ -326,12 +340,89 @@ async function check(width, height, aux, locale) {
   } finally { await context.close(); }
 }
 
+// Exercise this slice before the selection toolbar ships. Keep the shipped
+// bundle checks above separate: this fixture bundles the source coordinator
+// in memory, but uses a real dialog, SDK, bridge and the same offline host.
+async function checkBatch() {
+  const sdk = "@modelcontextprotocol/ext-apps";
+  const { outputFiles } = await build({
+    alias: { [sdk]: fileURLToPath(import.meta.resolve(sdk)) },
+    stdin: { resolveDir: fileURLToPath(new URL("../../", import.meta.url)), contents: `
+      import "./app/style.css";
+      import { App } from "@modelcontextprotocol/ext-apps";
+      import { createCaller } from "./app/bridge.mjs";
+      import { createDeleteCoordinator } from "./app/delete.mjs";
+      window.fixture = { App, createCaller, createDeleteCoordinator };` },
+    outdir: "assets", bundle: true, minify: true, write: false, target: "es2022",
+  });
+  const source = ext => outputFiles.find(file => file.path.endsWith(ext)).text;
+  const shell = `<style>${source(".css")}</style><button>Delete</button><script>${source(".js")}</script>`;
+  const context = await browser.newContext({ offline: true, viewport: { width: 360, height: 720 }, serviceWorkers: "block" });
+  context.setDefaultTimeout(6000);
+  await context.route(/^https?:/i, route => { report.http.push(route.request().url()); return route.abort(); });
+  const page = await context.newPage(), errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  try {
+    await page.goto(pathToFileURL(blank).href);
+    await page.evaluate(host, { html: shell, batch: true, aux: true, locale: "zh-CN", narrow: true,
+      sha256, other, scratch, conversationIds, rev, version });
+    const f = page.frameLocator("iframe"), opener = f.locator("body > button");
+    await opener.evaluate(async (opener, version) => {
+      const { App, createCaller, createDeleteCoordinator } = window.fixture;
+      const app = new App({ name: "IRIS Vault", version }, {}, { autoResize: false, webMcpBridge: false });
+      await app.connect();
+      const invoke = createCaller(app), { vaultEpoch } = await invoke("open");
+      const call = (name, args, signal) => invoke(name, { ...args, vaultEpoch }, signal);
+      const list = () => call("list", { view: "images" });
+      const { items } = await list();
+      const audit = window.batch = { removed: [], results: [] };
+      const deletion = createDeleteCoordinator({ call, paneId: crypto.randomUUID(), canDelete: true, notify() {},
+        onRecordDeleted(sha) { audit.removed.push(sha); },
+        async onBatchFinished({ committed, failed, skipped, pendingRecovery }) {
+          const { items } = await list();
+          audit.results.push({ committed, failed, skipped, pendingRecovery, remaining: items.map(i => i.sha256) });
+          opener.dataset.done = "true";
+        },
+      });
+      opener.onclick = () => deletion.openMany({ items: [...items, items[0]], opener });
+    }, version);
+    await opener.click();
+    const modal = f.locator(".delete-dialog"), next = modal.locator(".delete-continue");
+    const cancel = modal.locator(".delete-cancel"), submit = modal.locator(".delete-confirm");
+    await next.waitFor();
+    assert.ok(await cancel.evaluate(el => document.activeElement === el));
+    await modal.locator("details summary").first().click();
+    assert.match(await modal.locator("details[open]").first().innerText(), /scratch\.png/);
+    await next.dblclick();
+    await submit.waitFor();
+    assert.ok(await cancel.evaluate(el => document.activeElement === el));
+    assert.equal(await page.evaluate(() => window.audit.requests.length), 3);
+    await submit.click();
+    await page.waitForFunction(() => !!window.releaseCommit);
+    assert.match(await modal.innerText(), /1\s*\/\s*2/);
+    assert.ok(await cancel.isDisabled());
+    assert.deepEqual(await opener.evaluate(() => window.batch), { removed: [scratch], results: [] });
+    await page.evaluate(() => window.releaseCommit());
+    await f.locator("button[data-done]").waitFor();
+    assert.deepEqual(await opener.evaluate(() => window.batch), { removed: [scratch, sha256],
+      results: [{ committed: 2, failed: 0, skipped: 1, pendingRecovery: 0, remaining: [other] }] });
+    const audit = await page.evaluate(() => window.audit);
+    assert.equal(audit.lists, 2, "initial list and one reload");
+    assert.deepEqual(audit.requests.map(a => a.sha256), [scratch, sha256, other, scratch, sha256]);
+    assert.deepEqual(audit.requests.slice(3).map(a => a.confirmToken), ["1", "2"].map(s => s.padStart(64, "0")));
+    assert.ok(audit.requests.slice(3).every(a => a.expectedRev === rev && !Object.hasOwn(a, "forceProtectedCrops")));
+    assert.deepEqual([...audit.errors, ...errors], []);
+    report.cases.push({ tag: "batch-source", sizes: [2, 1] });
+  } finally { await context.close(); }
+}
+
 try {
   for (const locale of ["zh-CN", "en-US"]) {
     for (const [width, height, aux] of [[360, 720, true], [900, 800, true], [1440, 900, false]]) {
       await check(width, height, aux, locale);
     }
   }
+  await checkBatch();
   assert.deepEqual(report.http, []);
   console.log("Passed:", report.cases.length, "delete governance;", report.http.length, "HTTP requests");
 } finally {
