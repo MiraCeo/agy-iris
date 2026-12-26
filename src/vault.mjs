@@ -31,6 +31,7 @@ import {
   physicalKey, physicalRoot, requireVaultLock, retryTransient, scheduleUnlockRetry, sha256Buffer, sleepSync, sourceFileIdentity, syncDirectory,
   verifyOwnedLockDir, writeTemp,
 } from "./shared.mjs";
+import { computeVerifiedScope } from "./verified-scope.mjs";
 
 export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, sha256Buffer };
 
@@ -166,7 +167,7 @@ export function releaseStatus(result) {
 }
 
 function commitStatus(result) {
-  const { item, pending, sourcesCount, notePath, ...status } = result;
+  const { item, pending, sourcesCount, notePath, verifiedScope, ...status } = result;
   return status;
 }
 
@@ -380,13 +381,13 @@ function appendPrepared(note, pending, provenance) {
   }
 }
 
-function noteReceipt({ item, notePath, pending, indexUpdated, deduplicated, archiveCommitted, sourcesCount, ...status }) {
+function noteReceipt({ item, notePath, pending, verifiedScope, indexUpdated, deduplicated, archiveCommitted, sourcesCount, ...status }) {
   const { sha256, noteStatus, userTitle, aiTitle, summary, tags, clients } = item;
   const cropEvidenceByRow = pending.map(row => row.cropEvidence ?? null);
   return {
     shortId: sha256.slice(0, 12), sha256, appended: pending.length,
     firstId: pending[0]?.id ?? null, lastId: pending.at(-1)?.id ?? null,
-    noteStatus, noteCommitted: true, indexUpdated,
+    noteStatus, ...verifiedScope, noteCommitted: true, indexUpdated,
     ...(cropEvidenceByRow.some(Boolean) && {
       cropEvidence: cropEvidenceByRow.includes("unverified") ? "unverified" : "covered", cropEvidenceByRow,
     }),
@@ -722,7 +723,20 @@ function projectIndexItemFromNote(noteDoc) {
 
 function recommend(item) {
   if (item.overviewError) return "Archive saved. Check overviewError before attempting pixel reads.";
-  if (item.noteStatus === "verified-1:1" && item.notePath) return "Read notePath first. Load pixels only for uncovered details.";
+  if (item.noteStatus === "verified-1:1" && item.notePath) {
+    if (item.verifiedScope === "full" || item.verifiedScope === undefined) {
+      return "Read notePath first. Load pixels only for uncovered details.";
+    }
+    if (item.verifiedScope === "partial") {
+      const r = item.verifiedAreaRatio ?? 0;
+      if (r >= 0.995) {
+        return "Partial verified-1:1 notes (near-full, gaps remain). Read notePath first; for uncovered regions call iris_overview or iris_inspect with overview=true.";
+      }
+      const percent = r < 0.0001 ? "<0.01" : `~${(r * 100).toFixed(r < 0.01 ? 2 : 1)}`;
+      return `Partial verified-1:1 notes (${percent}% covered; uncovered regions remain). Read notePath first; for other regions call iris_overview or iris_inspect with overview=true.`;
+    }
+    return "Verified-1:1 note scope is unknown. Read notePath first; do not assume full-image verification—call iris_overview or iris_inspect with overview=true for other areas.";
+  }
   if (item.fitsLosslessReadFile) return "Read blobPath directly.";
   if (item.fitsReadFileSize) return "Size fits read_file, but this format is uncalibrated. Do not infer verified 1:1 evidence.";
   if (!item.pixelOpsSupported) return "No local pixel operations. Use blobPath for orientation only, not verbatim text.";
@@ -1657,7 +1671,7 @@ export class IrisVault {
         const record = this.inspectRecord(ref, meta, bySha, reader);
         offline = record.lockReleased === false;
         const { item } = record;
-        const result = this.buildInspectResult(item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
+        const result = this.#inspectResult(record, paths.length);
         items.push(result);
         if (result.indexUpdated === false || result.lockReleased === false || result.pendingRecovery) continue;
         const eligible = auto && !result.fitsReadFileSize && result.noteStatus !== "verified-1:1";
@@ -1743,14 +1757,35 @@ export class IrisVault {
     }
   }
 
+  #inspectScope({ item, verifiedScope, lockReleased }, count) {
+    if (item.noteStatus !== "verified-1:1") return { verifiedScope: "none" };
+    if (count > 1) return {}; // Never open notes for scope in a batch, even for mixed path/SHA input.
+    if (verifiedScope) return verifiedScope; // Use the exact note committed under the writer lock.
+    const unknown = { verifiedScope: "unknown" };
+    if (lockReleased === false) return unknown;
+    try {
+      const noteDoc = this.loadNoteDoc(item.sha256, { allowCreate: false });
+      if (!noteDoc?.image || noteDoc.image.width !== item.width || noteDoc.image.height !== item.height) return unknown;
+      const scope = computeVerifiedScope(noteDoc.observations, noteDoc.image);
+      // A read-only SHA lookup may have seen a stale verified index projection.
+      return scope.verifiedScope === "none" ? unknown : scope;
+    } catch {
+      return unknown;
+    }
+  }
+
+  #inspectResult(record, count = 1) {
+    return this.buildInspectResult(record.item, {
+      ...commitStatus(record), sourcesCount: record.sourcesCount, ...this.#inspectScope(record, count),
+    });
+  }
+
   ingestFile(filePath, meta = {}) {
-    const record = this.inspectRecord(filePath, meta, false);
-    return this.buildInspectResult(record.item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
+    return this.#inspectResult(this.inspectRecord(filePath, meta, false));
   }
 
   inspectRef(ref, meta = {}) {
-    const record = this.inspectRecord(ref, meta, true);
-    return this.buildInspectResult(record.item, { ...commitStatus(record), sourcesCount: record.sourcesCount });
+    return this.#inspectResult(this.inspectRecord(ref, meta, true));
   }
 
   edit(ref, meta, { snapshot = null, bySha = false, forcePath = false, noteAction = null, coverage } = {}) {
@@ -1870,6 +1905,7 @@ export class IrisVault {
 
   commitLocked(index, note, item, pending, snapshot, blobPath, notePath, operationId = crypto.randomUUID()) {
     const sha = note.sha256;
+    const verifiedScope = computeVerifiedScope(note.observations, note.image);
     const intent = {
       schemaVersion: 1, kind: snapshot ? "create" : "reindex", sha256: sha, operationId,
       ...(snapshot && { noteDigest: digestNote(note), note }),
@@ -1920,7 +1956,7 @@ export class IrisVault {
         }
       }
       const result = {
-        item, notePath, pending, sourcesCount: note.sources.length, deduplicated: !snapshot,
+        item, notePath, pending, verifiedScope, sourcesCount: note.sources.length, deduplicated: !snapshot,
         archiveCommitted: true, noteCommitted: true, indexUpdated: true,
       };
       if (durabilityError) return {
@@ -2016,6 +2052,7 @@ export class IrisVault {
         sha256: item.sha256,
         shortId: item.sha256.slice(0, 12),
         noteStatus: computeNoteStatus(noteDoc.observations),
+        ...computeVerifiedScope(noteDoc.observations, noteDoc.image),
         notePath: absNote,
         ...recovery,
         note: noteDoc,

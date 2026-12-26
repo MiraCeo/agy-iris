@@ -13,7 +13,9 @@ import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { PACK_VERSION, packRects2D, renderPackedCanvas } from "./canvas-pack.mjs";
+import {
+  PACK_HEADER_HEIGHT, PACK_VERSION, computeHeaderPlan, packRects2D, renderPackedCanvas,
+} from "./canvas-pack.mjs";
 import { readGenerations } from "./governance.mjs";
 import {
   MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsReason, pixelOpsSupported,
@@ -54,6 +56,7 @@ const FONT_5X7 = {
   R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
   "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
   "#": ["01010", "01010", "11111", "01010", "11111", "01010", "01010"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
   ",": ["00000", "00000", "00000", "00000", "00110", "00100", "01000"],
   x: ["00000", "00000", "10001", "01010", "00100", "01010", "10001"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
@@ -271,22 +274,25 @@ export function fillRect(data, width, height, rx, ry, rw, rh, r, g, b, a = 255, 
   }
 }
 
-export function drawText5x7(data, width, height, x, y, text, r, g, b, maxX = width, maxY = height) {
+export function drawText5x7(data, width, height, x, y, text, r, g, b, maxX = width, maxY = height, scale = 1) {
   let cursor = x;
   for (const ch of String(text)) {
     if (cursor >= maxX) break;
     const glyph = FONT_5X7[ch];
     if (glyph) {
-      for (let gy = 0; gy < 7 && y + gy < maxY; gy++) {
+      for (let gy = 0; gy < 7 && y + gy * scale < maxY; gy++) {
         const row = glyph[gy];
-        for (let gx = 0; gx < 5 && cursor + gx < maxX; gx++) {
-          if (row[gx] === "1") {
+        for (let gx = 0; gx < 5 && cursor + gx * scale < maxX; gx++) {
+          if (row[gx] !== "1") continue;
+          if (scale === 1) {
             setPixel(data, width, height, cursor + gx, y + gy, r, g, b, 255);
+          } else {
+            fillRect(data, width, height, cursor + gx * scale, y + gy * scale, scale, scale, r, g, b, 255, maxX, maxY);
           }
         }
       }
     }
-    cursor += 6;
+    cursor += 6 * scale;
   }
 }
 
@@ -1168,13 +1174,14 @@ function planCrops(item, opts) {
   }
 
   const finalBoxes = [];
-  for (const b of requestedBoxes) {
-    if (autoTile) {
-      const remaining = MAX_TILES_PER_CALL - finalBoxes.length;
-      const tiles = subdivideBox(b, item.width, item.height, maxTileSide, ovInt, remaining);
-      for (const tile of tiles) finalBoxes.push(tile);
-    } else {
-      finalBoxes.push(intersectBox(b, item.width, item.height));
+  for (const [idx, box] of requestedBoxes.entries()) {
+    const groupId = idx + 1;
+    const tiles = autoTile
+      ? subdivideBox(box, item.width, item.height, maxTileSide, ovInt, MAX_TILES_PER_CALL - finalBoxes.length)
+      : [intersectBox(box, item.width, item.height)];
+    for (const [k, tile] of tiles.entries()) {
+      const readId = tiles.length > 1 ? `#${groupId}.${k + 1}` : `#${groupId}`;
+      finalBoxes.push({ ...tile, groupId, readId });
     }
   }
 
@@ -1186,7 +1193,13 @@ function cropKey({ x, y, w, h }) {
   return `${x}_${y}_${w}x${h}`;
 }
 
-function singleCropArtifact(item, box) {
+function singleCropArtifact(item, { readId, groupId, ...box }) {
+  // Native boxes can be reused as crop inputs. Keep request identity accessible
+  // to the foreground receipt, but out of serialized boxes and worker payloads.
+  Object.defineProperties(box, {
+    readId: { value: readId },
+    groupId: { value: groupId },
+  });
   return {
     kind: "crop", name: `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`,
     width: box.w, height: box.h, box,
@@ -1195,14 +1208,17 @@ function singleCropArtifact(item, box) {
 
 function packedCropArtifact(item, page) {
   const { width, height } = page;
-  const placements = page.placements.map(({ slot, item: { box }, dst, slotY }) => {
+  const placements = page.placements.map(({ slot, readId, item: { box }, dst, slotY }) => {
     const { x, y, w, h, label } = box;
-    return { slot, label: label || null, region: { x, y, w, h }, dst, slotY };
+    return { slot, readId, label: label || null, region: { x, y, w, h }, dst, slotY };
   });
   // Labels belong to the receipt, never to the pixels or their cache identity.
   const hash16 = createHash("sha256").update(JSON.stringify({
-    v: PACK_VERSION, w: width, h: height,
-    p: placements.map(({ slot, region, dst }) => [slot, region.x, region.y, region.w, region.h, dst.x, dst.y]),
+    v: PACK_VERSION, w: width, h: height, hh: PACK_HEADER_HEIGHT,
+    p: placements.map(({ readId, region, dst }) => [
+      readId, computeHeaderPlan(readId, region, dst.w, PACK_HEADER_HEIGHT).mode,
+      region.x, region.y, region.w, region.h, dst.x, dst.y,
+    ]),
   })).digest("hex").slice(0, 16);
   return {
     kind: "packed-crop", name: `${item.sha256}_pk_${ALGO_VERSION}_${hash16}.png`,
@@ -1213,7 +1229,9 @@ function packedCropArtifact(item, page) {
 export function planCropArtifacts(item, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
   const boxes = planCrops(item, opts);
   const artifacts = opts.pack !== false && boxes.length >= 2
-    ? packRects2D(boxes.map((box, index) => ({ index, w: box.w, h: box.h, box })))
+    ? packRects2D(boxes.map((box, index) => ({
+      index, w: box.w, h: box.h, readId: box.readId, groupId: box.groupId, box,
+    })), { standaloneKey: it => cropKey(it.box) })
       .map(page => page.standalone ? singleCropArtifact(item, page.item.box) : packedCropArtifact(item, page))
     : boxes.map(box => singleCropArtifact(item, box));
   const unique = new Set(artifacts.map(a => a.name));
@@ -1276,20 +1294,21 @@ function renderCrops(vault, item, artifacts, protectedPaths, pin) {
       regionCount += artifact.placements.length;
       return {
         packed: true, pixelExact: true, ...output,
-        packedRegions: artifact.placements.map(({ slot, label, region, dst }) => ({
-          slot, ...(label ? { label } : {}), region, dst,
+        packedRegions: artifact.placements.map(({ slot, readId, label, region, dst }) => ({
+          slot, readId, ...(label ? { label } : {}), region, dst,
         })),
       };
     }
     regionCount++;
-    const { x, y, w, h, label } = artifact.box;
-    return { label, region: { x, y, w, h }, ...output };
+    const { x, y, w, h, readId, label } = artifact.box;
+    return { readId, label, region: { x, y, w, h }, ...output };
   });
 
   return {
     sha256: item.sha256,
     shortId: item.sha256.slice(0, 12),
     originalSize: `${item.width}x${item.height}`,
+    idMode: "request-v1",
     crops, count: crops.length, regionCount, ...(hasPacked && { packed: true }), ...status,
   };
 }

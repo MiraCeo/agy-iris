@@ -1978,7 +1978,7 @@ for (const aux of [false, true]) {
 test("aux history never redirects selection or watermark; a genuine A → B → A resets the explorer and cancels the older list", async t => {
   const reads = [], history = [];
   const { n, lists, updates, cancelled, change, barriers } = await mountApp(t, { aux: true, server: {
-    version: "0.5.2",
+    version: "0.5.3",
     reply({ name, arguments: args }, result) {
       if (name === "iris_app_consumption") (args.includeHistory ? history : reads).push({
         host: result._meta["antigravity.google/conversation_id"], items: args.items,

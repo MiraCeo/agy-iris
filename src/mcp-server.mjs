@@ -32,7 +32,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.5.2",
+  version: "0.5.3",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -67,7 +67,7 @@ const observation = {
 export const TOOLS = [
   {
     name: "iris_inspect",
-    description: "Archive paths or look up SHA refs. Single large supported images get one single/fold preview unless verified. Skip with overview:false for pages.",
+    description: "Archive paths or look up SHA refs. Single inputs report verifiedScope. Large supported images auto-preview unless noteStatus is verified-1:1. Use overview:false for pages.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -97,7 +97,7 @@ export const TOOLS = [
   },
   {
     name: "iris_crop",
-    description: "Read 1:1 boxes or a grid (max 32 tiles). Packs 2+ boxes/tiles by default; pack: false for separate PNGs. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Read outputPath or cropsDir/file.",
+    description: "Read 1:1 boxes or grid (max 32 tiles). Packs 2+ by default; pack:false for separate PNGs. Follow request readId, not sheet slot. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Read outputPath or cropsDir/file.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -130,7 +130,7 @@ export const TOOLS = [
   },
   {
     name: "iris_note",
-    description: "Read by ref or append observations with searchable aiTitle and summary on first use. Large verified-1:1 needs region or full:true. Never replay committed writes.",
+    description: "Read or append notes; set aiTitle and summary on first use. Large verified-1:1 needs region or full:true. verifiedScope reports claimed coverage. Never replay committed writes.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -256,6 +256,8 @@ function includeField(payload, object, key, value, cap = MAX_INLINE_BYTES) {
   return false;
 }
 
+const SCOPE_DETAILS = ["verifiedAreaRatio", "verifiedScopeSource"];
+
 // Preserve a suffix of complete observations before metadata. Only shorten
 // a body when even the latest observation on its own would exceed the budget.
 function serializeNoteRead(payload, cap, fullPath) {
@@ -263,9 +265,13 @@ function serializeNoteRead(payload, cap, fullPath) {
   const rows = note.observations;
   const frame = {
     truncated: true, sha256, shortId, noteStatus, notePath: fullPath,
+    ...(payload.verifiedScope !== undefined && { verifiedScope: payload.verifiedScope }),
     ...(payload.lockReleased === false && {
       lockReleased: false, lockRecovery: payload.lockRecovery, retryable: false,
     }),
+  };
+  const includeScopeDetails = target => {
+    for (const key of SCOPE_DETAILS) includeField(target, target, key, payload[key], cap);
   };
   const build = n => ({
     ...frame, omittedObservations: rows.length - n,
@@ -288,9 +294,10 @@ function serializeNoteRead(payload, cap, fullPath) {
       const one = build(0);
       one.omittedObservations--;
       one.note.observations = [row];
-      const body = fit(one, cap);
-      if (body) return body;
-      Object.assign(row, minimal);
+      const whole = fit(one, cap);
+      if (!whole) Object.assign(row, minimal);
+      includeScopeDetails(one);
+      if (whole) return modelJson(one);
       if (fullPath && !one.relativeToVault) includeField(one, one, "fullPath", fullPath, Math.floor(cap / 2));
       const shortened = largestPage(Math.min(row.originalTextBytes, cap), n => {
         row.text = truncateUtf8Safe(text, n);
@@ -299,6 +306,7 @@ function serializeNoteRead(payload, cap, fullPath) {
       if (shortened) return shortened;
     }
   }
+  includeScopeDetails(result);
   if (!result.relativeToVault && fullPath) includeField(result, result, "fullPath", fullPath, cap);
   if (note.sources?.length) {
     const sourcePage = largestPage(note.sources.length, n => ({
@@ -355,14 +363,16 @@ export function serializeCrops(result, cropsDir) {
     if (entry.packed && Array.isArray(entry.packedRegions)) {
       return {
         file, packed: true, pixelExact: entry.pixelExact, size: entry.size,
-        packedRegions: entry.packedRegions.map(({ slot, label, region, dst }) => ({
-          slot, ...(label ? { label } : {}), region, ...(dst ? { dst } : {}),
+        packedRegions: entry.packedRegions.map(({ slot, readId, label, region, dst }) => ({
+          slot, ...(readId ? { readId } : {}), ...(label ? { label } : {}), region, ...(dst ? { dst } : {}),
         })),
       };
     }
-    return { file, region: entry.region, ...(entry.label ? { label: entry.label } : {}) };
+    const { readId, region, label } = entry;
+    return { file, ...(readId ? { readId } : {}), region, ...(label ? { label } : {}) };
   });
-  const compact = { ...result, cropsDir, crops };
+  const { idMode, ...metadata } = result;
+  const compact = { ...metadata, ...(idMode ? { idMode } : {}), cropsDir, crops };
   let text = fit(compact, MAX_INLINE_BYTES);
   if (text) return text;
   const regions = crops.flatMap(c => c.packedRegions ?? [c]);
@@ -377,13 +387,24 @@ export function serializeCrops(result, cropsDir) {
   text = fit(compact, MAX_INLINE_BYTES);
   if (text) return text;
   if (regions.some(r => r.dst)) {
-    for (const r of regions) delete r.dst;
+    // Preserve the only locator for tiles too narrow for even a 1x ID
+    // (4px padding per side, 5px glyphs with a 1px gap).
+    const headerless = [];
+    for (const r of regions) {
+      if (r.dst && r.readId && r.dst.w - 8 < String(r.readId).length * 6 - 1) headerless.push(r);
+      else delete r.dst;
+    }
     compact.dstOmitted = true;
+    if (headerless.length) {
+      text = fit(compact, MAX_INLINE_BYTES);
+      if (text) return text;
+      for (const r of headerless) delete r.dst;
+    }
     text = fit(compact, MAX_INLINE_BYTES);
     if (text) return text;
   }
   return finishManifest({
-    ...fields(compact, ["count", "packed", "regionCount", "crops", "cropsDir", "relativeToVault",
+    ...fields(compact, ["idMode", "count", "packed", "regionCount", "crops", "cropsDir", "relativeToVault",
       "labelsOmitted", "dstOmitted", ...COMMIT_FIELDS, "sha256", "shortId", "originalSize"]),
     truncated: true,
   }, result);
@@ -459,7 +480,7 @@ export function inspectReport(vault, results) {
 }
 
 const INSPECT_FACTS = [...COMMIT_FIELDS, "code", "overviewCode"];
-const INSPECT_ROUTING = ["noteStatus", "fitsLosslessReadFile", "pixelOpsSupported", "maxNoteLevel"];
+const INSPECT_ROUTING = ["noteStatus", "verifiedScope", "fitsLosslessReadFile", "pixelOpsSupported", "maxNoteLevel"];
 const INSPECT_PATHS = ["overviewPath", "notePath", "blobPath"];
 const INSPECT_PREVIEW = ["overviewLayout", "foldAxis", "foldCount", "pageCount", "bandsOmitted",
   "overviewSize", "overviewStrategy", "overviewCached"];
@@ -536,7 +557,7 @@ function serializeInspect(report) {
   // P4: original image facts and detailed navigation tables.
   for (const key of [
     "bytes", "width", "height", "format", "exifOrientation", "fitsReadFileSize", "isLongStrip",
-    "bitDepth", "strips", "readingBands", "bandsOmittedReason", "pixelOpsReason", "orientationNote",
+    "bitDepth", ...SCOPE_DETAILS, "strips", "readingBands", "bandsOmittedReason", "pixelOpsReason", "orientationNote",
   ]) add(key);
 
   // P5: expand diagnostics only after the entire batch has had a chance.
@@ -647,7 +668,7 @@ export function serializeReceipt(receipt) {
   if (text) return text;
   const compact = { truncated: true };
   const fields = ["sha256", "shortId", ...COMMIT_FIELDS, "summaryApplied", "cropEvidence", "cropEvidenceByRow", "code", "appended", "firstId",
-    "lastId", "noteStatus", "observationId", "levelRecorded", "region", "error", "notePath"];
+    "lastId", "noteStatus", "verifiedScope", ...SCOPE_DETAILS, "observationId", "levelRecorded", "region", "error", "notePath"];
   for (const key of new Set([...fields, ...Object.keys(receipt)])) includeField(compact, compact, key, receipt[key]);
   return modelJson(compact);
 }

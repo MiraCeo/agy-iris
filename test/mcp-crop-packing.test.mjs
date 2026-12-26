@@ -20,14 +20,15 @@ function sheet(i, label = "header") {
     packed: true, pixelExact: true, size: "244x80", fitsReadFileSize: true, fitsLosslessReadFile: true,
     cached: false, outputPath: path.join(cropsDir, `${sha256}_pk_v4_${i.toString(16).padStart(16, "0")}.png`),
     packedRegions: [0, 1].map(j => ({
-      slot: "#" + (2 * i + j + 1), label, region: rect(100 + 120 * j, 30 + 80 * i), dst: rect(124 * j, 20),
+      slot: "#" + (j + 1), readId: "#" + (2 * i + j + 1), label,
+      region: rect(100 + 120 * j, 30 + 80 * i), dst: rect(124 * j, 20),
     })),
   };
 }
 
 function manifest(crops) {
   return {
-    sha256, shortId: sha256.slice(0, 12), originalSize: "2560x1528", packed: true,
+    sha256, shortId: sha256.slice(0, 12), originalSize: "2560x1528", idMode: "request-v1", packed: true,
     regionCount: crops.reduce((n, c) => n + (c.packedRegions?.length ?? 1), 0), count: crops.length, crops,
   };
 }
@@ -59,7 +60,7 @@ test("one sheet keeps the full receipt when it fits, then drops labels before de
   assert.equal(compact.labelsOmitted, true);
   assert.equal(compact.crops[0].file, path.basename(result.crops[0].outputPath));
   assert.deepEqual(compact.crops[0].packedRegions,
-    result.crops[0].packedRegions.map(({ slot, region, dst }) => ({ slot, region, dst })));
+    result.crops[0].packedRegions.map(({ label, ...rest }) => rest));
   assert.equal(result.crops[0].packedRegions[0].label, longLabel);
 });
 
@@ -77,21 +78,21 @@ test("multiple sheets keep ordered files, exactness, labels and optional destina
 
 test("mixed sheets and standalone crops drop both kinds of labels before shortening the directory", () => {
   const single = {
-    label: "wide", region: rect(0, 0, 2100), size: "2100x60", fitsReadFileSize: false,
+    readId: "#3", label: "wide", region: rect(0, 0, 2100), size: "2100x60", fitsReadFileSize: false,
     fitsLosslessReadFile: false, cached: true, outputPath: path.join(cropsDir, `${sha256}_c_v4_0_0_2100x60.png`),
   };
   const result = manifest([sheet(0), single]);
   const file = path.basename(single.outputPath);
-  assert.deepEqual(bounded(result).crops[1], { file, label: "wide", region: single.region });
+  assert.deepEqual(bounded(result).crops[1], { file, readId: "#3", label: "wide", region: single.region });
   single.label = longLabel;
   const compact = bounded(result, path.join("深".repeat(3000), "crops"));
   assert.equal(compact.labelsOmitted, true);
   assert.equal(compact.relativeToVault, true);
   assert.equal(compact.cropsDir, "crops");
   assert.equal(compact.regionCount, 3);
-  assert.deepEqual(compact.crops[1], { file, region: single.region });
+  assert.deepEqual(compact.crops[1], { file, readId: "#3", region: single.region });
   assert.deepEqual(compact.crops[0].packedRegions,
-    result.crops[0].packedRegions.map(({ slot, region, dst }) => ({ slot, region, dst })));
+    result.crops[0].packedRegions.map(({ label, ...rest }) => rest));
 });
 
 test("32 regions survive destination removal and escaped diagnostic fallback without losing recovery flags", () => {
@@ -101,14 +102,15 @@ test("32 regions survive destination removal and escaped diagnostic fallback wit
   };
   const result = {
     ...manifest(Array.from({ length: 16 }, (_, i) => sheet(i, longLabel))), ...flags,
-    pendingError: "\u0001".repeat(240), lockError: "\u0002".repeat(180),
+    // Leave 4 bytes of headroom after dropping destinations, including all 32 read IDs.
+    pendingError: "\u0001".repeat(240), lockError: "\u0002".repeat(179),
   };
   const expected = {
-    count: 16, packed: true, regionCount: 32, cropsDir: "crops", relativeToVault: true,
+    idMode: "request-v1", count: 16, packed: true, regionCount: 32, cropsDir: "crops", relativeToVault: true,
     labelsOmitted: true, dstOmitted: true, sha256, shortId: result.shortId, originalSize: result.originalSize, ...flags,
     crops: result.crops.map(({ outputPath, packedRegions }) => ({
       file: path.basename(outputPath), packed: true, pixelExact: true, size: "244x80",
-      packedRegions: packedRegions.map(({ slot, region }) => ({ slot, region })),
+      packedRegions: packedRegions.map(({ slot, readId, region }) => ({ slot, readId, region })),
     })),
   };
   assert.deepEqual(bounded(result), { ...expected, pendingError: result.pendingError, lockError: result.lockError });
@@ -147,7 +149,7 @@ test("confirmed sheets credit only lossless original regions; consumption still 
   data.crops = [
     { ...sheet(0), outputPath: first.outputPath },
     { ...sheet(1), outputPath: second.outputPath, fitsLosslessReadFile: false },
-    single,
+    { ...single, readId: "#5" },
   ];
   result.content[0].text = serializeCrops(data, vault.cropsDir);
   assert.equal(batch.finish().result.isError, false);

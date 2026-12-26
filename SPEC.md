@@ -1,8 +1,14 @@
-# agy-iris v0.5.2 规格说明（SPEC）
+# agy-iris v0.5.3 规格说明（SPEC）
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）。
 
 `agy-iris` 是一个面向 **Antigravity（`agy`）** 的本地优先图像资料库与视觉路由插件。运行时为纯 JavaScript，提供 **CLI** 与 **标准 Stdio MCP** 两套入口，后者按客户端能力启用 MCP Apps。
+
+## v0.5.3 更新
+
+* **按阅读顺序拼图（Reading-Order Packing 2.0）**：`iris_crop` 按请求分配 `readId`，在不增加基线输出数和文件数的前提下优先按原顺序排版，回退时也不改号（§3.4、§4）。
+* **核验范围（`verifiedScope` V1）**：单图 `iris_inspect` 和 `iris_note` 区分局部与整图核验声明。既不新增 `noteStatus`，也不改变自动概览的跳过条件（§2.4、§4）。
+* Vault 和配置仍为 v1。**5 个模型工具 + 15 个 App 专用工具 = 20 个**，全部输入 schema 不变。App 仅刷新内嵌版本号。
 
 ## v0.5.2 更新
 
@@ -60,7 +66,7 @@
 | `showSeconds`（可选） | 布尔值，控制图库时间与自动占位名的秒数 | `true` |
 | `onboardingDismissed`（可选） | 布尔值，是否已关闭自动弹出的首次使用引导 | `false` |
 
-v0.5.2 可直接读 v0.4.6、v0.4.7、v0.4.8、v0.5.0、v0.5.1 配置，按字段补足默认值；读取或修改无关偏好不会把缺省的引导字段写入文件。兼容方向是旧配置升级；v0.4.6 不认识新增的显示偏好，v0.4.7 也会拒绝含 `onboardingDismissed` 的文件。
+v0.5.3 可直接读 v0.4.6、v0.4.7、v0.4.8、v0.5.0、v0.5.1、v0.5.2 配置，按字段补足默认值；读取或修改无关偏好不会把缺省的引导字段写入文件。兼容方向是旧配置升级；v0.4.6 不认识新增的显示偏好，v0.4.7 也会拒绝含 `onboardingDismissed` 的文件。
 
 * 仅 Windows、无显式或环境覆盖、无已存 vaultDir 时，在运行期只读探测 `D:\agy-iris-vault`。仅有界面偏好仍需探测。按 `loadIndexRaw()` 语义识别有效 v1 数据，不调用 `loadIndex()`、不取库锁、不恢复或搬移档案。有效则保存旧库路径；无盘、目录不存在、空目录或与 IRIS 无关则保存跨平台默认值，以后挂载卷不触发切库。可识别但损坏或不可访问时要求恢复，不静默切库。部署只检查路径，不触发探测或保存。
 * **只读例外**：MCP `iris_index`（`adopt:false`）与 CLI `verify`（`forVerify:true`）按相同优先级只读解析，不保存首次选择，不创建配置目录、配置锁、epoch 或资料库。游标续页沿用原快照绑定的物理库，不因默认目录变化而改查新库。
@@ -265,6 +271,19 @@ App 的 `iris_app_health({mode:"verify"})` 同样零写入。按物理库在进�
 * **来源**：按路径导入或按 SHA/前缀 inspect 并指定新会话时记录来源，纯引用的 `path` 为 `null`。同一来源重复访问更新时间并累加 `seenCount`，不以去重后的 sources 长度代替计数。标题和摘要分别保留至多 160、240 个 Unicode 码点。
 * **明确不记**：不存 Base64 缩略图、不提取 EXIF GPS/设备隐私字段、不在 `observations` 里混入当前任务主观推断。
 
+#### 核验范围 `verifiedScope` V1
+
+`src/verified-scope.mjs` 只计算**整份笔记中 `level:"verified-1:1"` 观察所声明的原图范围**，不是本次交付的像素范围，也不证明内容正确。它不依赖 `cropEvidence`；例如整图声明仍可能附 `cropEvidence:"unverified"`。范围仅随结果返回，不写入 note 或 index，不为三态 `noteStatus` 增加第四态。
+
+| `verifiedScope` | 判定与附加字段 |
+| :--- | :--- |
+| `none` | 没有核验观察，先于图像尺寸校验判定。 |
+| `partial` | 合法矩形并集未覆盖全图。`verifiedAreaRatio` 为并集面积占比，向下截断到小数点后四位，范围 0–0.9999。极小区域可显示为 0，差一个像素也不是 `full`。 |
+| `full` | `verifiedAreaRatio:1`。存在落盘的 `region:"full"` 时 `verifiedScopeSource:"explicit"` 优先（含可直读图省略区域的默认值）；否则单个整图矩形或矩形并集覆盖全图时为 `"union"`。 |
+| `unknown` | 有核验观察但尺寸无效，或不能确定覆盖范围。与 `none` 一样不带占比和来源。 |
+
+图宽、高必须是正安全整数。矩形用原图半开区间 `[x,x+w) × [y,y+h)`；坐标和边界须为图内安全整数，宽高为正。去重后按 x 边界做扫描线，逐条带合并 y 区间，以 `BigInt` 精确乘加并集面积并与整图面积比较，不重复计算重叠，也不以四舍五入的比例判满。有效矩形已覆盖全图时，缺失或非法的其他区域不影响 `full`；否则这类区域使结果为 `unknown`。超过 1024 个不同的有效矩形时不再做多框并集，只认 `"full"` 声明或单个整图矩形（包括后续出现的），其余返回 `unknown`。
+
 ---
 
 ## 3. 缩放、标尺与裁切算法规则
@@ -327,12 +346,30 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 3. 不构造虚拟大图，也不先裁 readRegion 再拟合。每页用全局偏移 `u=a` 直接采样同一原件。对全局输出坐标 g，取分子区间 `[gQ,min((g+1)Q,srcLen×P))` 与源像素区间 `[nP,(n+1)P)` 的交长；两轴权重相乘，预乘 Alpha 后按真实覆盖归一。P=1 时走整数 BOX 或原生切片。相邻页重叠区解码 RGBA 必须逐字节相等。
 4. 先检查解码资格，再检查 N ≤ min(32, maxCrops)，入库前完成。超限时 `InvalidParamsError.details` 包含 `error:"PAGE_LIMIT_EXCEEDED"`、`requiredPages`、`limit` 与建议，MCP 通过 `-32602 / error.data`、CLI 通过 stderr JSON 返回。全部命中不解码；缺页时每轮只解码一次，锁外逐张编码，整批复核后再逐张原子发布（§3.5）。
 
-### 3.4 多选区 1:1 拼图（P1）
+### 3.4 多选区 1:1 拼图（Reading-Order Packing 2.0）
 
-1. 对已裁边、展开网格和自动分片后的原图矩形，默认在数量 ≥2 时运行 `src/canvas-pack.mjs` 的二维 MaxRects-BSSF（优先让剩余短边最小）。按含标题的长边、面积降序和原序号升序放置，不旋转、不缩放。候选位置依次比较剩余短边、剩余长边、页号、y、x。每页裁到实际内容边界，最大 2000×2000 px。
-2. 每个区域上方保留 20 px 外置编号栏，槽位之间留 4 px 间隔。页内按 y、x、原序号排序，从 `#1` 重新编号。标题按可用宽度显示编号、原点和尺寸；窄至无法容纳编号时仍保留回执中的 `slot`。原始 RGBA 按行复制到 `dst`，标题不覆盖内容。各输出按所含最小原序号排列。
-3. 若连同标题无法放入、某页只有一个区域或关闭拼图，保留原独立切片 `<sha256>_c_v4_<x>_<y>_<w>x<h>.png`，不添加标题。允许同一批次混合拼图和独立文件。独立文件数按不同缓存路径计入 `maxCrops`，不是按拼图内的区域数计。
-4. 拼图名为 `<sha256>_pk_v4_<hash16>.png`。`hash16` 取布局 JSON 的 SHA-256 前 16 个小写十六进制字符；输入依次为拼图算法版本（`pk1`）、画布宽高和按槽位顺序排列的编号、原图矩形与目标原点。用户标签只进入回执，不入像素或缓存键。与 `_ov_`、`_c_` 同为受管缓存，摘要校验、LRU、显式清理及删除规则相同。
+**编号先于排版**。`iris_crop` 返回 `idMode:"request-v1"`。第 i 个 `boxes` 请求框或行优先展开的第 i 个网格单元为一组。裁边后只有一片时 `readId` 为 `#i`；实际自动拆成多片时，组内从左到右、从上到下编号为 `#i.1`、`#i.2` … `#i.k`。i、k 均从 1 开始。即使框重复、跨页、单独输出或排版回退，编号仍对应本次请求，不按出图顺序重排。`slot` 仅表示拼图页内按 y、x、原序号排列的物理槽位，每页从 `#1` 重计；标题印的是 `readId`，不是 `slot`。
+
+#### 排版与分页
+
+展开后至少两片且未关闭拼图时，`src/canvas-pack.mjs` 按以下步骤规划，拼图最大 2000×2000 px。只平移，不旋转、不缩放；原始 RGBA 逐行复制到 `dst`。连同 20 px 外置标题栏无法放入的片强制独立输出，单片页及 `pack:false` 也使用无标题的独立图。可混合两种输出。
+
+1. **基线 B0 与上限 K**：先以 4 px 间隔运行二维 MaxRects-BSSF。按含标题的长边、面积降序和原序号升序放置，候选位置依次比较剩余短边、剩余长边、页号、y、x。各输出按所含最小原序号排列。B0 总输出数（含独立图）为 K；另记不同文件数上限，每张拼图计 1，独立图按原图矩形去重。
+2. **保序断行 DP**：只在连续区间内排版，行内从左到右，行间从上到下，不能跨越强制独立图。每行高为 20 px 加行内最大片高。按总高度、各行片高极差之和、最大行宽依次最小化，平局保留较早的末行起点。用 `tight` 求最少页数 p；若 p > K，直接用 B0。
+3. **间距与精确 Min-Max 分页 DP**：从宽至紧选择仍能排出 p 页的最宽公共档。多页时先最小化组内分页次数，再最小化非强制单片页数。在这两个优先级下做三遍 DP：第一遍最小化各页内容面积（Σw×h，不计标题和间距）的最大值；第二遍锁定该上限，再最小化单页片数峰值；第三遍锁定两项上限，回溯切点，平局让前页多放。例：13 个各自独立的 600×400 请求框排为 7+6，而非 12+1。
+4. **逐页放宽与回退**：切点固定后每张拼图独立选可放下该区间的最宽档，裁到实际内容边界加外边距，不补满画布。若保序方案超过 B0 的总输出数或不同文件数，整批回退 B0。回退可能打乱物理顺序，仍保留全部 `readId`。
+
+| 间距档（px） | 外边距 | 列间隔 | 行间隔 |
+| :--- | ---: | ---: | ---: |
+| `loose` | 16 | 24 | 32 |
+| `regular` | 12 | 16 | 24 |
+| `light` | 4 | 8 | 12 |
+| `tight` | 0 | 4 | 4 |
+
+#### 标题与缓存键
+
+* 标题栏左右各留 4 px。按能完整容纳的最高档显示：`2x+full`（2 倍 `readId` 加原图 `x,y wxh`）→ `2x+coords`（2 倍编号加 `x,y`）→ `2x`（仅 2 倍编号）→ `1x`（仅 1 倍编号）→ `none`（空栏）。后缀保持 1 倍，与编号间隔 6 px。n 个字符的 2 倍、1 倍字宽分别为 12n−2、6n−1 px。文字不越过分隔线或覆盖内容；极窄无字片依回执 `dst` 定位（§4）。
+* 独立图仍为 `<sha256>_c_v4_<x>_<y>_<w>x<h>.png`，不以编号区分文件。拼图为 `<sha256>_pk_v4_<hash16>.png`，取布局 JSON 的 SHA-256 前 16 个小写十六进制字符。键按序含版本 `pk2`、画布宽高、标题高度和逐槽的 `readId`、标题档位、原图矩形及目标原点。用户标签只入回执，不入像素或缓存键。按不同缓存路径计入 `maxCrops`；摘要校验、LRU、显式清理与删除规则不变。
 
 ### 3.5 前台派生图三阶段渲染（M1）
 
@@ -353,18 +390,19 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 * **动态失败**：确定性布局、解码准入和配额先预检。路径已入库而渲染失败时，CLI/MCP 保留 `sha256, archiveCommitted:true, deduplicated, renderCompleted:false`。先处理 `lockReleased:false` 的离线恢复，再处理索引等恢复要求。`pendingRecovery:true` 或 `retryable:false` 禁止自动重试。`CACHE_BUSY`、`OUTPUT_EXPIRED`、`RENDER_FAILED` 仅在可重试且有 `retryBy:"sha256"` 时，才用返回的 SHA 重试渲染，不重提原路径；遵守 `retryAfterMs`（仅近期保护时 `CACHE_BUSY` 带 `retryAfterMs:5000`）。
 * **命令行**：支持 `--opt=value` 和负坐标，拒绝缺值、错用选项、额外位置参数。`--read` 或 MCP `action:"read"` 与写字段互斥。仅判空和 SHA 识别使用 trim，不修改真实路径。`iris_note` 未指定动作且没有明确写入内容时，单独传 `model`、`client`、`conversationId` 或空 `tags:[]` 不再默认为读取，返回参数错误。
 * **模型结果**：每个模型工具的 `content[0].text` 是 ≤8000 UTF-8 字节的合法 JSON，限制不含 JSON-RPC 外壳、工具声明或批次数组。目录按游标分页，检查结果和长笔记按各自规则裁减；过长路径不截半。模型实际读图与长笔记由 Antigravity 内置 `read_file` 完成。
-* **检查**：`iris_inspect` 接受 1–20 个路径或 SHA 引用。默认仅对单张长边 >2000、支持像素处理且未核实的图片生成一张 auto 导航图。`overview:false` 关闭，`true` 强制（最多 3 项，跳过不支持的图）。串行按 SHA 复用，按项执行 §3.5，批末刷新。成功附 `overviewPath/overviewSize/overviewStrategy/overviewCached/overviewLayout` 和精度；fold 另附 `foldAxis/foldCount/pageCount/pagesPixelExact`，单图还附栏和阅读带。渲染失败用 `overviewError`，不撤销入库。
+* **检查**：`iris_inspect` 接受 1–20 个路径或 SHA 引用。默认仅对单张长边 >2000、支持像素处理且 `noteStatus !== "verified-1:1"` 的图片生成一张 auto 导航图。已有核验记录时，即使 `verifiedScope` 为 `partial` 或 `unknown` 也仍跳过；先读笔记，未覆盖或范围不明的细节可用 `iris_overview` 或 `overview:true` 导航。`overview:false` 关闭，`true` 强制（最多 3 项，跳过不支持的图）。串行按 SHA 复用，按项执行 §3.5，批末刷新。成功附 `overviewPath/overviewSize/overviewStrategy/overviewCached/overviewLayout` 和精度；fold 另附 `foldAxis/foldCount/pageCount/pagesPixelExact`，单图还附栏和阅读带。渲染失败用 `overviewError`，不撤销入库。
+* **检查范围**：`noteStatus` 不是 `verified-1:1` 时返回 `verifiedScope:"none"`。检查单个已核验项时，若发生写入则复用锁内提交笔记时算出的范围；只读 SHA 查询按需读 note，遇解锁失败、笔记不可读、尺寸不符或实际无核验观察时返回 `unknown`。多图检查不为范围额外读取笔记，已核验项省略全部范围字段，即使混合路径与 SHA 也一样；缺省不能推断为 `full`。需确认时逐张检查或读笔记。
 * **批量 SHA 查询（H2）**：一次检查内的只读 SHA 引用可复用同一索引快照，避免逐项重读整库。逐项解析完整 SHA 或前缀，保留原序、重复项及各自的未命中或歧义错误。快照不跨请求或资料库复用；路径入库、来源记录或元数据修改仍按写入流程处理，不能用写入前的快照覆盖新状态。与按完整 SHA 复用导航图是两个独立机制。
 * **长条**：保留 `isLongStrip` 兼容判定（原图长边 >2000、长短比 ≥3，默认单矩形内容短边 <500），它不决定是否折叠。已看清任务所需内容即可停止；fold 只作导航，不是 1:1 证据。通读可 `overview:false` 跳过导航，再显式请求 pages。仅细节不清或需要 1:1 核实时再精切；保留用户给出的原框，新框可合并相邻目标、留足边距。
 * **检查预算（H3）**：按实际序列化后的 UTF-8 字节数计量。超过 8,000 B 时保留 `count/succeeded/failed/overviewFailed/partial/truncated` 与全部 `items[].i/ok/shortId`（i 从 0 开始）。优先保留提交与恢复状态、错误码和读图路由（SHA、可读路径、核验状态、能否无损直读、像素处理能力和精度），再分配长诊断与标题、标签等元数据；可用 `relativeToVault:true` 表示库相对路径，不返回半截路径。仅全失败置 `isError:true`；部分成功标 `partial:true`，CLI 非零退出并保留完整 JSON。预览失败不抹掉归档成功。操作日志的 `bytes` 从裁减前的检查结果统计原图字节数，不从裁减后的 JSON 反推；交付成功与否仍按最终结果判定。
-* **读笔记**：优先保留最近的完整观察；单条正文仍超限时保留 `id/level/region/notePath`，截正文并标出 `textTruncated:true, originalTextBytes`。
+* **读笔记**：`iris_note` 在顶层返回基于完整笔记的 `verifiedScope`（§2.4），不因截断而只计可见行。优先保留最近的完整观察；单条正文仍超限时保留 `id/level/region/notePath`，截正文并标出 `textTruncated:true, originalTextBytes`。检查和笔记结果在预算紧张时优先保留 `verifiedScope`，`verifiedAreaRatio` 和 `verifiedScopeSource` 可省略。
 * **分页清单**：每页含 `page/suffix/size/u/readRegion/coreRegion/cached`，页号从 1 开始。按 `cropsDir` 加 `filePrefix + suffix` 定位。绝对路径超出 8000 字节则改用 `cropsDir:"crops", relativeToVault:true` 并重新计量；仍超限时按完整页表与坐标、提交与恢复状态、SHA/精度/路径、可选诊断正文的顺序分配预算。允许截短或省略 `pendingError/lockError/indexError`，不因诊断过长丢页或抛错。
 * **批量记录**：`iris_note` 的 `observations` 为 1–32 条 `{level,content,region?,full?}`，与同名顶层单条字段互斥。共用标题、摘要、标签、项目、客户端、模型和会话。单次持锁先校验整批；只要有一条 verified 就复验一次原件。按已有最大编号连续分配 ID，整批一次写 note、一次更新 index。
 * **便于检索**：首次有效追加时，建议同时填写 `aiTitle`（8–16 个中文字）和 `summary`（32–48 个中文字，辨识信息前置）。这是写作建议，不是字段长度校验；不自动用观察正文回填摘要。
-* **收据**：返回 `shortId/sha256/appended/firstId/lastId/noteStatus/noteCommitted/indexUpdated` 及可容纳的 `notePath/userTitle/aiTitle/summary/tags/clients`，不回显观察正文。权威 note 已提交但索引失败时明确返回 `noteCommitted:true, indexUpdated:false, recovery:"rebuild-index"`。先恢复，不重放。
+* **收据**：追加观察或更新元数据时返回 `shortId/sha256/appended/firstId/lastId/noteStatus/verifiedScope/noteCommitted/indexUpdated`、适用的范围细节及可容纳的 `notePath/userTitle/aiTitle/summary/tags/clients`，不回显观察正文。范围按提交后的整份笔记计算。权威 note 已提交但索引失败时明确返回 `noteCommitted:true, indexUpdated:false, recovery:"rebuild-index"`。先恢复，不重放。
 * **切片**：`iris_crop` 与 `iris_overview` 同样接受可选来源字段 `client`（MCP 默认 `agy`）、`project`、`conversationId`，按路径自动入库时记录来源；命中 SHA 引用不重写来源。`boxes`、`grid` 必须二选一。可选布尔 `pack` 默认 true；`pack:false` 逐片输出，不改变 `autoTile`。CLI 的 `--pack` 和 `--no-pack` 互斥，仅适用于 crop。
-* **切片回执**：`count` 等于 `crops.length`，`regionCount` 是展开后的原图区域数。至少一张拼图时顶层带 `packed:true`。独立项含 `region,label?`；拼图项含 `packed:true,pixelExact:true,size,packedRegions:[{slot,label?,region,dst}]`，`region`、`dst` 均为 `{x,y,w,h}`，前者是原图矩形，后者是页内不含标题的内容矩形，宽高相同。
-* **路径与压缩**：单项优先返回 `crops[0].outputPath`；多项或超长单项使用公共 `cropsDir` 与每项的 `file`。超出 8000 字节时依次省略标签（`labelsOmitted:true`）、缩短为库相对目录（`relativeToVault:true`）、省略页内位置（`dstOmitted:true`），仍保留所有文件、编号、原图矩形及提交和恢复状态。CLI 保留逐项绝对路径。
+* **切片回执**：顶层 `idMode:"request-v1"`，`count` 等于 `crops.length`，`regionCount` 是展开后的原图区域数。至少一张拼图时顶层带 `packed:true`。独立项含 `readId,region,label?`；拼图项含 `packed:true,pixelExact:true,size,packedRegions:[{slot,readId,label?,region,dst}]`。`region`、`dst` 均为 `{x,y,w,h}`，前者是原图矩形，后者是页内不含标题的内容矩形，宽高相同。按 `readId` 对照请求，笔记使用 `region`，不使用 `dst`。
+* **路径与压缩**：单项优先返回 `crops[0].outputPath`；多项或超长单项使用公共 `cropsDir` 与每项的 `file`。超出 8000 字节时依次省略标签（`labelsOmitted:true`）、缩短为库相对目录（`relativeToVault:true`）、精简页内位置（`dstOmitted:true`）。先省略能印出编号的切片的 `dst`，优先保留连 1 倍编号也放不下的极窄片的 `dst`；仍超限才一并省略。保留所有文件、`idMode`、编号、原图矩形及提交和恢复状态。CLI 保留逐项绝对路径。
 
 | MCP 工具名 | CLI 子命令 | 职责 |
 | :--- | :--- | :--- |
@@ -493,7 +531,7 @@ App 图像读取、旧元数据探测及预热共用一个按需启动的 Worker
 * **能力与请求**：仅在 `iris_app_open` 结果满足 `_meta["agy-iris/prewarm"] === 1` 时启用，不按版本号推断；连接 v0.3.0 等旧服务不发调用。参数只接受正安全整数 vaultEpoch 和 revision、UUID 字符串 paneId、0–8 个 `{sha256,region,attempt?}` 组成的 items，以及可选布尔 `waitForResult`。sha256 为 64 位小写十六进制，region 为 null 或 consumption 所用原图整数框，attempt 为用于显式重试订阅重建的正整数；不接收 vaultDir、conversationId、路径、文件名、maxSide 或自定义布局。同一面板仅采纳更新的 revision。旧调用及空集合撤销立即返回 `{accepted:true}`，不等 Worker，不占 stdio 的四个 App 读取槽。仅当双端协商 `_meta["agy-iris/prewarm-result"] === 1` 且请求携带 `waitForResult:true` 时，服务端在单次请求中等待本批终态并返回与输入等长同序的 `states`（`ready|cold|direct|skip`，`structuredContent ≤ 256 B`，不含 SHA/路径/文件名）；每面板最多 1 个等待者且全局等待上限受控（超限平滑回退为立即 ACK），新 revision 与 `notifications/cancelled` 立即结算旧等待者，不阻塞其他 App/模型请求。`AGY_IRIS_PREWARM=0` 时接受合法请求但不预热，终态返回 `cold`，不增设配置项。
 * **触发与撤销**：辅栏只从 PillSet 的只读快照选取本代挂载已获 ACK 且已绑定消费基线的项。无活动上传、无未决回执时，新增项约 200 ms 防抖。移除、清空、静默整理、切换会话或库、销毁面板时更新或撤销意向；仅打开详情不撤销。切回旧会话不重用旧代挂载。前端桥接优先级为 open → 普通调用 → prewarm；同一时刻最多一条预热请求在途，新快照替换未发出的旧快照。预热失败（含 VAULT_CHANGED）不触发重载、提示、队列失败或忙碌状态，不禁用设置。
 * **整图**：与 `{layout:"auto",mode:"auto",ruler:true}` 相同，按 §3 读取 `AGY_IRIS_OVERVIEW_MAX_SIDE`，不显式传 overlap。跳过 `fitsReadFileSize`、`fitsLosslessReadFile` 或 `noteStatus:"verified-1:1"` 的整图。
-* **选区**：与 `{boxes:[region],autoTile:true,maxTileSide:1800,overlap:60,pack:true}` 相同，不因原件较小或已有核验记录跳过。按完整选区自动分片（如 1900×900 分为两块 980×900，拼成一张 1964×920 PNG），不是查看器的中心预览。两类请求均须符合 §3 像素处理和解码预算，共用前台的 v4 规划、文件名、渲染、PNG 编码与摘要算法。已有有效缓存时不刷新 mtime。
+* **选区**：与 `{boxes:[region],autoTile:true,maxTileSide:1800,overlap:60,pack:true}` 相同，不因原件较小或已有核验记录跳过。按完整选区自动分片（如 1900×900 分为两块 980×900，以 `#1.1`、`#1.2` 上下排列，按 `loose` 档裁成一张 1012×1904 PNG），不是查看器的中心预览。两类请求均须符合 §3 像素处理和解码预算，共用前台的 v4 规划、文件名、渲染、PNG 编码与摘要算法。已有有效缓存时不刷新 mtime。
 * **调度**：每面板最多 8 项，进程最多 16 个待预热意向，未完成意向 60 秒失效，失败不自动重试。单 Worker 串行冷解码，优先级 P0（模型已加入）→ P1（交互预览、区域、探测）→ P2（缩略图）→ P3（纯预热）。排队项无订阅即可移除；交互可抢占执行中的纯预热，终止后等 exit 再启动替代 Worker。按 `{workerGeneration,jobId,jobType}` 核对响应。切库时同步撤销旧库的纯预热，不因此报告 VAULT_BUSY；输入 EOF 或输出关闭时停止接收并中止纯预热。
 * **计算与发布**：启动和发布前均检查活动上传、待恢复意图及异常库状态。Worker 在配置锁和库锁外检查受管路径、原件身份、SHA、图像头及预算，并完成解码与编码。多片任务只解码一次，逐片传递和发布 PNG。仅发布时按配置锁 → 库锁顺序零等待尝试，复核物理库、持久化代数（含 A → B → A）、原件身份、缓存有效性及容量。只在 `count < maxCrops` 且剩余字节预算足够容纳 PNG 与 64 字节摘要时写入，绝不驱逐已有输出；临时 PNG 在原子重命名前设冷 mtime（当前时间减 60 秒），并配套写入摘要。前台可立即淘汰未使用的预热项，首次真实命中才按正常交付刷新保护时间。
 * **合并与交付**：现代 MCP 单请求的 `iris_inspect`、`iris_overview`、`iris_crop` 完成参数验证、一次性路径解析与必要入库后，按物理库键、库代数、规范文件名、预期宽高及原件身份（dev、ino、size、mtimeNs、ctimeNs）匹配在途工作。精确命中才提升为 P0，在锁外异步等待；面板撤销订阅不取消已加入的模型请求。失败或未命中仍走正常前台渲染，不重复入库、不重选默认库。保持 CLI、旧协议批次及同步 `executeTool()` 契约。模型仍须正常复核缓存，经 OutputBatch 和 stdout 成功交付后才确认消费。
@@ -559,7 +597,7 @@ App 图像读取、旧元数据探测及预热共用一个按需启动的 Worker
 * 单文件：`npm run build:app` 从 `app/app.mjs`、`app/style.css` 及 HTML 模板生成 `assets/app.html`。仅一个内联脚本和一个内联样式，SVG 图标内联，无外部 URL、CDN、远程字体、CSS `@import`、source map、`localStorage` 或 `IndexedDB`。保留 CSP、来源和内联检查。主题从初始 hostContext 及 `onhostcontextchanged` 更新，仅接收宿主配色和 `--font-sans`，缺省使用明暗回退。
 * **自有代码压缩**：构建时把静态 `t("…")`、`msg("…")`、间接引用的 `key("…")`、错误回退文案和错误码映射编译为双语表的整数索引；源码仍使用可读中文。保留动态字符串查表、`msg` 延迟求值、`WeakMap` 绑定刷新与占位符替换，不翻译用户标题、路径或笔记。只移除 HTML 外壳和健康页静态模板中安全的标签间缩进，保留文字间距及 SVG 属性。CSS 仅缩短内部自定义属性名，排除 `--color-*`、`--font-*` 和 JS 读写的属性（如 `--room`），校验 `var()` 引用。
 * **Tier 2 构建时裁剪**：esbuild 插件仅在打包浏览器 App 时转换锁定的依赖源码，不改写磁盘上的 `node_modules/`、依赖版本或服务端协议。核对 ext-apps 实际导出的 `LATEST_PROTOCOL_VERSION` 为 `2026-01-26`，仅移除 117 处纯字符串字面量 `.describe()`。将 MCP client 未使用的 `buildSchemas2026`（`2026-07-28`）及 Zod v4 两个模块中的 JSON Schema 转换器替换为调用时抛错的桩，保留运行时校验、Standard Schema 校验和 `aggregateChecks`。协议、导出、函数结构或转换命中数不符时构建失败。压缩时去除 `debugger` 和无用的 `console.debug/log/warn` 调用，保留错误日志。
-* **体积预算（M7）**：按最终 HTML 的 UTF-8 字节数计，v0.5.2 的 `npm test` 发布回归上限为 **≤ 436 KiB（446,464 B）**，并要求 `Other vendor: 0 B`。通用构建门槛不变：从 480 KiB（491,520 B）起警告，超过 512 KiB（524,288 B）失败。`npm run build:app -- --check` 只在内存中构建，要求逐字节相同且严格 `< 480 KiB`，不改写产物或另存分析文件。
+* **体积预算（M7）**：按最终 HTML 的 UTF-8 字节数计，v0.5.3 的 `npm test` 发布回归上限为 **≤ 436 KiB（446,464 B）**，并要求 `Other vendor: 0 B`。本版 `assets/app.html` 为 438,608 B（428.33 KiB）。通用构建门槛不变：从 480 KiB（491,520 B）起警告，超过 512 KiB（524,288 B）失败。`npm run build:app -- --check` 只在内存中构建，要求逐字节相同且严格 `< 480 KiB`，不改写产物或另存分析文件。
 * **字节归因**：从 esbuild `metafile.outputs[*].inputs[*].bytesInOutput` 汇总 App JS、Shared JS、MCP Apps SDK、Zod、Other vendor、App CSS；加上打包器开销（输出减输入贡献）、HTML 外壳（除占位符）与内联转换差额，合计必须等于最终文件长度。另列 JS 前 5 与 CSS 前 3 个输入，按贡献字节降序、同值按仓库相对路径升序，统一用 `/`，不含时间戳或绝对路径。Ubuntu Node 22 的 CI 步骤复用同一次检查输出生成摘要。
 * **验证范围**：`npm test` 按文件名排序枚举 `test/*.test.mjs`，清除继承的 `AGY_IRIS_*` 后交给当前 Node 的 `--test`。CI 缺少历史升级所需的 Git 提交对象必须失败；仅本地非 Git 源码导出允许降级。离线 Edge 测试需另行运行 `test/browser/delete-governance.mjs`、`test/browser/edge-gallery.mjs` 和 `test/browser/edge-pointer.mjs`，通过模拟宿主检查实际交付的 `assets/app.html`。其中图库脚本须在无 HTTP 请求、无浏览器存储的条件下验证历史原位切换、按图合并与整图再次加入，辅栏清空本对话、健康页清空全部的请求、回执及日志，模型视角提示与选区定位，引导、显示设置的键盘焦点及英文日志表格宽度。
 * 热升级：每次非过期的成功 open 在同会话提前返回之前比较 server version 与编译时 IRIS_APP_VERSION；缺失、非字符串或不相等均展示可关闭的双语重启提示，按版本对在内存记住关闭状态。通信失败不视为版本不匹配。仅在 `capabilities.settings === true` 时显示 ⚙ 并调用设置工具。旧服务缺少引导字段时不自动弹窗；拒绝 `includeHistory` 时不影响待发送队列。
@@ -678,7 +716,7 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 ## 5. 部署与迁移
 
 1. 规范化物理目标，Windows 统一小写。拒绝与配置目录、已保存或实际生效的资料库相交的目标，未作首次选择时也保护旧库路径。目标父目录独占创建 `.agy-iris-deploy-<SHA256(目标键)>.lock/`，用 UUID 核验所有权；覆盖检查、备份、替换、回滚与清理，不按时间或 PID 抢锁。
-2. 同卷 staging 按清单只复制运行模块（含 `src/pill-source.mjs`、`src/timestamp.mjs`、`src/governance.mjs`、`src/conversation-aliases.mjs`、`src/conversation-history.mjs`、`src/crop-evidence.mjs`、`src/cache-maintenance.mjs`、`src/canvas-pack.mjs`）、插件配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证五工具、旧批次与拒绝 App 访问，App 握手验证 5+15、`iris_app_manage` 仅 App 可见、`agy-iris/governance` 五项能力均为 1（含 `historyClear`）、入口、预热与预热终态能力（`agy-iris/prewarm` 与 `agy-iris/prewarm-result`）、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.5.2",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3、v0.4.4、v0.4.5、v0.4.6（`bcd4a72`）、v0.4.7（`a50d89c`）、v0.4.8（`f1d1c8a`）、v0.5.0（`388657c`，含 `src/canvas-pack.mjs`）、v0.5.1（`6a71f77`，沿用 v0.5.0 的运行模块集）按各自旧文件集核验，允许原位或替换升级。v0.5.1 → v0.5.2 的升级测试须覆盖历史写入器创建的真实 Vault v1、治理后校验与重建、升级回滚重试及中断恢复。
+2. 同卷 staging 按清单只复制运行模块（含 `src/pill-source.mjs`、`src/timestamp.mjs`、`src/governance.mjs`、`src/conversation-aliases.mjs`、`src/conversation-history.mjs`、`src/crop-evidence.mjs`、`src/verified-scope.mjs`、`src/cache-maintenance.mjs`、`src/canvas-pack.mjs`）、插件配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证五工具、旧批次与拒绝 App 访问，App 握手验证 5+15、`iris_app_manage` 仅 App 可见、`agy-iris/governance` 五项能力均为 1（含 `historyClear`）、入口、预热与预热终态能力（`agy-iris/prewarm` 与 `agy-iris/prewarm-result`）、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.5.3",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3、v0.4.4、v0.4.5、v0.4.6（`bcd4a72`）、v0.4.7（`a50d89c`）、v0.4.8（`f1d1c8a`）、v0.5.0（`388657c`，含 `src/canvas-pack.mjs`）、v0.5.1（`6a71f77`，沿用 v0.5.0 的运行模块集）、v0.5.2（`c702ec2`，新增 `src/conversation-history.mjs`）按各自旧文件集核验，允许原位或替换升级。升级前各历史版本均不含 `src/verified-scope.mjs`；升级后该模块与当前源码逐字节一致。v0.5.2 → v0.5.3 的升级测试须覆盖历史写入器创建的真实 Vault v1、治理后校验与重建、升级回滚重试及中断恢复。
 3. 受管文件缺失可补齐。拒绝绝对/逃逸/重复路径、大小写冲突、损坏清单、本地修改和清单外文件。递归拒绝链接、源码 checkout、资料库（含 `.pending/`、`.iris-generations.json`、`conversation-aliases.json` 或 `conversation-history.json`）和锁。无清单的非空目录仅迁移合法 v0.1.2；在插件扫描目录同级 `.agy-iris-backups/` 完整备份并核对文件和目录，永久保留并返回 `backupPath`，不从旧目标推导所有权。
 
 ### 5.1 双重命名事务（H4）
@@ -714,7 +752,7 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 
 其他组合、阶段矛盾、目录被第三方占用、清单不可信或暂存区被改动均报 `conflict` 或 `invalid`，保留现场人工核对。原位事务沿用相同诊断名称，`partial` 表示部分同步。永久迁移备份不随暂存清理。
 
-## 6. v0.5.2 明确不做什么
+## 6. v0.5.3 明确不做什么
 
 * **不做**自动修复意外硬链接、通过检索恢复写入、抢占残留锁或重放部署事务。保持 Vault v1，不新增工具或持久化图库选择。
 

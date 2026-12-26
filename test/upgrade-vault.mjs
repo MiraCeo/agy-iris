@@ -5,9 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
+import { APP_TOOLS } from "../src/app-router.mjs";
 import { conversationField } from "../src/consumption.mjs";
 import { readGenerations } from "../src/governance.mjs";
-import { createMcpHandler } from "../src/mcp-server.mjs";
+import { createMcpHandler, MODEL_TOOLS } from "../src/mcp-server.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
 import { historicalInstaller, release032, release032Files, release032Rev } from "./fixtures/historical-deployment.mjs";
 
@@ -24,7 +25,9 @@ export const release047Rev = "a50d89c65db46259b6a7ae2a560775a0fb23740d";
 export const release048Rev = "f1d1c8a846368be21e9f29c460d9fefedb12c943";
 export const release050Rev = "388657c42ece691e9e8d5adae604ac2472d5d7df";
 export const release051Rev = "6a71f77ba35d5f6823c2eeb464f8367bcf8caa80";
+export const release052Rev = "c702ec2055ee4d291ac17a949d21ec46a6e4d8a1";
 export const release050Files = [...release041Files, "src/canvas-pack.mjs"];
+export const release052Files = [...release050Files, "src/conversation-history.mjs"];
 export const upgradeCases = [
   { version: "0.3.2", rev: release032Rev, load: release032 },
   { version: "0.4.2", rev: release042Rev, load: (t, tmp, vault, options) =>
@@ -45,6 +48,8 @@ export const upgradeCases = [
     historicalInstaller(t, tmp, vault, release050Rev, release050Files, options) },
   { version: "0.5.1", rev: release051Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release051Rev, release050Files, options) },
+  { version: "0.5.2", rev: release052Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release052Rev, release052Files, options) },
 ];
 
 const read = file => fs.readFileSync(file);
@@ -74,6 +79,14 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     assert.equal(JSON.parse(read(path.join(source, "package.json"))).version, previous);
     Writer = (await import(pathToFileURL(path.join(source, "src/vault.mjs")))).IrisVault;
     assert.notEqual(Writer, IrisVault);
+    if (rev === release052Rev) {
+      // Compare the actual shipped schemas, including nested descriptions, independently of tool copy.
+      const server = await import(pathToFileURL(path.join(source, "src/mcp-server.mjs")));
+      const router = await import(pathToFileURL(path.join(source, "src/app-router.mjs")));
+      const inputs = tools => tools.map(({ name, inputSchema }) => ({ name, inputSchema }));
+      assert.deepEqual(inputs(MODEL_TOOLS), inputs(server.MODEL_TOOLS));
+      assert.deepEqual(inputs(APP_TOOLS), inputs(router.APP_TOOLS));
+    }
     t.diagnostic(`Created the fixture using ${rev.slice(0, 7)}'s IrisVault`);
   } else t.diagnostic("No historical Git objects: exercising unextended schema-v1 records only");
 
@@ -118,7 +131,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.5.2");
+  assert.equal(version, "0.5.3");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });
@@ -149,11 +162,16 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     assert.equal(frame.result.isError, false);
     const receipt = JSON.parse(frame.result.content[0].text);
     assert.equal(receipt.summaryApplied, false);
+    assert.equal(receipt.verifiedScope, "partial");
     return receipt.cropEvidence;
   };
   assert.equal(await observation(), "unverified");
   const batch = await rpc("crop", { ref: edit.sha256, boxes: [region] }, { deferBatch: true });
-  assert.equal(batch.finish().result.isError, false);
+  const { result } = batch.finish();
+  assert.equal(result.isError, false);
+  const crop = JSON.parse(result.content[0].text);
+  assert.equal(crop.idMode, "request-v1");
+  assert.equal(crop.crops[0].readId, "#1");
   await batch.confirmDelivery();
   batch.log();
   const history = () => app("consumption", { items: [], includeHistory: true });

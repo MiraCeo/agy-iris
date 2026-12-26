@@ -132,19 +132,22 @@ for (const format of ["png", "jpeg"]) {
     assert.equal(new Set(jobs.map(job => job.thread)).size, 1);
     assert.ok(jobs.every(job => job.next === undefined && job.names.length === 1));
 
-    const expected = [generateOverview(control, single), generateOverview(control, fold),
-      ...generateCrops(control, single, { boxes: [roi] }).crops];
+    const foreground = generateCrops(control, single, { boxes: [roi] });
+    assert.equal(foreground.idMode, "request-v1");
+    const expected = [generateOverview(control, single), generateOverview(control, fold), ...foreground.crops];
     assert.deepEqual(expected.slice(0, 2).map(a => a.layout), ["single", "fold"]);
     assert.match(expected[0].outputPath, /_m512_r1\.png$/);
     assert.match(expected[1].outputPath, /_m512_o120_a_k\d\.png$/);
     assert.equal(expected.length, 3);
     const sheet = expected[2];
     assert.equal(sheet.packed, true);
+    // At loose spacing the two tiles fit vertically, but not side by side.
+    assert.equal(sheet.size, "1012x1904");
     assert.match(sheet.outputPath, /_pk_v4_[a-f0-9]{16}\.png$/);
     assert.ok(jobs.some(job => job.names[0] === path.basename(sheet.outputPath)));
     assert.deepEqual(sheet.packedRegions, [
-      { slot: "#1", label: "r1c1", region: { ...roi, w: 980 }, dst: { x: 0, y: 20, w: 980, h: 900 } },
-      { slot: "#2", label: "r1c2", region: { ...roi, x: 928, w: 980 }, dst: { x: 984, y: 20, w: 980, h: 900 } },
+      { slot: "#1", readId: "#1.1", label: "r1c1", region: { ...roi, w: 980 }, dst: { x: 16, y: 36, w: 980, h: 900 } },
+      { slot: "#2", readId: "#1.2", label: "r1c2", region: { ...roi, x: 928, w: 980 }, dst: { x: 16, y: 988, w: 980, h: 900 } },
     ]);
     assert.deepEqual(fs.readdirSync(vault.cropsDir).sort(), fs.readdirSync(control.cropsDir).sort());
     for (const { outputPath, cached } of expected) {
@@ -158,7 +161,10 @@ for (const format of ["png", "jpeg"]) {
     const row = vault.resolveRef(large.sha256);
     assert.ok(generateOverview(vault, row).cached);
     assert.ok(generateOverview(vault, vault.resolveRef(strip.sha256)).cached);
-    assert.ok(generateCrops(vault, row, { boxes: [roi] }).crops.every(c => c.cached));
+    const hit = generateCrops(vault, row, { boxes: [roi] });
+    assert.equal(hit.idMode, "request-v1");
+    assert.deepEqual(hit.crops[0].packedRegions, sheet.packedRegions);
+    assert.ok(hit.crops.every(c => c.cached));
     const events = flush(vault);
     assert.deepEqual(events.map(e => e.strategy).sort(), ["crop", "fold", "single"]);
     for (const event of events) {
@@ -254,6 +260,7 @@ test("valid hits never refresh timestamps; missing or corrupt sidecars regenerat
   const { vault, jobs, replace, ingest } = fixture(t);
   const item = ingest(twoTilePng);
   const { crops } = generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [twoTiles] });
+  assert.deepEqual(crops.map(c => c.readId), ["#1.1", "#1.2"]);
   assert.deepEqual(crops.map(c => c.region), [firstTile, secondTile]);
   for (const { outputPath } of crops) fs.utimesSync(outputPath, 100, 100);
   const files = snapshot(vault.cropsDir);

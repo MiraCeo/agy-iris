@@ -340,6 +340,126 @@ test("inspect, ingest and note stage local inputs once outside the lock; SHA edi
   assert.equal(vault.verify().ok, true);
 });
 
+test("verified scope follows the whole note through receipts, path ingest and read-only SHA inspect", t => {
+  const { vault, img } = sample(t);
+  const reads = t.mock.method(vault, "loadNoteDoc").mock;
+  const first = vault.appendNote(img, {
+    level: "verified-1:1", content: "left", region: { x: 0, y: 0, w: 1, h: 2 },
+  });
+  const { sha256 } = first;
+  const meta = vault.updateMeta(sha256, { summary: "changed" });
+  const doc = vault.readNote(sha256);
+  const [byPath] = vault.inspect([img]);
+  const [bySha] = vault.inspect([sha256]);
+  assert.equal(reads.callCount(), 5); // One per operation, no re-read after a locked edit.
+  assert.equal(byPath.archiveCommitted, true);
+  assert.equal(bySha.archiveCommitted, undefined);
+  for (const row of [first, meta, doc, byPath, bySha]) {
+    assert.equal(row.verifiedScope, "partial");
+    assert.equal(row.verifiedAreaRatio, 0.3333);
+    assert.ok(!("verifiedScopeSource" in row));
+  }
+  assert.equal(byPath.recommendation, "Partial verified-1:1 notes (~33.3% covered; uncovered regions remain). Read notePath first; for other regions call iris_overview or iris_inspect with overview=true.");
+  assert.equal(bySha.recommendation, byPath.recommendation);
+  assert.ok(!("verifiedScope" in doc.note));
+  assert.ok(!("verifiedScope" in vault.loadIndex().items[sha256]));
+
+  const rest = vault.appendNote(sha256, {
+    level: "verified-1:1", content: "right", region: { x: 1, y: 0, w: 2, h: 2 },
+  });
+  const [full] = vault.inspect([sha256]);
+  for (const row of [rest, vault.readNote(sha256), full]) {
+    assert.equal(row.verifiedScope, "full");
+    assert.equal(row.verifiedScopeSource, "union");
+    assert.equal(row.verifiedAreaRatio, 1);
+    assert.ok(!("cropEvidence" in row));
+  }
+  assert.equal(full.recommendation, "Read notePath first. Load pixels only for uncovered details.");
+});
+
+test("scope hints distinguish tiny, sub-percent and near-full notes without changing auto-overview eligibility", t => {
+  const { vault, img } = sample(t);
+  writeTestPng(img, 4000, 4);
+  const add = (w, h) => vault.appendNote(img, {
+    level: "verified-1:1", content: "detail", region: { x: 0, y: 0, w, h },
+  });
+  const { sha256 } = add(1, 1);
+  const [tiny] = vault.inspect([sha256]);
+  assert.equal(tiny.fitsReadFileSize, false);
+  assert.equal(tiny.pixelOpsSupported, true);
+  assert.equal(tiny.verifiedScope, "partial");
+  assert.equal(tiny.verifiedAreaRatio, 0);
+  assert.equal(tiny.recommendation, "Partial verified-1:1 notes (<0.01% covered; uncovered regions remain). Read notePath first; for other regions call iris_overview or iris_inspect with overview=true.");
+  assert.ok(!("overviewPath" in tiny || "overviewError" in tiny));
+  add(20, 4);
+  const [small] = vault.inspect([sha256], { overview: true });
+  assert.ok(small.overviewPath);
+  assert.equal(small.recommendation, "Partial verified-1:1 notes (~0.50% covered; uncovered regions remain). Read notePath first; for other regions call iris_overview or iris_inspect with overview=true.");
+  add(3980, 4);
+  const [near] = vault.inspect([sha256]);
+  assert.equal(near.verifiedAreaRatio, 0.995);
+  assert.equal(near.recommendation, "Partial verified-1:1 notes (near-full, gaps remain). Read notePath first; for uncovered regions call iris_overview or iris_inspect with overview=true.");
+  const explicit = vault.appendNote(sha256, { level: "verified-1:1", full: true, content: "entire image" });
+  assert.equal(explicit.verifiedScope, "full");
+  assert.equal(explicit.verifiedScopeSource, "explicit");
+  assert.equal(explicit.cropEvidence, "unverified");
+});
+
+test("batch inspect omits verified scope even for path edits; non-verified SHA lookups need no notes", t => {
+  const { vault, img } = sample(t);
+  const overview = vault.appendNote(img, { level: "overview", content: "layout" });
+  assert.equal(overview.verifiedScope, "none");
+  writeTestPng(img, 4, 2);
+  const { sha256 } = vault.appendNote(img, { level: "verified-1:1", content: "exact" });
+  const reads = t.mock.method(vault, "loadNoteDoc").mock;
+  assert.equal(vault.inspect([overview.sha256])[0].verifiedScope, "none");
+  const [verified, coarse] = vault.inspect([sha256, overview.sha256]);
+  assert.equal(coarse.verifiedScope, "none");
+  assert.equal(reads.callCount(), 0);
+  const [pathEdit] = vault.inspect([img, overview.sha256]);
+  assert.equal(pathEdit.archiveCommitted, true);
+  assert.equal(reads.callCount(), 1); // Only the path edit itself.
+  for (const row of [verified, pathEdit]) {
+    assert.ok(!("verifiedScope" in row || "verifiedAreaRatio" in row || "verifiedScopeSource" in row));
+    assert.equal(row.recommendation, "Read notePath first. Load pixels only for uncovered details.");
+  }
+});
+
+test("single verified SHA fails closed on index drift, unreadable notes and offline recovery", t => {
+  const { vault, img } = sample(t);
+  const { sha256, notePath } = vault.appendNote(img, { level: "verified-1:1", content: "all" });
+  const note = vault.loadNoteDoc(sha256);
+  function checkUnknown() {
+    const [row] = vault.inspect([sha256]);
+    assert.equal(row.noteStatus, "verified-1:1");
+    assert.equal(row.verifiedScope, "unknown");
+    assert.ok(!("verifiedAreaRatio" in row || "verifiedScopeSource" in row));
+    if (row.notePath) {
+      assert.equal(row.recommendation, "Verified-1:1 note scope is unknown. Read notePath first; do not assume full-image verification—call iris_overview or iris_inspect with overview=true for other areas.");
+    }
+    return row;
+  }
+  for (const patch of [
+    { image: { ...note.image, width: 4 } },
+    { image: { ...note.image, height: 3 } },
+    { observations: [] },
+  ]) {
+    fs.writeFileSync(notePath, JSON.stringify({ ...note, ...patch }));
+    checkUnknown();
+  }
+  fs.writeFileSync(notePath, "{");
+  checkUnknown();
+  fs.unlinkSync(notePath);
+  assert.equal(checkUnknown().notePath, null);
+
+  fs.writeFileSync(notePath, JSON.stringify(note));
+  const index = vault.loadIndex();
+  t.mock.method(vault, "loadIndexRaw", () => ({ ...index, lockReleased: false, lockError: "offline" }));
+  const reads = t.mock.method(vault, "loadNoteDoc").mock;
+  assert.equal(checkUnknown().lockReleased, false);
+  assert.equal(reads.callCount(), 0);
+});
+
 test("invalid local paths create no vault; a busy writer leaves no staged file", t => {
   const { vault, img } = sample(t);
   const missing = img + ".missing";
@@ -487,6 +607,7 @@ test("one batch lock, one blob verification, one note/index write and consecutiv
   assert.deepEqual(receipt, {
     shortId: sha256.slice(0, 12), sha256, appended: 32, firstId: "obs_18", lastId: "obs_49",
     noteStatus: "verified-1:1", noteCommitted: true, indexUpdated: true, userTitle: "Pinned",
+    verifiedScope: "full", verifiedScopeSource: "union", verifiedAreaRatio: 1,
     aiTitle: "AI", summary: "summary", tags: ["a"], clients: ["agy"], notePath,
   });
   const saved = vault.readNote(sha256).note;

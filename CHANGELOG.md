@@ -2,6 +2,19 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.3] - 2026-12-27
+
+### Added
+
+- **Request-based crop IDs:** `iris_crop` returns `idMode: "request-v1"` and a `readId` for every packed or standalone tile. Box or grid cell `#i` becomes `#i.1`, `#i.2`, … when split. Headers print the request ID at twice the size when space permits. `slot` still restarts on each sheet. Compact replies prioritize `dst` for tiles too narrow to print an ID.
+- **Note coverage (`verifiedScope` V1):** Single-image `iris_inspect` and `iris_note` reads and write receipts report `none`, `partial`, `full` or `unknown` for the note’s 1:1 claims. An exact rectangle union counts overlaps once. This is independent of `cropEvidence`. Batch inspection omits scope for verified items. The three `noteStatus` values and automatic preview rules are unchanged.
+
+### Changed
+
+- **Reading-Order Packing 2.0:** Crop sheets prefer request order, balance page breaks and use the widest fitting spacing tier. The compact MaxRects layout remains the fallback if ordered packing would increase the number of outputs or distinct files. Packed cache keys use `pk2`; native crops retain their existing keys.
+- **Deployment and compatibility:** The runtime includes `src/verified-scope.mjs`. Upgrade coverage now includes v0.5.2 (`c702ec2`) with its history module. Vault v1 and all input schemas for the five model tools and 15 App-only tools are unchanged.
+- **App bundle:** Only the embedded version changed. `assets/app.html` is **438,608 bytes (428.328125 KiB)**, below the **436 KiB** cap, with `Other vendor: 0 B`.
+
 ## [0.5.2] - 2026-12-26
 
 ### Added
@@ -317,6 +330,7 @@ First public open-source release, licensed under [MIT](LICENSE).
 
 - Serialized vault writes with a lock and provided `verify` and `rebuild-index` for non-destructive checks and recovery.
 
+[0.5.3]: https://github.com/MiraCeo/agy-iris/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/MiraCeo/agy-iris/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MiraCeo/agy-iris/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MiraCeo/agy-iris/compare/v0.4.8...v0.5.0

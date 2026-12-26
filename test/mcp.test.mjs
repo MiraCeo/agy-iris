@@ -11,7 +11,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
-import { InvalidParamsError, MAX_INLINE_BYTES, TOOLS, createMcpHandler, executeTool, resolveNoteAction, serializeBoundedJson, serializePages } from "../src/mcp-server.mjs";
+import {
+  InvalidParamsError, MAX_INLINE_BYTES, TOOLS, createMcpHandler, executeTool, resolveNoteAction,
+  serializeBoundedJson, serializeCrops, serializePages, serializeReceipt,
+} from "../src/mcp-server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY_PATH = path.join(REPO_ROOT, "src", "mcp-entry.mjs");
@@ -356,11 +359,14 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     } } : {};
     const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
-    assert.equal(init.result.serverInfo.version, "0.5.2");
+    assert.equal(init.result.serverInfo.version, "0.5.3");
     run({ jsonrpc: "2.0", method: "notifications/initialized" });
     const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
     assert.equal(tools.length, ui ? 20 : 5);
     assert.deepEqual(tools.slice(0, 5), TOOLS);
+    for (const name of ["iris_inspect", "iris_note", "iris_crop"]) {
+      assert.match(tools.find(t => t.name === name).description, name === "iris_crop" ? /readId/ : /verifiedScope/);
+    }
     for (const tool of tools.slice(0, 5)) closed(tool.inputSchema);
     return run;
   };
@@ -422,6 +428,117 @@ test("8000B cap holds for long paths, deep data, omitted final observation and t
   assert.ok(boundedJson(failed.result.content[0].text).error);
 });
 
+test("bounded note reads retain verification scope for intact, reduced and oversized observations", () => {
+  const scope = { verifiedScope: "full", verifiedAreaRatio: 1, verifiedScopeSource: "explicit" };
+  const row = { id: "obs_1", level: "verified-1:1", region: "full", cropEvidence: "unverified", text: "ok" };
+  const huge = "图🙂".repeat(2000);
+  for (const [observations, omitted, shortened] of [
+    [[{ ...row, text: huge }, { ...row, id: "obs_2" }], 1, false],
+    [[{ ...row, metadata: huge }], 0, false],
+    [[{ ...row, text: huge }], 0, true],
+  ]) {
+    const result = boundedJson(serializeBoundedJson({ ...scope, noteStatus: row.level, note: { observations } }));
+    assert.equal(result.truncated, true);
+    assert.equal(result.omittedObservations, omitted);
+    assert.equal(result.note.observations.length, 1);
+    const [latest] = result.note.observations;
+    assert.equal(latest.id, observations.at(-1).id);
+    assert.equal(latest.cropEvidence, "unverified");
+    assert.equal(!!latest.textTruncated, shortened);
+    for (const [key, value] of Object.entries(scope)) assert.equal(result[key], value, key);
+  }
+});
+
+test("bounded note receipts prioritize verification scope over tags that would otherwise fit", () => {
+  const facts = { noteCommitted: true, noteStatus: "verified-1:1", cropEvidence: "unverified" };
+  const scope = { verifiedScope: "full", verifiedAreaRatio: 1, verifiedScopeSource: "union" };
+  const room = MAX_INLINE_BYTES - Buffer.byteLength(JSON.stringify({ truncated: true, ...facts, tags: [""] }));
+  const tags = ["图".repeat(Math.floor(room / 3))];
+  const receipt = boundedJson(serializeReceipt({ ...facts, tags, ...scope }));
+  assert.ok(!Object.hasOwn(receipt, "tags"));
+  assert.deepEqual(receipt, { truncated: true, ...facts, ...scope });
+});
+
+test("8000B compact crop fallback retains all 32 standalone read IDs, coordinates and commit fields", () => {
+  const sha256 = "a".repeat(64);
+  const cropsDir = path.join("vault", "crops");
+  const crops = Array.from({ length: 32 }, (_, i) => {
+    const x = 10000000 + i, y = 20000000, w = 30000000, h = 40000000;
+    return {
+      readId: "#32." + (i + 1), label: "标签".repeat(10), region: { x, y, w, h },
+      outputPath: path.join(cropsDir, `${sha256}_c_v4_${x}_${y}_${w}x${h}.png`),
+    };
+  });
+  const facts = {
+    idMode: "request-v1", sha256, shortId: sha256.slice(0, 12), originalSize: "99999999x99999999",
+    count: 32, regionCount: 32, blobPublished: true, archiveCommitted: true, noteCommitted: true,
+    indexUpdated: false, pendingRecovery: true, recovery: "rebuild-index", recoveryRequired: true,
+    lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false, deduplicated: false,
+    renderCompleted: true, retryBy: "sha256", retryAfterMs: 1000,
+  };
+  const text = serializeCrops({ ...facts, crops, indexError: "\u0001".repeat(240) }, cropsDir);
+  assert.ok(Buffer.byteLength(text, "utf8") <= 8000);
+  const result = boundedJson(text);
+  assert.equal(result.truncated, true);
+  assert.equal(result.labelsOmitted, true);
+  assert.equal(result.relativeToVault, true);
+  for (const [key, value] of Object.entries(facts)) assert.equal(result[key], value, key);
+  assert.deepEqual(result.crops, crops.map(({ readId, region, outputPath }) => ({
+    readId, region, file: path.basename(outputPath),
+  })));
+});
+
+test("packed crop compaction drops visible destinations before headerless ones at the exact ID width", () => {
+  const cropsDir = path.join("长".repeat(50), "crops");
+  // A six-character readId fits at 43px (8px padding + 35px glyphs), not 42px.
+  const packedRegions = [42, 43].map((w, i) => ({
+    slot: "#" + (i + 1), readId: "#32." + (32 - i), region: { x: 100 * i, y: 0, w, h: 20 },
+    dst: { x: 46 * i, y: 20, w, h: 20 },
+  }));
+  const crops = [
+    { packed: true, pixelExact: true, size: "89x40", outputPath: path.join(cropsDir, "sheet.png"), packedRegions },
+    { readId: "#1", region: { x: 0, y: 100, w: 10, h: 20 }, outputPath: path.join(cropsDir, "single.png") },
+  ];
+  const manifest = { idMode: "request-v1", count: 2, regionCount: 3, packed: true, crops };
+  const compact = boundedJson(serializeCrops(manifest, cropsDir));
+  assert.equal(compact.idMode, manifest.idMode);
+  assert.deepEqual(compact.crops[0].packedRegions, packedRegions);
+  assert.equal(compact.crops[1].readId, "#1");
+  const relative = { ...compact, cropsDir: "crops", relativeToVault: true, indexError: "" };
+  const room = MAX_INLINE_BYTES - Buffer.byteLength(JSON.stringify(relative));
+  // Overflow the relative envelope by just enough to require one or both dst removals.
+  for (const excess of [1, 30]) {
+    const result = boundedJson(serializeCrops({ ...manifest, indexError: "x".repeat(room + excess) }, cropsDir));
+    assert.equal(result.dstOmitted, true);
+    assert.equal(result.truncated, undefined);
+    assert.ok(packedRegions.every(row => row.dst), "compaction must not mutate the renderer's placements");
+    assert.deepEqual(result.crops[0].packedRegions, packedRegions.map(({ dst, ...row }, i) =>
+      i === 0 && excess === 1 ? { ...row, dst } : row));
+  }
+});
+
+test("MCP: overlapping auto-tiles map by readId to partial then full verified note scope", t => {
+  const { png, call, inspect } = fixture(t);
+  const [item] = inspect([png("scope", 2100, 16)], false);
+  assert.equal(item.verifiedScope, "none");
+  const ref = item.sha256;
+  const crop = call("iris_crop", { ref, boxes: [{ x: 0, y: 0, w: 2100, h: 16 }] });
+  assert.equal(crop.idMode, "request-v1");
+  const tiles = crop.crops[0].packedRegions;
+  assert.deepEqual(tiles.map(t => [t.slot, t.readId]), [["#1", "#1.1"], ["#2", "#1.2"]]);
+  const append = ({ readId, region }) => call("iris_note", { ref, region, level: "verified-1:1", content: readId });
+  assert.equal(append(tiles[0]).verifiedScope, "partial");
+  const [partial] = inspect([ref]);
+  assert.equal(partial.noteStatus, "verified-1:1");
+  assert.equal(partial.verifiedScope, "partial");
+  assert.equal(partial.overviewPath, undefined);
+  for (const result of [append(tiles[1]), call("iris_note", { ref }), inspect([ref])[0]]) {
+    assert.equal(result.verifiedScope, "full");
+    assert.equal(result.verifiedScopeSource, "union");
+    assert.equal(result.verifiedAreaRatio, 1);
+  }
+});
+
 test("32-tile grid returns every output and rejects invalid input before ingestion", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-grid-"));
   try {
@@ -441,10 +558,12 @@ test("32-tile grid returns every output and rejects invalid input before ingesti
     assert.equal(fs.existsSync(path.join(vaultDir, "index.json")), false);
 
     const result = boundedJson(call("iris_crop", { ref, grid, pack: false }).text);
+    assert.equal(result.idMode, "request-v1");
     assert.equal(result.count, 32);
     assert.equal(result.crops.length, 32);
     assert.equal(new Set(result.crops.map((c) => c.file)).size, 32);
-    result.crops.forEach(({ file, region }, i) => {
+    result.crops.forEach(({ file, region, readId }, i) => {
+      assert.equal(readId, "#" + (i + 1));
       assert.deepEqual(region, { x: 16 * (i % 8), y: 16 * Math.floor(i / 8), w: 16, h: 16 });
       assert.ok(fs.existsSync(path.join(result.cropsDir, file)));
     });
@@ -604,7 +723,12 @@ test("H3: 15/19/20 plain SHA slots keep every routing decision and actionable pa
   fs.writeFileSync(gif, Buffer.from("47494638396100104000000000", "hex"));
   const [verified, direct, unsupported] = inspect([png("note", 11, 12), png("direct", 13, 14), gif]);
   call("iris_note", { ref: verified.sha256, level: "verified-1:1", content: "verified",
-    tags: ["图🙂\u0001".repeat(500)] });
+    tags: ["图🙂\u0001".repeat(900)] });
+  const single = call("iris_inspect", { paths: [verified.sha256] });
+  assert.equal(single.truncated, true);
+  assert.equal(single.items[0].verifiedScope, "full");
+  assert.equal(single.items[0].verifiedScopeSource, "explicit");
+  assert.equal(single.items[0].verifiedAreaRatio, 1);
   const originals = [{ ...verified, noteStatus: "verified-1:1" }, direct, unsupported];
   for (const count of [15, 19, 20]) {
     const rows = Array.from({ length: count }, (_, i) => originals[i % 3]);
@@ -615,6 +739,7 @@ test("H3: 15/19/20 plain SHA slots keep every routing decision and actionable pa
     for (const [i, item] of report.items.entries()) {
       const original = rows[i];
       assert.deepEqual([item.i, item.ok, item.shortId, item.deduplicated], [i, true, original.shortId, true]);
+      assert.equal(item.verifiedScope, original.noteStatus === "verified-1:1" ? undefined : "none");
       for (const key of ["sha256", "noteStatus", "fitsLosslessReadFile", "pixelOpsSupported"]) {
         assert.equal(item[key], original[key], key + " at " + i);
       }
@@ -674,7 +799,7 @@ test("inspect: recovery details outrank large tags and diagnostics in the final 
   const huge = "x".repeat(30000);
   const rows = Array.from({ length: 20 }, (_, i) => ({
     sha256: i.toString(16).padStart(64, "0"), noteCommitted: true, archiveCommitted: true, indexUpdated: true,
-    tags: [huge], deduplicated: false,
+    tags: [huge], deduplicated: false, noteStatus: "overview", verifiedScope: "none",
   }));
   Object.assign(rows.at(-1), {
     indexUpdated: false, recovery: "rebuild-index", retryable: false, pendingRecovery: true,
@@ -686,6 +811,7 @@ test("inspect: recovery details outrank large tags and diagnostics in the final 
   assert.equal(reply.isError, false);
   assert.equal(result.partial, true);
   assert.equal(result.items.length, 20);
+  assert.ok(result.items.every(item => item.verifiedScope === "none"));
   const last = result.items.at(-1);
   assert.equal(last.i, 19);
   assert.equal(last.indexUpdated, false);
