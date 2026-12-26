@@ -335,7 +335,7 @@ test("MCP lifecycle rejects premature, malformed, batched or repeated initializa
   assert.equal(handle(ready), null);
   assert.equal(getState().phase, "ready");
   assert.equal(handle(init).error.code, -32600);
-  assert.equal(handle(list).result.tools.length, 5);
+  assert.equal(handle(list).result.tools.length, 6);
   assert.equal(handle([ready, ready]), null);
   assert.equal(handle([ready, list]).length, 1);
   assert.equal(handle([]).error.code, -32600);
@@ -359,15 +359,15 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     } } : {};
     const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
-    assert.equal(init.result.serverInfo.version, "0.5.3");
+    assert.equal(init.result.serverInfo.version, "0.5.4");
     run({ jsonrpc: "2.0", method: "notifications/initialized" });
     const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
-    assert.equal(tools.length, ui ? 20 : 5);
-    assert.deepEqual(tools.slice(0, 5), TOOLS);
+    assert.equal(tools.length, ui ? 21 : 6);
+    assert.deepEqual(tools.slice(0, 6), TOOLS);
     for (const name of ["iris_inspect", "iris_note", "iris_crop"]) {
       assert.match(tools.find(t => t.name === name).description, name === "iris_crop" ? /readId/ : /verifiedScope/);
     }
-    for (const tool of tools.slice(0, 5)) closed(tool.inputSchema);
+    for (const tool of tools.slice(0, 6)) closed(tool.inputSchema);
     return run;
   };
   listing(true);
@@ -383,6 +383,7 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     ["iris_crop", { ref, grid: { cols: 1, rows: 1 }, extra: true }],
     ["iris_note", { ref, extra: true }],
     ["iris_index", { extra: true }],
+    ["iris_sheet", { extra: true }],
     ["iris_crop", { ref, boxes: [box] }],
     ["iris_crop", { ref, grid: { cols: 1, rows: 1, extra: true } }],
     ["iris_note", { ref, ...row, region: box }],

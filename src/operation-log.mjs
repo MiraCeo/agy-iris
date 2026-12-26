@@ -16,10 +16,10 @@ const governanceEvents = new Map([
   ["cache.clear", { bytes: true }],
   ["history.clear", {}],
 ]);
-const events = new Set(["inspect", "overview", "crop", "note", "ingest.commit", "ingest.cancel",
+const events = new Set(["inspect", "overview", "crop", "note", "sheet", "ingest.commit", "ingest.cancel",
   "reveal", "verify", "recover", "rebuild-index", ...governanceEvents.keys()]);
 const sources = new Set(["mcp", "cli", "app", "prewarm"]);
-const strategies = new Set(["single", "fold", "pages", "crop"]);
+const strategies = new Set(["single", "fold", "pages", "crop", "sheet"]);
 const codes = new Set([
   "ENOENT", "EACCES", "EPERM", "EBUSY", "ENOSPC", "EINVAL", "EIO", "FAILED", "INVALID_PARAMS",
   "LOCK_RECOVERY_REQUIRED", "OUTPUT_EXPIRED", "INSPECT_FAILED", "RENDER_FAILED", "PARTIAL", "PENDING_RECOVERY",
@@ -46,7 +46,7 @@ function project({ id, recordedAt, event, ok, code, durationMs, bytes, ref, sour
       new Date(recordedAt).toISOString() !== recordedAt) throw new Error("Invalid log event");
   const base = { ...(typeof id === "string" && uuid.test(id) && { id }), recordedAt, event, ok, durationMs,
     ...(!ok && { code: codes.has(code) ? code : "FAILED" }) };
-  const shortRef = typeof ref === "string" && /^[a-f0-9]{8}$/.test(ref);
+  const shortRef = event !== "sheet" && typeof ref === "string" && /^[a-f0-9]{8}$/.test(ref);
   const governance = governanceEvents.get(event);
   // App-only receipts: never log a failed caller's digest or rendering diagnostics.
   if (governance) return { ...base, source: "app",
@@ -77,7 +77,12 @@ export function resultDiagnostics(event, result) {
   if (!item || item.error) return {};
   if (governance) {
     if (!governance.ref || item.ok === false) return {};
-  } else if (!["inspect", "overview", "crop", "note", "ingest.commit", "reveal"].includes(event)) return {};
+  } else if (!["inspect", "overview", "crop", "note", "sheet", "ingest.commit", "reveal"].includes(event)) return {};
+  if (event === "sheet") {
+    const managedSheets = (item.sheets ?? []).filter(sheet => !sheet.standalone);
+    const cached = cacheStatus(managedSheets);
+    return { strategy: "sheet", ...(typeof cached === "boolean" && { cached }) };
+  }
   const out = {};
   if (typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256)) out.ref = item.sha256.slice(0, 8);
   else if (!governance && typeof item.shortId === "string" && /^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(item.shortId)) out.ref = item.shortId.slice(0, 8);

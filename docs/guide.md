@@ -1,6 +1,6 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.5.3 — User Guide, CLI & Recovery
+# agy-iris v0.5.4 — User Guide, CLI & Recovery
 
 This guide covers **IRIS Vault**, settings and vault selection, model tools, CLI examples, local architecture, and offline recovery. See [CHANGELOG.md](../CHANGELOG.md) for release history and [SPEC.md](../SPEC.md) for the full protocol contracts.
 
@@ -22,7 +22,7 @@ With an empty queue, click **Sent** beside the 44px strip. The same button switc
 
 With `includeHistory: true`, `iris_app_consumption` returns up to 64 recent reads in the current vault and conversation, newest first. The whole image and each distinct region count separately **before** grouping. Cards are sorted by the latest read for each image.
 
-**What survives a restart?** After a successful model read, IRIS tries to save the conversation ID, image SHA-256, region (or whole image) and read time in the vault’s optional `conversation-history.json`. It keeps up to 256 conversations, 64 entries each, within 4 MiB. It drops older entries as needed. Titles come from the current index. The file contains no image bytes, source paths or chat messages.
+**What survives a restart?** After a successful read that counts toward queue consumption, IRIS tries to save the conversation ID, image SHA-256, region (or whole image) and read time in the vault’s optional `conversation-history.json`. It keeps up to 256 conversations, 64 entries each, within 4 MiB. It drops older entries as needed. Titles come from the current index. The file contains no image bytes, source paths or chat messages.
 
 If a write fails, the model still gets the result. Unsaved entries can remain in server memory for up to 45 minutes. The queue uses separate, process-local read receipts with the same time limit. A saved history entry cannot remove an item from a new queue. You can [clear sent history](#vault-controls-and-deletion) for one conversation or the entire vault.
 
@@ -115,7 +115,7 @@ Choose **Quick delete** on an image in Grid, List or Overview, or **Delete recor
 
 **Multiple images:** select the images and press Delete, or choose permanent deletion from the selection bar or right-click menu. Review the preview for each image. The App skips records replaced since selection and stops sending confirmations if it detects another deletion outside the batch. Check the counts of deleted, failed, skipped and pending records. Refresh and review the remaining targets; never repeat a committed deletion.
 
-Confirmation removes the archived image, note and managed caches for **every conversation in this vault**, not the external source file. Unlike routine cache clearing, explicit deletion includes recent crops. Active foreground work, uploads, pending commits and unsafe files still block deletion. The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Incomplete or oversized previews cannot be confirmed. Deletion never retries automatically.
+Confirmation removes the archived image, note and managed caches for **every conversation in this vault**, not the external source file. Unlike routine cache clearing, explicit deletion includes recent crops and clears **all** cached `iris_sheet` images and checksums, even for unrelated pages. Active foreground work, uploads, pending commits and unsafe files still block deletion. The preview expires after 120 seconds. If it expires, the record changes, or a confirmation is busy, review a fresh preview. Incomplete or oversized previews cannot be confirmed. Deletion never retries automatically.
 
 Whole images and regions are removed from all local drafts. IRIS also tries to remove the image’s sent-history references across conversations. If composer sync fails, retry the queue update, not deletion. The queue checks for deletions in other panes on open, resume and before sending. Reimporting the same image does not restore an old selection.
 
@@ -142,7 +142,7 @@ Leaving Settings cancels directory checks and clears creation confirmation. Afte
 
 ### `config.json` v1
 
-v0.5.3 reads v0.4.7 through v0.5.2 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
+v0.5.4 reads v0.4.7 through v0.5.3 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
 
 | Field | Values and defaults |
 | --- | --- |
@@ -172,6 +172,7 @@ Temporary overrides are never persisted. On first use without an override, Windo
 | --- | --- |
 | `iris_inspect` | Archive local paths (1–20 items) or inspect references. [Check note coverage](#checking-note-coverage) and reuse verified observations before reading pixels. |
 | `iris_index` | Find past images by metadata, `[since, until)` time range, or observation text. Continue with `nextCursor` until `null`. After deletion, restart an expired query (`CURSOR_EXPIRED`). |
+| `iris_sheet` | [Browse or compare images](#comparing-images) in equal cells, or pack whole images at 1:1 in reading order. |
 | `iris_overview` | Build a `single` overview, a multi-column `fold` navigation canvas, or ordered `pages` for long images. |
 | `iris_crop` | Read 1:1 native-resolution regions (boxes or grid, max 32 tiles). The [crop receipt](#reading-a-crop-receipt) maps request IDs to unrotated original pixel coordinates. For path imports, `client`, `project` and `conversationId` record the source. |
 | `iris_note` | Read a note or batch-append 1–32 observations with evidence level (`overview` / `verified-1:1`) and coordinates. |
@@ -193,7 +194,32 @@ node src/cli.mjs verify
 
 Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel-exact derivatives qualify for `verified-1:1`. JPEG and non-interlaced 8-bit PNG support local pixel operations within decode budgets (≤64 MP, ≤100 MiB); other supported originals can still be archived.
 
-Stop if the overview is legible for the task. A fold is navigation only, never 1:1 evidence. Request `layout:"pages"` for continuous reading or use `iris_crop` for unclear details and required 1:1 checks. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Default `overlap` is 120 source pixels for `overview --layout fold`, 120 output pixels for `overview --layout pages`, and 60 source pixels for `crop`. A grid expands on both sides of each internal boundary.
+Stop if the overview is legible for the task. A fold is navigation only, never 1:1 evidence. Request `layout:"pages"` for continuous reading or use `iris_crop` for unclear details and required 1:1 checks. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Default `overlap` is 120 source pixels for `overview --layout fold`, 120 output pixels for `overview --layout pages`, and 60 source pixels for `crop`. A crop grid expands on both sides of each internal boundary.
+
+### Comparing images
+
+Use `iris_sheet` to find a screenshot by sight or compare images already in the vault. Unlike `iris_crop`, it puts **different originals** on one canvas.
+
+```js
+iris_sheet({project:"report", query:"invoice April"})  // browse by index filters
+iris_sheet({cursor:nextCursor, grid:"2x2"})             // next four, with larger cells
+iris_sheet({refs:["bfb9471e","74aa1d38"], grid:"pack"}) // compare two saved images
+```
+
+- **Browse:** Omit `refs`. The default `grid:"auto"` takes up to 12 items and picks the smallest grid that fits the page: `2x2`, `3x4`, `4x4` or `5x5`. A fixed grid defaults to its capacity. `auto` and `pack` both accept `limit` up to 25 and default to 12.
+- **Continue:** Pass the latest non-null `nextCursor` to `iris_sheet`, not `iris_index`. A bounded search of notes can return an empty page with no PNG and still have more to scan. Don’t repeat filters or use a cursor twice. Supplying `grid` without `limit` resets the page size to that grid’s default. Restart on `CURSOR_EXPIRED`.
+- **Compare:** Replace the example refs with 1–25 existing, unambiguous SHA prefixes (8–64 hex characters) within the chosen capacity. Order and duplicates are preserved. Paths aren’t accepted. Don’t mix `refs` with filters, `limit` or a cursor. Import new files with `iris_inspect` first.
+
+Read each generated PNG in `sheets[]` at `outputPath`, or resolve `cropsDir/file` from the vault root when `relativeToVault:true`. **Equal cells are for navigation only** (`pixelExact:false`, `maxNoteLevel:"none"`). Match `#01`, `#02`, … to `slots[].ref`. A placeholder means no preview was available. For coarse browsing, try `MediaResolution:"medium"` when reading the PNG.
+
+With **`grid:"pack"`**, match each `readId` to a whole image, using `dst` for unlabelled tiles. Images that can’t share a canvas stay in order as `standalone:true`: read `blobPath` directly, relative to the vault when indicated. Check each output’s `pixelExact` and `maxNoteLevel`. Only confirmed exact packed canvases contribute recent coverage for each distinct image, not standalone paths. Neither mode consumes the queue or writes sent history.
+
+```sh
+node src/cli.mjs sheet --project report --query "invoice April" --grid 3x4
+node src/cli.mjs sheet --refs bfb9471e,74aa1d38 --grid pack
+```
+
+CLI `sheet` accepts `--vault` and `--grid` in either mode. Browse with `--query`, `--project`, `--tag`, `--client`, `--conversation-id`, `--status`, `--since`, `--until`, `--sort-by`, `--include-observations` (requires a query) or `--limit`. The CLI is stateless: browse returns `hasMore`, not a reusable cursor. Narrow the filters or use MCP for subsequent pages.
 
 ### Reading a crop receipt
 
@@ -233,15 +259,15 @@ Batch inspection omits scope for verified items. Check just the relevant SHA wit
 
 Scope measures the note’s claims, **not** pixel delivery. Even `full` can coexist with `cropEvidence: "unverified"`.
 
-For images that cannot be read losslessly in one pass, a new `verified-1:1` observation carries `cropEvidence`: `covered` means the server delivered matching 1:1 crops or pixel-exact page cores for that area in the same session and conversation within 15 minutes. `unverified` means coverage could not be established. Neither proves that a claim is correct, and missing evidence does not block saving.
+For images that cannot be read losslessly in one pass, a new `verified-1:1` observation carries `cropEvidence`: `covered` means the server delivered matching 1:1 crops, pixel-exact page cores or exact packed images for that area in the same session and conversation within 15 minutes. `unverified` means coverage could not be established. Neither proves that a claim is correct, and missing evidence does not block saving.
 
 ## Local architecture & build
 
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
-- Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
+- Stdio MCP (`src/mcp-entry.mjs`) exposes 6 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (21 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
 - Build-time pruning removes SDK schema descriptions, the unused MCP `2026-07-28` schema builder and Zod’s JSON Schema export code. Runtime validation stays in place. The build checks the expected dependency shapes and never edits `node_modules`.
-- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. For v0.5.3, `npm test` requires **≤ 436 KiB** and `Other vendor: 0 B`. CI’s zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. For v0.5.4, `npm test` requires **≤ 436 KiB** and `Other vendor: 0 B`. CI’s zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS` and **256 MiB** via `AGY_IRIS_MAX_CROP_BYTES`). Separate files hold conversation aliases (`conversation-aliases.json`), sent history (`conversation-history.json`) and cache/deletion counters (`.iris-generations.json`).
 
 **Cache budgets.** Set `AGY_IRIS_MAX_CROP_BYTES` to a positive integer in bytes (default `268435456`) in the server environment and restart. Settings and Health & Log show the file and byte limits and their sources, not editable preferences. Foreground rendering releases the vault lock during image processing. Each managed overview, page, crop or sheet uses one slot; its PNG and checksum both count toward the byte budget. Eviction starts with the oldest eligible files and protects recent results for five seconds. The current foreground batch alone can exceed a very small byte budget after all eligible evictions. A thumbnail hit skips the writer lock and directory scan; the next cold write enforces changed thumbnail limits.
@@ -275,7 +301,7 @@ node test/browser/edge-gallery.mjs       # gallery, settings, both history clear
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`–`v0.5.2`) can upgrade without a vault migration. Modified or unmanaged files block replacement. The installer treats `conversation-history.json` as vault data and refuses to overwrite it. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`, `v0.5.0`–`v0.5.3`) can upgrade without a vault migration. Modified or unmanaged files block replacement. The installer treats `conversation-history.json` as vault data and refuses to overwrite it. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

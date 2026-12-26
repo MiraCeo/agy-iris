@@ -11,7 +11,8 @@ import {
 export const DEFAULT_MAX_CROPS = 120;
 export const DEFAULT_MAX_CROP_BYTES = 268_435_456;
 export const CROP_GRACE_MS = 5000;
-export const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c|pk)_v\d+_[a-zA-Z0-9_]+\.png$/;
+export const SHEET_CROP_RE = /^sheet_sh\d+_[0-9a-f]{16}\.png$/;
+export const MANAGED_CROP_RE = /^(?:[0-9a-f]{64}_(?:ov|c|pk)_v\d+_[a-zA-Z0-9_]+|sheet_sh\d+_[0-9a-f]{16})\.png$/;
 export const THUMB_RE = /^[0-9a-f]{64}_th_t1_m320\.png$/;
 
 function budget(explicit, env, fallback, minimum = 0) {
@@ -87,7 +88,7 @@ export function tryThumbLock(vault, fn) {
 export function inspectDeleteCache(vault, sha256) {
   const groups = new Map();
   const reject = () => { throw governanceError("UNSAFE_VAULT_ENTRY"); };
-  for (const [group, dir, pattern] of [
+  for (const [group, dir, managed] of [
     ["thumbs", vault.thumbsDir, THUMB_RE], ["crops", vault.cropsDir, MANAGED_CROP_RE],
   ]) {
     if (!checkNode(vault.directory(dir), "dir")) continue;
@@ -96,9 +97,12 @@ export function inspectDeleteCache(vault, sha256) {
     const names = new Set(fs.readdirSync(dir)), bases = new Set();
     for (const name of names) {
       const lower = name.toLowerCase();
-      if (!lower.startsWith(sha256 + "_")) continue;
+      // Sheet names do not encode their source list. Any deletion invalidates all sheets.
+      const sheet = group === "crops" && lower.startsWith("sheet_sh");
+      if (!sheet && !lower.startsWith(sha256 + "_")) continue;
+      const pattern = sheet ? SHEET_CROP_RE : managed;
       const base = name.endsWith(".sha256") ? name.slice(0, -7) : name;
-      if (name.startsWith(sha256 + "_") && pattern.test(base)) bases.add(base);
+      if (pattern.test(base)) bases.add(base);
       else if (pattern.test(lower.replace(/\.sha256$/, ""))) {
         // On a case-insensitive volume the renderer can open this under
         // the canonical name. Never silently skip or take ownership of it.

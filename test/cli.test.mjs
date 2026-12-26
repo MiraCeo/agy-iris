@@ -308,7 +308,7 @@ test("CLI verify diagnoses configured roots without creating a vault or bypassin
 });
 
 test("CLI rebuild-index removes publication hardlinks only with an explicit --repair-links", t => {
-  for (const command of ["verify", "index", "inspect", "overview", "crop", "note", "mcp", "help"]) {
+  for (const command of ["verify", "index", "inspect", "overview", "crop", "sheet", "note", "mcp", "help"]) {
     assert.throws(() => parseArgs([command, "--repair-links"]), /--repair-links only applies to rebuild-index/);
   }
   assert.throws(() => parseArgs(["rebuild-index", "--repair-links=true"]), /Unexpected value/);
@@ -349,6 +349,75 @@ test("CLI index uses MCP AND ranking before limiting, without changing totals or
   const limited = spawn(...args, "--limit", "1").out;
   assert.deepEqual([limited.matched, limited.showing, limited.items], [3, 1, out.items.slice(0, 1)]);
   assert.equal(spawn("index", "--query", "   ").status, 1);
+});
+
+test("CLI sheet preserves ordered refs, supports exact packing and logs only sheet diagnostics", t => {
+  const { spawn, vaultDir, png } = commandFixture(t);
+  const vault = new IrisVault(vaultDir);
+  const a = vault.ingestFile(png("private-a", 55), { aiTitle: "sensitive title" });
+  const b = vault.ingestFile(png("private-b", 56));
+  const refs = [b.sha256.slice(0, 8), a.sha256, b.sha256].join(", ");
+  const sheet = grid => spawn("sheet", "--refs", refs, "--grid", grid, "--vault", vaultDir);
+  const coarse = sheet("3x4");
+  assert.equal(coarse.status, 0);
+  assert.deepEqual([coarse.out.mode, coarse.out.grid, coarse.out.count], ["refs", "3x4", 3]);
+  const [page] = coarse.out.sheets;
+  assert.equal(page.pixelExact, false);
+  assert.deepEqual(page.slots.map(s => s.sha256), [b.sha256, a.sha256, b.sha256]);
+  assert.ok(fs.existsSync(page.outputPath));
+  assert.equal(sheet("3x4").out.sheets[0].cached, true);
+  const packed = sheet("pack");
+  assert.equal(packed.status, 0);
+  assert.equal(packed.out.sheets[0].pixelExact, true);
+  assert.deepEqual(packed.out.sheets[0].packedRegions.map(r => r.readId), ["#1", "#2", "#3"]);
+  const rows = readOperations(vault).items;
+  assert.deepEqual(rows.map(r => r.cached), [false, true, false]);
+  assert.ok(rows.every(r => r.ok && r.event === "sheet" && r.source === "cli" && r.strategy === "sheet" && !("ref" in r)));
+  const log = fs.readFileSync(path.join(vaultDir, "logs", "iris.jsonl"), "utf8");
+  for (const secret of [a.sha256, b.sha256, "sensitive title", "private-a", "sheet_sh1_"]) assert.ok(!log.includes(secret));
+});
+
+test("CLI sheet browses one filtered page without exposing a process-local cursor", t => {
+  const { spawn, vaultDir, png } = commandFixture(t);
+  const vault = new IrisVault(vaultDir);
+  const source = png("target", 71);
+  const mtime = new Date("2020-03-04T12:00:00Z");
+  fs.utimesSync(source, mtime, mtime);
+  const { sha256 } = vault.ingestFile(source, { project: "green", tags: ["blue"], client: "agy", conversationId: "thread" });
+  vault.appendNote(sha256, { level: "overview", content: "hidden needle" });
+  vault.ingestFile(png("other", 72));
+  const args = ["sheet", "--query=needle", "--include-observations", "--project", "green", "--tag", "blue",
+    "--client", "agy", "--conversation-id=thread", "--status=overview", "--since=2020-03-04", "--until=2020-03-05",
+    "--sort-by=fileMtime", "--limit=1"];
+  const { status, out } = spawn(...args);
+  assert.equal(status, 0);
+  assert.deepEqual([out.mode, out.grid, out.count, out.matched, out.hasMore], ["browse", "2x2", 1, 1, false]);
+  assert.equal(out.sheets[0].slots[0].sha256, sha256);
+  assert.equal(spawn(...args.filter(arg => arg !== "--include-observations")).out.count, 0);
+  const limited = spawn("sheet", "--limit", "1").out;
+  assert.deepEqual([limited.count, limited.matched, limited.hasMore], [1, 2, true]);
+  assert.equal("nextCursor" in limited, false);
+});
+
+test("CLI rejects sheet paths, mixed selection modes and crop-only flags without ingesting", t => {
+  const { spawn, png, vaultDir } = commandFixture(t);
+  const vault = new IrisVault(vaultDir);
+  const { sha256 } = vault.ingestFile(png("existing", 60));
+  const before = fs.readFileSync(vault.indexPath);
+  for (const args of [
+    ["--refs", png("unarchived", 61)], ["--refs", sha256, "--tag", "blue"],
+    ["--refs", sha256, "--limit=1"], ["--refs", sha256 + ","], ["--include-observations"],
+  ]) assert.equal(spawn("sheet", ...args).status, 1, args.join(" "));
+  const repair = spawn("sheet", "--repair-links");
+  assert.equal(repair.status, 1);
+  assert.match(repair.err.error, /--repair-links only applies to rebuild-index/);
+  assert.deepEqual(fs.readFileSync(vault.indexPath), before);
+  assert.deepEqual(parseArgs(["crop", sha256, "--grid=3X2"]).flags.grid, { cols: 3, rows: 2 });
+  for (const args of [
+    ["sheet", "--cursor=token"], ["sheet", "--grid=3x2"], ["sheet", "--grid=2x2", "--limit=5"],
+    ["sheet", "--tag=a", "--tag=b"], ["sheet", "--pack"], ["sheet", "--refs", sha256, "--status=none"],
+    ["crop", sha256, "--grid=pack"], ["index", "--refs", sha256],
+  ]) assert.throws(() => parseArgs(args), args.join(" "));
 });
 
 test("P1-07: CLI index reports both a failed recovery unlock and a later EMFILE on stderr", t => {
@@ -407,7 +476,7 @@ test("CLI rejects missing values, write/read ambiguity and extra positionals bef
     ["inspect", ref, "--vault", "--overview"], ["inspect", ref, "--overview=true"],
     ["inspect", ...Array(21).fill(ref)], ["inspect", ref, "--no-overview", "--overview"],
     ...["note", "overview", "crop"].map(command => [command, ref, "extra"]),
-    ...["index", "verify", "rebuild-index", "mcp"].map(command => [command, "extra"]),
+    ...["index", "sheet", "verify", "rebuild-index", "mcp"].map(command => [command, "extra"]),
   ]) assert.throws(() => parseArgs(args), args.join(" "));
   const bad = spawn("note", ref, "--user-title", "--read");
   assert.equal(bad.status, 1);

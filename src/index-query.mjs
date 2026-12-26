@@ -115,7 +115,7 @@ export function indexCandidates(index, f, capture = entry => entry) {
 
 // The longest common prefix of a key with any other key is attained by
 // one of its two neighbors. Compute before filtering, including hidden rows.
-function uniqueRefs(items) {
+export function uniqueRefs(items) {
   const keys = Object.keys(items).sort();
   const refs = new Map();
   for (let i = 0; i < keys.length; i++) {

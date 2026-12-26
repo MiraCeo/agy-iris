@@ -1,6 +1,6 @@
 [English](README.md) · 简体中文
 
-# agy-iris v0.5.3
+# agy-iris v0.5.4
 
 面向 **Antigravity（`agy`）** 的本地无损原图资料库与视觉路由插件。**IRIS**（Immutable Raw Image Store，不可变原始图像资料库）按 SHA-256 去重归档无损原图，生成带原图坐标标尺的概览与多列折叠画布，并保存带像素坐标的核验记录，便于跨会话精准复用。
 
@@ -50,8 +50,10 @@ node scripts/install.mjs
 
 重启 Antigravity Desktop，启用 **agy-iris**，即可从辅栏或全页打开 **IRIS Vault**。安装器默认写入 `~/.gemini/config/plugins/agy-iris`（可用 `--target <目录>` 指向独立位置）。设置项、CLI 用法与故障恢复详见[使用、CLI 与排障手册](docs/guide.zh-CN.md)。
 
-## v0.5.3 核心亮点
+## v0.5.4 核心亮点
 
+* **[看图找图](docs/guide.zh-CN.md#多图浏览与比较)**：调用 `iris_sheet({project:"report"})` 或运行 `node src/cli.mjs sheet --project report`，默认每页最多预览 12 张图，满页排成 3×4。按图上编号找到对应的 `ref`，再回原图看细节。
+* **按 1:1 并排比较整图**：传已有 `refs` 和 `grid:"pack"`，按阅读顺序拼图，不缩放。无法同页的图片直接返回原件路径，逐项检查 `pixelExact`。两种方式都不会移除队列项或写入已发历史。
 * **跨页按请求编号读图**：与紧凑排版相比，只要不增加输出数或不同文件数，`iris_crop` 就优先按阅读顺序排版。用图上编号查[切片回执](docs/guide.zh-CN.md#如何读切片回执)中的 `readId`，不用页内位置 `slot`。第 2 个框拆为 `#2.1` 和 `#2.2` 后，即使紧凑排版调整了位置，第 3 个框仍是 `#3`。
 * **复用笔记前先看覆盖范围**：单图 `iris_inspect` 和 `iris_note` 通过 [`verifiedScope`](docs/guide.zh-CN.md#查看笔记覆盖范围) 说明 `verified-1:1` 观察记录覆盖的区域，不证明像素已交付。未覆盖的部分可请求概览或按 1:1 切图。
 * **预览模型能读到什么**：[详情中的模型视角](docs/guide.zh-CN.md#详情中的模型视角)显示原图直读（`direct`）、单图或折叠概览（`single` / `fold`）或仅提供路径与元数据（`unsupported`）。提示文本随选区实时更新，点「复制文本」不会将图片加入队列。
@@ -84,7 +86,7 @@ node scripts/install.mjs
 
 ### 工具与存储
 
-* **[5 个模型可见工具 + CLI](docs/guide.zh-CN.md#模型可见的五个工具)**：提供 `iris_inspect`、`iris_index`、`iris_overview`（`single` / `fold` / `pages`）、`iris_crop`、`iris_note`；协商 MCP Apps 会话后增加 15 个仅 App 可见工具（含 `iris_app_manage`，共 20 个），前端打包为单个自包含 HTML。
+* **[6 个模型可见工具 + CLI](docs/guide.zh-CN.md#模型可见的六个工具)**：提供 `iris_inspect`、`iris_index`、`iris_sheet`、`iris_overview`（`single` / `fold` / `pages`）、`iris_crop`、`iris_note`；协商 MCP Apps 会话后增加 15 个仅 App 可见工具（含 `iris_app_manage`，共 21 个），前端打包为单个自包含 HTML。
 * **多选区 1:1 拼图**：`iris_crop` 默认（`--pack`）将多块切片拼成不超过 2000 × 2000 px 的 PNG，不缩放、不旋转，编号栏不遮挡原图像素。设 `pack: false`（CLI 用 `--no-pack`）可输出独立 PNG。读取 `outputPath` 或 `cropsDir/file`，用 `packedRegions[].region` 而非 `dst` 写笔记。MCP 按实际交付的选区分别记录 `cropEvidence`。
 * **不可变原件库（Vault v1）**：原图按 SHA-256 存入 `blobs/` 永不改写，来源与像素级观察记录存入 `notes/`，支持重建的 `index.json` 负责跨会话秒查，`thumbs/` 与 `crops/` 独立配额。
 * **资料库位置**：默认 `~/.agy-iris-vault`，Windows 首次运行时会检查旧库。可用系统文件管理器定位原图（Windows `explorer.exe` / macOS `open -R` / Linux `xdg-open`）。
@@ -97,7 +99,7 @@ node scripts/install.mjs
 * **已发历史**：要清空当前对话的已发记录，点「本对话已发 → 清空本对话」；要清空整个库的已发记录，点「健康与日志 → 清空全部已发历史」。两者都不影响队列、原件和笔记。
 * **[分级删除](docs/guide.zh-CN.md#资料库管理与删除)**：「快捷删除」和「删除记录」打开同一份预览。已有观察、核验记录、自定义标题或关联多个对话、项目时需二次确认。批量删除跳过已被替换的记录，删除计数异常变化时停止确认。删除影响**本库所有对话共用的整条记录**，不影响库外源文件。
 * **[离线恢复](docs/guide.zh-CN.md#校验与恢复)**：`node src/cli.mjs verify` 只读校验并输出 JSON 报告。遇到 `lockReleased:false`，保留回执并离线恢复锁。遇到 `HARDLINK_REPAIR_REQUIRED`，先停止所有访问、备份并核对现场，再执行 `rebuild-index --repair-links`，随后重新校验。
-* **[升级中断](docs/guide.zh-CN.md#挂载到-antigravity-与部署排障)**：包括 v0.5.2 在内的受管版本可直接升级，无需转换 Vault v1。若替换目录时中断，安装器根据父目录中的 `.tx.json` 诊断两次重命名的状态，不重放事务。
+* **[升级中断](docs/guide.zh-CN.md#挂载到-antigravity-与部署排障)**：包括 v0.5.3 在内的受管版本可直接升级，无需转换 Vault v1。若替换目录时中断，安装器根据父目录中的 `.tx.json` 诊断两次重命名的状态，不重放事务。
 
 ## 平台支持
 
@@ -105,23 +107,23 @@ node scripts/install.mjs
 
 `npm test` 运行 `test/*.test.mjs`，不含离线 Edge 脚本。执行 `npm run build:app` 后，可用 Playwright 分别运行 `delete-governance.mjs`、`edge-gallery.mjs` 和 `edge-pointer.mjs`，详见[离线浏览器验收](docs/guide.zh-CN.md#离线浏览器验收)。
 
-## 设计红线与明确不做（v0.5.3）
+## 设计红线与明确不做
 
 ### 架构红线
 * **极简运行时边界**：纯 JavaScript，运行时仅依赖 `jpeg-js@0.4.4` 与 `pngjs@^7.0.0`；单个自包含 `assets/app.html`，零外部 URL/CDN、零 source map、零 `localStorage` / `IndexedDB`。
-* **打包预算**：v0.5.3 的 `npm test` 回归上限为 `≤ 436 KiB`，要求 `Other vendor: 0 B`。构建时裁去包中未使用的 SDK 和 Zod 代码，不改动 `node_modules`。零写入构建检查要求逐字节一致且 `< 480 KiB`。本地构建从 480 KiB 起警告，超过 512 KiB 才失败。
+* **打包预算**：`npm test` 回归上限为 `≤ 436 KiB`，要求 `Other vendor: 0 B`。构建时裁去包中未使用的 SDK 和 Zod 代码，不改动 `node_modules`。零写入构建检查要求逐字节一致且 `< 480 KiB`。本地构建从 480 KiB 起警告，超过 512 KiB 才失败。
 * **纯本地、零侵入**：不启 HTTP 服务、不监听端口、不启后台守护进程或剪贴板常驻、不修改客户端二进制或 DOM、不注册每步阻塞 Hook、不调用云端同步或外部 OCR / 计费 API。
 * **不可变原件**：原图永不改写、不重编码、不静默搬移；遇到损坏资料库或异常配置只报错并引导恢复，绝不静默覆盖。
 
-### 明确不做（v0.5.3）
+### 明确不做
 * 模型与 CLI 均不提供删除命令。清空队列、已发历史或缓存都不会删除图片记录。
 * 不持久化图库选择，不跨页批量操作。
 * 不访问宿主私有接口，不替换原生输入框控件。
 
 ## 后续方向
 
-* **当前版本（v0.5.3）**：阅读顺序拼图 2.0、按请求编号的切片和笔记覆盖范围 `verifiedScope`。历次发布见[更新日志](CHANGELOG.md)。
-* **图像工具计划**：用 `iris_sheet` 生成缩略图总览，按填充率对宽图分块，用 `iris_diff` 对比图片。
+* **当前版本（v0.5.4）**：通过 MCP 和 CLI 生成多图预览，按阅读顺序跨图 1:1 拼排。历次发布见[更新日志](CHANGELOG.md)。
+* **图像工具计划**：在辅栏自动拼排多图，按填充率对宽图分块，用 `iris_diff` 对比图片。
 * **工作流设想**：无需常驻进程的 `agy-iris clip` CLI、跨客户端复用、行内核验卡片，以及在宿主支持后接入 SEP-1865 `image` 块。
 
 ## 详细文档

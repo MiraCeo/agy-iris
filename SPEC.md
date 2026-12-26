@@ -1,12 +1,13 @@
-# agy-iris v0.5.3 规格说明（SPEC）
+# agy-iris v0.5.4 规格说明（SPEC）
 
 **IRIS = Immutable Raw Image Store**（不可变原始图像资料库）。
 
 `agy-iris` 是一个面向 **Antigravity（`agy`）** 的本地优先图像资料库与视觉路由插件。运行时为纯 JavaScript，提供 **CLI** 与 **标准 Stdio MCP** 两套入口，后者按客户端能力启用 MCP Apps。
 
-## 当前基线（v0.5.3）
+## 当前基线（v0.5.4）
 
-* **工具**：5 个模型工具 + 15 个 App 专用工具 = 20 个工具，输入 schema 不变（§4）。
+* **工具**：6 个模型工具 + 15 个 App 专用工具 = 21 个工具。新增 `iris_sheet`，其余 20 个工具的输入 schema 不变（§4）。
+* **跨图浏览与比较**：`iris_sheet` 和 CLI `sheet` 只使用已有原件。等大网格用于找图，`grid:"pack"` 按阅读顺序 1:1 拼排；两者都不消费队列或写入已发历史（§3.6、§4.0.1）。
 * **存储**：沿用 Vault v1 和 `config.json` v1，无需迁移。库内的 `conversation-history.json` 按对话保存已发图片和选区的引用（§2、§4.5）。
 * **1:1 拼图**：`iris_crop` 在不增加输出数或不同文件数的前提下优先按阅读顺序排版。按请求分配的 `readId` 在跨页或回退到紧凑排版时保持不变（§3.4）。
 * **核验范围**：单图 `iris_inspect` 和 `iris_note` 用 `verifiedScope` 区分局部与整图核验声明，不改变 `noteStatus` 或跳过自动概览的条件（§2.4、§4）。
@@ -50,7 +51,7 @@
 | `showSeconds`（可选） | 布尔值，控制图库时间与自动占位名的秒数 | `true` |
 | `onboardingDismissed`（可选） | 布尔值，是否已关闭自动弹出的首次使用引导 | `false` |
 
-v0.5.3 可直接读 v0.4.6、v0.4.7、v0.4.8、v0.5.0、v0.5.1、v0.5.2 配置，按字段补足默认值；读取或修改无关偏好不会把缺省的引导字段写入文件。兼容方向是旧配置升级；v0.4.6 不认识新增的显示偏好，v0.4.7 也会拒绝含 `onboardingDismissed` 的文件。
+v0.5.4 可直接读 v0.4.6 至 v0.5.3 的配置，按字段补足默认值；读取或修改无关偏好不会把缺省的引导字段写入文件。兼容方向是旧配置升级；v0.4.6 不认识新增的显示偏好，v0.4.7 也会拒绝含 `onboardingDismissed` 的文件。
 
 * 仅 Windows、无显式或环境覆盖、无已存 vaultDir 时，在运行期只读探测 `D:\agy-iris-vault`。仅有界面偏好仍需探测。按 `loadIndexRaw()` 语义识别有效 v1 数据，不调用 `loadIndex()`、不取库锁、不恢复或搬移档案。有效则保存旧库路径；无盘、目录不存在、空目录或与 IRIS 无关则保存跨平台默认值，以后挂载卷不触发切库。可识别但损坏或不可访问时要求恢复，不静默切库。部署只检查路径，不触发探测或保存。
 * **只读例外**：MCP `iris_index`（`adopt:false`）与 CLI `verify`（`forVerify:true`）按相同优先级只读解析，不保存首次选择，不创建配置目录、配置锁、epoch 或资料库。游标续页沿用原快照绑定的物理库，不因默认目录变化而改查新库。
@@ -67,8 +68,8 @@ v0.5.3 可直接读 v0.4.6、v0.4.7、v0.4.8、v0.5.0、v0.5.1、v0.5.2 配置�
   .iris-generations.json          # 可选，删除与派生缓存代数
   blobs/<aa>/<sha256>.<ext>       # 不可变无损原件（纯 sha256 命名，只读永不修改）
   notes/<aa>/<sha256>.json        # 单图结构化伴生档（schemaVersion: 1，来源/标题/分级读图记录）
-  crops/<name>.png                # 派生预览图与 1:1 切片（可重建，LRU 淘汰）
-  crops/<name>.png.sha256         # v4 缓存内容与名称的绑定摘要
+  crops/<name>.png                # 派生预览图、1:1 切片与多图拼图（可重建，LRU 淘汰）
+  crops/<name>.png.sha256         # 缓存内容与名称的绑定摘要
   thumbs/<sha256>_th_t1_m320.png  # App 独立缩略图，另有 .sha256 伴生文件
   .uploads/<uploadId>/            # session.json 与 payload.part；完成后仅留回执
   logs/iris.jsonl                 # 当前日志；上一代为 iris.1.jsonl
@@ -130,7 +131,7 @@ App 的 `iris_app_health({mode:"verify"})` 同样零写入。按物理库在进�
 `delete` 是恢复凭证，不是待执行的命令。其严格字段为 `{schemaVersion:1,kind:"delete",sha256,operationId,ext,noteDigest,blobIdentity}`。operationId 为独立 UUID；noteDigest 取权威 note 的**原始文件字节** SHA-256，不是 create 草案的序列化摘要；blobIdentity 为原件的 `dev:ino:size:mtimeNs:ctimeNs`。不存路径、标题、正文、令牌或可重放的请求参数。
 
 1. §4.1.5 完成一次性确认、锁内重验和受管缓存安全检查后，原子持久化 `.pending/<sha256>.json`。
-2. 仅移除该 SHA 的受管 `thumbs/`、`crops/` 缓存，每对先 PNG 后 `.sha256`，同步目录。原子替换索引以移除条目，再持久递增 `deleteGen`。即使之后中断，也不回退代数。
+2. 移除该 SHA 的受管 `thumbs/`、`crops/` 缓存，以及本库**全部** `sheet_sh<版本>_<16 位摘要>.png` 和校验文件（含孤立摘要）。跨图缓存名不含原件 SHA，不能只按 SHA 前缀清理。每对先 PNG 后 `.sha256`，同步目录。原子替换索引以移除条目，再持久递增 `deleteGen`。即使之后中断，也不回退代数。
 3. **成功 unlink 库内 blob 是唯一不可逆提交点。** 随后移除 note，同步原件与笔记分片目录，移除并同步意图。绝不沿来源路径删除文件。
 4. 解锁后按提交事实清除会话状态、写脱敏日志。后续清理、目录同步、解锁或 stdout 失败都不能撤销已提交事实。未能确认目录落盘时保留恢复要求；遗留锁先停用所有访问程序再离线处理，不抢锁。
 
@@ -248,10 +249,10 @@ App 的 `iris_app_health({mode:"verify"})` 同样零写入。按物理库在进�
 ### 2.4 伴生记录精度分级（防幻觉固化）
 * `none`：尚未记录任何 `observations`。
 * `overview`：基于全景/缩放视图的粗看概览（版式、模块划分、主题），**不得**作为密字或精确数字的唯一依据。
-* `verified-1:1`：仅限实际核对过的原件、原生分页和未被宿主再次缩放的 1:1 精切。折叠图、带标尺的单图、缩放单图与缩放分页均不得作为 1:1 证据。
+* `verified-1:1`：仅限实际核对过的原件、原生分页、未被宿主再次缩放的 1:1 精切和跨图 1:1 合成图。等大网格预览、折叠图、带标尺的单图、缩放单图与缩放分页均不得作为 1:1 证据。
 * **护栏**：`fitsReadFileSize = max(W,H) ≤ 2000`；`fitsLosslessReadFile` 还要求格式属于 PNG、JPEG、WebP。后者为假时（包括未实测的 BMP/GIF），写入 `verified-1:1` 必须提供图内整数 `region`，或在完整读完 1:1 分块后显式传 MCP `full:true` / CLI `--full`，二者互斥。落盘整图记为 `"full"`。已有 `verified-1:1` 不因后续概览降级。路径入库、笔记区域校验与切图预检绑定到同一份字节快照。
 * **切片覆盖提示**：仅对不能直接无损读取的图片（`fitsDirect` 为假）新增的 `verified-1:1` 观察，服务端写入 `cropEvidence:"covered"` 或 `"unverified"`；不接受调用方指定。旧观察可缺省，不强制回填。以原图半开矩形并集完整覆盖目标才算 covered；缺失、过期或不可核实仍允许写入，状态为 unverified。该字段表示交付范围，不证明观察内容正确，也不改变 `noteStatus`。
-* **有效凭据**：以 MCP 会话、物理库、对话、SHA、原件身份隔离。仅计成功交付且 `fitsLosslessReadFile:true` 的 `iris_crop` 实际切片（含网格和自动分片）和 `pixelExact:true` 分页核心区。独立图计 `region`，拼图将每项 `packedRegions[].region` 逐一登记；不计 `dst`、标题、间隙或多个框的外接矩形。预热、App 查看、缩放图或失败交付不产生凭据。每个矩形单调计时 15 分钟，同键最多 128 个、全局 4096 个，纯内存。收据的 `cropEvidenceByRow` 按追加顺序排列，不适用项为 null；有任一未核实项时汇总 `cropEvidence` 为 unverified，全部不适用则省略两字段。
+* **有效凭据**：以 MCP 会话、物理库、对话、SHA、原件身份隔离。仅计成功交付且 `fitsLosslessReadFile:true` 的 `iris_crop` 实际切片（含网格和自动分片）、`pixelExact:true` 分页核心区和 §4.0.1 的跨图 1:1 合成图。`iris_crop` 独立图计 `region`，拼图将每项 `packedRegions[].region` 逐一登记；不计 `dst`、标题、间隙或多个框的外接矩形。预热、App 查看、缩放图或失败交付不产生凭据。每个矩形单调计时 15 分钟，同键最多 128 个、全局 4096 个，纯内存。收据的 `cropEvidenceByRow` 按追加顺序排列，不适用项为 null；有任一未核实项时汇总 `cropEvidence` 为 unverified，全部不适用则省略两字段。
 * **来源**：按路径导入或按 SHA/前缀 inspect 并指定新会话时记录来源，纯引用的 `path` 为 `null`。同一来源重复访问更新时间并累加 `seenCount`，不以去重后的 sources 长度代替计数。标题和摘要分别保留至多 160、240 个 Unicode 码点。
 * **明确不记**：不存 Base64 缩略图、不提取 EXIF GPS/设备隐私字段、不在 `observations` 里混入当前任务主观推断。
 
@@ -300,7 +301,7 @@ Antigravity 内置 `read_file` 经实测遵循统一阈值：
    * 每次淘汰前先判断两个预算能否满足；其他受保护的结果阻塞时返回 `CACHE_BUSY`、`retryAfterMs:5000`，本次不删除任何条目。否则从最旧的可淘汰项开始成对移除。数量上限不放宽；若字节上限过小，淘汰全部可移除项后允许前台保留批次本身超出字节上限。预热无此例外，也不得淘汰已有条目。
    * crop 和 pages 整批预留；inspect 逐项预留。每个 JSON-RPC 数组用 `Map<物理库键, Set<绝对路径>>` 保护各库已返回的派生图，空间不足拒绝后项，不扩大入库锁。仅交付前按规范化物理键升序获取各库短锁，同时持有至完成全部摘要复核并用同一新时间戳刷新有效路径，再逆序释放。离线、锁不可用或无法确认的派生结果改报 `OUTPUT_EXPIRED`，保留提交状态。每项复核及重新序列化独立降级，不影响其他结果。
 
-### 3.1 四通道与证据上限
+### 3.1 单张原图的四种阅读方式与证据上限
 
 `single` 看全图，`fold` 找位置，`pages` 连续阅读，`crop` 回原图精读。`layout:"auto"` 只在 single 和 fold 中选择。原图尺寸记作 W×H，短边 S、长边 L，H ≥ W 时长轴为 y，否则为 x。所有区域均为原图未旋转矩阵的 0-based 半开区间。`dst` 和 `u` 只描述派生图位置，不是笔记坐标。
 
@@ -357,18 +358,40 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 
 ### 3.5 前台派生图三阶段渲染
 
-适用于 single、fold、pages、独立切片和拼图。直读原件不预留缓存。以下次数仅计渲染本身，不含路径入库、恢复或 MCP 交付前复核。
+适用于 single、fold、pages、同一原图的独立切片和拼图。多图处理见 §3.6。直读原件不预留缓存。以下次数仅计渲染本身，不含路径入库、恢复或 MCP 交付前复核。
 
 1. **锁内预检**：在可能等待预热前绑定原件身份和 `deleteGen`。获取 `.vault.lock`，检查待删除状态、原件和代数，记录 `cropGen`，检查整批容量及命中，不提前刷新保护时间。全命中时在同一次持锁内刷新并返回，不解码。预检解锁失败则停止，不进入下一阶段。
 2. **锁外渲染**：释放库锁后校验原件、解码、渲染、编码 PNG 并计算摘要。每轮只解码一次，按缺失路径去重，结果暂存在内存；编码失败不发布本轮任何输出。
 3. **锁内复核发布**：再次获取库锁并复核原件、代数及各路径。原件或 `deleteGen` 变化报 `IMAGE_NOT_FOUND`，`cropGen` 变化报 `CACHE_BUSY`，不得用旧结果回填。复用并发写入的有效结果。若此前命中项被淘汰，仅允许一次锁外补渲染并重新复核，再发生则报 `CACHE_BUSY`。预留剩余待写字节后发布，最后刷新保护时间。无竞争时冷批次仅两次短持锁，热批次一次。
+
+### 3.6 多图预览与整图拼排
+
+`iris_sheet` 的画布长边不超过 2000 px，编号从 1 开始。旧版索引缺少像素处理所需字段时，只读验证原件并补足本次请求的图像头信息，不写回索引。
+
+**等大网格**按行排列，边距和格间距均为 8 px。每格留 20 px 标题栏，标出 `#01` 至 `#25` 和原图尺寸。不拉伸图片，不保留整行或整列的空白尾格。即使某格原样放入，整页仍为 `pixelExact:false, maxNoteLevel:"none"`。
+
+| 网格（列×行） | 每格尺寸 | 内容区 | 容量 |
+| --- | --- | --- | --- |
+| `2x2` | 988×988 | 988×968 | 4 |
+| `3x4` | 656×490 | 656×470 | 12 |
+| `4x4` | 490×490 | 490×470 | 16 |
+| `5x5` | 390×390 | 390×370 | 25 |
+
+* 每个 `slots[]` 项给出 `slot`、`ref`、`renderKind` 和 `rendered`。普通图等比缩小或原样居中（`fit`）；长边至少是短边的 3 倍 且长边超过内容区长边时，拆成 2–4 段无标尺小折叠（`fold`）。不支持或无法解码的图保留占位格（`placeholder`、`rendered:false`）。
+* 仅 `4x4` 和 `5x5` 的普通图可复用已启用的 320 px 缩略图（`thumb320`）。同一文件描述符读取并复核单链接、尺寸、摘要、身份和 `thumbGen`；不持缩略图锁、不写入或刷新缩略图。预检冻结策略：未命中按 `fit` 处理，已命中但渲染前失效则从原图重现同一缩略比例。
+
+**整图拼排（`grid:"pack"`）**严格保留阅读顺序，不用紧凑回退跨过独立项。`idMode:"request-v1"` 的 `readId` 为 `#1`、`#2` 等。每张合成图有至少两项，`packedRegions[]` 按项给出 `slot,readId,ref,region,dst`；`region` 是原图全幅。标题依宽度显示编号与尺寸、仅编号或留空。无缩放、无旋转，`pixelExact` 与 `fitsLosslessReadFile` 均为 true，`maxNoteLevel:"verified-1:1"`。解码失败报 `RENDER_FAILED`，不以占位图冒充原件。
+
+不支持像素处理、连同标题无法装入或单独成页的图返回 `standalone:true`、`readId` 和已校验原件的 `blobPath`，不复制、不占切片名额。此时 `pixelExact` 等于原件的 `fitsLosslessReadFile`；长边 ≤2000 px 的 PNG、JPEG、WebP 上限为 `verified-1:1`，更大则为 `overview`，其他格式为 `none`。
+
+**缓存**：受管路径为 `crops/sheet_sh1_<hash16>.png`。布局、原件 SHA 与文件身份、渲染方式或拼排坐标参与键计算，标题和笔记状态不参与。沿用 §3.5 的预检、渲染和发布顺序，但同时固定所有参与原件的身份，锁外按图依次解码，发布前复核全部身份、`deleteGen` 和 `cropGen`。按不同路径一次预留整批 PNG 与校验文件，再发布。全为独立项时也复核原件与代数，不创建 `crops/`。
 
 ---
 
 ## 4. 工具与接口（Antigravity MCP + CLI）
 
 * **Stdio**：`src/mcp-entry.mjs` 无条件启动。`2025-11-25` 拒绝 JSON-RPC 数组，`2025-03-26` 和 `2024-11-05` 保留批处理，未知版本回退至 `2025-03-26`。状态为 `uninitialized → initializing → ready`：单独发送一次 `initialize`，再发无 id 的 `notifications/initialized`。就绪前拒绝工具调用和列表，允许 ping。通知不回包，混合批次仅返回需要响应的项。异步结果按原 id 配对。单对象和旧协议批次均在轮到实际写 stdout 时复核派生路径并刷新保护时间。每次写入等待完成回调，返回 false 还须等 drain；交付日志在写入结算后记录，传输失败记为 TRANSPORT_FAILED。输入 EOF 不提前解除输出错误监听。
-* **错误**：解析错误 `-32700`，非法请求、非法 ID 或握手顺序 `-32600`，未知方法 `-32601`，未知工具或参数错误 `-32602`；执行失败用 `isError:true` 和结构化错误文本。五个模型工具的对象参数声明 `additionalProperties: false`，与运行时一致，拒绝未声明字段。
+* **错误**：解析错误 `-32700`，非法请求、非法 ID 或握手顺序 `-32600`，未知方法 `-32601`，未知工具或参数错误 `-32602`；执行失败用 `isError:true` 和结构化错误文本。六个模型工具的对象参数声明 `additionalProperties: false`，与运行时一致，拒绝未声明字段。
 * **提交异常**：解锁失败保留业务结果或原始错误，附 `lockReleased:false, lockRecovery:"offline-lock-recovery", retryable:false`，不覆盖索引恢复要求。若恢复后解锁失败，后续读取再出错时也保留这些字段及 `lockError`。已发布原件但笔记未提交时披露 `blobPublished:true, noteCommitted:false, pendingRecovery:true, retryable:false`。清理意图失败不改变已提交事实。
 * **离线标记**：批内先检查 `lockReleased:false`，再区分普通结果、工具错误和 `-32602`。后续同库操作直接报告 `LOCK_RECOVERY_REQUIRED`，其他库继续处理。即使 `iris_index` 退到最小摘要也须保留 `lockReleased/lockRecovery/retryable`。
 * **动态失败**：确定性布局、解码准入和配额先预检。路径已入库而渲染失败时，CLI/MCP 保留 `sha256, archiveCommitted:true, deduplicated, renderCompleted:false`。先处理 `lockReleased:false` 的离线恢复，再处理索引等恢复要求。`pendingRecovery:true` 或 `retryable:false` 禁止自动重试。`CACHE_BUSY`、`OUTPUT_EXPIRED`、`RENDER_FAILED` 仅在可重试且有 `retryBy:"sha256"` 时，才用返回的 SHA 重试渲染，不重提原路径；遵守 `retryAfterMs`（仅近期保护时 `CACHE_BUSY` 带 `retryAfterMs:5000`）。
@@ -395,6 +418,7 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 | `iris_crop` | `crop <ref>` | 按原图坐标框数组或 `grid` 进行 1:1 裁切，默认拼图，可用 `--no-pack` 逐片输出 |
 | `iris_note` | `note <ref>` | 读取、更新 AI 元信息（`aiTitle`/`summary`/`tags`）或追加分级结构化 `observations` |
 | `iris_index` | `index` | 共享索引筛选；MCP 提供极简目录、时间范围、观察正文搜索、游标和独立统计；CLI 保留原完整输出 |
+| `iris_sheet` | `sheet [--refs r1,r2,...] [--grid auto]` | 浏览筛选结果或并排比较已有引用，按等大网格预览或跨图 1:1 拼排 |
 | *(CLI / App health)* | `verify` | 离线校验所有 `blobs/` 的 SHA-256、所有 `notes/*.json` 契约合法性与 `index.json` 镜像一致性 |
 | *(CLI 专用)* | `rebuild-index [--repair-links]` | 从权威 `notes/*.json` 与 `blobs/` 重建 `index.json`（修复索引丢失/中断）；仅显式加选项才修复硬链接 |
 
@@ -430,9 +454,22 @@ O 为**原图像素**，必须小于 L。竖图分栏 C1…，横图分行 R1…
 5. 续页传 `cursor`（上一页的 `nextCursor`），只可另传 `vaultDir`、`toolSummary` 和新的 `limit`（省略则沿用上页），不得改查其他库或重传筛选。游标单向、一次有效，每页换发新游标，`nextCursor:null` 表示结束。
 6. 进程内快照最多 5 份、总预算 32 MiB，按最近最少使用淘汰。行数据独立分配，不引用共享 Buffer 池；按整块底层 `ArrayBuffer` 容量记账，另预留行对象、查询和待返回片段开销。单份超出预算报 `SNAPSHOT_TOO_LARGE`，须缩小查询范围。`deleteGen` 变化、游标已消费、快照空闲 10 分钟、被淘汰或进程重启后报 `CURSOR_EXPIRED`，须显式重新查询，不自动从头输出。
 
+### 4.0.1 `iris_sheet`
+
+**输入**：`grid` 可选 `auto`（默认）、`2x2`、`3x4`、`4x4`、`5x5` 或 `pack`。固定网格的默认数量与上限均为格数。`auto` 和 `pack` 默认 12、上限 25；`auto` 按实际非空页选择最小可容纳的网格，12 张对应 `3x4`。超过容量报参数错误，不拆成多次请求。
+
+* **指定引用**：`refs` 为 1–25 个本库已有的 SHA 或唯一前缀（8–64 位十六进制），保留重复和顺序。只查索引，不接受路径、不自动入库；引用歧义报参数错误，未找到报 `IMAGE_NOT_FOUND`。与筛选项、`limit`、`cursor` 互斥。
+* **筛选浏览**：省略 `refs`。复用 §4.0 的 `query,project,tag,client,conversationId,noteStatus,since,until,sortBy,includeObservations`，可传正整数 `limit`。不接受 `stats` 或 `fields`，不生成观察片段。深搜沿用每次 128 份笔记、4 MiB、100 ms 软时间预算。深搜未完时只报累计 `scanned` 和非零的 `skipped`，末页才报 `matched`；空页不取渲染锁、不生成 PNG，仍须检查 `nextCursor`。
+* **续页**：传 `cursor`，可另传 `grid,limit,vaultDir,toolSummary`。`grid` 和 `limit` 都省略时沿用上页设置；显式传 `grid` 而省略 `limit` 时采用该网格默认数量。快照与 `iris_index` 隔离，绑定同一物理库和 `deleteGen`，最多 5 份、共 32 MiB，空闲 10 分钟失效。游标在等待解锁前独占，渲染成功后换发，失败释放；并发重复、已用、过期或删除代数变化返回 `CURSOR_EXPIRED`。
+* **CLI**：`sheet --refs r1,r2,...` 或省略 `--refs` 后按 `--query`、`--project`、`--tag`、`--client`、`--conversation-id`、`--status`、`--since`、`--until`、`--sort-by`、`--include-observations`、`--limit` 浏览。两者都接受 `--grid` 和 `--vault`。无 `--cursor`，浏览只报 `hasMore`，不返回进程内游标。
+
+**回执**：`mode` 为 `refs` 或 `browse`，`count` 按本页原图出现次数计，非 `sheets.length`。MCP 浏览返回 `nextCursor`，为 null 才结束。单页 8000 UTF-8 字节不足时，依次省略标题（`titlesOmitted`）、改用库相对路径（`relativeToVault:true`、`cropsDir:"crops"` 加 `file`，独立项为相对 `blobPath`）、省略日期、尺寸、笔记状态、原因和有编号的 `dst`（`detailsOmitted`）。保留唯一 `ref`，优先保留极窄无编号项的 `dst`。仍超限时可省略其余 `dst` 并精简外层字段（`truncated:true`），保留各输出、分页和恢复状态。
+
+**交付**：缓存检查只复核受管 `outputPath`，不把 `blobPath` 当作切片。缺失输出报 `OUTPUT_EXPIRED`，不附单图 `retryBy:"sha256"`。不计消费、不写 `conversation-history.json`。仅在 MCP 确认成功且无需恢复、删除代数未变时，对 `pack` 中非独立、`pixelExact:true` 且 `fitsLosslessReadFile:true` 的图逐一复核原件身份，按 SHA 去重登记全幅覆盖。对话只认宿主 `_meta["antigravity.google/conversation_id"]`，不取筛选字段。等大网格和独立项不产生凭据。操作日志用 `event:"sheet"`、`strategy:"sheet"` 和 `source:"mcp"` 或 `"cli"`，只按受管输出判断缓存命中，不记录图片引用、标题或路径。
+
 ### 4.1 MCP Apps
 
-仅 `2025-11-25` 且 `capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes` 含 `text/html;profile=mcp-app` 时提供资源和以下 15 个 `visibility:["app"]` 工具（合计 20 个）。其他客户端只能列出和调用 5 个模型工具。资源只有 `ui://iris/app.html`，通过 `resources/read` 读取打包 HTML。仅额外声明 `com.google.antigravity/ui` 时为 open 添加辅栏、全页两个入口。
+仅 `2025-11-25` 且 `capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes` 含 `text/html;profile=mcp-app` 时提供资源和以下 15 个 `visibility:["app"]` 工具（合计 21 个）。其他客户端只能列出和调用 6 个模型工具。资源只有 `ui://iris/app.html`，通过 `resources/read` 读取打包 HTML。仅额外声明 `com.google.antigravity/ui` 时为 open 添加辅栏、全页两个入口。
 
 App 工具都使用 `iris_app_` 前缀。参数不继承模型工具的路径、资料库或会话选项；只有 consumption、settings 允许传递 vaultDir。除 open 外可带正整数 `vaultEpoch` 保护身份，prewarm 和 manage 必填。成功结果是 `{content:[],structuredContent:{ok:true,data}}`，可额外携带结果 `_meta`；业务失败为 `isError:true`、`structuredContent.ok:false` 和 `structuredContent.error.code`。所有工具原样回传合法 JSON-RPC id。list、detail、logs、health、consumption 和删除预览的响应上限为 256 KiB，image 为 768 KiB，均含外壳。治理写入、上传、设置与定位回执不因长 id 隐藏已完成操作。
 
@@ -549,7 +586,7 @@ App 图像读取、旧元数据探测及预热共用一个按需启动的 Worker
 
 **确认与收据。** 等待异步解锁完成后，一次性消费令牌；匹配令牌尝试失败也不可重用。无效、过期或记录变化分别报 `DELETE_TOKEN_INVALID`、`DELETE_TOKEN_EXPIRED`、`DELETE_CONFLICT`。撤销该 SHA 的纯预热，检查前台工作和上传；依次持配置锁（`adopt:false`，不采纳首次选库结果） → `.vault.lock` → 同步尝试 `thumbs/.cache.lock`，持锁期间不 await。复查物理库、持久化 epoch、任务、上传、原件身份与内容、noteRev、索引投影及目录、分片、叶节点。拒绝链接、特殊节点和多硬链接文件（`UNSAFE_VAULT_ENTRY`）。
 
-明确删除记录时，目标 SHA 的受管缓存及摘要不按文件年龄过滤；日常清理和 LRU 淘汰的近期保护策略不变。删除绝不豁免 P0 前台工作、活动上传、待提交、上传状态不明或文件安全检查。成功收据含 `{ok:true,action:"confirmDelete",sha256,deleteGen,deleteCommitted,indexUpdated,noteRemoved,cacheCleared,pendingRecovery,retryable}`。`deleteGen` 为本次在库锁内持久递增后的值；递增后即便后续失败也保留，不能据此推断删除成功，须以 `deleteCommitted` 为准。部分完成时保留恢复和锁状态，即使 RPC id 超长也不截掉提交事实；`deleteCommitted:true` 后不得重删，若 `pendingRecovery:true` 则离线执行 `rebuild-index`。
+明确删除记录时，目标 SHA 的受管缓存、全部多图拼图缓存及其摘要不按文件年龄过滤；日常清理和 LRU 淘汰的近期保护策略不变。删除绝不豁免 P0 前台工作、活动上传、待提交、上传状态不明或文件安全检查。成功收据含 `{ok:true,action:"confirmDelete",sha256,deleteGen,deleteCommitted,indexUpdated,noteRemoved,cacheCleared,pendingRecovery,retryable}`。`deleteGen` 为本次在库锁内持久递增后的值；递增后即便后续失败也保留，不能据此推断删除成功，须以 `deleteCommitted` 为准。部分完成时保留恢复和锁状态，即使 RPC id 超长也不截掉提交事实；`deleteCommitted:true` 后不得重删，若 `pendingRecovery:true` 则离线执行 `rebuild-index`。
 
 治理日志只使用 `alias.set`、`metadata.patch`、`cache.clear`、`history.clear`、`record.delete`，来源为 `app`；除公共事件字段外仅按事件允许可信短 ref 和字节数。`history.clear`（「清理已发历史」）不含 ref、字节数、清空范围或计数。无预览日志，不记录令牌、路径、会话 ID、标题、标签、别名、来源明细、正文或原始错误消息。
 
@@ -581,7 +618,7 @@ App 图像读取、旧元数据探测及预热共用一个按需启动的 Worker
 * 单文件：`npm run build:app` 从 `app/app.mjs`、`app/style.css` 及 HTML 模板生成 `assets/app.html`。仅一个内联脚本和一个内联样式，SVG 图标内联，无外部 URL、CDN、远程字体、CSS `@import`、source map、`localStorage` 或 `IndexedDB`。保留 CSP、来源和内联检查。主题从初始 hostContext 及 `onhostcontextchanged` 更新，仅接收宿主配色和 `--font-sans`，缺省使用明暗回退。
 * **自有代码压缩**：构建时把静态 `t("…")`、`msg("…")`、间接引用的 `key("…")`、错误回退文案和错误码映射编译为双语表的整数索引；源码仍使用可读中文。保留动态字符串查表、`msg` 延迟求值、`WeakMap` 绑定刷新与占位符替换，不翻译用户标题、路径或笔记。只移除 HTML 外壳和健康页静态模板中安全的标签间缩进，保留文字间距及 SVG 属性。CSS 仅缩短内部自定义属性名，排除 `--color-*`、`--font-*` 和 JS 读写的属性（如 `--room`），校验 `var()` 引用。
 * **构建时裁剪**：esbuild 插件仅在打包浏览器 App 时转换锁定的依赖源码，不改写磁盘上的 `node_modules/`、依赖版本或服务端协议。核对 ext-apps 实际导出的 `LATEST_PROTOCOL_VERSION` 为 `2026-01-26`，仅移除 117 处纯字符串字面量 `.describe()`。将 MCP client 未使用的 `buildSchemas2026`（`2026-07-28`）及 Zod v4 两个模块中的 JSON Schema 转换器替换为调用时抛错的桩，保留运行时校验、Standard Schema 校验和 `aggregateChecks`。协议、导出、函数结构或转换命中数不符时构建失败。压缩时去除 `debugger` 和无用的 `console.debug/log/warn` 调用，保留错误日志。
-* **体积预算**：按最终 HTML 的 UTF-8 字节数计，v0.5.3 的 `npm test` 发布回归上限为 **≤ 436 KiB（446,464 B）**，并要求 `Other vendor: 0 B`。本版 `assets/app.html` 为 438,608 B（428.33 KiB）。通用构建门槛不变：从 480 KiB（491,520 B）起警告，超过 512 KiB（524,288 B）失败。`npm run build:app -- --check` 只在内存中构建，要求逐字节相同且严格 `< 480 KiB`，不改写产物或另存分析文件。
+* **体积预算**：按最终 HTML 的 UTF-8 字节数计，v0.5.4 的 `npm test` 发布回归上限为 **≤ 436 KiB（446,464 B）**，并要求 `Other vendor: 0 B`。本版 `assets/app.html` 为 438,608 B（428.33 KiB）。通用构建门槛不变：从 480 KiB（491,520 B）起警告，超过 512 KiB（524,288 B）失败。`npm run build:app -- --check` 只在内存中构建，要求逐字节相同且严格 `< 480 KiB`，不改写产物或另存分析文件。
 * **字节归因**：从 esbuild `metafile.outputs[*].inputs[*].bytesInOutput` 汇总 App JS、Shared JS、MCP Apps SDK、Zod、Other vendor、App CSS；加上打包器开销（输出减输入贡献）、HTML 外壳（除占位符）与内联转换差额，合计必须等于最终文件长度。另列 JS 前 5 与 CSS 前 3 个输入，按贡献字节降序、同值按仓库相对路径升序，统一用 `/`，不含时间戳或绝对路径。Ubuntu Node 22 的 CI 步骤复用同一次检查输出生成摘要。
 * **验证范围**：`npm test` 按文件名排序枚举 `test/*.test.mjs`，清除继承的 `AGY_IRIS_*` 后交给当前 Node 的 `--test`。CI 缺少历史升级所需的 Git 提交对象必须失败；仅本地非 Git 源码导出允许降级。离线 Edge 测试需另行运行 `test/browser/delete-governance.mjs`、`test/browser/edge-gallery.mjs` 和 `test/browser/edge-pointer.mjs`，通过模拟宿主检查实际交付的 `assets/app.html`。其中图库脚本须在无 HTTP 请求、无浏览器存储的条件下验证历史原位切换、按图合并与整图再次加入，辅栏清空本对话、健康页清空全部的请求、回执及日志，模型视角提示与选区定位，引导、显示设置的键盘焦点及英文日志表格宽度。
 * 热升级：每次非过期的成功 open 在同会话提前返回之前比较 server version 与编译时 IRIS_APP_VERSION；缺失、非字符串或不相等均展示可关闭的双语重启提示，按版本对在内存记住关闭状态。通信失败不视为版本不匹配。仅在 `capabilities.settings === true` 时显示 ⚙ 并调用设置工具。旧服务缺少引导字段时不自动弹窗；拒绝 `includeHistory` 时不影响待发送队列。
@@ -620,7 +657,7 @@ App 图像读取、旧元数据探测及预热共用一个按需启动的 Worker
 * IntersectionObserver 仅派发可见卡片；页面隐藏、打开查看器或切页时取消防抖，并传 AbortSignal 到 SDK 取消列表和缩略图。恢复可见后，仅对未完成的查询从最后确认的游标续查。服务端按会话内精确 requestId 处理 `notifications/cancelled`，撤销旧列表、笔记扫描、未启动的图片读取和冷解码；共享任务仅在最后一位订阅者取消时撤回，已启动的解码不强杀，丢弃迟到结果。卡片 Blob URL 缓存上限 64 MiB，离屏、淘汰和销毁主动 revoke。查看器与局部弹窗独立持有 URL，关闭时释放。
 * 列表和详情提供 `pixelOpsSupported`、`browserPreviewEligible`（保留 `nativePreviewEligible`）。旧 v1 列表缺少判据时前者可为 null，交给工作线程补探测。若 IMAGE_UNSUPPORTED 回传已核验的交错 PNG 格式和回退资格，卡片自动改读 original 一次。常规图片取 thumb / preview；符合浏览器回退预算的原件按分片校验 offset、总长、身份和 MIME 后组装 Blob。GIF 卡片须显式点击加载动画。无法预览仍可复制原图路径及定位文件。
 * 辅栏「打开原图」仅使用 detail 返回的 blobUri，经 [Antigravity 文件视图扩展](https://antigravity.google/docs/mcp-apps/) 调用 `app.request`，参数为 `{tabType:"fileView",uri:blobUri}`。使用轻量 Standard Schema 校验响应；不支持时处理 -32601，提示改用系统文件管理器。全页不显示该入口。
-* 全页首次进入「健康与日志」才请求 summary 和最近 100 条日志；summary 与 logs 强制 `adopt:false` 保持严格零写入，summary 单次遍历同步回报 `cropsBytes` 与 `cropSlots`（`used/limit/protected/graceMs`，按受管普通 PNG 文件及 `< 5000 ms` 保护窗统计）。操作日志严格白名单新增 4 个零隐私可选字段：`ref`（可信 8 位小写十六进制摘要）、`source`（`mcp|cli|app|prewarm`）、`cached`（布尔，直读原件省略）、`strategy`（`single|fold|pages|crop`）；事件及结果筛选作用于已加载页，续取沿用服务端游标。App 手动 `iris_app_health({mode:"verify"})` 改为严格零写入的一致性审计（保留进程内互斥与审计前后物理库身份/epoch/索引/锁状态复核，漂移或并发变更返回 `VAULT_CHANGED`/`VERIFY_BUSY`，不创建配置锁、校验租约或 `.vault.lock`；CLI `verify` 同样不创建锁）；关闭再打开不重启校验，成功、警告与失败分开显示。
+* 全页首次进入「健康与日志」才请求 summary 和最近 100 条日志；summary 与 logs 强制 `adopt:false` 保持严格零写入，summary 单次遍历同步回报 `cropsBytes` 与 `cropSlots`（`used/limit/protected/graceMs`，按受管普通 PNG 文件及 `< 5000 ms` 保护窗统计）。操作日志严格白名单新增 4 个零隐私可选字段：`ref`（可信 8 位小写十六进制摘要）、`source`（`mcp|cli|app|prewarm`）、`cached`（布尔，直读原件省略）、`strategy`（`single|fold|pages|crop|sheet`）；事件及结果筛选作用于已加载页，续取沿用服务端游标。App 手动 `iris_app_health({mode:"verify"})` 改为严格零写入的一致性审计（保留进程内互斥与审计前后物理库身份/epoch/索引/锁状态复核，漂移或并发变更返回 `VAULT_CHANGED`/`VERIFY_BUSY`，不创建配置锁、校验租约或 `.vault.lock`；CLI `verify` 同样不创建锁）；关闭再打开不重启校验，成功、警告与失败分开显示。
 
 ### 4.3 画布、观察与选区
 
@@ -684,12 +721,12 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 
 ### 4.5 已发历史、消费水印与静默整理
 
-* **已发历史**：记录模型工具的成功交付，不是上传列表、输入框 ACK 或宿主聊天记录。服务进程先记消费水印，再尽力将已发指针写入本地库，重启后仍可查看。每次交付按物理库合并写入，等待本进程解锁后尝试获取库锁（超时 50 ms），锁内重验待删除状态、`deleteGen`、原件身份与清空代数。写入失败不撤销已交付结果或消费水印，未落盘记录只能在当前进程内暂存。
+* **已发历史**：记录计入消费的模型工具成功交付，不是上传列表、输入框 ACK 或宿主聊天记录。服务进程先记消费水印，再尽力将已发指针写入本地库，重启后仍可查看。每次交付按物理库合并写入，等待本进程解锁后尝试获取库锁（超时 50 ms），锁内重验待删除状态、`deleteGen`、原件身份与清空代数。写入失败不撤销已交付结果或消费水印，未落盘记录只能在当前进程内暂存。
 * **清空与在途交付**：模型调用记录当时的有效清空代数，即 `max(clearAllEpoch, 本对话 clearEpoch)`。清空本对话更新其单独标记，清空全部则更新全局代数并移除单独标记。旧代交付不再追加历史，当前进程还用清空时的启动序号隐藏旧记录；迟到的成功交付仍可计入队列消费。磁盘历史不恢复消费水印、待发草稿或切片凭据。
 * **历史查询**：`iris_app_consumption({items:[],includeHistory:true})` 按物理库和宿主会话只读查询。以有效磁盘映射为准，仅合并尚未落盘、原件身份仍有效且未被清空代数排除的内存记录；不从内存恢复已落盘后被清空或淘汰的项。文件内容损坏时回退到当前进程内的有效历史，不覆盖损坏文件。按完整 SHA 和区域键保留最新一项，按 `consumedAt` 降序最多取 64 项，再由前端按图合并。
 * 有效会话无记录时返回 `history:[]`；未启用或会话无效时省略该字段。每行含 `sha256,region,consumedAt`（毫秒时间戳）及当前索引中的展示信息，包括标题、至多三个原名、尺寸、格式和预览资格，不返回原件路径。跳过索引缺失的图片；与 `checkRecords:true` 并用时共享只读索引快照及删除代数复核。展开、消费整理后及主动刷新时可重查历史，切换会话或删除时丢弃失效结果。
-* 每次启动生成 UUID epoch，进程内使用单调序号。在模型工具执行前分配 startedSeq，按物理库键、会话 ID、完整 SHA、区域键索引。有效会话取自 `params._meta["antigravity.google/conversation_id"]`；只有该字段缺失且工具本身接受有效 conversationId 时才回退。缺失或无效时不记录。水印不写入 Vault 或日志，不改变任何磁盘格式；最多 4096 条 LRU，自交付起 45 分钟过期，查询不延长有效期。
-* 仅在 OutputBatch 复核、stdout 写回调及必要的 drain 全部成功后提交。inspect 逐项计成功 SHA，overview 计整图，crop 只计用户 boxes 经原图截断取整后的各框，不计自动分片或 grid。失败、过期、需恢复、传输失败、note、index 和所有 App 调用均不记消费。倒序完成只保留较大的 startedSeq。 `OutputBatch` 的待复核输出和消费请求都绑定渲染前的 `deleteGen`；交付前复核缓存时及交付确认时再次核对待删除状态与代数。旧代交付不得刷新缓存、补记消费或补记切片证据。
+* 每次启动生成 UUID epoch，进程内使用单调序号。在可能计入消费的模型工具执行前分配 startedSeq，按物理库键、会话 ID、完整 SHA、区域键索引。有效会话取自 `params._meta["antigravity.google/conversation_id"]`；只有该字段缺失且工具本身接受有效 conversationId 时才回退。缺失或无效时不记录。水印不写入 Vault 或日志，不改变任何磁盘格式；最多 4096 条 LRU，自交付起 45 分钟过期，查询不延长有效期。
+* 仅在 OutputBatch 复核、stdout 写回调及必要的 drain 全部成功后提交。inspect 逐项计成功 SHA，overview 计整图，crop 只计用户 boxes 经原图截断取整后的各框，不计自动分片或 grid。失败、过期、需恢复、传输失败、note、index、sheet 和所有 App 调用均不记消费。倒序完成只保留较大的 startedSeq。 `OutputBatch` 的待复核输出和消费请求都绑定渲染前的 `deleteGen`；交付前复核缓存时及交付确认时再次核对待删除状态与代数。旧代交付不得刷新缓存、补记消费或补记切片证据。
 * 查询只认有效宿主会话；无会话返回 epoch:null、seq:0 和同长全 null 数组。响应 `_meta` 携带实际会话 ID 及 `agy-iris/vault`（物理库键的 SHA-256，不返回路径）。先核对宿主会话并提交上下文，只有收到成功 ACK 后，才以独立的空数组查询为新实例采样 attachedSeq、serverEpoch 和库标识。基线覆盖采样前已开始的所有调用。若采样失败则保留未绑定项、允许重试；切换对话或替换实例后丢弃旧响应。增删其他项不重置基线。
 * 添加、重新提交前检查旧项。重复或满队列添加若在等待期间遇到同键手动移除，旧请求失效；静默消费不影响主动重选。轮询、预检和主动检查按会话 ID、generation 与待查实例集合共享在途非空查询，成功或失败即释放。
 * 仅当图库投递区可见且队列非空时每 4 秒轮询，失败退避至最多 60 秒。focus、恢复可见、宿主上下文变化及从详情返回时主动检查。详情中暂停轮询，不影响主动加入图片所需的提交前检查和 ACK 后采样。
@@ -700,8 +737,8 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 ## 5. 部署与迁移
 
 1. 规范化物理目标，Windows 统一小写。拒绝与配置目录、已保存或实际生效的资料库相交的目标，未作首次选择时也保护旧库路径。目标父目录独占创建 `.agy-iris-deploy-<SHA256(目标键)>.lock/`，用 UUID 核验所有权；覆盖检查、备份、替换、回滚与清理，不按时间或 PID 抢锁。
-2. 同卷 staging 按清单只复制运行模块（含 `src/pill-source.mjs`、`src/timestamp.mjs`、`src/governance.mjs`、`src/conversation-aliases.mjs`、`src/conversation-history.mjs`、`src/crop-evidence.mjs`、`src/verified-scope.mjs`、`src/cache-maintenance.mjs`、`src/canvas-pack.mjs`）、插件配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证五工具、旧批次与拒绝 App 访问，App 握手验证 5+15、`iris_app_manage` 仅 App 可见、`agy-iris/governance` 五项能力均为 1（含 `historyClear`）、入口、预热与预热终态能力（`agy-iris/prewarm` 与 `agy-iris/prewarm-result`）、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.5.3",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3、v0.4.4、v0.4.5、v0.4.6（`bcd4a72`）、v0.4.7（`a50d89c`）、v0.4.8（`f1d1c8a`）、v0.5.0（`388657c`，含 `src/canvas-pack.mjs`）、v0.5.1（`6a71f77`，沿用 v0.5.0 的运行模块集）、v0.5.2（`c702ec2`，新增 `src/conversation-history.mjs`）按各自旧文件集核验，允许原位或替换升级。升级前各历史版本均不含 `src/verified-scope.mjs`；升级后该模块与当前源码逐字节一致。v0.5.2 → v0.5.3 的升级测试须覆盖历史写入器创建的真实 Vault v1、治理后校验与重建、升级回滚重试及中断恢复。
-3. 受管文件缺失可补齐。拒绝绝对/逃逸/重复路径、大小写冲突、损坏清单、本地修改和清单外文件。递归拒绝链接、源码 checkout、资料库（含 `.pending/`、`.iris-generations.json`、`conversation-aliases.json` 或 `conversation-history.json`）和锁。无清单的非空目录仅迁移合法 v0.1.2；在插件扫描目录同级 `.agy-iris-backups/` 完整备份并核对文件和目录，永久保留并返回 `backupPath`，不从旧目标推导所有权。
+2. 同卷 staging 按清单只复制运行模块（含 `src/pill-source.mjs`、`src/timestamp.mjs`、`src/governance.mjs`、`src/conversation-aliases.mjs`、`src/conversation-history.mjs`、`src/crop-evidence.mjs`、`src/verified-scope.mjs`、`src/cache-maintenance.mjs`、`src/canvas-pack.mjs`、`src/sheet.mjs`）、插件配置、规则、logo、App HTML 和两个生产包。隔离子进程核对版本，解码固定 2×1 JPEG/PNG 并比对尺寸和 RGBA，再修改 PNG 像素、编码、回读校验。另运行 CLI `--help`，普通客户端握手验证六个模型工具、旧批次与拒绝 App 访问，App 握手验证 6+15、`iris_app_manage` 仅 App 可见、`agy-iris/governance` 五项能力均为 1（含 `historyClear`）、入口、预热与预热终态能力（`agy-iris/prewarm` 与 `agy-iris/prewarm-result`）、资源 MIME 和 HTML 摘要。通过后生成 `.agy-iris-manifest.json`：`{schemaVersion:1,plugin:"agy-iris",version:"0.5.4",files:{...}}`。files 是规范 POSIX 相对路径到 SHA-256 的映射，覆盖依赖，不含清单自身。已有合法清单的 v0.1.3、v0.2.0–v0.2.5、v0.3.0–v0.3.2、v0.4.0–v0.4.8 和 v0.5.0–v0.5.3 按各自旧文件集核验，允许原位或替换升级。v0.5.3（`1dcc75d`）已有 `src/verified-scope.mjs`，尚无 `src/sheet.mjs`。升级测试使用历史写入器创建的 Vault v1，核对新增工具可用、原有 5 个模型和 15 个 App 工具的输入 schema 不变，并覆盖治理后校验与重建、升级回滚重试及中断恢复。
+3. 受管文件缺失可补齐。拒绝绝对/逃逸/重复路径、大小写冲突、损坏清单、本地修改和清单外文件。递归拒绝链接、源码 checkout、资料库（含 `.pending/`、`.iris-generations.json`、`conversation-aliases.json` 或 `conversation-history.json`）和锁。无清单的非空目录仅迁移合法 v0.1.2（按旧版 5 个模型工具核验）；在插件扫描目录同级 `.agy-iris-backups/` 完整备份并核对文件和目录，永久保留并返回 `backupPath`，不从旧目标推导所有权。
 
 ### 5.1 双重命名事务
 
@@ -736,10 +773,10 @@ iris_crop boxes=[{"x":${x},"y":${y},"w":${w},"h":${h}}]
 
 其他组合、阶段矛盾、目录被第三方占用、清单不可信或暂存区被改动均报 `conflict` 或 `invalid`，保留现场人工核对。原位事务沿用相同诊断名称，`partial` 表示部分同步。永久迁移备份不随暂存清理。
 
-## 6. v0.5.3 明确不做什么
+## 6. v0.5.4 明确不做什么
 
-* **不做**自动修复意外硬链接、通过检索恢复写入、抢占残留锁或重放部署事务。保持 Vault v1，不新增工具或持久化图库选择。
+* **不做**自动修复意外硬链接、通过检索恢复写入、抢占残留锁或重放部署事务。保持 Vault v1，不持久化图库选择，不自动拼排辅栏队列。
 
-* **不做**模型或 CLI 删除工具、自动删除或删除重放、只删某一对话关联、宿主对话改名、宿主私有接口接入及客户端注入。治理能力不改变模型的 5 个工具边界。
+* **不做**模型或 CLI 删除工具、自动删除或删除重放、只删某一对话关联、宿主对话改名、宿主私有接口接入及客户端注入。治理能力不改变模型的 6 个工具边界。
 * **不做**原生目录选择器、缓存配额滑杆、聊天气泡缩略图替换或下载链接。
 * **不做**后台守护进程、后台剪贴板监听、每步阻塞 Hook、自定义 Agent、云端同步或外部 OCR/模型计费调用。

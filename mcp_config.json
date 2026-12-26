@@ -20,6 +20,9 @@
         },
         "iris_index": {
           "eager": true
+        },
+        "iris_sheet": {
+          "eager": true
         }
       }
     }

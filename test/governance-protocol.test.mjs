@@ -115,15 +115,15 @@ function checkError({ result }, code, details = {}) {
   assert.deepEqual(result, { content: [], isError: true, structuredContent: { ok: false, error: { ...details, code } } });
 }
 
-test("manage is visible only to negotiated Apps, never part of the five model tools", async t => {
+test("manage is visible only to negotiated Apps, never part of the six model tools", async t => {
   const { session, home } = fixture(t);
-  const models = ["iris_inspect", "iris_overview", "iris_crop", "iris_note", "iris_index"];
+  const models = ["iris_inspect", "iris_overview", "iris_crop", "iris_note", "iris_index", "iris_sheet"];
   const ordinary = session(undefined, false);
   assert.deepEqual(ordinary.tools, MODEL_TOOLS);
   assert.deepEqual(ordinary.tools.map(t => t.name), models);
   assert.equal((await ordinary.manage(cache)).error.code, -32602);
   const { app, tools, manage } = session();
-  assert.equal(tools.length, 20);
+  assert.equal(tools.length, 21);
   assert.deepEqual(tools.filter(t => !t._meta?.ui).map(t => t.name), models);
   assert.equal(APP_TOOLS.length, 15);
   assert.equal(APP_TOOLS[0].name, "iris_app_open");

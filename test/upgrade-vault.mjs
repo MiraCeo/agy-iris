@@ -26,8 +26,10 @@ export const release048Rev = "f1d1c8a846368be21e9f29c460d9fefedb12c943";
 export const release050Rev = "388657c42ece691e9e8d5adae604ac2472d5d7df";
 export const release051Rev = "6a71f77ba35d5f6823c2eeb464f8367bcf8caa80";
 export const release052Rev = "c702ec2055ee4d291ac17a949d21ec46a6e4d8a1";
+export const release053Rev = "1dcc75d503daf81305d1f30d54f09a25a3526502";
 export const release050Files = [...release041Files, "src/canvas-pack.mjs"];
 export const release052Files = [...release050Files, "src/conversation-history.mjs"];
+export const release053Files = [...release052Files, "src/verified-scope.mjs"];
 export const upgradeCases = [
   { version: "0.3.2", rev: release032Rev, load: release032 },
   { version: "0.4.2", rev: release042Rev, load: (t, tmp, vault, options) =>
@@ -50,6 +52,8 @@ export const upgradeCases = [
     historicalInstaller(t, tmp, vault, release051Rev, release050Files, options) },
   { version: "0.5.2", rev: release052Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release052Rev, release052Files, options) },
+  { version: "0.5.3", rev: release053Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release053Rev, release053Files, options) },
 ];
 
 const read = file => fs.readFileSync(file);
@@ -79,12 +83,16 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     assert.equal(JSON.parse(read(path.join(source, "package.json"))).version, previous);
     Writer = (await import(pathToFileURL(path.join(source, "src/vault.mjs")))).IrisVault;
     assert.notEqual(Writer, IrisVault);
-    if (rev === release052Rev) {
+    assert.equal(JSON.parse(read(path.join(source, "mcp_config.json"))).mcpServers.iris.tools.iris_sheet, undefined);
+    if (rev === release052Rev || rev === release053Rev) {
       // Compare the actual shipped schemas, including nested descriptions, independently of tool copy.
       const server = await import(pathToFileURL(path.join(source, "src/mcp-server.mjs")));
       const router = await import(pathToFileURL(path.join(source, "src/app-router.mjs")));
       const inputs = tools => tools.map(({ name, inputSchema }) => ({ name, inputSchema }));
-      assert.deepEqual(inputs(MODEL_TOOLS), inputs(server.MODEL_TOOLS));
+      assert.equal(server.MODEL_TOOLS.length, 5);
+      assert.equal(server.MODEL_TOOLS.some(t => t.name === "iris_sheet"), false);
+      assert.equal(router.APP_TOOLS.length, 15);
+      assert.deepEqual(inputs(MODEL_TOOLS.filter(t => t.name !== "iris_sheet")), inputs(server.MODEL_TOOLS));
       assert.deepEqual(inputs(APP_TOOLS), inputs(router.APP_TOOLS));
     }
     t.diagnostic(`Created the fixture using ${rev.slice(0, 7)}'s IrisVault`);
@@ -121,6 +129,9 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
   } });
   run({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const { tools } = run({ jsonrpc: "2.0", method: "tools/list", id: ++id }).result;
+  assert.equal(tools.length, 21);
+  assert.equal(tools.filter(t => t.name === "iris_sheet" && !t._meta?.ui).length, 1);
   const rpc = (name, args, options) => run({ jsonrpc: "2.0", method: "tools/call", id: ++id,
     params: { name: "iris_" + name, arguments: args, _meta: { [conversationField]: conversationId } } }, options);
   const app = async (name, args = {}) => {
@@ -131,7 +142,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.5.3");
+  assert.equal(version, "0.5.4");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });
@@ -193,12 +204,33 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
   }
   const cache = await manage("clearCache", { target: "both" });
   assert.ok(!cache.partial && cache.crops.cleared === 1 && cache.thumbs.cleared === 1);
+  // Render the original writer's records without re-ingestion or an index rebuild.
+  const refs = [untouched.sha256, remove.sha256];
+  const outputs = [];
+  for (const grid of ["2x2", "pack"]) {
+    const delivery = await rpc("sheet", { refs, grid }, { deferBatch: true });
+    const { result } = delivery.finish();
+    assert.equal(result.isError, false);
+    const { sheets: [sheet] } = JSON.parse(result.content[0].text);
+    assert.equal(sheet.pixelExact, grid === "pack");
+    assert.deepEqual((sheet.slots ?? sheet.packedRegions).map(row => row.sha256), refs);
+    if (sheet.slots) assert.ok(sheet.slots.every(row => row.rendered));
+    assert.ok(fs.existsSync(sheet.outputPath));
+    outputs.push(sheet.outputPath);
+    await delivery.confirmDelivery();
+    delivery.log();
+  }
+  assert.deepEqual((await history()).history, []);
   const target = { paneId: randomUUID(), sha256: remove.sha256 };
   const preview = await manage("previewDelete", target);
   assert.equal(preview.recordId, baseline.recordIds[1]);
   assert.deepEqual(preview.conversationAliases, [label]);
   const receipt = await manage("confirmDelete", { ...target, expectedRev: preview.noteRev, confirmToken: preview.confirmToken });
   assert.ok(receipt.deleteCommitted && receipt.noteRemoved && !receipt.pendingRecovery);
+  for (const file of outputs) {
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.existsSync(file + ".sha256"), false);
+  }
   assert.equal(receipt.deleteGen, baseline.deleteGen + 1);
   assert.deepEqual((await proof()).recordIds, [detail.recordId, null]);
   assert.equal((await app("list", { scope: "all", view: "images", nodeId })).total, 1);

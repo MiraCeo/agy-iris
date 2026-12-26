@@ -16,13 +16,17 @@ const w1 = s => s.length * 6 - 1;
 const HEADER_GAP = 6;
 
 /** Keep the cache key and the rendered, clipped header on the same ladder. */
-export function computeHeaderPlan(readId, region, dstW, headerHeight = PACK_HEADER_HEIGHT) {
+export function computeHeaderPlan(readId, region, dstW, headerHeight = PACK_HEADER_HEIGHT, { showOrigin = true } = {}) {
   if (headerHeight <= 0 || dstW <= 8) return { mode: "none" };
   const availW = dstW - 8, id = String(readId);
   if (headerHeight >= 18 && w2(id) <= availW) {
-    const coords = `${region.x},${region.y}`;
-    const full = `${coords} ${region.w}x${region.h}`;
     const remaining = availW - w2(id) - HEADER_GAP;
+    const dims = `${region.w}x${region.h}`;
+    if (showOrigin === false) {
+      return w1(dims) <= remaining ? { mode: "2x+size", id, suffix: dims } : { mode: "2x", id };
+    }
+    const coords = `${region.x},${region.y}`;
+    const full = `${coords} ${dims}`;
     if (w1(full) <= remaining) return { mode: "2x+full", id, suffix: full };
     if (w1(coords) <= remaining) return { mode: "2x+coords", id, suffix: coords };
     return { mode: "2x", id };
@@ -312,18 +316,27 @@ function assertValidPacking(items, outputs, limit, { maxWidth, maxHeight, header
   if (unseen.size) throw new Error("Missing packing index");
 }
 
-/** Translate, never rotate or scale. Prefer request order within both B0 budgets. */
+/** Translate, never rotate or scale. Crop prefers order within B0 budgets; sheets require it. */
 export function packRects2D(items, {
   maxWidth = PACK_MAX_SIDE, maxHeight = PACK_MAX_SIDE,
-  headerHeight = PACK_HEADER_HEIGHT, gutter = PACK_GUTTER, standaloneKey = null,
+  headerHeight = PACK_HEADER_HEIGHT, gutter = PACK_GUTTER, standaloneKey = null, strictOrder = false,
 } = {}) {
   if (!items.length) return [];
   const sorted = items.map((item, pos) => {
     const index = item.index ?? pos;
     return { ...item, index, readId: item.readId ?? "#" + (index + 1), groupId: item.groupId ?? index + 1 };
   }).sort((a, b) => a.index - b.index);
-  const forced = new Set(sorted.filter(item => item.w > maxWidth || item.h + headerHeight > maxHeight));
+  const forced = new Set(sorted.filter(item =>
+    item.forcedStandalone || item.w > maxWidth || item.h + headerHeight > maxHeight
+  ));
   const options = { maxWidth, maxHeight, headerHeight, gutter, forced };
+  // MaxRects may place #3 beside #1 across a standalone #2. For sheets and
+  // explicit barriers, request order takes priority over the B0 page budget.
+  if (strictOrder || sorted.some(item => item.forcedStandalone)) {
+    const outputs = orderedPacking(sorted, options, sorted.length);
+    assertValidPacking(sorted, outputs, sorted.length, options);
+    return outputs;
+  }
   const baseline = baselinePacking(sorted, options);
   const uniqueLimit = countUniqueOutputs(baseline, standaloneKey);
   const ordered = orderedPacking(sorted, options, baseline.length);
@@ -335,7 +348,7 @@ export function packRects2D(items, {
 
 /** The injected painters and source-row copier keep packing independent of image codecs. */
 export function renderPackedCanvas(width, height, placements, copyPixels, {
-  headerHeight = PACK_HEADER_HEIGHT, fillRect, drawText,
+  headerHeight = PACK_HEADER_HEIGHT, fillRect, drawText, showOrigin = true,
 } = {}) {
   const data = new Uint8Array(width * height * 4);
   fillRect(data, width, height, 0, 0, width, height, 209, 213, 219);
@@ -345,7 +358,7 @@ export function renderPackedCanvas(width, height, placements, copyPixels, {
       const separator = slotY + headerHeight - 1;
       fillRect(data, width, height, dst.x, slotY, dst.w, headerHeight, 31, 41, 55);
       fillRect(data, width, height, dst.x, separator, dst.w, 1, 107, 114, 128);
-      const plan = computeHeaderPlan(readId ?? slot, region, dst.w, headerHeight);
+      const plan = computeHeaderPlan(readId ?? slot, region, dst.w, headerHeight, { showOrigin });
       const x = dst.x + 4, maxX = dst.x + dst.w - 4;
       if (plan.mode === "1x") {
         const y = slotY + Math.max(0, Math.floor((headerHeight - 1 - 7) / 2));

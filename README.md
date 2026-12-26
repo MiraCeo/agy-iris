@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.5.3
+# agy-iris v0.5.4
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -50,8 +50,10 @@ node scripts/install.mjs
 
 Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from the side pane or full-page view. The installer targets `~/.gemini/config/plugins/agy-iris` (pass `--target <dir>` to stage separately). See the [User Guide](docs/guide.md) for settings, CLI usage, and recovery commands.
 
-## Highlights (v0.5.3)
+## Highlights (v0.5.4)
 
+- **[Browse by sight](docs/guide.md#comparing-images).** Use `iris_sheet({project:"report"})` or `node src/cli.mjs sheet --project report` to see up to 12 images by default. A full page uses a 3×4 contact sheet. Match each number to its `ref`, then open the original for details.
+- **Compare whole images at 1:1.** Pass existing `refs` with `grid:"pack"` to keep images in reading order without scaling. Check each output’s `pixelExact`: an image that cannot share a sheet comes back as its original file. Neither mode clears the queue or adds to Sent.
 - **Follow a crop across sheets.** `iris_crop` keeps tiles in reading order when doing so needs no more outputs or distinct files than compact packing. Match the printed ID to `readId` in the [crop receipt](docs/guide.md#reading-a-crop-receipt), not the sheet-local `slot`. If box 2 splits into `#2.1` and `#2.2`, box 3 stays `#3` even when compact packing rearranges the tiles.
 - **Check a note before reusing it.** Single-image `iris_inspect` and `iris_note` report [`verifiedScope`](docs/guide.md#checking-note-coverage) for `verified-1:1` observations. Coverage describes what the note claims, not whether the model received those pixels. Request an overview or a 1:1 crop for gaps.
 - **Preview what the model can read.** [Model view in Details](docs/guide.md#model-view-in-details) shows the original (`direct`), an overview (`single` / `fold`), or path and metadata only (`unsupported`). The prompt follows your selection. **Copy text** copies it without queuing the image.
@@ -84,7 +86,7 @@ Gallery timestamps use local `MM/DD HH:mm:ss`, with a year prefix outside the cu
 
 ### Tools and storage
 
-- **[5 model-visible tools + CLI](docs/guide.md#model-tools-and-cli):** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 15 App-only tools (20 total), including `iris_app_manage`, backed by a single-file HTML bundle.
+- **[6 model-visible tools + CLI](docs/guide.md#model-tools-and-cli):** `iris_inspect`, `iris_index`, `iris_sheet`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 15 App-only tools (21 total), including `iris_app_manage`, backed by a single-file HTML bundle.
 - **1:1 regions:** By default (`--pack`), `iris_crop` packs multiple tiles onto PNG sheets up to 2000 × 2000 px without scaling or rotation. Headers stay outside source pixels. Use `pack: false` (CLI: `--no-pack`) for separate PNGs. Read `outputPath` or `cropsDir/file`; record `packedRegions[].region`, not `dst`. MCP tracks `cropEvidence` per delivered region.
 - **Immutable Vault v1:** Stores original bytes once in `blobs/` by SHA-256, keeps authoritative provenance and pixel-coordinated notes in `notes/`, and builds a rebuildable `index.json` with separate `thumbs/` and `crops/` cache budgets.
 - **Vault location:** IRIS defaults to `~/.agy-iris-vault` after a one-time legacy vault check on Windows. Reveal originals with `explorer.exe`, `open -R` or `xdg-open`.
@@ -97,7 +99,7 @@ Gallery timestamps use local `MM/DD HH:mm:ss`, with a year prefix outside the cu
 - **Sent history:** Choose **Sent → Clear this chat** for one conversation or **Health & Log → Clear all sent history** for the whole vault. Neither affects the queue, originals or notes.
 - **[Deletion](docs/guide.md#vault-controls-and-deletion):** **Quick delete** and **Delete record** open the same preview. Observations, a review level, a custom title or multiple conversations or projects require a second confirmation. Batch deletion skips replaced records and stops if the deletion count changes unexpectedly. Deletion affects **every conversation in this vault**, not the external source file.
 - **[Offline recovery](docs/guide.md#recovery-and-troubleshooting):** `node src/cli.mjs verify` checks the vault without writing and returns a JSON report. On `lockReleased:false`, keep the receipt and recover the lock offline. On `HARDLINK_REPAIR_REQUIRED`, stop all access, back up and inspect the vault before running `rebuild-index --repair-links`, then verify again.
-- **[Interrupted upgrades](docs/guide.md#interrupted-deployment):** Managed installs through v0.5.2 upgrade without a Vault v1 migration. If replacement stops midway, the installer diagnoses the two renames using the parent directory’s `.tx.json` without replaying them.
+- **[Interrupted upgrades](docs/guide.md#interrupted-deployment):** Managed installs through v0.5.3 upgrade without a Vault v1 migration. If replacement stops midway, the installer diagnoses the two renames using the parent directory’s `.tx.json` without replaying them.
 
 ## Platform Support
 
@@ -105,23 +107,23 @@ Gallery timestamps use local `MM/DD HH:mm:ss`, with a year prefix outside the cu
 
 `npm test` runs `test/*.test.mjs`, not the offline Edge scripts. After `npm run build:app`, run `delete-governance.mjs`, `edge-gallery.mjs` and `edge-pointer.mjs` separately with Playwright. See the [browser test commands](docs/guide.md#offline-browser-tests).
 
-## Guardrails & Non-Goals (v0.5.3)
+## Guardrails & Non-Goals
 
 ### Architectural guardrails
 - **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` with no external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
-- **Bundle budget:** `npm test` enforces a `≤ 436 KiB` regression cap for v0.5.3 and requires `Other vendor: 0 B`. Build-time pruning removes unused SDK and Zod code from the bundle without changing `node_modules`. The zero-write build check requires a byte-exact match and `< 480 KiB`. Local builds warn at 480 KiB and fail above 512 KiB.
+- **Bundle budget:** `npm test` enforces a `≤ 436 KiB` regression cap and requires `Other vendor: 0 B`. Build-time pruning removes unused SDK and Zod code from the bundle without changing `node_modules`. The zero-write build check requires a byte-exact match and `< 480 KiB`. Local builds warn at 480 KiB and fail above 512 KiB.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.5.3
+### Explicit non-goals
 - No model or CLI delete command. Clearing a queue, sent history or a cache never deletes an image record.
 - No persistent gallery selection or cross-page batch operations.
 - No access to private host APIs or replacement of native composer controls.
 
 ## Roadmap
 
-- **Current (v0.5.3):** Reading-Order Packing 2.0, request-based crop IDs and `verifiedScope` for notes. See [past releases](CHANGELOG.md).
-- **Planned image tools:** `iris_sheet` for contact sheets, fill-ratio–based chunking for wide images, and `iris_diff` for image comparisons.
+- **Current (v0.5.4):** Contact sheets for visual search and cross-image 1:1 packing in MCP and the CLI. See [past releases](CHANGELOG.md).
+- **Planned image tools:** Side-pane packing for multiple images, fill-ratio–based chunking for wide images, and `iris_diff` for image comparisons.
 - **Future workflows:** A daemon-free `agy-iris clip` CLI, cross-client reuse, inline verification cards and SEP-1865 `image` blocks when the host supports them.
 
 ## Documentation

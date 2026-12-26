@@ -2,6 +2,19 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.4] - 2026-12-27
+
+### Added
+
+- **Visual browsing and comparison:** `iris_sheet` and CLI `sheet` accept up to 25 existing vault references in order or browse by index filters. The default page fits 12 images in a 3×4 grid. Equal-cell previews are for navigation only. MCP supports single-use sheet cursors, including after an empty deep-search page.
+- **Cross-image 1:1 packing:** `grid:"pack"` keeps whole images in reading order. Images that cannot share a canvas retain their original blob paths. Confirmed delivery of an exact packed canvas credits each distinct image once. Neither mode consumes queued items or writes sent history.
+
+### Changed
+
+- **Cache and logs:** Sheets share the crop budget. Deleting any image clears all managed multi-image sheets and their checksums. Sheet diagnostics omit image references, paths and titles.
+- **Compatibility:** Six model tools and 15 App-only tools (21 total). All 20 existing input schemas, Vault v1 and runtime dependencies are unchanged. Managed upgrade coverage includes v0.5.3 (`1dcc75d`).
+- **App bundle:** Only the embedded version changed. `assets/app.html` is **438,608 B (428.33 KiB)** with `Other vendor: 0 B`.
+
 ## [0.5.3] - 2026-12-27
 
 ### Added
@@ -19,7 +32,7 @@ Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://k
 
 ### Added
 
-- **Local sent history (Route A):** After confirmed delivery, IRIS saves per-conversation references to whole images and regions in the vault’s optional `conversation-history.json`. Up to 64 distinct entries per conversation and 256 conversations fit within a 4 MiB limit. Restarting restores history, not queue receipts. The file stores neither image bytes nor chat messages.
+- **Local sent history:** After confirmed delivery, IRIS saves per-conversation references to whole images and regions in the vault’s optional `conversation-history.json`. Up to 64 distinct entries per conversation and 256 conversations fit within a 4 MiB limit. Restarting restores history, not queue receipts. The file stores neither image bytes nor chat messages.
 - **Clear sent history:** With `historyClear: 1`, **Clear this chat** in the side pane and **Clear all sent history** in Health & Log call the App-only `clearHistory` action with scope `current` or `all`. Both prevent earlier in-flight reads from restoring cleared entries. The `history.clear` log event omits conversation IDs and image references. Clearing history leaves drafts, originals, notes and caches intact.
 
 ### Changed
@@ -330,6 +343,7 @@ First public open-source release, licensed under [MIT](LICENSE).
 
 - Serialized vault writes with a lock and provided `verify` and `rebuild-index` for non-destructive checks and recovery.
 
+[0.5.4]: https://github.com/MiraCeo/agy-iris/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/MiraCeo/agy-iris/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/MiraCeo/agy-iris/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MiraCeo/agy-iris/compare/v0.5.0...v0.5.1

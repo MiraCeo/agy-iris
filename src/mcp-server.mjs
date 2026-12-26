@@ -16,6 +16,7 @@ import {
   AGY_EXTENSION, APP_RESOURCE, UI_EXTENSION, acceptAppRead, executeAppTool, isAppTool, negotiatedAppTools, readAppResource,
 } from "./app-router.mjs";
 import { cleanupUploads } from "./app-upload.mjs";
+import { computeHeaderPlan } from "./canvas-pack.mjs";
 import { configPathOf, needsAdoption, resolveConfig } from "./config.mjs";
 import { consumption, conversationField, conversationKey, currentSource } from "./consumption.mjs";
 import { appendConversationHistoryLocked, historyItemKey, readClearEpoch } from "./conversation-history.mjs";
@@ -26,13 +27,14 @@ import { INDEX_FIELDS, IndexQueries, scanIndex } from "./index-query.mjs";
 import { inspectTotalBytes, recordResult, resultDiagnostics } from "./operation-log.mjs";
 import { drainPendingUnlocks, joinPrewarm, pendingUnlockFor, PrewarmSession } from "./prewarm.mjs";
 import { checkNode, cleanUnicode, physicalKey, sourceFileIdentity, truncateUtf8Safe } from "./shared.mjs";
+import { MAX_SHEET_ITEMS, SHEET_GRIDS, SHEET_HEADER_HEIGHT, SheetQueries, prepareSheet } from "./sheet.mjs";
 import { InvalidParamsError, IrisVault, releaseStatus } from "./vault.mjs";
 
 export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.5.3",
+  version: "0.5.4",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -52,6 +54,13 @@ const tags = { type: "array", items: string };
 const ref = { ...string, description: "Local path, SHA-256 or unique 8+ hex prefix." };
 const common = { vaultDir: string, toolSummary: string };
 const source = { client: string, project: string, conversationId: string };
+const browseFilters = {
+  ...source, tag: string, query: string,
+  noteStatus: { type: "string", enum: ["none", "overview", "verified-1:1"] },
+  sortBy: { type: "string", enum: ["lastSeenAt", "fileMtime"], default: "lastSeenAt" },
+  since: string, until: string,
+  includeObservations: { type: "boolean", default: false, description: "Also search note text; requires nonempty query." },
+};
 const coordinates = ["x", "y", "w", "h"];
 const observation = {
   level: { type: "string", enum: ["overview", "verified-1:1"] },
@@ -155,16 +164,28 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        ...source, tag: string, query: string,
-        noteStatus: { type: "string", enum: ["none", "overview", "verified-1:1"] },
-        sortBy: { type: "string", enum: ["lastSeenAt", "fileMtime"], default: "lastSeenAt" },
-        since: string, until: string,
-        includeObservations: { type: "boolean", default: false, description: "Also search note text; requires nonempty query." },
+        ...browseFilters,
         fields: { type: "array", items: { ...string, enum: INDEX_FIELDS },
           description: "Replace date/title/preview (+ deep hit); [] for ref only." },
         stats: { type: "boolean", default: false, description: "Vault totals only; no search or paging options." },
         cursor: { ...string, description: "Resume with nextCursor only; optional limit and vaultDir." },
         limit: { ...integer, minimum: 1, maximum: 100, default: 30 }, ...common,
+      },
+    },
+  },
+  {
+    name: "iris_sheet",
+    description: "Compare existing vault refs in order or browse with index filters and cursor. Equal-cell 2x2/3x4/4x4/5x5 previews are not pixel-exact; auto targets 3x4 (12). Use pack for 1:1 reading-order packing. Check standalone flags.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        refs: { type: "array", items: { ...string, pattern: "^[0-9a-fA-F]{8,64}$" }, minItems: 1, maxItems: MAX_SHEET_ITEMS,
+          description: "Existing SHA-256 or unique hex prefixes only. Excludes filters, limit and cursor." },
+        grid: { ...string, enum: SHEET_GRIDS, description: "Defaults to auto. Explicit grids reset the default limit." },
+        ...browseFilters,
+        cursor: { ...string, description: "Resume this tool's nextCursor even after an empty page; only grid, limit and vaultDir may change." },
+        limit: { ...integer, minimum: 1, maximum: MAX_SHEET_ITEMS, description: "At most grid capacity; auto and pack default to 12." },
+        ...common,
       },
     },
   },
@@ -408,6 +429,79 @@ export function serializeCrops(result, cropsDir) {
       "labelsOmitted", "dstOmitted", ...COMMIT_FIELDS, "sha256", "shortId", "originalSize"]),
     truncated: true,
   }, result);
+}
+
+// Never truncate a sheet by dropping images: read IDs, refs and paths must
+// still identify every occurrence. Keep the original rows for delivery review.
+export function serializeSheet(result, vaultDir, cropsDir) {
+  let text = fit(result, MAX_INLINE_BYTES);
+  if (text) return text;
+
+  const entries = [];
+  function withoutTitle({ title, ...entry }) {
+    entries.push(entry);
+    return entry;
+  }
+  const sheets = result.sheets.map(sheet => {
+    if (sheet.standalone) return withoutTitle(sheet);
+    const key = sheet.packedRegions ? "packedRegions" : "slots";
+    return { ...sheet, [key]: sheet[key].map(withoutTitle) };
+  });
+  const out = { ...result, sheets, titlesOmitted: true };
+  text = fit(out, MAX_INLINE_BYTES);
+  if (text) return text;
+
+  out.relativeToVault = true;
+  out.cropsDir = path.relative(vaultDir, cropsDir);
+  for (const sheet of sheets) {
+    if (sheet.standalone) {
+      const blob = path.isAbsolute(sheet.blobPath) ? path.relative(vaultDir, sheet.blobPath) : sheet.blobPath;
+      sheet.blobPath = blob.split(path.sep).join("/");
+    } else {
+      sheet.file = path.basename(sheet.outputPath);
+      delete sheet.outputPath;
+    }
+  }
+  text = fit(out, MAX_INLINE_BYTES);
+  if (text) return text;
+
+  out.detailsOmitted = true;
+  const headerless = [];
+  for (const entry of entries) {
+    for (const key of ["date", "size", "noteStatus", "reason"]) delete entry[key];
+    if (!entry.dst) continue;
+    const header = computeHeaderPlan(entry.readId, entry.region, entry.dst.w, SHEET_HEADER_HEIGHT, { showOrigin: false });
+    if (header.mode === "none") headerless.push(entry);
+    else delete entry.dst;
+  }
+  text = fit(out, MAX_INLINE_BYTES);
+  if (text) return text;
+
+  // The unique ref already identifies the image, even for a 64-digit
+  // collision. Prefer the only locator for a narrow tile to a second digest.
+  for (const entry of entries) delete entry.sha256;
+  text = fit(out, MAX_INLINE_BYTES);
+  if (text) return text;
+  if (headerless.length) {
+    for (const entry of headerless) delete entry.dst;
+    text = fit(out, MAX_INLINE_BYTES);
+    if (text) return text;
+  }
+
+  // A direct blob is intrinsically cached and never packed. Omitting those
+  // redundant flags leaves room for all 25 full-length refs plus recovery.
+  for (const sheet of sheets) {
+    if (!sheet.standalone) continue;
+    delete sheet.cached;
+    delete sheet.packed;
+  }
+  const compact = {
+    ...fields(out, ["mode", "grid", "idMode", "count", "matched", "scanned", "skipped", "sheets",
+      "cropsDir", "relativeToVault", "titlesOmitted", "detailsOmitted", "nextCursor", ...COMMIT_FIELDS]),
+    truncated: true,
+  };
+  if (!fit(compact, MAX_INLINE_BYTES)) throw new Error("Invalid sheet manifest");
+  return finishManifest(compact, result);
 }
 
 // A page manifest is indivisible: generic list truncation would lose reading order
@@ -725,6 +819,7 @@ function validateNote(a) {
 
 function renderResult(name, vault, data) {
   if (name === "iris_index") return data; // already bounded atomically with the cursor commit
+  if (name === "iris_sheet") return { text: serializeSheet(data, vault.root, vault.cropsDir) };
   if (name === "iris_note") {
     return { text: data.note ? serializeBoundedJson(data, MAX_INLINE_BYTES, data.notePath) : serializeReceipt(data) };
   }
@@ -736,14 +831,15 @@ function renderResult(name, vault, data) {
 }
 
 const defaultIndexQueries = new IndexQueries();
+const defaultSheetQueries = new SheetQueries();
 
-export function executeTool(name, args = {}, context = null, queries = defaultIndexQueries) {
+export function executeTool(name, args = {}, context = null, queries = defaultIndexQueries, sheetQueries = defaultSheetQueries) {
   context ??= {};
-  const data = executeModel(name, args, context, queries, false);
+  const data = executeModel(name, args, context, queries, sheetQueries, false);
   return renderResult(name, context.vault, data);
 }
 
-function executeModel(name, args = {}, context, queries, allowJoin) {
+function executeModel(name, args = {}, context, queries, sheetQueries, allowJoin) {
   const schema = TOOL_SCHEMAS.get(name);
   if (!schema) throw new UnknownToolError(name);
   validateArg(args, schema, name);
@@ -757,7 +853,20 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
     }
     if (a.pack !== undefined && typeof a.pack !== "boolean") throw new InvalidParamsError("pack must be a boolean");
   }
-  const page = name === "iris_index" ? queries.prepare(a) : null;
+  if (name === "iris_sheet") {
+    // Lease a continuation before binding the vault or waiting for an
+    // unlock. Failures before prepareSheet takes over must release it too.
+    const page = sheetQueries.prepare(a);
+    const fail = err => { sheetQueries.release(page); throw err; };
+    try {
+      const out = bindModel(name, a, action, page, context, sheetQueries, allowJoin);
+      return out instanceof Promise ? out.catch(fail) : out;
+    } catch (err) { return fail(err); }
+  }
+  return bindModel(name, a, action, name === "iris_index" ? queries.prepare(a) : null, context, queries, allowJoin);
+}
+
+function bindModel(name, a, action, page, context, queries, allowJoin) {
   // Cursor ownership survives a default switch. Never consult the new
   // default for a continuation, or for a tool with its own explicit root.
   const root = a.vaultDir ?? page?.root;
@@ -814,6 +923,15 @@ function finishModelForVault(name, a, action, page, config, vault, context, quer
 function runBoundModel(name, a, action, page, config, vault, context, queries, allowJoin) {
   const protectedPaths = context?.batch?.protect(vault);
   const evidence = context?.evidence;
+
+  if (name === "iris_sheet") {
+    const plan = prepareSheet(vault, a, { queries, page, protectedPaths });
+    const data = plan.render();
+    context.deleteGen = plan.deleteGen;
+    if (evidence) evidence.sources = plan.evidenceSources;
+    context.data = data;
+    return data;
+  }
 
   if (["iris_inspect", "iris_overview", "iris_crop"].includes(name)) {
     // A batch can yield between rows, during a worker join or on stdout.
@@ -902,6 +1020,7 @@ function outputPaths(data) {
   if (Array.isArray(data)) return data.filter(item => item.overviewStrategy !== "direct-blob")
     .map(item => item.overviewPath).filter(Boolean);
   if (data.crops) return data.crops.map(crop => crop.outputPath);
+  if (data.sheets) return data.sheets.filter(s => !s.standalone && s.outputPath).map(s => s.outputPath);
   if (data.pages) return data.pages.map(page => path.join(data.cropsDir, data.filePrefix + page.suffix));
   return data.outputPath && data.strategy !== "direct-blob" ? [data.outputPath] : [];
 }
@@ -912,9 +1031,9 @@ function expiredOutput(data) {
     sha256: data.sha256, shortId: data.shortId, archiveCommitted: false,
   };
   for (const key of [...COMMIT_FIELDS, "lockError", "indexError", "pendingError"]) {
-    if (data[key] !== undefined) failed[key] = data[key];
+    if (key !== "retryBy" && data[key] !== undefined) failed[key] = data[key];
   }
-  return { ...failed, renderCompleted: false, ...(!needsRecovery(data) && { retryBy: "sha256" }) };
+  return { ...failed, renderCompleted: false, ...(data.sha256 && !needsRecovery(data) && { retryBy: "sha256" }) };
 }
 
 function reviewRelease(review) {
@@ -978,6 +1097,18 @@ function logModelResult({ vault, name, started, result, diagnostics, totalBytes 
       ...diagnostics, totalBytes, ...(failedDelivery && { cached: undefined }),
     });
   } catch { /* diagnostics must never affect the model receipt */ }
+}
+
+// Pins come from the render plan, never from compact JSON or a later index
+// lookup. One stale source must not credit it or suppress unrelated images.
+function recordEvidence(vault, evidence, sha256, source, regions) {
+  if (!source || !regions.length) return;
+  try {
+    const { blobRelPath, bytes, sourceIdentity } = source;
+    if (sourceFileIdentity(vault.absPath(blobRelPath), bytes) !== sourceIdentity) return;
+    evidence.tracker.record({ sessionKey: evidence.sessionKey, physicalVaultKey: vault.physicalKey,
+      conversationId: evidence.conversationId, sha256, sourceIdentity }, regions, evidence.startedSeq);
+  } catch { /* Delivery already succeeded; evidence is best effort. */ }
 }
 
 // One delivery (a single model call or a legacy array) owns its reservations
@@ -1072,11 +1203,26 @@ class OutputBatch {
     this.#confirmed = true;
     // Consumption intentionally tracks requested boxes only. For evidence use
     // the reviewed outputs themselves, including grid tiles and auto-splits.
-    for (const [physicalVaultKey, requests] of this.pending) {
+    for (const requests of this.pending.values()) {
       for (const { vault, name, data, result, evidence, deleteGen } of requests) {
-        if (!evidence?.source || result.isError || needsRecovery(data) ||
+        if ((!evidence?.source && !evidence?.sources) || result.isError || needsRecovery(data) ||
             data.renderCompleted === false || data.noteCommitted === false) continue;
         try {
+          vault.assertNoDeletePending();
+          if (readGenerations(vault.root).deleteGen !== deleteGen) continue;
+          if (name === "iris_sheet") {
+            if (data.grid !== "pack") continue;
+            const seen = new Set();
+            for (const sheet of data.sheets) {
+              if (sheet.standalone || sheet.pixelExact !== true || sheet.fitsLosslessReadFile !== true) continue;
+              for (const { sha256, region: { w, h } } of sheet.packedRegions) {
+                if (seen.has(sha256)) continue;
+                seen.add(sha256);
+                recordEvidence(vault, evidence, sha256, evidence.sources.get(sha256), [{ x: 0, y: 0, w, h }]);
+              }
+            }
+            continue;
+          }
           const regions = name === "iris_crop"
             ? data.crops.flatMap(tile => tile.fitsLosslessReadFile !== true
               ? []
@@ -1084,12 +1230,7 @@ class OutputBatch {
                 ? tile.packedRegions.map(r => r.region)
                 : [tile.region])
             : data.layout === "pages" && data.pixelExact === true ? data.pages.map(page => page.coreRegion) : [];
-          const { blobRelPath, bytes, sourceIdentity } = evidence.source;
-          vault.assertNoDeletePending();
-          if (readGenerations(vault.root).deleteGen !== deleteGen) continue;
-          if (!regions.length || sourceFileIdentity(vault.absPath(blobRelPath), bytes) !== sourceIdentity) continue;
-          evidence.tracker.record({ sessionKey: evidence.sessionKey, physicalVaultKey,
-            conversationId: evidence.conversationId, sha256: data.sha256, sourceIdentity }, regions, evidence.startedSeq);
+          recordEvidence(vault, evidence, data.sha256, evidence.source, regions);
         } catch { /* Best effort. Never alter delivery or consumption on a tracker failure. */ }
       }
     }
@@ -1156,7 +1297,8 @@ function persistHistory(key, reads) {
   }
 }
 
-export function createMcpHandler({ queueRead, deliverWait, indexQueries = new IndexQueries(), vaultDir, prewarm = new PrewarmSession(),
+export function createMcpHandler({ queueRead, deliverWait, indexQueries = new IndexQueries(), sheetQueries = new SheetQueries(),
+  vaultDir, prewarm = new PrewarmSession(),
   configOptions = { vaultDir }, launcher, governanceHandlers, evidenceTracker = cropEvidence, onDeleteStep } = {}) {
   let phase = "uninitialized";
   let negotiatedVersion = null;
@@ -1277,11 +1419,13 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
       return queued || wait ? appRequest(id, execute, wait) : execute();
     }
     const started = performance.now();
-    const context = { batch, configOptions, startedSeq: batch ? consumption.start() : undefined };
-    if (["iris_inspect", "iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
-      const host = params._meta?.[conversationField], claimed = params.arguments?.conversationId;
+    const sheet = params.name === "iris_sheet";
+    const context = { batch, configOptions, startedSeq: batch && !sheet ? consumption.start() : undefined };
+    if (sheet || ["iris_inspect", "iris_crop", "iris_overview", "iris_note"].includes(params.name)) {
+      // On a sheet conversationId is a search filter, never host identity.
+      const host = params._meta?.[conversationField], claimed = sheet ? undefined : params.arguments?.conversationId;
       const conversationId = conversationKey(host === undefined ? claimed : host);
-      if (batch && params.name !== "iris_note") context.conversation = conversationId;
+      if (batch && !sheet && params.name !== "iris_note") context.conversation = conversationId;
       // Never use a malformed host or attest an observation attributed to a
       // different conversation. Leave note provenance and validation unchanged.
       if (params.name !== "iris_inspect" && conversationId && (claimed === undefined || conversationKey(claimed) === conversationId)) {
@@ -1291,7 +1435,7 @@ export function createMcpHandler({ queueRead, deliverWait, indexQueries = new In
     const complete = (out, failure) => completeModel(id, params, context, started, out, failure);
     let out;
     try {
-      out = executeModel(params.name, params.arguments, context, indexQueries, negotiatedVersion === "2025-11-25");
+      out = executeModel(params.name, params.arguments, context, indexQueries, sheetQueries, negotiatedVersion === "2025-11-25");
     } catch (err) { return complete(null, err); }
     return out instanceof Promise ? out.then(complete, err => complete(null, err)) : complete(out);
   }

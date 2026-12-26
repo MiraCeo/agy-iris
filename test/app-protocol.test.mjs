@@ -89,9 +89,9 @@ function setup(t) {
   return { ...session(), tmp, vault, ingest };
 }
 
-test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-only batches", async t => {
+test("three versions: MIME opt-in only on 2025-11-25, six model tools, legacy-only batches", async t => {
   setup(t);
-  assert.deepEqual(MODEL_TOOLS.map(t => t.name), ["iris_inspect", "iris_overview", "iris_crop", "iris_note", "iris_index"]);
+  assert.deepEqual(MODEL_TOOLS.map(t => t.name), ["iris_inspect", "iris_overview", "iris_crop", "iris_note", "iris_index", "iris_sheet"]);
   assert.throws(() => executeTool("iris_app_list"), /Unknown tool/);
   assert.throws(() => executeTool("iris_app_consumption", { items: [] }), /Unknown tool/);
   assert.throws(() => executeTool("iris_app_manage", { action: "clearCache" }), /Unknown tool/);
@@ -104,7 +104,7 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
       assert.equal(handshake.protocolVersion, version);
       assert.equal(!!handshake.capabilities.resources, enabled);
       assert.deepEqual(tools.filter(tool => !tool._meta?.ui), MODEL_TOOLS);
-      assert.equal(tools.length, enabled ? 20 : 5);
+      assert.equal(tools.length, enabled ? 21 : 6);
       const batch = run([rpc("a", "ping"), tool("b", "iris_index", {})]);
       if (modern) assert.equal(batch.error.code, -32600);
       else {
@@ -119,11 +119,11 @@ test("three versions: MIME opt-in only on 2025-11-25, five model tools, legacy-o
   }
 });
 
-test("P0-01: locked MCP core schema accepts the complete 20-tool wire result and rejects a bare open schema", () => {
+test("P0-01: locked MCP core schema accepts the complete 21-tool wire result and rejects a bare open schema", () => {
   for (const extensions of [standard, both]) {
     const { run } = session(extensions);
     const raw = JSON.parse(JSON.stringify(run(rpc("sdk", "tools/list")).result));
-    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 20);
+    assert.equal(ListToolsResultSchema.parse(raw).tools.length, 21);
     raw.tools.find(t => t.name === "iris_app_open").inputSchema = {};
     assert.equal(ListToolsResultSchema.safeParse(raw).success, false);
   }
@@ -176,7 +176,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.5.3", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.5.4", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;

@@ -76,7 +76,7 @@ function fixture(t) {
 
 test("Settings advertises optional display preferences without adding MCP tools", t => {
   const tools = fixture(t).listTools();
-  assert.equal(tools.length, 20);
+  assert.equal(tools.length, 21);
   const apps = tools.filter(tool => tool._meta?.ui);
   assert.equal(apps.length, 15);
   const { properties, required } = apps.find(tool => tool.name === "iris_app_settings").inputSchema;

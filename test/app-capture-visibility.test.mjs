@@ -283,7 +283,7 @@ test("aux pane honors the exact historyClear version and sends the current scope
   let historyClear = true;
   const writes = [];
   const { n, change } = await mountApp(t, { aux: true, server: {
-    version: "0.5.3", settings: { vaultEpoch: 4, revision: 1, locale: "zh" },
+    version: "0.5.4", settings: { vaultEpoch: 4, revision: 1, locale: "zh" },
     reply({ name, arguments: args }, result) {
       if (name === "iris_app_open") result._meta = { "agy-iris/governance": { historyClear } };
       if (name === "iris_app_consumption" && args.includeHistory) result.structuredContent.data.history = [full];

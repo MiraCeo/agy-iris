@@ -8,7 +8,9 @@ import { PNG } from "pngjs";
 import { cachePolicyBlock } from "../app/governance.mjs";
 import { setLocale } from "../app/i18n.mjs";
 import { getAppImage } from "../src/app-images.mjs";
-import { CROP_GRACE_MS, DEFAULT_MAX_CROP_BYTES, MANAGED_CROP_RE, resolveCachePolicy } from "../src/cache-maintenance.mjs";
+import {
+  CROP_GRACE_MS, DEFAULT_MAX_CROP_BYTES, MANAGED_CROP_RE, resolveCachePolicy, SHEET_CROP_RE, tryThumbLock,
+} from "../src/cache-maintenance.mjs";
 import { parseArgs } from "../src/cli.mjs";
 import { bumpGenerationLocked } from "../src/governance.mjs";
 import { cacheDigest, generateCrops } from "../src/imaging.mjs";
@@ -48,14 +50,57 @@ test("crop bytes: positive safe limits, independent precedence and request forwa
   assert.equal(IrisVault.forRequest(vault.root, { maxCropBytes: 17 }).maxCropBytes, 17);
 });
 
-test("only canonical packed, crop and overview PNG names are managed", () => {
+test("only canonical packed, crop, overview and sheet PNG names are managed", () => {
   for (const suffix of ["_pk_v4_Ab_12.png", "_ov_v3_a.png", "_c_v4_x0_y0.png"]) {
     assert.match(sha + suffix, MANAGED_CROP_RE);
+    assert.doesNotMatch(sha + suffix, SHEET_CROP_RE);
   }
   for (const suffix of ["_pk_v4_.png", "_pk_vX_x.png", "_pk_v4_bad-name.png", "_pk_v4_x.png.sha256", "_p_v4_x.png"]) {
     assert.doesNotMatch(sha + suffix, MANAGED_CROP_RE);
   }
   assert.doesNotMatch(sha.toUpperCase() + "_pk_v4_x.png", MANAGED_CROP_RE);
+  for (const pattern of [SHEET_CROP_RE, MANAGED_CROP_RE]) {
+    assert.match("sheet_sh1_0123456789abcdef.png", pattern);
+    assert.match("sheet_sh12_abcdef0123456789.png", pattern);
+    for (const name of ["sheet_sh_0123456789abcdef.png", "sheet_sh1_0123456789abcde.png",
+      "sheet_sh1_0123456789abcdef0.png", "sheet_sh1_0123456789abcdeF.png", "SHEET_SH1_0123456789abcdef.png",
+      "sheet_sh1_0123456789abcdeg.png", "sheet_sh1_0123456789abcdef.png.sha256"]) {
+      assert.doesNotMatch(name, pattern);
+    }
+  }
+});
+
+test("delete preflights sheet links and case aliases, then clears all sheet versions only in crops", t => {
+  const { vault, dir, pair } = fixture(t);
+  const source = path.join(dir, "input.png");
+  fs.writeFileSync(source, PNG.sync.write(new PNG({ width: 8, height: 8 })));
+  const { sha256, blobPath } = vault.ingestFile(source);
+  const { noteRev, blobIdentity } = vault.readDeleteTarget(sha256);
+  const remove = () => vault.withLock(() => tryThumbLock(vault, () =>
+    vault.deleteLocked({ sha256, expectedRev: noteRev, blobIdentity })));
+  const name = "sheet_sh1_0123456789abcdef.png";
+  const png = path.join(vault.cropsDir, name);
+  const orphan = path.join(vault.cropsDir, "sheet_sh2_abcdef0123456789.png.sha256");
+  const untouched = [pair("_pk_v4_other.png", 1), png + ".bak", path.join(vault.directory(vault.thumbsDir, true), name)];
+  for (const file of [png, png + ".sha256", orphan, ...untouched.slice(1)]) fs.writeFileSync(file, "fixture");
+  const link = path.join(dir, "shared");
+  fs.linkSync(orphan, link);
+  assert.throws(remove, { code: "UNSAFE_VAULT_ENTRY" });
+  assert.ok(fs.existsSync(png) && fs.existsSync(blobPath));
+  fs.unlinkSync(link);
+
+  for (const suffix of ["", ".SHA256"]) {
+    const variant = path.join(vault.cropsDir, "SHEET_SH1_fedcba9876543210.png" + suffix);
+    fs.writeFileSync(variant, "alias");
+    if (fs.existsSync(path.join(vault.cropsDir, path.basename(variant).toLowerCase()))) {
+      assert.throws(remove, { code: "UNSAFE_VAULT_ENTRY" });
+      assert.ok(fs.existsSync(variant) && fs.existsSync(png) && fs.existsSync(blobPath));
+      fs.unlinkSync(variant);
+    } else untouched.push(variant);
+  }
+  assert.equal(remove().deleteCommitted, true);
+  for (const file of [png, png + ".sha256", orphan]) assert.equal(fs.existsSync(file), false);
+  for (const file of untouched) assert.ok(fs.existsSync(file));
 });
 
 test("crop CLI preserves omitted pack and accepts mutually exclusive boolean flags", () => {

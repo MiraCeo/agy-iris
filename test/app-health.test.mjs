@@ -259,7 +259,7 @@ test("Global Health clears all history without a conversation only for numeric g
   let historyClear = true;
   const ok = data => ({ content: [], structuredContent: { ok: true, data } });
   const { n, change } = await mountApp(t, { initial: null, server: {
-    version: "0.5.3",
+    version: "0.5.4",
     settings: { vaultDir: "/fixture", vaultSource: "config", locale: "zh", hoverDwellMs: 0, revision: 1, vaultEpoch: 7 },
     reply({ name, arguments: args }, result) {
       if (name === "iris_app_open") result._meta = { "agy-iris/governance": { historyClear } };

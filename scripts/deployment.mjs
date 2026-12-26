@@ -16,9 +16,10 @@ const runtime = ["package.json", "plugin.json", "mcp_config.json", "rules", "ass
 const legacyModules = ["cli", "headers", "imaging", "mcp-entry", "mcp-server", "shared", "vault"];
 const modules = [...legacyModules, "config", "app-router", "app-catalog", "app-upload", "app-images", "image-worker",
   "prewarm", "operation-log", "index-query", "timestamp", "pill-source", "consumption", "governance", "conversation-aliases",
-  "conversation-history", "crop-evidence", "verified-scope", "cache-maintenance", "canvas-pack"];
+  "conversation-history", "crop-evidence", "verified-scope", "cache-maintenance", "canvas-pack", "sheet"];
 const dependencies = ["jpeg-js", "pngjs"]; // Neither package has runtime transitive dependencies.
-const tools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
+const legacyTools = ["iris_crop", "iris_index", "iris_inspect", "iris_note", "iris_overview"];
+const tools = [...legacyTools, "iris_sheet"].sort();
 const appTools = [
   "iris_app_consumption",
   "iris_app_detail", "iris_app_health", "iris_app_image", "iris_app_ingest_begin", "iris_app_ingest_cancel",
@@ -233,9 +234,10 @@ function validateRuntime(dir, tree, legacy = false) {
   if (!legacy && !lstat(required("assets/app.html")).size) throw new Error("Empty runtime app HTML");
   const config = readJSON(required("mcp_config.json")).mcpServers;
   const iris = config?.iris;
+  const expectedTools = legacy ? legacyTools : tools;
   if (Object.keys(config ?? {}).length !== 1 || iris?.command !== "node" ||
       !Array.isArray(iris.args) || iris.args.length !== 1 || iris.args[0] !== "${PLUGIN_ROOT}/src/mcp-entry.mjs" ||
-      Object.keys(iris.tools ?? {}).length !== tools.length || Object.keys(iris.tools).sort().join() !== tools.join()) {
+      !isDeepStrictEqual(Object.keys(iris.tools ?? {}).sort(), expectedTools)) {
     throw new Error("Invalid MCP configuration or entrypoint");
   }
   if (Object.keys(pkg.dependencies ?? {}).length !== dependencies.length || !dependencies.every(n => pkg.dependencies[n]) ||

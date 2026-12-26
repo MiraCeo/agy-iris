@@ -170,6 +170,30 @@ test("forced standalone separates ordered pages unless doing so would exceed the
   assert.ok(ordered[1].standalone);
 });
 
+test("explicit forcedStandalone is a hard reading-order barrier even between duplicate tiles", () => {
+  for (const n of [3, 5]) {
+    const items = tiles(n);
+    const middle = Math.floor(n / 2);
+    items[middle].forcedStandalone = true;
+    const pages = verifyPacking(items, { standaloneKey: () => "same" });
+    assert.deepEqual(pageSizes(pages), [middle, 1, middle]);
+    assert.equal(pages[1].standalone, true);
+    assert.equal(pages[1].item.index, middle);
+    assert.deepEqual(readIds(pages), items.map(item => "#" + (item.index + 1)));
+  }
+});
+
+test("strictOrder keeps oversize barriers and mixed-size sheet tiles in request order", () => {
+  for (const [sizes, expected] of [
+    [[[16, 16], [1, 1981], [16, 16]], [1, 1, 1]],
+    [[[800, 920], [1180, 1150], [800, 920]], [2, 1]],
+  ]) {
+    const pages = verifyPacking(rects(sizes), { strictOrder: true });
+    assert.deepEqual(readIds(pages), ["#1", "#2", "#3"]);
+    assert.deepEqual(pageSizes(pages), expected);
+  }
+});
+
 test("duplicate standalone keys protect the unique file budget without entering cloned items", () => {
   const options = { maxWidth: 100, maxHeight: 100, headerHeight: 0, gutter: 0 };
   const items = rects([[80, 80], [20, 10], [90, 90], [20, 10], [80, 80]]);
@@ -247,6 +271,25 @@ test("header planner degrades at the exact 2x+full, 2x+coords, 2x and 1x ink wid
   for (const w of [30, 8]) assert.deepEqual(plan(w), { mode: "none" });
   assert.deepEqual(plan(400, 17), { mode: "1x", id });
   assert.deepEqual(plan(400, 0), { mode: "none" });
+});
+
+test("showOrigin false draws only size after the sheet readId and degrades at exact ink boundaries", () => {
+  const id = "#1", region = { x: 0, y: 0, w: 600, h: 400 };
+  const plan = (w, h) => computeHeaderPlan(id, region, w, h, { showOrigin: false });
+  assert.deepEqual(plan(77, 18), { mode: "2x+size", id, suffix: "600x400" });
+  for (const w of [76, 30]) assert.deepEqual(plan(w), { mode: "2x", id });
+  for (const w of [29, 19]) assert.deepEqual(plan(w), { mode: "1x", id });
+  assert.deepEqual(plan(18), { mode: "none" });
+  assert.deepEqual(plan(600, 17), { mode: "1x", id });
+  assert.deepEqual(plan(600, 0), { mode: "none" });
+
+  const placement = { readId: id, region, slotY: 0, dst: { ...region, y: 20 } };
+  const labels = [];
+  renderPackedCanvas(600, 420, [placement], () => {}, {
+    showOrigin: false, fillRect,
+    drawText(...args) { labels.push([args[5], args.at(-1)]); },
+  });
+  assert.deepEqual(labels, [["#1", 2], ["600x400", 1]]);
 });
 
 test("narrow slots choose fitting text or no text; headers never draw on a neighbor, gutter or body", () => {
