@@ -65,10 +65,17 @@ test("overview-only flags fail before dispatch, even for mcp and empty commands"
   // Positive regression: crop --overlap remains supported and forwards overlap to cropRef
   const sample = path.join(tmp, "tall.png");
   fs.writeFileSync(sample, PNG.sync.write(new PNG({ width: 100, height: 2200 })));
-  const cropOut = await runNode(tmp, [CLI_PATH, "crop", sample, "--box", "0,0,100,2200", "--overlap", "120", "--vault", vault]);
-  const cropped = JSON.parse(cropOut);
+  const args = [CLI_PATH, "crop", sample, "--box", "0,0,100,2200", "--overlap", "120", "--vault", vault];
+  const crop = async (...flags) => JSON.parse(await runNode(tmp, [...args, ...flags]));
+  const cropped = await crop("--no-pack");
   assert.equal(cropped.count, 2);
   assert.equal(cropped.crops[0].region.y + cropped.crops[0].region.h - cropped.crops[1].region.y, 120);
+  const packed = await crop();
+  assert.deepEqual([packed.count, packed.regionCount, packed.packed], [1, 2, true]);
+  assert.deepEqual(packed.crops[0].packedRegions.map(p => p.region), cropped.crops.map(c => c.region));
+  assert.equal(packed.crops[0].cached, false);
+  const explicit = await crop("--pack");
+  assert.deepEqual(explicit.crops, [{ ...packed.crops[0], cached: true }]);
 });
 
 test("overview CLI: explicit layouts, overlap units, precision and structured page-limit diagnostics", async t => {
@@ -394,6 +401,8 @@ test("CLI rejects missing values, write/read ambiguity and extra positionals bef
     ["note", ref, "--meta", "--text=x", "--level=overview"],
     ["note", ref, "--text=x"], ["note", ref, "--full", "--region", "1,1,1,1"],
     ["overview", ref, "--layout=pages", "--ruler"], ["crop", ref, "--box", "0,,1,1"],
+    ["overview", ref, "--pack"], ["inspect", ref, "--no-pack"],
+    ["crop", ref, "--grid=2x1", "--pack", "--no-pack"], ["crop", ref, "--grid=2x1", "--pack=true"],
     ["crop", ref, "--box", "--grid=1x1"], ["index", "--limit", "--project=p"],
     ["inspect", ref, "--vault", "--overview"], ["inspect", ref, "--overview=true"],
     ["inspect", ...Array(21).fill(ref)], ["inspect", ref, "--no-overview", "--overview"],

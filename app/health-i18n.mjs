@@ -10,6 +10,7 @@ export const healthTranslations = {
   "旧版资料库": "Legacy vault",
   "生效缓存上限 · 只读": "Effective cache limits · read-only",
   "切片数量": "Crop count",
+  "裁切空间": "Crop cache space",
   "缩略图数量": "Thumbnail count",
   "缩略图空间": "Thumbnail space",
   "清理缓存": "Clear cache",

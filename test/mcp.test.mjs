@@ -84,7 +84,9 @@ test("inspect: 3-state preview policy, verified reuse, SHA deduplication and no 
   assert.equal(forced[0].overviewPath, first.overviewPath);
   assert.equal(forced[1].overviewPath, first.overviewPath);
   assert.equal(forced[2].overviewStrategy, "native-1:1");
-  assert.equal(cacheVisits.mock.callCount(), 4); // reserve + touch for two unique SHAs
+  // Warm SHA: preflight + touch. Cold SHA: preflight, reserve encoded bytes, then touch.
+  assert.deepEqual(cacheVisits.mock.calls.map(c => c.arguments[1].touch), [false, true, false, false, true]);
+  assert.ok(cacheVisits.mock.calls[3].arguments[1].pendingBytes > 64);
   assert.equal(decode.mock.callCount(), 2);
   const { note } = call("iris_note", { ref: first.sha256 });
   assert.deepEqual(note.originalNames, ["large.png", "copy.png"]);
@@ -354,7 +356,7 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     } } : {};
     const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
-    assert.equal(init.result.serverInfo.version, "0.4.8");
+    assert.equal(init.result.serverInfo.version, "0.5.0");
     run({ jsonrpc: "2.0", method: "notifications/initialized" });
     const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
     assert.equal(tools.length, ui ? 20 : 5);
@@ -438,7 +440,7 @@ test("32-tile grid returns every output and rejects invalid input before ingesti
     }), InvalidParamsError);
     assert.equal(fs.existsSync(path.join(vaultDir, "index.json")), false);
 
-    const result = boundedJson(call("iris_crop", { ref, grid }).text);
+    const result = boundedJson(call("iris_crop", { ref, grid, pack: false }).text);
     assert.equal(result.count, 32);
     assert.equal(result.crops.length, 32);
     assert.equal(new Set(result.crops.map((c) => c.file)).size, 32);
@@ -447,7 +449,7 @@ test("32-tile grid returns every output and rejects invalid input before ingesti
       assert.ok(fs.existsSync(path.join(result.cropsDir, file)));
     });
     const boxes = result.crops.map((c) => ({ ...c.region, label: "长".repeat(5000) }));
-    const large = boundedJson(call("iris_crop", { ref: result.sha256, boxes }).text);
+    const large = boundedJson(call("iris_crop", { ref: result.sha256, boxes, pack: false }).text);
     assert.equal(large.crops.length, 32);
     assert.equal(large.labelsOmitted, true);
   } finally {
@@ -465,11 +467,12 @@ test("32 crops keep all regions and recovery flags under two maximally escaped d
   const lock = new IrisVault(vaultDir).lockPath;
   let releases = 0;
   const unlock = t.mock.method(fs, "rmdirSync", dir => {
-    if (dir === lock && ++releases === 2) throw new Error(lockError); // cache release, after ingest
+    if (dir === lock && ++releases === 3) throw new Error(lockError); // publish release, after ingest and preflight
     rmdir(dir);
   });
-  const result = call("iris_crop", { ref, boxes });
+  const result = call("iris_crop", { ref, boxes, pack: false });
   unlock.mock.restore();
+  assert.equal(releases, 3);
   assert.equal(result.count, 32);
   assert.deepEqual(result.crops.map(c => c.region), boxes);
   assert.equal(new Set(result.crops.map(c => c.file)).size, 32);
@@ -826,11 +829,20 @@ test("MCP crop contract: 60 always default, 120 suggested, grid expands each sid
   const schema = TOOLS.find(tool => tool.name === "iris_crop").inputSchema;
   assert.match(schema.properties.overlap.description, /defaults to 60.*consider 120.*2×overlap/);
   const ref = png("long-grid", 96, 2400);
-  const grid = call("iris_crop", { ref, grid: { cols: 1, rows: 2 } });
-  const [first, second] = grid.crops.map(item => item.region);
-  assert.equal(first.y + first.h - second.y, 2 * 60);
-  const tiles = call("iris_crop", { ref, boxes: [{ x: 0, y: 0, w: 96, h: 2400 }] });
-  assert.equal(tiles.crops[0].region.h - tiles.crops[1].region.y, 60);
+  for (const [args, overlap] of [
+    [{ grid: { cols: 1, rows: 2 } }, 2 * 60],
+    [{ boxes: [{ x: 0, y: 0, w: 96, h: 2400 }] }, 60],
+  ]) {
+    const separate = call("iris_crop", { ref, ...args, pack: false });
+    assert.equal(separate.crops.length, 2);
+    const regions = separate.crops.map(item => item.region);
+    const [first, second] = regions;
+    assert.equal(first.y + first.h - second.y, overlap);
+    const packed = call("iris_crop", { ref: separate.sha256, ...args });
+    assert.equal(packed.crops.length, 1);
+    assert.equal(packed.regionCount, 2);
+    assert.deepEqual(packed.crops[0].packedRegions.map(item => item.region), regions);
+  }
 });
 
 test("MCP late index + unlock failure preserves both recovery instructions and blocks replay in the same batch", t => {
@@ -1043,8 +1055,8 @@ test("an invalid region plus failed release marks the vault offline before -3260
   const remove = fs.rmdirSync;
   let releaseCount = 0;
   const fault = t.mock.method(fs, "rmdirSync", dir => {
-    // Path overview does an edit and a cache write. The third lock is the invalid append.
-    if (dir === vault.lockPath && ++releaseCount === 3) throw new Error("failed to unlock invalid append");
+    // Path overview ingests, preflights and publishes. The fourth lock is the invalid append.
+    if (dir === vault.lockPath && ++releaseCount === 4) throw new Error("failed to unlock invalid append");
     remove(dir);
   });
   const attempts = t.mock.method(IrisVault.prototype, "appendNote");
@@ -1056,6 +1068,7 @@ test("an invalid region plus failed release marks the vault offline before -3260
     request("iris_note", { ...row, vaultDir: path.join(tmp, "other") }),
   ]);
   fault.mock.restore();
+  assert.equal(releaseCount, 4);
   assert.equal(attempts.mock.callCount(), 2); // invalid append + unrelated vault, no lock attempt by the blocked request
   assert.equal(replies[1].error.code, -32602);
   assert.equal(replies[1].error.data.lockReleased, false);
@@ -1187,8 +1200,9 @@ test("single-vault refresh takes one timestamp only after every slow digest chec
   const { vaultDir, png } = fixture(t);
   const vault = new IrisVault(vaultDir);
   const paths = new Set(cropRef(vault, png("late", 256, 32), {
-    grid: { cols: 2, rows: 1, overlap: 0 },
+    grid: { cols: 2, rows: 1, overlap: 0 }, pack: false,
   }).crops.map(crop => crop.outputPath));
+  assert.equal(paths.size, 2);
   const delay = delayedClock(t);
   const read = fs.readFileSync;
   let checks = 0, completed;

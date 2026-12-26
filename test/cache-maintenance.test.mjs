@@ -48,20 +48,23 @@ function fixture(t) {
 
 test("cache policy: explicit and env precedence is per limit, zero disables thumbnails but not crops", () => {
   const defaults = {
-    crops: { limit: 120, source: "default" }, thumbs: { limit: 500, source: "default" },
+    crops: { limit: 120, source: "default" }, cropBytes: { limit: 268435456, source: "default" },
+    thumbs: { limit: 500, source: "default" },
     thumbBytes: { limit: 134217728, source: "default" },
   };
   assert.deepEqual(resolveCachePolicy({}, {}), defaults);
   for (const value of [null, true, false, "", " ", "-1", "3.5", "never", Infinity, 2 ** 53]) {
-    assert.deepEqual(resolveCachePolicy({ maxCrops: value, maxThumbs: value, maxThumbBytes: value }, {
-      AGY_IRIS_MAX_CROPS: value, AGY_IRIS_MAX_THUMBS: value, AGY_IRIS_MAX_THUMB_BYTES: value,
+    assert.deepEqual(resolveCachePolicy({ maxCrops: value, maxCropBytes: value, maxThumbs: value, maxThumbBytes: value }, {
+      AGY_IRIS_MAX_CROPS: value, AGY_IRIS_MAX_CROP_BYTES: value, AGY_IRIS_MAX_THUMBS: value, AGY_IRIS_MAX_THUMB_BYTES: value,
     }), defaults);
   }
   const env = { AGY_IRIS_MAX_CROPS: " 1 ", AGY_IRIS_MAX_THUMBS: "3", AGY_IRIS_MAX_THUMB_BYTES: "0" };
   assert.deepEqual(resolveCachePolicy({}, env), {
+    cropBytes: defaults.cropBytes,
     crops: { limit: 1, source: "env" }, thumbs: { limit: 3, source: "env" }, thumbBytes: { limit: 0, source: "env" },
   });
   assert.deepEqual(resolveCachePolicy({ maxCrops: 0, maxThumbs: 0, maxThumbBytes: 27 }, env), {
+    cropBytes: defaults.cropBytes,
     crops: { limit: 1, source: "env" }, thumbs: { limit: 0, source: "explicit" }, thumbBytes: { limit: 27, source: "explicit" },
   });
   assert.deepEqual(resolveCachePolicy({ maxCrops: 23 }, env).crops, { limit: 23, source: "explicit" });
@@ -298,7 +301,8 @@ function session(t, limits = {}) {
   const ctx = fixture(t);
   const { home, vault, crops, thumbs } = ctx;
   for (const [key, value] of Object.entries({ AGY_IRIS_PREWARM: "1", IRIS_APP_HTML: undefined,
-    AGY_IRIS_MAX_CROPS: undefined, AGY_IRIS_MAX_THUMBS: undefined, AGY_IRIS_MAX_THUMB_BYTES: undefined })) {
+    AGY_IRIS_MAX_CROPS: undefined, AGY_IRIS_MAX_CROP_BYTES: undefined,
+    AGY_IRIS_MAX_THUMBS: undefined, AGY_IRIS_MAX_THUMB_BYTES: undefined })) {
     const previous = process.env[key];
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -354,6 +358,7 @@ test("Health, Settings, vault and thumbnail eviction share one effective policy 
   process.env.AGY_IRIS_MAX_CROPS = "7";
   process.env.AGY_IRIS_MAX_THUMBS = "42";
   const policy = { crops: { limit: 7, source: "env" }, thumbs: { limit: 0, source: "explicit" },
+    cropBytes: { limit: 268435456, source: "default" },
     thumbBytes: { limit: 134217728, source: "default" } };
   const summary = await app("health", { mode: "summary" });
   assert.deepEqual(summary.cachePolicy, policy);
@@ -367,7 +372,7 @@ test("Health, Settings, vault and thumbnail eviction share one effective policy 
   assert.equal(fs.existsSync(configPath), false);
   const updated = await app("settings", { action: "update", expectedRevision: 0, locale: "en" });
   assert.deepEqual(updated.cachePolicy, policy);
-  assert.doesNotMatch(fs.readFileSync(configPath, "utf8"), /cachePolicy|maxCrops|maxThumb/i);
+  assert.doesNotMatch(fs.readFileSync(configPath, "utf8"), /cachePolicy|maxCrop|maxThumb/i);
 });
 
 test("summary, logs and verify are zero-write even with an existing cache generation journal", async t => {
@@ -543,7 +548,7 @@ test("foreground generation is rechecked between encoding and publishing either 
   const encode = PNG.sync.write;
   t.mock.method(PNG.sync, "write", (...args) => {
     const png = encode(...args);
-    bumpGenerationLocked(vault.root, "cropGen");
+    vault.withLock(() => bumpGenerationLocked(vault.root, "cropGen"));
     return png;
   });
   assert.throws(() => generateCrops(vault, item, { boxes: [region] }), e => e.details?.code === "CACHE_BUSY");

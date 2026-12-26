@@ -292,16 +292,22 @@ test("grid and autoTile use delivered regions, while an oversize autoTile:false 
   assert.deepEqual(record.mock.calls.at(-1).arguments[1], [valid]);
   assert.equal((await write(ref, valid)).cropEvidence, "covered");
   assert.equal((await write(ref)).cropEvidence, "unverified");
-  tracker.clear();
-  const tiled = await deliver(crop(ref, [full]));
-  assert.equal(tiled.crops.length, 2);
-  assert.deepEqual(record.mock.calls.at(-1).arguments[1], tiled.crops.map(c => c.region));
-  assert.equal((await write(ref)).cropEvidence, "covered");
-  tracker.clear();
-  const grid = await deliver(tool("crop", { ref, grid: { cols: 4, rows: 2, overlap: 0 } }));
-  assert.deepEqual(record.mock.calls.at(-1).arguments[1], grid.crops.map(c => c.region));
-  assert.equal((await write(ref)).cropEvidence, "covered");
-  const items = grid.crops.map(({ region }) => ({ sha256: ref, region }));
+  async function checkSheet(request, count) {
+    tracker.clear();
+    const data = await deliver(request);
+    assert.equal(data.crops.length, 1);
+    const [sheet] = data.crops;
+    assert.equal(sheet.packed, true);
+    assert.equal(sheet.pixelExact, true);
+    const regions = sheet.packedRegions.map(r => r.region);
+    assert.equal(regions.length, count);
+    assert.deepEqual(record.mock.calls.at(-1).arguments[1], regions);
+    assert.equal((await write(ref)).cropEvidence, "covered");
+    return regions;
+  }
+  await checkSheet(crop(ref, [full]), 2);
+  const grid = await checkSheet(tool("crop", { ref, grid: { cols: 4, rows: 2, overlap: 0 } }), 8);
+  const items = grid.map(region => ({ sha256: ref, region }));
   assert.ok(consumption.query(vault.physicalKey, thread, items).consumed.every(value => value === null));
 });
 

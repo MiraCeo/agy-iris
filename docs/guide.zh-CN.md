@@ -1,8 +1,12 @@
 [English](guide.md) · 简体中文 · [返回 README](../README.zh-CN.md)
 
-# agy-iris v0.4.8 — 使用、CLI 与排障手册
+# agy-iris v0.5.0 — 使用、CLI 与排障手册
 
 本文档承接 **IRIS Vault** 完整交互细节、设置与资料库解析顺序、MCP/CLI 工具用法、恢复流程与部署迁移说明。完整协议契约见 [SPEC.md](../SPEC.md)。
+
+## v0.5.0 更新
+
+`iris_crop` 默认将多个选区拼成 1:1 PNG，按[切片回执](#如何读切片回执)中的编号即可找到对应原图坐标。前台渲染在处理像素时释放资料库锁。「设置」和「健康与日志」除切片数量外，还显示缓存空间预算。
 
 ## v0.4.8 更新
 
@@ -20,7 +24,7 @@
 
 ### `config.json` v1
 
-v0.4.8 可直接读取 v0.4.7 配置，无需迁移。缺少的偏好字段按下表取默认值，读取时不把默认值补写进文件。旧版会拒绝未知字段，v0.4.7 无法读取含有 `onboardingDismissed` 的配置。
+v0.5.0 可直接读取 v0.4.7 和 v0.4.8 配置，无需迁移。缺少的偏好字段按下表取默认值，读取时不把默认值补写进文件。旧版会拒绝未知字段，v0.4.7 无法读取含有 `onboardingDismissed` 的配置。
 
 | 字段 | 取值与默认值 |
 | --- | --- |
@@ -78,9 +82,9 @@ App 通过 `iris_app_consumption` 的可选参数 `includeHistory: true` 读取�
 **后台预热**：宿主确认挂载、辅栏取得已读基线后，等上传和回执核对结束，App 才会尝试提前生成模型可能读取的文件。打开详情不会撤销预热。移除、清空、切换对话或资料库时，会撤销相应的预热请求。
 
 * **整图**：长边超过 2000 px、支持本地解码且尚未标为 `verified-1:1` 时，按默认 `auto` 生成概览，遵循 `AGY_IRIS_OVERVIEW_MAX_SIDE`，不自动分页。
-* **选区**：按完整的原图像素框做 1:1 切片，即使整图较小或已有核验记录也可预热。例如 1900×900 的框会分成两片，保留重叠区，不像查看器的「1:1 局部」那样只取中心。
+* **选区**：按完整的原图像素框做 1:1 切片，即使整图较小或已有核验记录也可预热。例如 1900×900 的框会分成两个有重叠的 980×900 切片，合为**一张** 1964×920 的 PNG，与前台默认裁切结果逐字节一致。查看器的「1:1 局部」则只取中心。
 
-预热只用 `crops/` 空闲位置，不改写原件、笔记、计数、输入框或已读状态。缓存已满、格式不支持或预热失败时，仍可正常发起前台读取。只有 `iris_app_open` 返回 `_meta["agy-iris/prewarm"]: 1` 时才会调用 `iris_app_prewarm`；同时协商 `_meta["agy-iris/prewarm-result"]: 1` 时，待发送卡片左下角显示「预热中」「就绪」或「直读」。冷回退时原位换成 **「冷回退 ↻」**，在胶片带和展开队列里都可点它重试预热，点缩略图中心仍打开详情。不会自动重试或重发输入框上下文。连接 v0.3.0/v0.3.1 旧服务时自动降级。要关闭预热，在 MCP 服务环境设置 **`AGY_IRIS_PREWARM=0`**，再重启服务；无需修改设置或 `config.json`。
+预热只用 `crops/` 剩余的名额和字节预算，不淘汰现有文件，不改写原件、笔记、计数、输入框或已读状态。缓存已满、格式不支持或预热失败时，仍可正常发起前台读取。只有 `iris_app_open` 返回 `_meta["agy-iris/prewarm"]: 1` 时才会调用 `iris_app_prewarm`；同时协商 `_meta["agy-iris/prewarm-result"]: 1` 时，待发送卡片左下角显示「预热中」「就绪」或「直读」。冷回退时原位换成 **「冷回退 ↻」**，在胶片带和展开队列里都可点它重试预热，点缩略图中心仍打开详情。不会自动重试或重发输入框上下文。连接 v0.3.0/v0.3.1 旧服务时自动降级。要关闭预热，在 MCP 服务环境设置 **`AGY_IRIS_PREWARM=0`**，再重启服务；无需修改设置或 `config.json`。
 
 **全页**（无 `updateModelContext`）默认进入「文件夹」的资料库根目录。GIF 须显式点击「加载动画」或相册中的 GIF 播放按钮。点击「健康与日志」查看占用、`crops/` 槽位占用比（已用 / 上限）与近 5 秒保护数、告警及最近 100 条操作（附 `ref` / `source` / `cached` / `strategy` 零隐私诊断副行），支持筛选和加载更多；打开健康页与「执行全库校验」均为严格零写入的一致性审计（CLI `verify` 同样只读，不创建锁）。
 
@@ -170,9 +174,11 @@ App 调用 `iris_app_image`，指定 `tier: "model"`。与后台预热不同，�
 
 ## 本地构建与测试
 
-`app/` 由开发依赖打包为单个自包含的 `assets/app.html`，只有一段内联脚本和一段内联样式，无远程资源、CDN、CSS `@import`、source map、`localStorage` 或 `IndexedDB`。仅在本地调试时可显式设置 `IRIS_APP_HTML` 覆盖 HTML 路径。部署按生产依赖白名单复制，不需要 SDK 或构建器。缩略图使用独立 `thumbs/`，默认 500 项、128 MiB（`AGY_IRIS_MAX_THUMBS`、`AGY_IRIS_MAX_THUMB_BYTES`），不占模型的 `crops/` 配额（默认 120 项，`AGY_IRIS_MAX_CROPS`）。
+`app/` 由开发依赖打包为单个自包含的 `assets/app.html`，只有一段内联脚本和一段内联样式，无远程资源、CDN、CSS `@import`、source map、`localStorage` 或 `IndexedDB`。仅在本地调试时可显式设置 `IRIS_APP_HTML` 覆盖 HTML 路径。部署按生产依赖白名单复制，不需要 SDK 或构建器。缩略图使用独立 `thumbs/`，默认 500 项、128 MiB（`AGY_IRIS_MAX_THUMBS`、`AGY_IRIS_MAX_THUMB_BYTES`），不占模型的 `crops/` 配额。缩略图命中时不获取写锁，也不扫描目录；调低上限后，下次冷写入才按新预算淘汰。
 
-修改后运行 `npm run build:app`，再用 `npm run build:app -- --check` 零写入核对。沿用压缩方案 2A：不改 `node_modules`，保持 `Other vendor: 0 B`。v0.4.8 的 `npm test` 回归上限为 **≤ 474 KiB**；CI 要求逐字节一致且严格 **< 480 KiB**。本地构建达到 480 KiB（491,520 字节）警告，超过 512 KiB（524,288 字节）失败。两种命令都按应用、共享代码、第三方依赖、CSS、打包开销、HTML 外壳与内联转换差额报告字节数，并列出最大的 5 个 JS、3 个 CSS 输入模块。
+**切片缓存预算**：`crops/` 默认上限为 120 项（`AGY_IRIS_MAX_CROPS`）和 **256 MiB**（`AGY_IRIS_MAX_CROP_BYTES`，默认 `268435456`，单位为字节，须为正整数）。在服务环境中设置后重启。「设置」和「健康与日志」只读显示上限与来源。每张受管概览、分页、切片或拼图占一个名额，PNG 和校验文件均计入字节数。优先淘汰最久未使用的条目，保护最近 5 秒的结果。字节预算过小时，淘汰所有可移除条目后允许当前前台批次自身超出字节预算。
+
+修改后运行 `npm run build:app`，再用 `npm run build:app -- --check` 零写入核对。沿用压缩方案 2A：不改 `node_modules`，保持 `Other vendor: 0 B`。v0.5.0 的 `npm test` 回归上限为 **≤ 474 KiB**；CI 要求逐字节一致且严格 **< 480 KiB**。本地构建达到 480 KiB（491,520 字节）警告，超过 512 KiB（524,288 字节）失败。两种命令都按应用、共享代码、第三方依赖、CSS、打包开销、HTML 外壳与内联转换差额报告字节数，并列出最大的 5 个 JS、3 个 CSS 输入模块。
 
 ### 离线浏览器验收
 
@@ -222,7 +228,7 @@ node test/browser/edge-gallery.mjs       # 图库、显示设置、本对话已�
 
 默认 `layout:"auto"` 只选单图或一张折叠导航图，绝不自动分页。所有裁切框和笔记坐标都以**未按 EXIF 旋转的原图左上角为 (0,0)**。折叠图的标尺与 `strips[].src` 是原图坐标，`dst` 只是拼图上的内容位置。可按 `readingBands` 选择原图区域。
 
-无法一次无损直读的图片，新增 `verified-1:1` 观察带 `cropEvidence`。`covered` 表示当前连接、同一对话近 15 分钟内已交付的 1:1 切片或原生分页核心区完整覆盖了目标；`unverified` 表示无法确认覆盖。该提示不证明内容正确，也不阻止保存。
+拼图按实际交付的每个原图区域分别计算覆盖，不把区域之间的空白算作证据。无法一次无损直读的图片，新增 `verified-1:1` 观察带 `cropEvidence`。`covered` 表示当前连接、同一对话近 15 分钟内已交付的 1:1 切片或原生分页核心区完整覆盖了目标；`unverified` 表示无法确认覆盖。该提示不证明内容正确，也不阻止保存。
 
 ## 找回之前聊过的图（MCP）
 
@@ -259,6 +265,8 @@ node src/cli.mjs overview $ref --layout pages --overlap 120
 
 # 3. 按原图像素坐标 1:1 无损切图（支持多框批量与 --grid 2x2）
 node src/cli.mjs crop $ref --box 1920,2000,1392,985
+node src/cli.mjs crop $ref --box 0,0,320,180 --box 320,180,320,180
+node src/cli.mjs crop $ref --grid 2x2 --no-pack
 
 # 4. 写入经过 1:1 核实的结构化伴生记录
 node src/cli.mjs note $ref --level verified-1:1 --region 1920,2000,1392,985 --ai-title "季度核心指标对比表" --summary "九列十六行业务对比表，按模块列出基线值、目标值、达成率、异常备注和统计周期。" --text "逐字核实内容..."
@@ -278,7 +286,26 @@ node src/cli.mjs verify
 
 先看 `succeeded/failed/overviewFailed/partial`，再按原序核对每项的 `i`（从 0 开始）、`ok`、`shortId`。MCP 回包最多 8,000 UTF-8 字节；`truncated:true` 时仍保留失败项，提交、恢复状态和决定下一步读图路径与精度的字段优先于冗长诊断与元数据。`relativeToVault:true` 表示路径相对库根。缺细节时单查对应 SHA，不重复提交已入库路径。操作日志的 `bytes` 按裁减前的图片字节数统计，不是回包大小。仅全部归档或引用失败时 MCP 才置 `isError:true`；CLI 部分失败也返回非零退出码并保留完整 JSON。
 
-**通读长图**：用 `iris_inspect({paths:[path],overview:false})` 取得引用，然后 `iris_overview({ref,layout:"pages"})`。按页码拼接 `cropsDir` 与 `filePrefix + suffix` 并读取；若 `relativeToVault:true`，从资料库根目录解析相对路径。每页用 `readRegion` 理解上下文，只归纳 `coreRegion`，避免重叠处重复计入。若 `pagesPixelExact:false` 或分页结果为 `pixelExact:false`，需回原图精切核实小字。超出 32 页或缓存配额会返回 `PAGE_LIMIT_EXCEEDED`，改用折叠导航与局部精切。
+### 如何读切片回执
+
+`iris_crop` 的 `boxes` 和 `grid` 二选一。默认 `pack: true`（CLI 可显式传 `--pack`），裁边和自动分片后只要有至少两片就尝试二维拼图。每张拼图不超过 2000 × 2000 px，原图像素按 1:1 复制，不旋转。无法与其他切片合放的区域保留为独立 PNG。要逐片输出，传 `pack: false`（CLI 用 `--no-pack`），不影响自动分片。
+
+以上面的双框命令为例，`count: 1` 表示一张输出图，`regionCount: 2` 表示两个原图区域。读 `crops[0].outputPath`；若 MCP 返回紧凑回执，就拼接 `cropsDir` 和每项的 `file`，`relativeToVault: true` 时从资料库根目录解析。拼图项带 `packed: true`、`pixelExact: true` 以及如下映射：
+
+```json
+{
+  "packedRegions": [
+    {"slot":"#1","region":{"x":0,"y":0,"w":320,"h":180},"dst":{"x":0,"y":20,"w":320,"h":180}},
+    {"slot":"#2","region":{"x":320,"y":180,"w":320,"h":180},"dst":{"x":324,"y":20,"w":320,"h":180}}
+  ]
+}
+```
+
+按**当前拼图内**的外置编号栏查找 `slot`。写笔记用未旋转原图的 `region`，不用拼图内的 `dst`（不含编号栏）。紧凑回执可能省略可选的 `label`、`dst`，但保留每个编号和原图坐标。独立 PNG 的切片项直接提供 `region`。
+
+### 长图与精度
+
+**通读长图**：用 `iris_inspect({paths:[path],overview:false})` 取得引用，然后 `iris_overview({ref,layout:"pages"})`。按页码拼接 `cropsDir` 与 `filePrefix + suffix` 并读取；若 `relativeToVault:true`，从资料库根目录解析相对路径。每页用 `readRegion` 理解上下文，只归纳 `coreRegion`，避免重叠处重复计入。若 `pagesPixelExact:false` 或分页结果为 `pixelExact:false`，需回原图精切核实小字。超出 32 页或切片数量上限会返回 `PAGE_LIMIT_EXCEEDED`，改用折叠导航与局部精切。
 
 CLI 的 `--layout`、`--ruler` / `--no-ruler` 只适用于 `overview`，`--overlap` 适用于 `overview` 和 `crop`。在 `overview` 中 `--overlap` 仅接受显式 fold（原图像素）和 pages（输出像素），默认 120，范围为 0 到 `floor(maxSide / 2)`；在 `crop` 中默认 60。fold 必带标尺，pages 不带标尺。分页不得用虚拟页偏移 `u` 直接写入笔记。
 
@@ -332,7 +359,7 @@ node src/cli.mjs verify
 
 安装依赖后先执行 `agy plugin validate --strict`。准备部署时运行 `node scripts/install.mjs`，默认目标为 `~/.gemini/config/plugins/agy-iris`；可用 `--target "../staging/agy-iris"` 指向独立目录。
 
-* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3、v0.4.4、v0.4.5、v0.4.6、v0.4.7 均可直接升级，无需迁移资料库。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
+* **部署所有权**：目标父目录的 `.agy-iris-deploy-<物理目标哈希>.lock/` 独占覆盖检查到清理，崩溃后只可离线处理。暂存副本须通过 CLI、普通端和 App 端双握手、资源摘要及依赖版本核验，并实际解码 JPEG、解码及写回 PNG、比对像素。通过后生成 `.agy-iris-manifest.json`，记录含依赖的全部文件 SHA-256。已有合法清单的 v0.1.3、v0.2.0、v0.2.1、v0.2.2、v0.2.3、v0.2.4、v0.2.5、v0.3.0、v0.3.1、v0.3.2、v0.4.0、v0.4.1、v0.4.2、v0.4.3、v0.4.4、v0.4.5、v0.4.6、v0.4.7、v0.4.8 均可直接升级，无需迁移资料库。缺失受管文件可补；本地修改、清单外文件、非法清单、源码、链接、嵌套库（含 `.pending/`、`.uploads/`、`logs/`、`thumbs/`）或锁都会阻止覆盖。
 * **旧版迁移**：仅结构完整且无清单的 v0.1.2 可迁移。先在插件扫描目录的同级 `.agy-iris-backups/v0.1.2-…/` 完整备份并逐项校验；成功后保留并输出 `backupPath`。无清单原位升级仅允许清理已核验的历史 npm 隐藏锁 `node_modules/.package-lock.json`，其他旧独有文件仍阻止迁移。
 * **常规替换**：首次安装到不存在的目标只需一次重命名，然后在平台支持时同步父目录。已有目录（包括空目录）则先把旧目录移到暂存区的 `previous`，再把 `next` 移到目标。这是两次重命名，并非一次目录交换。发布前出错时，只有旧目录核验通过且目标为空缺才尝试回滚。发布后不再回滚。
 * **Windows 占用回退**：仅当第一次移开旧目录报 `EBUSY` / `EPERM`、原目录仍完整且未移动、`previous` 不存在，并已安全移除本次准备阶段的事务文件时，才可先完整备份，再原位同步。只删除旧清单确认且未改动的受管文件，最后提交清单。失败则还原旧文件、移除本次新增项并报错；回滚失败保留备份并报告路径。原位同步不具备原子可见性，更新期间不要读取插件文件。
@@ -350,7 +377,7 @@ node src/cli.mjs verify
 
 保留 v0.1.2 永久迁移备份。安装成功后在 Antigravity 中启用或重新加载插件。
 
-MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工具。模型始终可见 5 个工具，每个文本结果为 ≤8000 字节 JSON。多片切图返回公共 `cropsDir` 与每片的 `file`、`region`；一次最多 32 片。v4 用整数面积权重和动态标尺，缓存 PNG 与 `.sha256` 伴生文件算一个条目，损坏时重建。旧协议的同一 JSON-RPC 批次不会淘汰前项；`2025-11-25` 不接受批次。
+MCP 通过 `src/mcp-entry.mjs` 启动，完成初始化握手后才能调用工具。模型始终可见 5 个工具，每个文本结果为 ≤8000 字节 JSON。多文件切图返回公共 `cropsDir` 与每项的 `file`、`region` 或 `packedRegions`；拼图前一次最多 32 片。v4 用整数面积权重和动态标尺，缓存 PNG 与 `.sha256` 伴生文件算一个条目，损坏时重建。旧协议的同一 JSON-RPC 批次不会淘汰前项；`2025-11-25` 不接受批次。
 
 多库批次交付前按物理库键排序加锁，所有输出摘要复核完成后才统一刷新保护时间。离线或无法确认的派生路径会标记 `OUTPUT_EXPIRED`。复核或序列化失败只影响对应结果，不吞掉同批笔记回执。分页结果优先保留完整页表、坐标、提交和恢复状态，必要时缩短或省略诊断正文。
 

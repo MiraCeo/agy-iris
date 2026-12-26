@@ -16,8 +16,8 @@ function printHelp() {
 Usage:
   agy-iris inspect <path-or-ref...> [--overview|--no-overview] [--client agy] [--via local-path] [--conversation-id <cid>] [--project <name>] [--tag <t>] [--user-title "..."] [--vault <dir>]
   agy-iris overview <ref> [--layout auto|single|fold|pages] [--overlap 120] [--ruler|--no-ruler] [--mode auto|integer] [--max-side 2000] [--vault <dir>]
-  agy-iris crop <ref> --box x,y,w,h [--box ...] [--overlap 60] [--no-auto-tile] [--vault <dir>]
-  agy-iris crop <ref> --grid COLSxROWS [--overlap 60] [--no-auto-tile] [--vault <dir>]
+  agy-iris crop <ref> --box x,y,w,h [--box ...] [--overlap 60] [--no-auto-tile] [--pack|--no-pack] [--vault <dir>]
+  agy-iris crop <ref> --grid COLSxROWS [--overlap 60] [--no-auto-tile] [--pack|--no-pack] [--vault <dir>]
   agy-iris note <ref> [--read] [--vault <dir>]
   agy-iris note <ref> --level overview|verified-1:1 --text "..." [--region x,y,w,h|--full] [--ai-title "..."] [--user-title "..."] [--summary "..."] [--tag <t>] [--project <p>] [--client agy] [--model <m>] [--conversation-id <cid>]
   agy-iris note <ref> --meta [--ai-title "..."] [--user-title "..."] [--summary "..."] [--tag <t>] [--project <p>]
@@ -36,6 +36,7 @@ Environment:
   AGY_IRIS_CONFIG     Absolute preferences file (default: ~/.agy-iris/config.json)
   AGY_IRIS_VAULT      Override saved vault directory (default: ~/.agy-iris-vault)
   AGY_IRIS_MAX_CROPS  LRU limit for managed derived files in crops/ (default: 120)
+  AGY_IRIS_MAX_CROP_BYTES  LRU byte limit for managed derived files in crops/ (default: 268435456 / 256 MiB)
   AGY_IRIS_OVERVIEW_MAX_SIDE  Overview budget in pixels (256..2000, default: 2000)
 `);
 }
@@ -73,6 +74,7 @@ const definitions = {
   "--overlap": ["overlap", "overview crop", integer],
   "--box": ["boxes", "crop", parseBoxString, true], "--grid": ["grid", "crop", parseGridString],
   "--no-auto-tile": ["autoTile", "crop", false],
+  "--pack": ["pack", "crop", true], "--no-pack": ["pack", "crop", false],
   "--read": ["read", "note", true], "--meta": ["meta", "note", true],
   "--full": ["region", "note", "full"],
   "--region": ["region", "note", raw => raw === "full" ? raw : parseBoxString(raw)],

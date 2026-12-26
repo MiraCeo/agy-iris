@@ -35,6 +35,7 @@ function prewarm(job, send) {
   if (warm?.id !== job.jobId) throw new Error("Stale tile");
   const index = job.next ?? 0;
   const artifact = warm.artifacts[index];
+  if (!["overview", "crop", "packed-crop"].includes(artifact?.kind)) throw new Error("Invalid prewarm artifact");
   const render = artifact.kind === "overview" ? renderOverviewPixels : renderCropPixels;
   const png = encodePng(render(warm.src, artifact));
   if (index + 1 === warm.artifacts.length) warm = undefined;

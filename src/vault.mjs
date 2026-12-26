@@ -36,7 +36,7 @@ export { ANTIGRAVITY_LOSSLESS_MAX_SIDE, InvalidParamsError, atomicWriteFile, sha
 export { DEFAULT_VAULT_DIR } from "./config.mjs";
 export const INDEX_SCHEMA_VERSION = 1;
 export const NOTE_SCHEMA_VERSION = 1;
-export { DEFAULT_MAX_CROPS } from "./cache-maintenance.mjs";
+export { DEFAULT_MAX_CROPS, DEFAULT_MAX_CROP_BYTES } from "./cache-maintenance.mjs";
 
 // A local single-SHA commit can advance an in-memory reader from exactly
 // one known generation to the next. External writes and rebuilds cannot.
@@ -109,6 +109,11 @@ function* cropFiles(vault, { candidatesOnly = false } = {}) {
     if (!stat?.isFile()) continue;
     yield { fp, name: entry.name, stat, managed: candidate && stat.nlink === 1 };
   }
+}
+
+function cropEntryBytes(fp, stat) {
+  const sidecar = fs.lstatSync(fp + ".sha256", { bigint: true, throwIfNoEntry: false });
+  return stat.size + (sidecar?.isFile() && sidecar.nlink === 1n ? Number(sidecar.size) : 0);
 }
 
 export function resolveVaultDir(explicitDir) {
@@ -731,13 +736,13 @@ export class IrisVault {
   #ownedLock;
 
   // Config-lock timeouts and config path overrides aren't vault options.
-  static forRequest(root, { maxCrops, maxThumbs, maxThumbBytes } = {}) {
-    return new IrisVault(root, { maxCrops, maxThumbs, maxThumbBytes });
+  static forRequest(root, { maxCrops, maxCropBytes, maxThumbs, maxThumbBytes } = {}) {
+    return new IrisVault(root, { maxCrops, maxCropBytes, maxThumbs, maxThumbBytes });
   }
 
   /**
    * @param {string} [vaultDir]
-   * @param {{ maxCrops?: number, maxThumbs?: number, maxThumbBytes?: number, lockTimeoutMs?: number }} [opts]
+   * @param {{ maxCrops?: number, maxCropBytes?: number, maxThumbs?: number, maxThumbBytes?: number, lockTimeoutMs?: number }} [opts]
    */
   constructor(vaultDir, opts = {}) {
     this.root = resolveVaultDir(vaultDir);
@@ -753,8 +758,8 @@ export class IrisVault {
     this.logsDir = path.join(this.root, "logs");
     this.indexPath = path.join(this.root, "index.json");
     this.lockPath = path.join(this.root, ".vault.lock");
-    const { maxCrops, maxThumbs, maxThumbBytes } = opts;
-    this.cacheOptions = { maxCrops, maxThumbs, maxThumbBytes };
+    const { maxCrops, maxCropBytes, maxThumbs, maxThumbBytes } = opts;
+    this.cacheOptions = { maxCrops, maxCropBytes, maxThumbs, maxThumbBytes };
     this.lockTimeoutMs = Number.isFinite(opts.lockTimeoutMs) ? opts.lockTimeoutMs : 10000;
     this._lockDepth = 0;
   }
@@ -762,6 +767,7 @@ export class IrisVault {
   get cachePolicy() { return resolveCachePolicy(this.cacheOptions); }
   get maxCrops() { return this.cachePolicy.crops.limit; }
   set maxCrops(value) { this.cacheOptions.maxCrops = value; }
+  get maxCropBytes() { return this.cachePolicy.cropBytes.limit; }
 
   directory(dir, create = false) {
     return managedPath(this.root, dir, { directory: true, create });
@@ -2457,7 +2463,7 @@ export class IrisVault {
 
   // Speculation has no recovery or pruning authority. This check is also
   // repeated after acquiring the config and vault locks, in that order.
-  canPrewarm({ requireSlot = true } = {}) {
+  canPrewarm({ requireSlot = true, bytes = 0 } = {}) {
     this.checkLayout();
     if ((!this._lockDepth && checkNode(this.lockPath, "dir")) || this.pendingFiles().length ||
         checkNode(this.directory(path.join(this.uploadsDir, ".upload.lock")), "dir")) return false;
@@ -2465,9 +2471,13 @@ export class IrisVault {
     if (uploads.activeUploads || uploads.invalidUploads || uploads.unreadableUploads) return false;
     // A read-only hit needs no free slot. Cold publication always checks capacity.
     if (!requireSlot) return true;
-    let count = 0;
-    for (const { managed } of cropFiles(this)) {
-      if (managed && ++count >= this.maxCrops) return false;
+    const { maxCrops, maxCropBytes } = this;
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxCropBytes) return false;
+    let count = 0, totalBytes = bytes;
+    for (const { fp, stat, managed } of cropFiles(this)) {
+      if (!managed) continue;
+      totalBytes += cropEntryBytes(fp, stat);
+      if (++count >= maxCrops || totalBytes > maxCropBytes) return false;
     }
     return true;
   }
@@ -2478,7 +2488,7 @@ export class IrisVault {
       if (!this.canPrewarm({ requireSlot: false }) || !stillCurrent()) return { published: false };
       const output = path.join(this.cropsDir, name);
       if (validCache(this, output, width, height)) return { published: false };
-      if (!this.canPrewarm()) return { published: false, reason: "CACHE_BUSY" };
+      if (!this.canPrewarm({ bytes: png.length + 64 })) return { published: false, reason: "CACHE_BUSY" };
       if (checkNode(output)?.nlink > 1 || checkNode(output + ".sha256")?.nlink > 1) return { published: false };
       this.directory(this.cropsDir, true);
       const published = saveCacheBytes(this, output, png, { cropGen, digest, mtime: new Date(Date.now() - 60_000) });
@@ -2488,16 +2498,18 @@ export class IrisVault {
 
   // Reserve space for all planned paths before publishing. The same lock covers the
   // caller's generation step. Leave a short read window for other completed batches.
-  pruneCrops(protectedPaths = new Set(), { touch = true } = {}) {
+  pruneCrops(protectedPaths = new Set(), { touch = true, pendingBytes = 0, replacingPaths = [] } = {}) {
     return this.withLock(() => {
+      const { maxCrops, maxCropBytes } = this;
       const planned = new Set([...protectedPaths].map(p => physicalKey(path.resolve(p))));
-      if (planned.size > this.maxCrops) {
-        throw Object.assign(new Error(`Batch exceeds cache capacity (maxCrops=${this.maxCrops})`), {
+      const replacing = new Set([...replacingPaths].map(p => physicalKey(path.resolve(p))));
+      if (planned.size > maxCrops) {
+        throw Object.assign(new Error(`Batch exceeds cache capacity (maxCrops=${maxCrops})`), {
           details: { code: "CACHE_BUSY" },
         });
       }
       const now = new Date();
-      const evictable = [];
+      const evictable = [], digests = [];
       const removeOrphanDigest = digest => retryTransient(() => {
         // Recheck both names on every retry. Even a disguised directory
         // occupies the PNG name, and shared sidecars are never ours to unlink.
@@ -2506,34 +2518,50 @@ export class IrisVault {
         if (stat?.isFile() && stat.nlink === 1n) fs.unlinkSync(digest);
       });
       let count = planned.size;
+      let totalBytes = Number.isSafeInteger(pendingBytes) && pendingBytes >= 0 ? pendingBytes : 0;
+      let evictableBytes = 0, protectedOtherBytes = 0;
       for (const { fp, name, stat, managed } of cropFiles(this)) {
         try {
           if (name.endsWith(".sha256") && MANAGED_CROP_RE.test(name.slice(0, -7))) {
-            removeOrphanDigest(fp);
+            digests.push(fp);
             continue;
           }
           if (!managed) continue;
-          if (planned.has(physicalKey(fp))) {
+          const key = physicalKey(fp);
+          const size = cropEntryBytes(fp, stat);
+          if (planned.has(key)) {
+            if (!replacing.has(key)) totalBytes += size;
             if (touch) fs.utimesSync(fp, now, now);
             continue;
           }
+          totalBytes += size;
           const { mtimeMs } = stat;
           count++;
-          if (now.getTime() - mtimeMs >= CROP_GRACE_MS) evictable.push({ fp, mtimeMs });
+          if (now.getTime() - mtimeMs >= CROP_GRACE_MS) {
+            evictable.push({ fp, mtimeMs, size });
+            evictableBytes += size;
+          } else protectedOtherBytes += size;
         } catch (err) {
           if (err.code !== "ENOENT") throw err;
         }
       }
-      const needed = count - this.maxCrops;
-      if (needed <= 0) return 0;
-      if (needed > evictable.length) {
+      // No unlink (even of orphans) until both budgets are feasible. Only
+      // the foreground batch itself may exceed an unusually small byte cap.
+      if (count - evictable.length > maxCrops ||
+          (totalBytes - evictableBytes > maxCropBytes && protectedOtherBytes > 0)) {
         throw Object.assign(new Error("Crop cache busy: recent results protected for 5s; retry later"), {
           details: { code: "CACHE_BUSY", retryAfterMs: CROP_GRACE_MS },
         });
       }
+      for (const digest of digests) {
+        try { removeOrphanDigest(digest); }
+        catch (err) { if (err.code !== "ENOENT") throw err; }
+      }
+      if (count <= maxCrops && totalBytes <= maxCropBytes) return 0;
       evictable.sort((a, b) => a.mtimeMs - b.mtimeMs);
       let removed = 0;
-      for (const { fp } of evictable.slice(0, needed)) {
+      for (const { fp, size } of evictable) {
+        if (count <= maxCrops && totalBytes <= maxCropBytes) break;
         try {
           const digest = this.absPath(fp + ".sha256");
           retryTransient(() => fs.unlinkSync(fp));
@@ -2542,6 +2570,8 @@ export class IrisVault {
         } catch (err) {
           if (err.code !== "ENOENT") throw err;
         }
+        count--;
+        totalBytes -= size;
       }
       return removed;
     });

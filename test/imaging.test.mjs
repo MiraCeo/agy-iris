@@ -264,14 +264,18 @@ test("cropRgba rejects empty intersection; generateCrops validates grid/negative
       /non-negative/,
     );
 
-    // Batch exceeding vault.maxCrops (2) rejected cleanly rather than deleting its own outputs
+    // Four standalone files exceed the quota; the same four regions fit on one packed sheet.
+    const grid = { cols: 2, rows: 2, overlap: 0 };
     assert.throws(
-      () => generateCrops(vault, item, { grid: { cols: 2, rows: 2, overlap: 0 } }),
-      /exceeding vault maxCrops/,
+      () => generateCrops(vault, item, { grid, pack: false }),
+      /4 unique files, exceeding vault maxCrops=2/,
     );
+    const sheets = planCropArtifacts(item, { grid }, vault.maxCrops);
+    assert.equal(sheets.length, 1);
+    assert.equal(sheets[0].placements.length, 4);
 
     // Valid 2x1 crop succeeds and decoded PNG pixels match source 1:1
-    const res = generateCrops(vault, item, { grid: { cols: 2, rows: 1, overlap: 0 } });
+    const res = generateCrops(vault, item, { grid: { cols: 2, rows: 1, overlap: 0 }, pack: false });
     assert.equal(res.count, 2);
     for (const c of res.crops) {
       assert.ok(fs.existsSync(c.outputPath));
@@ -289,7 +293,7 @@ test("cropRgba rejects empty intersection; generateCrops validates grid/negative
     const narrowPath = path.join(tmp, "narrow.png");
     fs.writeFileSync(narrowPath, PNG.sync.write(narrow));
     const nItem = narrowVault.resolveRef(narrowPath, { autoIngest: true });
-    const nCrops = generateCrops(narrowVault, nItem, { grid: { cols: 4, rows: 1, overlap: 0 } });
+    const nCrops = generateCrops(narrowVault, nItem, { grid: { cols: 4, rows: 1, overlap: 0 }, pack: false });
     assert.equal(nCrops.count, 4);
     assert.equal(nCrops.crops.reduce((s, c) => s + c.region.w, 0), 5);
     assert.ok(nCrops.crops.every((c) => c.region.w >= 1));
@@ -364,7 +368,7 @@ test("grid overlap also controls automatic subdivisions, including an explicit z
   const item = { format: "png", bitDepth: 8, interlace: 0, width: 800, height: 12, bytes: 512 };
   for (const overlap of [0, 15, undefined]) {
     const grid = { cols: 2, rows: 1, overlap };
-    const tiles = planCropArtifacts(item, { grid, maxTileSide: 256, overlap: 30, autoTile: true });
+    const tiles = planCropArtifacts(item, { grid, maxTileSide: 256, overlap: 30, autoTile: true, pack: false });
     const [a, b, c] = tiles.map(tile => tile.box);
     assert.equal(a.x + a.w - b.x, overlap ?? 30);
     assert.equal(b.x + b.w - c.x, 2 * (overlap ?? 30));
@@ -445,7 +449,7 @@ test("cropRef validates before ingest and protects recently returned tiles acros
       { boxes: [box], grid: { cols: 1, rows: 1 } },
       { boxes: [{ ...box, x: 2000 }] },
       { boxes: [{ ...box, x: null }] },
-      { boxes: [wide] },
+      { boxes: [wide], pack: false },
       { boxes: Array(17).fill(wide) },
       { grid: { cols: 1, rows: 5 } },
     ]) {

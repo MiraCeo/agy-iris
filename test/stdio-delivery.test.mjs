@@ -43,6 +43,7 @@ test("3.2-1: compact crop receipts retain mixed and all-hit diagnostics without 
   run(init);
   run(ready);
   const request = crop(2, ref, vault);
+  request.params.arguments.pack = false; // A mixed hit/miss requires two independent cache entries.
   const { boxes } = request.params.arguments;
   const { sha256 } = cropRef(vault, ref, { boxes });
   boxes.push({ x: 5, y: 5, w: 8, h: 8, label: "private-label" });

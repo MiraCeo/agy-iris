@@ -1,8 +1,12 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.8 — User Guide, CLI & Recovery
+# agy-iris v0.5.0 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
+
+## What changed in v0.5.0
+
+`iris_crop` now combines multiple regions into 1:1 PNG sheets by default. [Read the crop receipt](#reading-a-crop-receipt) to match each numbered region to its original coordinates. Foreground rendering releases the vault lock during image processing. Settings and Health & Log now show the crop cache’s byte budget as well as its file limit.
 
 ## What changed in v0.4.8
 
@@ -116,9 +120,9 @@ Whole images and regions are removed from all local drafts. If composer sync fai
 Once the host has accepted the attachment and the side pane has recorded its read baseline, the App can prepare the same files the model would request. It waits for uploads and receipt checks to settle. Opening the viewer keeps queued work; removing an item, clearing the queue or switching conversations or vaults withdraws the corresponding requests.
 
 - **Whole image:** prepare the default `auto` overview for eligible images over 2000 px on the long edge unless already marked `verified-1:1`. It uses `AGY_IRIS_OVERVIEW_MAX_SIDE` and never generates pages automatically.
-- **Selection:** prepare the entire 1:1 box, even on a small or verified image. A 1900×900 selection becomes two overlapping tiles, not a center crop like the viewer’s local preview.
+- **Selection:** prepare the entire 1:1 box, even on a small or verified image. For example, a 1900×900 selection splits into two overlapping 980×900 tiles on **one** 1964×920 sheet, byte-for-byte identical to the default foreground crop. The viewer’s local preview shows only the center.
 
-Pre-warming uses free `crops/` slots only. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show **Warming**, **Ready** or **Direct** at the bottom left. On cold fallback, **Cold ↻** replaces the badge. Click it to **Retry prewarm** in the filmstrip or expanded queue; the center still opens the image. No automatic retries. Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
+Pre-warming uses only available slots and bytes in `crops/`; it never evicts existing files. A full cache, unsupported image or failed background job leaves the normal foreground read available. When both sides negotiate `_meta["agy-iris/prewarm-result"]: 1`, queued cards show **Warming**, **Ready** or **Direct** at the bottom left. On cold fallback, **Cold ↻** replaces the badge. Click it to **Retry prewarm** in the filmstrip or expanded queue; the center still opens the image. No automatic retries. Pre-warming never changes the original, notes, counts, composer text or read status. To turn it off, set **`AGY_IRIS_PREWARM=0`** in the MCP server environment and restart the server. This is not a Settings or `config.json` field.
 
 ## Settings and vault path resolution
 
@@ -134,7 +138,7 @@ Leaving Settings cancels directory checks and clears creation confirmation. Afte
 
 ### `config.json` v1
 
-v0.4.8 reads v0.4.7 files without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
+v0.5.0 reads v0.4.7 and v0.4.8 settings without migration. Missing preferences use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.7 cannot read a file containing `onboardingDismissed`.
 
 | Field | Values and defaults |
 | --- | --- |
@@ -178,13 +182,31 @@ The model tools reject unknown arguments (`additionalProperties: false`). Omit u
 node src/cli.mjs inspect ./table.png --project report
 node src/cli.mjs index --project report
 node src/cli.mjs overview SHORT_ID --layout fold --overlap 120
-node src/cli.mjs crop SHORT_ID --box 0,0,640,360
+node src/cli.mjs crop SHORT_ID --box 0,0,320,180 --box 320,180,320,180
+node src/cli.mjs crop SHORT_ID --grid 2x2 --no-pack
 node src/cli.mjs verify
 ```
 
 Use the returned `shortId` in place of `SHORT_ID`. Only original pixels or pixel-exact derivatives qualify for `verified-1:1`. JPEG and non-interlaced 8-bit PNG support local pixel operations within decode budgets (≤64 MP, ≤100 MiB); other supported originals can still be archived.
 
 Stop if the overview is legible for the task. A fold is navigation only, never 1:1 evidence. Request `layout:"pages"` for continuous reading or use `iris_crop` for unclear details and required 1:1 checks. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Default `overlap` is 120 source pixels for `overview --layout fold`, 120 output pixels for `overview --layout pages`, and 60 source pixels for `crop`. A grid expands on both sides of each internal boundary.
+
+### Reading a crop receipt
+
+Choose either `boxes` or `grid`. With `pack: true` (default, CLI `--pack`), two or more tiles after clipping and automatic splitting are candidates for 2D packing. Each sheet is at most 2000 × 2000 px. Pixels are copied at 1:1 without rotation. A tile that cannot share a sheet stays a standalone PNG. To request one PNG per tile, use `pack: false` (CLI `--no-pack`). This does **not** disable automatic splitting; use `autoTile: false` or `--no-auto-tile` for that.
+
+For the two boxes above, `count: 1` means one output and `regionCount: 2` means two regions. Read `crops[0].outputPath` or join `cropsDir` and each `file` in a compact MCP receipt. Resolve `relativeToVault: true` from the vault root. A packed entry has `packed: true`, `pixelExact: true` and a map like this:
+
+```json
+{
+  "packedRegions": [
+    {"slot":"#1","region":{"x":0,"y":0,"w":320,"h":180},"dst":{"x":0,"y":20,"w":320,"h":180}},
+    {"slot":"#2","region":{"x":320,"y":180,"w":320,"h":180},"dst":{"x":324,"y":20,"w":320,"h":180}}
+  ]
+}
+```
+
+Match the external header to `slot` **within that sheet**. Use `region` for notes: it describes the unrotated original. `dst` describes only the pixel area on the sheet, excluding its header. Compact receipts can omit optional `label` and `dst` but retain each slot and region. Standalone entries have a single `region` instead. MCP credits each delivered region separately, never the gaps between them.
 
 For images that cannot be read losslessly in one pass, a new `verified-1:1` observation carries `cropEvidence`: `covered` means the server delivered matching 1:1 crops or pixel-exact page cores for that area in the same session and conversation within 15 minutes. `unverified` means coverage could not be established. Neither proves that a claim is correct, and missing evidence does not block saving.
 
@@ -193,8 +215,10 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
-- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A compaction keeps `node_modules` unmodified and `Other vendor: 0 B`. For v0.4.8, `npm test` enforces a **≤ 474 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
-- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A compaction keeps `node_modules` unmodified and `Other vendor: 0 B`. For v0.5.0, `npm test` enforces a **≤ 474 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
+- Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS` and **256 MiB** via `AGY_IRIS_MAX_CROP_BYTES`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
+
+**Cache budgets.** Set `AGY_IRIS_MAX_CROP_BYTES` to a positive integer in bytes (default `268435456`) in the server environment and restart. Settings and Health & Log show limits and sources, not editable preferences. Each managed overview, page, crop or sheet uses one slot; its PNG and checksum both count toward the byte budget. Eviction starts with the oldest eligible files and protects recent results for five seconds. The current foreground batch alone can exceed a very small byte budget after all eligible evictions. A thumbnail hit skips the writer lock and directory scan; the next cold write enforces changed thumbnail limits.
 
 ### Offline browser tests
 
@@ -223,7 +247,7 @@ node test/browser/edge-gallery.mjs       # gallery, settings, sent history, Mode
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.7`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.8`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

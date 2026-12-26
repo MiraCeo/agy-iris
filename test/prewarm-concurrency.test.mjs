@@ -25,6 +25,20 @@ let id = 1;
 const rpc = (name, args) => ({ jsonrpc: "2.0", id: ++id, method: "tools/call",
   params: { name: "iris_" + name, arguments: args, _meta: { [conversationField]: "A" } } });
 const box = (x = 0, w = 1900) => ({ x, y: 1, w, h: 20 });
+// Even the smallest pair needs 2104 px across or 2004 px with headers stacked.
+// Keep small box() requests packable for exact-sheet joins.
+const twoTiles = { x: 0, y: 0, w: 2040, h: 980 }, threeTiles = { ...twoTiles, w: 3600 };
+const firstTile = { ...twoTiles, w: 1050 }, secondTile = { ...firstTile, x: 990 };
+
+// Reuse only the input bytes. Every fixture still gets its own file and vault.
+function sourcePng({ w, h }) {
+  const png = new PNG({ width: w, height: h });
+  png.data.fill(140);
+  return PNG.sync.write(png, { filterType: 0, deflateLevel: 1 });
+}
+const smallPng = sourcePng({ w: 2310, h: 24 });
+const twoTilePng = sourcePng(twoTiles), threeTilePng = sourcePng(threeTiles);
+
 function barrier() {
   let release;
   const promise = new Promise(resolve => { release = resolve; });
@@ -46,7 +60,7 @@ function gate(t, type = "prewarm") {
   return { posts, entered: entered.promise };
 }
 
-function fixture(t, maxCrops = 120) {
+function fixture(t, maxCrops = 120, bytes = smallPng) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-join-")));
   const a = path.join(home, "A"), b = path.join(home, "B"), file = path.join(home, "in.png");
   const configPath = path.join(home, "prefs", "config.json");
@@ -58,7 +72,7 @@ function fixture(t, maxCrops = 120) {
     t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
   }
   const vault = new IrisVault(a);
-  fs.writeFileSync(file, PNG.sync.write(new PNG({ width: 2310, height: 92 })));
+  fs.writeFileSync(file, bytes);
   const { sha256, blobPath } = vault.ingestFile(file);
   fs.mkdirSync(path.dirname(configPath));
   fs.writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, vaultDir: a, revision: 1, locale: "auto", hoverDwellMs: 400 }));
@@ -142,7 +156,15 @@ for (const name of ["inspect", "overview", "crop"]) {
       assert.equal(f.vault.loadNoteDoc(f.sha256).seenCount, 2);
       assert.equal(edit.mock.callCount(), 1);
     } else if (name === "overview") assert.equal(data.cached, true);
-    else assert.equal(data.crops.length, 2);
+    else {
+      assert.equal(data.crops.length, 1);
+      const [sheet] = data.crops;
+      assert.equal(sheet.cached, true);
+      assert.equal(sheet.packed, true);
+      assert.deepEqual(sheet.packedRegions.map(p => p.region), [box(0, 980), box(920, 980)]);
+      assert.match(sheet.outputPath, /_pk_v4_[a-f0-9]{16}\.png$/);
+      assert.deepEqual(f.files(), [path.basename(sheet.outputPath)]);
+    }
     assert.equal(posts.filter(p => p.artifacts).length, 1);
     assert.equal(decode.mock.callCount(), 0, "no foreground decode");
     assert.deepEqual(f.read(items).consumed, [null]);
@@ -159,54 +181,61 @@ test("one model crop can join queued and running ROIs in reverse order without p
   const held = await entered;
   await tick();
   const decode = t.mock.method(PNG.sync, "read");
-  const request = f.run(rpc("crop", { ref: f.sha256, boxes: [...boxes].reverse() }));
+  // Join both independent flights, not a third combined sheet.
+  const reversed = [...boxes].reverse();
+  const request = f.run(rpc("crop", { ref: f.sha256, boxes: reversed, pack: false }));
+  assert.ok(request instanceof Promise);
   await f.replace([], 2);
   held.resume();
   const { result } = await request;
   assert.equal(result.isError, false);
+  const { crops } = JSON.parse(result.content[0].text);
+  assert.deepEqual(crops.map(c => c.region), reversed);
+  assert.deepEqual(crops.map(c => c.file), [f.sha256 + "_c_v4_11_1_7x20.png", f.sha256 + "_c_v4_1_1_5x20.png"]);
   assert.equal(decode.mock.callCount(), 0);
   assert.deepEqual(posts.map(p => p.workerGeneration), [held.job.workerGeneration, held.job.workerGeneration]);
 });
 
 test("revoking a tiled ROI retains only the independently subscribed second slice", async t => {
-  const f = fixture(t), { entered, posts } = gate(t);
-  const second = f.item(box(920, 980));
-  await f.replace([f.item(box()), second]);
+  const f = fixture(t, 120, twoTilePng), { entered, posts } = gate(t);
+  const second = f.item(secondTile);
+  await f.replace([f.item(twoTiles), second]);
   const held = await entered;
+  assert.equal(held.job.artifacts.length, 2);
   await tick();
   await f.replace([second], 2);
   held.resume();
   await f.idle();
   assert.equal(posts.filter(p => p.artifacts).length, 1);
-  assert.deepEqual(f.files(), [f.sha256 + "_c_v4_920_1_980x20.png"]);
+  assert.deepEqual(f.files(), [f.sha256 + "_c_v4_990_0_1050x980.png"]);
 });
 
-test("a delivered first tile does not wait for or promote the unfinished remainder", async t => {
-  const f = fixture(t);
+test("a delivered first tile does not wait for or promote the unfinished remainder", { timeout: 10_000 }, async t => {
+  const f = fixture(t, 120, twoTilePng);
   const second = barrier(), post = Worker.prototype.postMessage;
   t.mock.method(Worker.prototype, "postMessage", function(job) {
     if (job.next === 1) second.release(this);
     else post.call(this, job);
   });
-  await f.replace([f.item(box())]);
+  await f.replace([f.item(twoTiles)]);
   const thread = await second.promise;
   const exit = once(thread, "exit");
-  const reply = f.run(rpc("crop", { ref: f.sha256, boxes: [box(0, 980)] }));
+  const reply = f.run(rpc("crop", { ref: f.sha256, boxes: [firstTile] }));
   assert.equal(JSON.parse(reply.result.content[0].text).crops[0].cached, true);
   await f.replace([], 2);
   await exit;
-  assert.deepEqual(f.files(), [f.sha256 + "_c_v4_0_1_980x20.png"]);
+  assert.deepEqual(f.files(), [f.sha256 + "_c_v4_0_0_1050x980.png"]);
 });
 
-test("a model joining only tile one resumes while the worker awaits permission to encode tile two", async t => {
-  const f = fixture(t), first = barrier(), second = barrier(), post = Worker.prototype.postMessage;
+test("a model joining only tile one resumes while the worker awaits permission to encode tile two", { timeout: 10_000 }, async t => {
+  const f = fixture(t, 120, twoTilePng), first = barrier(), second = barrier(), post = Worker.prototype.postMessage;
   t.mock.method(Worker.prototype, "postMessage", function(job) {
     (job.next ? second : first).release(() => post.call(this, job));
   });
-  await f.replace([f.item(box())]);
+  await f.replace([f.item(twoTiles)]);
   const start = await first.promise;
   let early;
-  const joined = f.run(rpc("crop", { ref: f.sha256, boxes: [box(0, 980)] }));
+  const joined = f.run(rpc("crop", { ref: f.sha256, boxes: [firstTile] }));
   joined.then(reply => { early = reply; });
   start();
   const next = await second.promise;
@@ -644,25 +673,20 @@ test("P1-01: permanent prewarm unlock failure retains diagnostic instead of swal
 });
 
 test("P1-02: settling last joined model tile demotes remaining ROI tiles back to P3 and lets P1 preview preempt", async t => {
-  const f = fixture(t);
-  const wideFile = path.join(path.dirname(f.file), "wide5200.png");
-  const png = new PNG({ width: 5200, height: 20 });
-  png.data.fill(160);
-  fs.writeFileSync(wideFile, PNG.sync.write(png));
-  const wideSha = f.vault.ingestFile(wideFile).sha256;
+  const f = fixture(t, 120, threeTilePng);
   const { entered, posts } = gate(t);
-  await f.replace([{ sha256: wideSha, region: { x: 0, y: 0, w: 5200, h: 20 } }]);
+  await f.replace([f.item(threeTiles)]);
   const held = await entered;
   assert.equal(held.job.artifacts.length, 3);
   const firstTile = held.job.artifacts[0].box;
-  const modelCall = f.run(rpc("crop", { ref: wideSha, boxes: [firstTile] }));
+  const modelCall = f.run(rpc("crop", { ref: f.sha256, boxes: [firstTile] }));
   assert.ok(modelCall instanceof Promise);
   // Revoke pane while tile 0 is still P0, AND queue P1 preview before resuming tile 0:
   // once tile 0 settles, joined drains to 0, priority demotes to P3, remaining tiles abort immediately,
   // and P1 preview runs without encoding tile 1 or tile 2.
   const decode = t.mock.method(PNG.sync, "read");
   await f.replace([], 2);
-  const previewPromise = f.app("image", { sha256: wideSha, tier: "preview", vaultEpoch: 1 });
+  const previewPromise = f.app("image", { sha256: f.sha256, tier: "preview", vaultEpoch: 1 });
   held.resume();
   const res = JSON.parse((await modelCall).result.content[0].text);
   assert.equal(res.cached ?? res.crops?.[0]?.cached, true);
@@ -717,11 +741,12 @@ for (const failOn of [".sha256", ".png"]) {
 }
 
 test("P2-03: cross-pane ingest_begin immediately preempts running pure-prewarm on the same vault", async t => {
-  const f = fixture(t);
+  const f = fixture(t, 120, twoTilePng);
   const { entered, posts } = gate(t);
   const paneB = randomUUID();
-  await f.replace([{ sha256: f.sha256, region: box(0, 2400) }]);
+  await f.replace([f.item(twoTiles)]);
   const held = await entered;
+  assert.equal(held.job.artifacts.length, 2);
   const exit = once(held.thread, "exit");
   const began = await f.app("ingest_begin", { originalName: "new.png", bytes: 128, via: "app-drop", vaultEpoch: 1 });
   assert.ok(began.uploadId);
@@ -825,18 +850,13 @@ test("R2-P1-03: stdio EOF drains pending async unlock before completing", async 
 });
 
 test("R2-P2-04: 3-tile ROI skips unwanted middle tile and jumps straight to the model-joined final tile", async t => {
-  const f = fixture(t);
-  const wideFile = path.join(path.dirname(f.file), "wide5200-skip.png");
-  const png = new PNG({ width: 5200, height: 20 });
-  png.data.fill(140);
-  fs.writeFileSync(wideFile, PNG.sync.write(png));
-  const wideSha = f.vault.ingestFile(wideFile).sha256;
+  const f = fixture(t, 120, threeTilePng);
   const { entered, posts } = gate(t);
-  await f.replace([{ sha256: wideSha, region: { x: 0, y: 0, w: 5200, h: 20 } }]);
+  await f.replace([f.item(threeTiles)]);
   const held = await entered;
   assert.equal(held.job.artifacts.length, 3);
   const lastTile = held.job.artifacts[2].box;
-  const modelCall = f.run(rpc("crop", { ref: wideSha, boxes: [lastTile] }));
+  const modelCall = f.run(rpc("crop", { ref: f.sha256, boxes: [lastTile] }));
   assert.ok(modelCall instanceof Promise);
   await f.replace([], 2);
   held.resume();

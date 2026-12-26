@@ -13,7 +13,7 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.8", gen: 1, replyDetail: true,
+    version: "0.5.0", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);

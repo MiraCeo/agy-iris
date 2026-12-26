@@ -6,6 +6,7 @@ import { find, mountApp } from "./app-fixture.mjs";
 
 const policy = {
   crops: { limit: 83, source: "default" },
+  cropBytes: { limit: 268435456, source: "default" },
   thumbs: { limit: 0, source: "env" },
   thumbBytes: { limit: 10241, source: "explicit" },
 };
@@ -100,6 +101,8 @@ test("Health and Settings show the same bilingual read-only policy, including ze
     assert.equal(translate("前往健康与日志 →"), locale === "zh" ? "前往健康与日志 →" : "Open Health & Log →");
     assert.match(text(summary), locale === "zh" ? /只读.*83.*默认.*\b0\b.*环境变量.*10241 B.*显式/ :
       /read.only.*83.*default.*\b0\b.*env.*10241 B.*explicit/i);
+    assert.match(text(summary), locale === "zh" ? /裁切空间.*256 MiB.*268435456 B.*默认/ :
+      /Crop cache space.*256 MiB.*268435456 B.*default/i);
     assert.match(text(n.health), locale === "zh" ? /保护.*11/ : /protected.*11/i);
   }
   assert.deepEqual(writes, []);

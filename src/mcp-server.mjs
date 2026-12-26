@@ -31,7 +31,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.4.8",
+  version: "0.5.0",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -96,7 +96,7 @@ export const TOOLS = [
   },
   {
     name: "iris_crop",
-    description: "Read 1:1 boxes OR a grid, max 32 tiles. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Overlap defaults to 60 px (120 for strips suggested). Grid expands both sides (2×overlap shared). Read outputPath or cropsDir/file.",
+    description: "Read 1:1 boxes or a grid (max 32 tiles). Packs 2+ boxes/tiles by default; pack: false for separate PNGs. Keep supplied boxes exact; for new boxes, group nearby targets with generous margins. Read outputPath or cropsDir/file.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -121,6 +121,7 @@ export const TOOLS = [
         },
         overlap: { ...integer, description: "Always defaults to 60 px. For long strips consider 120. Grid expands both sides by overlap (internal shared width 2×overlap)." },
         autoTile: { type: "boolean", description: "Split boxes over 1800px (default true)." },
+        pack: { type: "boolean", description: "Pack 2+ 1:1 tiles into <=2000x2000 sheets with external headers (default true). Set false for separate PNGs." },
         ...source, ...common,
       },
       required: ["ref"],
@@ -342,30 +343,47 @@ export function serializeBoundedJson(payload, maxBytes = MAX_INLINE_BYTES, fallb
   return fit(summary, cap) ?? fit(fields(payload, COMMIT_FIELDS), cap) ?? (cap >= 2 ? "{}" : "0");
 }
 
-// Never drop tiles: the vault-relative form with bounded coordinates and generated file names
-// fits all 32 outputs even when user labels or the absolute vault path are exceptionally long.
-function serializeCrops(result, cropsDir) {
+// Keep every file and original region, including slot ownership on packed sheets.
+export function serializeCrops(result, cropsDir) {
   if (result.count === 1) {
     const single = fit(result, MAX_INLINE_BYTES);
     if (single) return single;
   }
-  const crops = result.crops.map(({ outputPath, region, label }) => ({
-    file: path.basename(outputPath), region, ...(label ? { label } : {}),
-  }));
+  const crops = result.crops.map(entry => {
+    const file = path.basename(entry.outputPath);
+    if (entry.packed && Array.isArray(entry.packedRegions)) {
+      return {
+        file, packed: true, pixelExact: entry.pixelExact, size: entry.size,
+        packedRegions: entry.packedRegions.map(({ slot, label, region, dst }) => ({
+          slot, ...(label ? { label } : {}), region, ...(dst ? { dst } : {}),
+        })),
+      };
+    }
+    return { file, region: entry.region, ...(entry.label ? { label: entry.label } : {}) };
+  });
   const compact = { ...result, cropsDir, crops };
   let text = fit(compact, MAX_INLINE_BYTES);
   if (text) return text;
-  if (crops.some((c) => c.label)) {
-    for (const c of crops) delete c.label;
+  const regions = crops.flatMap(c => c.packedRegions ?? [c]);
+  if (regions.some(r => r.label)) {
+    for (const r of regions) delete r.label;
     compact.labelsOmitted = true;
     text = fit(compact, MAX_INLINE_BYTES);
     if (text) return text;
   }
   compact.cropsDir = "crops";
   compact.relativeToVault = true;
-  return fit(compact, MAX_INLINE_BYTES) ?? finishManifest({
-    ...fields(compact, ["count", "crops", "cropsDir", "relativeToVault", "labelsOmitted", ...COMMIT_FIELDS,
-      "sha256", "shortId", "originalSize"]),
+  text = fit(compact, MAX_INLINE_BYTES);
+  if (text) return text;
+  if (regions.some(r => r.dst)) {
+    for (const r of regions) delete r.dst;
+    compact.dstOmitted = true;
+    text = fit(compact, MAX_INLINE_BYTES);
+    if (text) return text;
+  }
+  return finishManifest({
+    ...fields(compact, ["count", "packed", "regionCount", "crops", "cropsDir", "relativeToVault",
+      "labelsOmitted", "dstOmitted", ...COMMIT_FIELDS, "sha256", "shortId", "originalSize"]),
     truncated: true,
   }, result);
 }
@@ -711,8 +729,11 @@ function executeModel(name, args = {}, context, queries, allowJoin) {
   if (a.ref !== undefined && !a.ref.trim()) throw new InvalidParamsError("ref must be non-empty");
   if (a.vaultDir !== undefined && !a.vaultDir.trim()) throw new InvalidParamsError("vaultDir must be non-empty");
   const action = name === "iris_note" ? validateNote(a) : null;
-  if (name === "iris_crop" && (a.boxes !== undefined) === (a.grid !== undefined)) {
-    throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
+  if (name === "iris_crop") {
+    if ((a.boxes !== undefined) === (a.grid !== undefined)) {
+      throw new InvalidParamsError('Provide exactly one of non-empty "boxes" or "grid"');
+    }
+    if (a.pack !== undefined && typeof a.pack !== "boolean") throw new InvalidParamsError("pack must be a boolean");
   }
   const page = name === "iris_index" ? queries.prepare(a) : null;
   // Cursor ownership survives a default switch. Never consult the new
@@ -1034,7 +1055,11 @@ class OutputBatch {
             data.renderCompleted === false || data.noteCommitted === false) continue;
         try {
           const regions = name === "iris_crop"
-            ? data.crops.filter(tile => tile.fitsLosslessReadFile === true).map(tile => tile.region)
+            ? data.crops.flatMap(tile => tile.fitsLosslessReadFile !== true
+              ? []
+              : tile.packed && Array.isArray(tile.packedRegions)
+                ? tile.packedRegions.map(r => r.region)
+                : [tile.region])
             : data.layout === "pages" && data.pixelExact === true ? data.pages.map(page => page.coreRegion) : [];
           const { blobRelPath, bytes, sourceIdentity } = evidence.source;
           vault.assertNoDeletePending();

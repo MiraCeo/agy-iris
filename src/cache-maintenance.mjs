@@ -9,8 +9,9 @@ import {
 } from "./shared.mjs";
 
 export const DEFAULT_MAX_CROPS = 120;
+export const DEFAULT_MAX_CROP_BYTES = 268_435_456;
 export const CROP_GRACE_MS = 5000;
-export const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c)_v\d+_[a-zA-Z0-9_]+\.png$/;
+export const MANAGED_CROP_RE = /^[0-9a-f]{64}_(?:ov|c|pk)_v\d+_[a-zA-Z0-9_]+\.png$/;
 export const THUMB_RE = /^[0-9a-f]{64}_th_t1_m320\.png$/;
 
 function budget(explicit, env, fallback, minimum = 0) {
@@ -25,6 +26,7 @@ function budget(explicit, env, fallback, minimum = 0) {
 export function resolveCachePolicy(opts = {}, env = process.env) {
   return {
     crops: budget(opts.maxCrops, env.AGY_IRIS_MAX_CROPS, DEFAULT_MAX_CROPS, 1),
+    cropBytes: budget(opts.maxCropBytes, env.AGY_IRIS_MAX_CROP_BYTES, DEFAULT_MAX_CROP_BYTES, 1),
     thumbs: budget(opts.maxThumbs, env.AGY_IRIS_MAX_THUMBS, 500),
     thumbBytes: budget(opts.maxThumbBytes, env.AGY_IRIS_MAX_THUMB_BYTES, 134_217_728),
   };

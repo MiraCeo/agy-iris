@@ -75,6 +75,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
   }));
   const cachePolicy = {
     crops: { limit: 120, source: "default" }, thumbs: { limit: 500, source: "default" },
+    cropBytes: { limit: 256 * 1024 * 1024, source: "default" },
     thumbBytes: { limit: 128 * 1024 * 1024, source: "default" },
   };
   const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
@@ -1086,6 +1087,7 @@ async function check(width, height, aux) {
         await f.click("#settings-nav-cache");
         await f.waitForSelector("#settings-health");
       }
+      assert.match(await f.textContent("#settings-budget .cache-policy"), /裁切空间.*256 MiB.*268435456 B/);
       await noOverflow(f, ["#settings", "#settings-content"]);
       await shot("settings");
       await f.click("#settings-back");
@@ -1562,6 +1564,7 @@ async function checkWorkspace(width, height) {
       await f.click("#settings-health");
     } else await f.click("#health-toggle");
     await f.waitForSelector(".health-more:enabled");
+    assert.match(await f.textContent("#health .cache-policy"), /256 MiB.*268435456 B/);
     assert.equal(await f.getAttribute("#health-toggle", "aria-current"), "page");
     assert.ok(await f.isDisabled("#refresh"));
     assert.ok(await f.isHidden("#boot") && await f.isHidden("#gallery") &&

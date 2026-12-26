@@ -44,22 +44,28 @@ test("transferable v4 plans reproduce foreground filenames, pixels and name-boun
   const prepared = prepareOverviewRef(vault, file, options);
   const { item } = prepared;
   const roi = { boxes: [{ x: 7, y: 3, w: 1900, h: 64 }] };
-  const crops = prepareCropRef(vault, item.sha256, roi);
+  const packed = prepareCropRef(vault, item.sha256, roi);
+  const crops = prepareCropRef(vault, item.sha256, { ...roi, pack: false });
   fs.unlinkSync(file); // No re-resolution or replay of the ingest after a join.
   const fold = planOverviewArtifact(item, options);
-  const tiles = planCropArtifacts(item, roi);
+  const sheets = planCropArtifacts(item, roi);
+  const tiles = planCropArtifacts(item, { ...roi, pack: false });
   assert.deepEqual(prepared.artifacts, [fold]);
+  assert.deepEqual(packed.artifacts, sheets);
   assert.deepEqual(crops.artifacts, tiles);
   assert.match(fold.name, /_ov_v4_f1_m512_o120_a_k4\.png$/);
+  assert.equal(sheets.length, 1);
+  assert.match(sheets[0].name, /_pk_v4_[0-9a-f]{16}\.png$/);
   assert.deepEqual(tiles.map(a => a.name), [
     `${item.sha256}_c_v4_7_3_980x64.png`,
     `${item.sha256}_c_v4_927_3_980x64.png`,
   ]);
   const singleOptions = { layout: "single", maxSide: 512 };
   const single = planOverviewArtifact(item, singleOptions);
-  const outputs = [prepared.render(), generateOverview(vault, item, singleOptions), ...crops.render().crops];
+  const outputs = [prepared.render(), generateOverview(vault, item, singleOptions),
+    ...packed.render().crops, ...crops.render().crops];
   assert.equal(vault.resolveRef(item.sha256).seenCount, 1);
-  for (const [i, a] of structuredClone([fold, single, ...tiles]).entries()) {
+  for (const [i, a] of structuredClone([fold, single, ...sheets, ...tiles]).entries()) {
     const pixels = a.kind === "overview" ? renderOverviewPixels(src, a) : renderCropPixels(src, a);
     assert.deepEqual([pixels.width, pixels.height], [a.width, a.height]);
     const png = encodePng(pixels);
@@ -347,7 +353,7 @@ test("million-pixel fold rulers space absolute ticks across all four strips at 2
   }
 });
 
-test("reading bands over 1800px need autoTile:false for one lossless crop", t => {
+test("reading bands over 1800px need autoTile:false for one contiguous lossless region", t => {
   const { vault, file } = fixture(t, 8, 12438);
   const fold = overviewRef(vault, file, { layout: "fold", maxSide: 2000 });
   const band = fold.readingBands[0];
@@ -356,7 +362,12 @@ test("reading bands over 1800px need autoTile:false for one lossless crop", t =>
   assert.match(fold.rulerNote, /autoTile:\s*false/);
   const item = vault.resolveRef(fold.sha256);
   const boxes = [band.region];
-  assert.equal(generateCrops(vault, item, { boxes }).count, 2);
+  const tiled = generateCrops(vault, item, { boxes, pack: false });
+  assert.equal(tiled.count, 2);
+  const packed = generateCrops(vault, item, { boxes });
+  assert.deepEqual([packed.count, packed.regionCount, packed.packed], [1, 2, true]);
+  assert.deepEqual(packed.crops[0].packedRegions.map(p => p.region).sort((a, b) => a.y - b.y),
+    tiled.crops.map(c => c.region));
   const single = generateCrops(vault, item, { boxes, autoTile: false });
   assert.equal(single.count, 1);
   assert.deepEqual(single.crops[0].region, band.region);

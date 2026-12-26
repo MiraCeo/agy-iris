@@ -2,6 +2,18 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-26
+
+### Added
+
+- **1:1 crop sheets (P1):** By default, `iris_crop` packs two or more boxes or tiles onto PNG sheets up to 2000 × 2000 px using 2D MaxRects-BSSF. External `#1`, `#2`, … headers leave source pixels untouched. Each sheet’s `packedRegions` maps slots to original rectangles, which count separately toward `cropEvidence`. Set `pack: false` for individual PNGs. The CLI accepts `--pack` and `--no-pack`.
+- **Crop byte budget (M2):** `AGY_IRIS_MAX_CROP_BYTES` defaults to 256 MiB for managed PNGs and checksums, alongside the 120-file limit. Settings and Health & Log show the effective limits and their sources read-only.
+
+### Changed
+
+- **Foreground rendering (M1):** On a cold miss, IRIS checks the cache under the vault lock, releases it for decoding, rendering, encoding and hashing, then reacquires it to revalidate and publish. A fully cached render needs only the first lock visit.
+- **Thumbnail hits (M2):** Valid hits no longer take `thumbs/.cache.lock`, scan the directory or run eviction. Cold writes enforce the current limits. Stale hits refresh recency on Windows as well as macOS and Linux.
+
 ## [0.4.8] - 2026-12-26
 
 ### Added
@@ -280,6 +292,7 @@ First public open-source release, licensed under [MIT](LICENSE).
 
 - Serialized vault writes with a lock and provided `verify` and `rebuild-index` for non-destructive checks and recovery.
 
+[0.5.0]: https://github.com/MiraCeo/agy-iris/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/MiraCeo/agy-iris/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/MiraCeo/agy-iris/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/MiraCeo/agy-iris/compare/v0.4.5...v0.4.6

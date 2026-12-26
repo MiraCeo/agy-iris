@@ -92,20 +92,27 @@ test("crop consumes only original normalized boxes, never auto-tiles, grid boxes
   const { ref, vault, item, query } = fixture(t);
   const large = { x: 1, y: 2, w: 2100, h: 58 };
   const edge = { x: -0.4, y: 3.1, w: 13.5, h: 6.5, label: "partial" };
+  const clipped = { x: 0, y: 3, w: 14, h: 7 };
+  function packedRegions(reply, count) {
+    const data = JSON.parse(reply.result.content[0].text);
+    assert.equal(data.crops.length, 1);
+    assert.equal(data.crops[0].packed, true);
+    assert.equal(data.crops[0].packedRegions.length, count);
+    return data.crops[0].packedRegions;
+  }
   const [response] = await send(call("crop", { ref, boxes: [large, edge] }, "A"));
-  const { crops } = JSON.parse(response.result.content[0].text);
-  assert.equal(crops.length, 3);
-  const items = [item(), item(large), item({ x: 0, y: 3, w: 14, h: 7 }),
-    item(crops[0].region), item(crops[1].region), item({ ...large, x: 2 })];
+  const regions = packedRegions(response, 3);
+  assert.deepEqual(regions.find(r => r.label === edge.label).region, clipped);
+  const autoTiles = regions.filter(r => r.label !== edge.label).map(r => item(r.region));
+  const items = [item(), item(large), item(clipped), ...autoTiles, item({ ...large, x: 2 })];
   const { seq, consumed } = await query(items);
   assert.ok(seq > 0);
   assert.deepEqual(consumed, [null, seq, seq, null, null, null]);
   assert.deepEqual((await query(items, "B")).consumed, items.map(() => null));
   const [grid] = await send(call("crop", { ref, grid: { cols: 2, rows: 1 } }, "A"));
-  const tiles = JSON.parse(grid.result.content[0].text).crops.map(({ region }) => item(region));
+  const tiles = packedRegions(grid, 2).map(({ region }) => item(region));
   assert.deepEqual((await query([...items, ...tiles])).consumed, [...consumed, null, null]);
-  assert.deepEqual(consumption.history(vault.physicalKey, "A").map(row => row.region),
-    [large, { x: 0, y: 3, w: 14, h: 7 }]);
+  assert.deepEqual(consumption.history(vault.physicalKey, "A").map(row => row.region), [large, clipped]);
 });
 
 test("history checks the original stdio source even after a peer deletes and re-imports the same bytes", async t => {

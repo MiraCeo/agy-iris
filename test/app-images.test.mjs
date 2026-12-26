@@ -162,17 +162,31 @@ test("independent thumbnail LRU accounts for both file count and bytes, without 
   fs.writeFileSync(crop, "untouched");
   await get(a);
   await get(b);
+  const bBytes = fs.statSync(thumb(b)).size + 64;
   fs.utimesSync(thumb(a), 1, 1);
   fs.utimesSync(thumb(b), 2, 2);
   await get(a); // refresh A so B is evicted
-  await get(c);
+  assert.ok(fs.statSync(thumb(a)).mtimeMs > fs.statSync(thumb(b)).mtimeMs);
+  const cold = await get(c);
   assert.ok(fs.existsSync(thumb(a)) && fs.existsSync(thumb(c)));
   assert.ok(!fs.existsSync(thumb(b)) && !fs.existsSync(thumb(b) + ".sha256"));
-  process.env.AGY_IRIS_MAX_THUMB_BYTES = String(fs.statSync(thumb(c)).size + 64);
-  await get(c);
-  assert.deepEqual(fs.readdirSync(vault.thumbsDir).sort(), [path.basename(thumb(c)), path.basename(thumb(c)) + ".sha256"]);
+  // A hot hit may refresh its own mtime but never scans or prunes the directory.
+  process.env.AGY_IRIS_MAX_THUMB_BYTES = String(bBytes);
+  const lock = path.join(vault.thumbsDir, ".cache.lock");
+  const mkdir = t.mock.method(fs, "mkdirSync");
+  const scan = t.mock.method(fs, "readdirSync");
+  assert.deepEqual(await get(c), cold);
+  assert.ok(!mkdir.mock.calls.some(call => call.arguments[0] === lock));
+  assert.ok(!scan.mock.calls.some(call => call.arguments[0] === vault.thumbsDir));
+  for (const item of [a, c]) {
+    assert.ok(fs.existsSync(thumb(item)) && fs.existsSync(thumb(item) + ".sha256"));
+  }
+  await get(b); // Only a cold publication enforces the new one-pair byte budget.
+  assert.ok(mkdir.mock.calls.some(call => call.arguments[0] === lock));
+  assert.ok(scan.mock.calls.some(call => call.arguments[0] === vault.thumbsDir));
+  assert.deepEqual(fs.readdirSync(vault.thumbsDir).sort(), [path.basename(thumb(b)), path.basename(thumb(b)) + ".sha256"]);
   process.env.AGY_IRIS_MAX_THUMB_BYTES = "1";
-  assert.equal((await get(b)).eof, true);
+  assert.equal((await get(a)).eof, true);
   assert.deepEqual(fs.readdirSync(vault.thumbsDir), []);
   assert.equal(fs.readFileSync(crop, "utf8"), "untouched");
 });

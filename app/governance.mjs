@@ -18,12 +18,16 @@ export const sourceLabel = source => msg(sourceNames[source] ?? "未知");
 export function cachePolicyBlock(policy) {
   const block = el("section", "cache-policy");
   block.append(el("strong", "", msg("生效缓存上限 · 只读")));
-  for (const [key, label] of [["crops", "切片数量"], ["thumbs", "缩略图数量"], ["thumbBytes", "缩略图空间"]]) {
+  for (const [key, label] of [
+    ["crops", "切片数量"], ["cropBytes", "裁切空间"], ["thumbs", "缩略图数量"], ["thumbBytes", "缩略图空间"],
+  ]) {
+    if (!policy?.[key]) continue;
     const { limit, source } = policy[key];
     const row = el("div");
-    const value = key === "thumbBytes" ? formatBytes(limit) : String(limit);
+    const isBytes = key === "cropBytes" || key === "thumbBytes";
+    const value = isBytes ? formatBytes(limit) : String(limit);
     const amount = el("bdi", "", value);
-    if (key === "thumbBytes" && limit >= 1024) amount.append(el("small", "", limit + " B"));
+    if (isBytes && limit >= 1024) amount.append(el("small", "", limit + " B"));
     row.append(el("span", "", msg(label)), amount, el("span", "", sourceLabel(source)));
     block.append(row);
   }

@@ -331,7 +331,7 @@ function start(intent, selection) {
     if (intent.report.logged) return;
     const { kind, plan } = planned.artifacts[0];
     intent.report.logged = true;
-    recordOperation(vault, kind, {
+    recordOperation(vault, kind === "packed-crop" ? "crop" : kind, {
       started, finished, ok: !code, code,
       bytes: expected.bytes, source: "prewarm", ref: expected.sha256.slice(0, 8),
       strategy: plan?.layout ?? "crop", cached: code ? undefined : intent.generatedKeys.size === 0, defer: true,

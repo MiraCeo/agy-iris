@@ -6,8 +6,8 @@ import { Worker } from "node:worker_threads";
 import { appIndex } from "./app-catalog.mjs";
 import { THUMB_RE, tryThumbLock } from "./cache-maintenance.mjs";
 import { readGenerations } from "./governance.mjs";
-import { nativePreviewEligible, needsImageProbe, pixelOpsSupported } from "./headers.mjs";
-import { fitsDirect, planAppScale, planOverviewArtifact, saveCacheBytes, validCache } from "./imaging.mjs";
+import { nativePreviewEligible, needsImageProbe, parseImageHeader, pixelOpsSupported } from "./headers.mjs";
+import { cacheDigest, fitsDirect, planAppScale, planOverviewArtifact, saveCacheBytes, validCache } from "./imaging.mjs";
 import { ANTIGRAVITY_LOSSLESS_MAX_SIDE, TRANSIENT_FS_CODES, checkNode, sourceFileIdentity } from "./shared.mjs";
 
 export { nativePreviewEligible, tryThumbLock };
@@ -294,21 +294,66 @@ async function withThumbLock(vault, signal, fn) {
   }
 }
 
+function thumbPath(vault, job) {
+  return path.join(vault.thumbsDir, job.expected.sha256 + "_th_t1_m320.png");
+}
+
+// A writer can replace either path at any time. Verify the open PNG and
+// recheck its path before touching it: Windows denies futimes on read-only fds.
+function readThumbCache(vault, job) {
+  const { thumbs, thumbBytes } = vault.cachePolicy;
+  if (thumbs.limit === 0 || thumbBytes.limit === 0) return;
+  if (checkImage(vault, job).thumbGen !== job.thumbGen) return;
+  const abs = vault.absPath(thumbPath(vault, job));
+  try {
+    const fd = fs.openSync(abs, "r");
+    try {
+      const before = fs.fstatSync(fd, { bigint: true });
+      if (!before.isFile()) return;
+      if (before.nlink !== 1n) throw failure("UNSAFE_CACHE");
+      const size = Number(before.size);
+      if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_CHUNK) return;
+      const png = Buffer.allocUnsafe(size);
+      for (let pos = 0; pos < size;) {
+        const n = fs.readSync(fd, png, pos, size - pos, pos);
+        if (!n) return;
+        pos += n;
+      }
+      let header;
+      try { header = parseImageHeader(png.subarray(0, 33)); } catch { return; }
+      const { width, height } = job.plan.renderedSize;
+      if (header.format !== "png" || header.bitDepth !== 8 || header.interlace !== 0 ||
+          header.width !== width || header.height !== height) return;
+      const sidecar = vault.absPath(abs + ".sha256");
+      const sha = fs.lstatSync(sidecar, { bigint: true });
+      if (!sha.isFile() || sha.nlink !== 1n || sha.size !== 64n ||
+          fs.readFileSync(sidecar, "utf8") !== cacheDigest(abs, png)) return;
+      const after = fs.fstatSync(fd, { bigint: true });
+      if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino ||
+          after.size !== before.size || after.mtimeNs !== before.mtimeNs ||
+          after.ctimeNs !== before.ctimeNs || after.nlink !== 1n) return;
+      if (checkImage(vault, job).thumbGen !== job.thumbGen) return;
+      if (Date.now() - Number(before.mtimeMs) > 60_000) {
+        const cur = fs.lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+        if (cur?.isFile() && cur.dev === before.dev && cur.ino === before.ino && cur.nlink === 1n) {
+          const now = new Date();
+          try { fs.utimesSync(abs, now, now); }
+          catch (err) {
+            if (err.code !== "ENOENT" && !TRANSIENT_FS_CODES.has(err.code)) throw err;
+          }
+        }
+      }
+      return png;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT" && !TRANSIENT_FS_CODES.has(err.code)) throw err;
+  }
+}
+
 async function thumbnail(vault, job, signal) {
-  const file = path.join(vault.thumbsDir, job.expected.sha256 + "_th_t1_m320.png");
-  const hit = await withThumbLock(vault, signal, dir => {
-    if (checkImage(vault, job).thumbGen !== job.thumbGen) return;
-    const { width, height } = job.plan.renderedSize;
-    const stat = checkNode(vault.absPath(file));
-    if (!stat || stat.size > MAX_CHUNK) return;
-    if (stat.nlink !== 1) throw failure("UNSAFE_CACHE");
-    const png = Buffer.allocUnsafe(stat.size);
-    if (!validCache(vault, file, width, height, png)) return;
-    const now = new Date();
-    fs.utimesSync(file, now, now);
-    pruneThumbs(dir, file, vault.cachePolicy);
-    return png;
-  });
+  const hit = readThumbCache(vault, job);
   if (hit) {
     // The thumbnail's sidecar proves nothing about the CAS original. Verify
     // its stream outside the cache lock, without materializing a second image.
@@ -321,6 +366,7 @@ async function thumbnail(vault, job, signal) {
     // A clear can still allow an inline read; a deleted or replaced source
     // cannot. Check inside the same lock used by the delete transaction.
     checkImage(vault, job);
+    const file = thumbPath(vault, job);
     if (saveCacheBytes(vault, file, chunk, { thumbGen: job.thumbGen, deleteGen: job.deleteGen })) {
       pruneThumbs(dir, file, vault.cachePolicy);
     }

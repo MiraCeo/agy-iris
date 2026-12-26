@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
+import { PACK_VERSION, packRects2D, renderPackedCanvas } from "./canvas-pack.mjs";
 import { readGenerations } from "./governance.mjs";
 import {
   MAX_DECODE_FILE_BYTES, MAX_DECODE_PIXELS, parseImageHeader, pixelOpsReason, pixelOpsSupported,
@@ -52,6 +53,10 @@ const FONT_5X7 = {
   C: ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
   R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
   "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+  "#": ["01010", "01010", "11111", "01010", "11111", "01010", "01010"],
+  ",": ["00000", "00000", "00000", "00000", "00110", "00100", "01000"],
+  x: ["00000", "00000", "10001", "01010", "00100", "01010", "10001"],
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
 
 function requirePixelOps(item) {
@@ -250,11 +255,11 @@ function setPixel(data, width, height, x, y, r, g, b, a = 255) {
   data[off + 3] = a;
 }
 
-function fillRect(data, width, height, rx, ry, rw, rh, r, g, b, a = 255) {
+export function fillRect(data, width, height, rx, ry, rw, rh, r, g, b, a = 255, maxX = width, maxY = height) {
   const x0 = Math.max(0, rx);
   const y0 = Math.max(0, ry);
-  const x1 = Math.min(width, rx + rw);
-  const y1 = Math.min(height, ry + rh);
+  const x1 = Math.min(width, maxX, rx + rw);
+  const y1 = Math.min(height, maxY, ry + rh);
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
       const off = (y * width + x) * 4;
@@ -266,14 +271,15 @@ function fillRect(data, width, height, rx, ry, rw, rh, r, g, b, a = 255) {
   }
 }
 
-function drawText5x7(data, width, height, x, y, text, r, g, b) {
+export function drawText5x7(data, width, height, x, y, text, r, g, b, maxX = width, maxY = height) {
   let cursor = x;
   for (const ch of String(text)) {
+    if (cursor >= maxX) break;
     const glyph = FONT_5X7[ch];
     if (glyph) {
-      for (let gy = 0; gy < 7; gy++) {
+      for (let gy = 0; gy < 7 && y + gy < maxY; gy++) {
         const row = glyph[gy];
-        for (let gx = 0; gx < 5; gx++) {
+        for (let gx = 0; gx < 5 && cursor + gx < maxX; gx++) {
           if (row[gx] === "1") {
             setPixel(data, width, height, cursor + gx, y + gy, r, g, b, 255);
           }
@@ -642,10 +648,8 @@ export function validCache(vault, file, width, height, destination = null) {
   }
 }
 
-function saveCache(vault, file, image, generation) {
-  if (!saveCacheBytes(vault, file, encodePng(image), generation)) {
-    throw Object.assign(new Error("Cache generation changed"), { details: { code: "CACHE_BUSY" } });
-  }
+function cacheGenerationChanged() {
+  return Object.assign(new Error("Cache generation changed"), { details: { code: "CACHE_BUSY" } });
 }
 
 export function cacheDigest(name, png) {
@@ -722,26 +726,95 @@ function pinRender(vault, item) {
 function checkRender(vault, pin) {
   vault.assertNoDeletePending();
   const { cropGen, deleteGen } = readGenerations(vault.root);
-  if (deleteGen !== pin.deleteGen || sourceFileIdentity(vault.absPath(pin.file)) !== pin.source) {
-    throw Object.assign(new Error("Image changed before rendering"), { details: { code: "IMAGE_NOT_FOUND" } });
+  try {
+    if (deleteGen === pin.deleteGen && sourceFileIdentity(vault.absPath(pin.file)) === pin.source) {
+      return { cropGen, deleteGen };
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
   }
-  return { cropGen, deleteGen };
+  throw Object.assign(new Error("Image changed before rendering"), { details: { code: "IMAGE_NOT_FOUND" } });
 }
 
-// Only successful reservations become promises to later requests in a batch.
-function withCacheBatch(vault, pin, paths, protectedPaths, render) {
+function renderPngEntry(entry, src) {
+  const png = encodePng(entry.render(src));
+  return { png, digest: cacheDigest(entry.path, png) };
+}
+
+function renderCacheBatch(vault, item, pin, entries, protectedPaths, renderEntry = renderPngEntry) {
+  const paths = entries.map(entry => entry.path);
   const reserved = new Set([...(protectedPaths ?? []), ...paths]);
-  const result = vault.withLock(() => {
-    // A P0 continuation after a worker join starts a fresh, synchronous
-    // foreground decode on a miss; it never publishes the old worker bytes.
+  const isHit = entry => validCache(vault, entry.path, entry.width, entry.height);
+
+  // 1. Bind the generation and check capacity. A fully warm batch needs only this lock.
+  const { generation, ...initial } = vault.withLock(() => {
     const generation = checkRender(vault, pin);
     vault.directory(vault.cropsDir, true);
-    // Precheck capacity without warming cold entries before render/verify succeeds.
     vault.pruneCrops(reserved, { touch: false });
-    const result = render(generation);
+    const missing = entries.filter(entry => !isHit(entry));
+    if (missing.length) return { generation, retryMissing: missing };
     vault.pruneCrops(reserved, { touch: true });
-    return result;
+    return { flags: entries.map(() => ({ cached: true })) };
   });
+
+  const rendered = new Map();
+  let result = initial;
+  for (let attempt = 0; result.retryMissing; attempt++) {
+    const { retryMissing, ...status } = result;
+    // withLock attaches release diagnostics to its return value. Do not start
+    // unlocked work (or try to reacquire) if the previous release failed.
+    if (status.lockReleased === false) {
+      throw Object.assign(new Error("Vault lock release failed"), {
+        details: { code: "LOCK_RECOVERY_REQUIRED", ...status },
+      });
+    }
+
+    // 2. No vault lock during source verification, decoding, rendering, encoding or hashing.
+    let src;
+    try {
+      src = decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
+    } catch (err) {
+      checkRender(vault, pin);
+      throw err;
+    }
+    for (const entry of retryMissing) {
+      if (!rendered.has(entry.path)) rendered.set(entry.path, renderEntry(entry, src));
+    }
+    src = null;
+
+    // 3. A peer may have filled a miss or evicted a hit while we rendered.
+    result = vault.withLock(() => {
+      const current = checkRender(vault, pin);
+      if (current.cropGen !== generation.cropGen) throw cacheGenerationChanged();
+      const evictedHits = [];
+      const toWrite = new Map();
+      const flags = entries.map(entry => {
+        // Preserve sequential semantics: later occurrences reuse the first write.
+        if (isHit(entry) || toWrite.has(entry.path)) return { cached: true };
+        const bytes = rendered.get(entry.path);
+        if (bytes) toWrite.set(entry.path, bytes);
+        else evictedHits.push(entry);
+        return { cached: false };
+      });
+      if (evictedHits.length) {
+        if (attempt < 1) return { retryMissing: evictedHits };
+        throw Object.assign(new Error("Cache entries evicted during rendering"), {
+          details: { code: "CACHE_BUSY", retryable: true },
+        });
+      }
+
+      // Reserve all unique PNGs and their 64-byte sidecars before the first rename.
+      let pendingBytes = 0;
+      for (const { png } of toWrite.values()) pendingBytes += png.length + 64;
+      vault.pruneCrops(reserved, { touch: false, pendingBytes, replacingPaths: [...toWrite.keys()] });
+      for (const [file, { png, digest }] of toWrite) {
+        if (!saveCacheBytes(vault, file, png, { ...generation, digest })) throw cacheGenerationChanged();
+      }
+      vault.pruneCrops(reserved, { touch: true });
+      return { flags };
+    });
+  }
+  // Only successful reservations become promises to later requests in a batch.
   for (const file of paths) protectedPaths?.add(file);
   return result;
 }
@@ -826,24 +899,19 @@ function renderSingle(src, plan) {
 }
 
 function renderPages(vault, item, plan, filePrefix, protectedPaths, pin) {
-  const paths = plan.pages.map(page => path.join(vault.cropsDir, filePrefix + page.suffix));
-  return withCacheBatch(vault, pin, paths, protectedPaths, generation => {
-    let src;
-    for (const page of plan.pages) {
-      const file = paths[page.page - 1];
-      page.cached = validCache(vault, file, ...page.size);
-      if (page.cached) continue;
-      src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
-      const image = renderAreaWindow(src, {
-        ...plan.scale,
-        dstX: plan.axis === "x" ? page.u : 0,
-        dstY: plan.axis === "y" ? page.u : 0,
-        dstW: page.size[0], dstH: page.size[1],
-      });
-      saveCache(vault, file, image, generation);
-    }
-    return { ...plan, cropsDir: vault.cropsDir, filePrefix };
-  });
+  const entries = plan.pages.map(page => ({
+    path: path.join(vault.cropsDir, filePrefix + page.suffix),
+    width: page.size[0], height: page.size[1],
+    render: src => renderAreaWindow(src, {
+      ...plan.scale,
+      dstX: plan.axis === "x" ? page.u : 0,
+      dstY: plan.axis === "y" ? page.u : 0,
+      dstW: page.size[0], dstH: page.size[1],
+    }),
+  }));
+  const { flags, ...status } = renderCacheBatch(vault, item, pin, entries, protectedPaths);
+  const pages = plan.pages.map((page, i) => ({ ...page, ...flags[i] }));
+  return { ...plan, pages, cropsDir: vault.cropsDir, filePrefix, ...status };
 }
 
 // Transferable plans contain only source geometry and canonical basenames.
@@ -886,8 +954,8 @@ function renderOverview(vault, item, artifact, protectedPaths, pin) {
   }
 
   const originalSize = `${width}x${height}`;
-  const blobPath = vault.absPath(item.blobRelPath);
   if (plan.directBlob) {
+    const blobPath = vault.absPath(item.blobRelPath);
     return vault.withLock(() => {
       checkRender(vault, pin);
       const actual = vault.verifyBlob(item);
@@ -900,15 +968,13 @@ function renderOverview(vault, item, artifact, protectedPaths, pin) {
   }
 
   const outputPath = path.join(vault.cropsDir, artifact.name);
-  const cache = withCacheBatch(vault, pin, [outputPath], protectedPaths, generation => {
-    if (validCache(vault, outputPath, artifact.width, artifact.height)) return { cached: true };
-    const src = decodeImageFile(vault.absPath(blobPath), item.format, item);
-    saveCache(vault, outputPath, renderOverviewPixels(src, artifact), generation);
-    return { cached: false };
-  });
+  const { flags, ...status } = renderCacheBatch(vault, item, pin, [{
+    path: outputPath, width: artifact.width, height: artifact.height,
+    render: src => renderOverviewPixels(src, artifact),
+  }], protectedPaths);
   const result = {
     ...identity, originalSize, outputSize: `${plan.finalWidth}x${plan.finalHeight}`,
-    outputPath, ...cache, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
+    outputPath, ...flags[0], ...status, layout: plan.layout, strategy: plan.strategy, ruler: plan.ruler, ...evidence(false),
   };
   if (plan.layout === "fold") {
     return {
@@ -982,14 +1048,19 @@ export function intersectBox(box, imgW, imgH) {
 export function cropRgba(src, x, y, w, h) {
   const rect = intersectBox({ x, y, w, h }, src.width, src.height);
   const out = new Uint8Array(rect.w * rect.h * 4);
-  const srcData = src.data;
-
-  for (let row = 0; row < rect.h; row++) {
-    const srcOff = ((rect.y + row) * (src.stride ?? src.width) + rect.x) * 4;
-    const dstOff = row * rect.w * 4;
-    out.set(srcData.subarray(srcOff, srcOff + rect.w * 4), dstOff);
-  }
+  copyRgbaRows(src, rect, out, rect.w, 0, 0);
   return { x: rect.x, y: rect.y, width: rect.w, height: rect.h, data: out };
+}
+
+// Both single and packed crops copy the validated source rectangle verbatim,
+// including the RGB channels of fully transparent pixels.
+function copyRgbaRows(src, { x, y, w, h }, dst, dstWidth, dstX, dstY) {
+  const stride = src.stride ?? src.width;
+  for (let row = 0; row < h; row++) {
+    const srcOff = ((y + row) * stride + x) * 4;
+    const dstOff = ((dstY + row) * dstWidth + dstX) * 4;
+    dst.set(src.data.subarray(srcOff, srcOff + w * 4), dstOff);
+  }
 }
 
 /**
@@ -1039,8 +1110,11 @@ export function subdivideBox(
   return tiles;
 }
 
-function planCrops(item, opts, maxCrops) {
+function planCrops(item, opts) {
   const { overlap = DEFAULT_TILE_OVERLAP, autoTile = true } = opts;
+  if (opts.pack !== undefined && typeof opts.pack !== "boolean") {
+    throw new InvalidParamsError("pack must be a boolean");
+  }
   if (!Number.isSafeInteger(overlap) || overlap < 0) {
     throw new InvalidParamsError("overlap must be a non-negative integer");
   }
@@ -1104,12 +1178,6 @@ function planCrops(item, opts, maxCrops) {
     }
   }
 
-  const unique = new Set(finalBoxes.map(cropKey));
-  if (unique.size > maxCrops) {
-    throw new InvalidParamsError(
-      `Crop batch produces ${unique.size} unique files, exceeding vault maxCrops=${maxCrops}. Raise AGY_IRIS_MAX_CROPS or request fewer boxes.`,
-    );
-  }
   requirePixelOps(item);
   return finalBoxes;
 }
@@ -1118,14 +1186,52 @@ function cropKey({ x, y, w, h }) {
   return `${x}_${y}_${w}x${h}`;
 }
 
-export function planCropArtifacts(item, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
-  return planCrops(item, opts, maxCrops).map(box => ({
+function singleCropArtifact(item, box) {
+  return {
     kind: "crop", name: `${item.sha256}_c_${ALGO_VERSION}_${cropKey(box)}.png`,
     width: box.w, height: box.h, box,
-  }));
+  };
 }
 
-export function renderCropPixels(src, { box: { x, y, w, h } }) {
+function packedCropArtifact(item, page) {
+  const { width, height } = page;
+  const placements = page.placements.map(({ slot, item: { box }, dst, slotY }) => {
+    const { x, y, w, h, label } = box;
+    return { slot, label: label || null, region: { x, y, w, h }, dst, slotY };
+  });
+  // Labels belong to the receipt, never to the pixels or their cache identity.
+  const hash16 = createHash("sha256").update(JSON.stringify({
+    v: PACK_VERSION, w: width, h: height,
+    p: placements.map(({ slot, region, dst }) => [slot, region.x, region.y, region.w, region.h, dst.x, dst.y]),
+  })).digest("hex").slice(0, 16);
+  return {
+    kind: "packed-crop", name: `${item.sha256}_pk_${ALGO_VERSION}_${hash16}.png`,
+    width, height, placements,
+  };
+}
+
+export function planCropArtifacts(item, opts = {}, maxCrops = MAX_TILES_PER_CALL) {
+  const boxes = planCrops(item, opts);
+  const artifacts = opts.pack !== false && boxes.length >= 2
+    ? packRects2D(boxes.map((box, index) => ({ index, w: box.w, h: box.h, box })))
+      .map(page => page.standalone ? singleCropArtifact(item, page.item.box) : packedCropArtifact(item, page))
+    : boxes.map(box => singleCropArtifact(item, box));
+  const unique = new Set(artifacts.map(a => a.name));
+  if (unique.size > maxCrops) {
+    throw new InvalidParamsError(
+      `Crop batch produces ${unique.size} unique files, exceeding vault maxCrops=${maxCrops}. Raise AGY_IRIS_MAX_CROPS or request fewer boxes.`,
+    );
+  }
+  return artifacts;
+}
+
+export function renderCropPixels(src, artifact) {
+  if (artifact.kind === "packed-crop") {
+    const copyPixels = ({ region }, data, width, x, y) => copyRgbaRows(src, region, data, width, x, y);
+    return renderPackedCanvas(artifact.width, artifact.height, artifact.placements, copyPixels,
+      { fillRect, drawText: drawText5x7 });
+  }
+  const { x, y, w, h } = artifact.box;
   return cropRgba(src, x, y, w, h);
 }
 
@@ -1152,34 +1258,38 @@ export function generateCrops(vault, item, opts = {}) {
 }
 
 function renderCrops(vault, item, artifacts, protectedPaths, pin) {
-  const paths = artifacts.map(({ name }) => path.join(vault.cropsDir, name));
-  const batch = withCacheBatch(vault, pin, paths, protectedPaths, generation => {
-    let src;
-    const crops = artifacts.map((artifact, i) => {
-      const { x, y, w, h, label } = artifact.box;
-      const outputPath = paths[i];
-      const cached = validCache(vault, outputPath, w, h);
-      if (!cached) {
-        src ??= decodeImageFile(vault.absPath(item.blobRelPath), item.format, item);
-        saveCache(vault, outputPath, renderCropPixels(src, artifact), generation);
-      }
+  const entries = artifacts.map(artifact => ({
+    path: path.join(vault.cropsDir, artifact.name), width: artifact.width, height: artifact.height,
+    render: src => renderCropPixels(src, artifact),
+  }));
+  const { flags, ...status } = renderCacheBatch(vault, item, pin, entries, protectedPaths);
+  let regionCount = 0, hasPacked = false;
+  const crops = artifacts.map((artifact, i) => {
+    const { width, height } = artifact;
+    const fits = Math.max(width, height) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE;
+    const output = {
+      size: `${width}x${height}`, fitsReadFileSize: fits, fitsLosslessReadFile: fits,
+      ...flags[i], outputPath: entries[i].path,
+    };
+    if (artifact.kind === "packed-crop") {
+      hasPacked = true;
+      regionCount += artifact.placements.length;
       return {
-        label,
-        region: { x, y, w, h },
-        size: `${w}x${h}`,
-        fitsReadFileSize: Math.max(w, h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
-        fitsLosslessReadFile: Math.max(w, h) <= ANTIGRAVITY_LOSSLESS_MAX_SIDE,
-        cached,
-        outputPath,
+        packed: true, pixelExact: true, ...output,
+        packedRegions: artifact.placements.map(({ slot, label, region, dst }) => ({
+          slot, ...(label ? { label } : {}), region, dst,
+        })),
       };
-    });
-    return { crops, count: crops.length };
+    }
+    regionCount++;
+    const { x, y, w, h, label } = artifact.box;
+    return { label, region: { x, y, w, h }, ...output };
   });
 
   return {
     sha256: item.sha256,
     shortId: item.sha256.slice(0, 12),
     originalSize: `${item.width}x${item.height}`,
-    ...batch,
+    crops, count: crops.length, regionCount, ...(hasPacked && { packed: true }), ...status,
   };
 }

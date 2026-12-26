@@ -19,6 +19,10 @@ import { IrisVault } from "../src/vault.mjs";
 const selection = ({ sha256 }, region = null) => ({ sha256, region });
 const pixel = { x: 0, y: 0, w: 1, h: 1 };
 const roi = { x: 8, y: 4, w: 1900, h: 900 };
+// With 60 px overlap the two 1050×980 tiles fit neither side by side nor
+// stacked. Prewarm uses default packing, so each tile keeps its own cache key.
+const twoTiles = { x: 0, y: 0, w: 2040, h: 980 };
+const firstTile = { ...twoTiles, w: 1050 }, secondTile = { ...firstTile, x: 990 };
 
 function image(width, height, format = "png") {
   const data = Buffer.alloc(width * height * 4);
@@ -32,6 +36,8 @@ function image(width, height, format = "png") {
   const src = { width, height, data };
   return format === "png" ? encodePng(src) : jpeg.encode(src, 85).data;
 }
+
+const twoTilePng = image(twoTiles.w, twoTiles.h);
 
 // Include the exact files, bytes, inodes and timestamps, not just the
 // public projection: a rewrite of an unchanged note is a mutation too.
@@ -105,7 +111,7 @@ function flush(vault) {
 }
 
 for (const format of ["png", "jpeg"]) {
-  test(`pre-warm ${format}: auto single, fold and 1900×900 ROI match cold foreground output byte-for-byte`, async t => {
+  test(`pre-warm ${format}: auto single, fold and packed 1900×900 ROI match cold foreground output byte-for-byte`, async t => {
     const { dir, vault, jobs, wait, ingest } = fixture(t);
     const control = new IrisVault(path.join(dir, "foreground"));
     function pair(w, h) {
@@ -121,22 +127,24 @@ for (const format of ["png", "jpeg"]) {
     assert.deepEqual(await wait(...items), { accepted: true, revision: 1, states: ["ready", "ready", "ready"] });
     assert.deepEqual(snapshot(vault.root, vault.cropsDir), before);
     assert.deepEqual(watermark(), initial);
-    assert.equal(jobs.length, 4);
+    assert.equal(jobs.length, 3);
     assert.equal(jobs.some(job => job.locked), false);
     assert.equal(new Set(jobs.map(job => job.thread)).size, 1);
-    const tiles = jobs.find(job => job.names?.length === 2);
-    const steps = jobs.filter(job => job.id === tiles.id);
-    assert.deepEqual(steps.map(job => job.next), [undefined, 1]); // one decode, one continuation
-    assert.ok(steps[1].published.includes(tiles.names[0]));
-    assert.ok(!steps[1].published.includes(tiles.names[1]));
+    assert.ok(jobs.every(job => job.next === undefined && job.names.length === 1));
 
     const expected = [generateOverview(control, single), generateOverview(control, fold),
       ...generateCrops(control, single, { boxes: [roi] }).crops];
     assert.deepEqual(expected.slice(0, 2).map(a => a.layout), ["single", "fold"]);
     assert.match(expected[0].outputPath, /_m512_r1\.png$/);
     assert.match(expected[1].outputPath, /_m512_o120_a_k\d\.png$/);
-    assert.deepEqual(expected.slice(2).map(a => a.region), [
-      { ...roi, w: 980 }, { ...roi, x: 928, w: 980 },
+    assert.equal(expected.length, 3);
+    const sheet = expected[2];
+    assert.equal(sheet.packed, true);
+    assert.match(sheet.outputPath, /_pk_v4_[a-f0-9]{16}\.png$/);
+    assert.ok(jobs.some(job => job.names[0] === path.basename(sheet.outputPath)));
+    assert.deepEqual(sheet.packedRegions, [
+      { slot: "#1", label: "r1c1", region: { ...roi, w: 980 }, dst: { x: 0, y: 20, w: 980, h: 900 } },
+      { slot: "#2", label: "r1c2", region: { ...roi, x: 928, w: 980 }, dst: { x: 984, y: 20, w: 980, h: 900 } },
     ]);
     assert.deepEqual(fs.readdirSync(vault.cropsDir).sort(), fs.readdirSync(control.cropsDir).sort());
     for (const { outputPath, cached } of expected) {
@@ -166,10 +174,16 @@ for (const format of ["png", "jpeg"]) {
 
 test("deferred prewarm logs count one intent across duplicate panes, all hits and mixed tile regeneration", async t => {
   const { vault, jobs, replace, submit, ingest } = fixture(t);
-  const item = ingest(image(1910, 8)), crop = selection(item, { ...roi, h: 3 });
+  const item = ingest(twoTilePng), crop = selection(item, twoTiles);
   const idle = replace(crop, crop);
   submit(randomUUID(), 1, crop); // joins the same two-tile flight
   await idle;
+  assert.deepEqual(jobs.map(job => job.next), [undefined, 1]); // one decode, one continuation
+  assert.equal(jobs[0].id, jobs[1].id);
+  assert.deepEqual(jobs[0].names, [
+    item.sha256 + "_c_v4_0_0_1050x980.png", item.sha256 + "_c_v4_990_0_1050x980.png",
+  ]);
+  assert.deepEqual(jobs[1].published, [jobs[0].names[0]]);
   await replace(crop); // retained selection, not a new intent
   await replace();
   await replace(crop, crop);
@@ -178,6 +192,7 @@ test("deferred prewarm logs count one intent across duplicate panes, all hits an
   fs.unlinkSync(path.join(vault.cropsDir, jobs[0].names[1] + ".sha256"));
   await replace(crop);
   assert.equal(jobs.length, 3);
+  assert.deepEqual(jobs[2].names, [jobs[0].names[1]]);
   const events = flush(vault);
   assert.deepEqual(events.map(e => e.cached), [false, true, false]);
   assert.ok(events.every(e => e.event === "crop" && e.strategy === "crop" && e.ok && e.ref === item.sha256.slice(0, 8)));
@@ -202,13 +217,13 @@ test("revoked, stale, direct, missing and disabled selections never enqueue succ
   assert.deepEqual(flush(vault), []);
 });
 
-test("a 1900×900 ROI with only one published tile is cold even when that tile's own subscriber is ready", async t => {
+test("a 2040×980 ROI with only one published tile is cold even when that tile's own subscriber is ready", async t => {
   const { vault, wait, ingest, jobs } = fixture(t);
-  const item = ingest(image(1910, 910));
+  const item = ingest(twoTilePng);
   // The ROI fits the per-call limit, but the first tile fills the last slot.
   generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [pixel] });
   process.env.AGY_IRIS_MAX_CROPS = "2";
-  const full = selection(item, roi), first = selection(item, { ...roi, w: 980 });
+  const full = selection(item, twoTiles), first = selection(item, firstTile);
   assert.deepEqual(await wait(full, first, full), { accepted: true, revision: 1, states: ["cold", "ready", "cold"] });
   assert.equal(jobs.filter(job => job.names).length, 1, "overlap joins the same flight");
   assert.equal(fs.readdirSync(vault.cropsDir).filter(name => name.endsWith(".png")).length, 2);
@@ -237,12 +252,12 @@ test("direct-read size and verified notes skip whole images but not explicit 1:1
 
 test("valid hits never refresh timestamps; missing or corrupt sidecars regenerate only the bad tile", async t => {
   const { vault, jobs, replace, ingest } = fixture(t);
-  const item = ingest(image(1910, 8));
-  const region = { ...roi, h: 3 };
-  const { crops } = generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [region] });
+  const item = ingest(twoTilePng);
+  const { crops } = generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [twoTiles] });
+  assert.deepEqual(crops.map(c => c.region), [firstTile, secondTile]);
   for (const { outputPath } of crops) fs.utimesSync(outputPath, 100, 100);
   const files = snapshot(vault.cropsDir);
-  await replace(selection(item, region));
+  await replace(selection(item, twoTiles));
   assert.deepEqual(snapshot(vault.cropsDir), files);
   assert.equal(jobs.length, 0);
   const [{ outputPath: safe }, { outputPath: damaged }] = crops;
@@ -251,9 +266,9 @@ test("valid hits never refresh timestamps; missing or corrupt sidecars regenerat
     await replace();
     if (corrupt) fs.writeFileSync(damaged + ".sha256", "0".repeat(64));
     else fs.unlinkSync(damaged + ".sha256");
-    await replace(selection(item, region));
+    await replace(selection(item, twoTiles));
     assert.deepEqual(jobs.at(-1).names, [path.basename(damaged)]);
-    assert.ok(validCache(vault, damaged, 980, 3));
+    assert.ok(validCache(vault, damaged, secondTile.w, secondTile.h));
     assert.deepEqual(fs.readFileSync(damaged), original);
     const now = snapshot(vault.cropsDir);
     for (const key of [path.basename(safe), path.basename(safe) + ".sha256"]) assert.deepEqual(now[key], files[key]);
@@ -493,9 +508,8 @@ test("P1-01: evicted cache downgrades reused ready slot to cold on subsequent re
 
 test("P1-01: two-tile ROI where tile 1 is evicted before tile 2 settles returns cold and logs failure", async t => {
   const { vault, wait, ingest } = fixture(t);
-  const item = ingest(image(2000, 100));
-  const box = { x: 0, y: 0, w: 1900, h: 100 };
-  const res = generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [box], autoTile: true });
+  const item = ingest(twoTilePng);
+  const res = generateCrops(vault, vault.resolveRef(item.sha256), { boxes: [twoTiles], autoTile: true });
   assert.equal(res.crops.length, 2);
   fs.rmSync(res.crops[1].outputPath, { force: true });
   fs.rmSync(res.crops[1].outputPath + ".sha256", { force: true });
@@ -505,7 +519,7 @@ test("P1-01: two-tile ROI where tile 1 is evicted before tile 2 settles returns 
     fs.rmSync(res.crops[0].outputPath + ".sha256", { force: true });
     return publish.apply(this, args);
   });
-  const reply = await wait(selection(item, box));
+  const reply = await wait(selection(item, twoTiles));
   assert.deepEqual(reply.states, ["cold"]);
   const [event] = flush(vault);
   assert.equal(event.ok, false);
@@ -528,8 +542,7 @@ test("P2-02: direct requires intact original blob and full-cache skip logs CACHE
 
 test("R2-P1-01 & R3-P1-01: tampered sidecar immediately after publishCold or before tile 2 finishes returns cold; crops/ junction rejected", async t => {
   const { dir, vault, wait, ingest } = fixture(t);
-  const item = ingest(image(2000, 100));
-  const box = { x: 0, y: 0, w: 1900, h: 100 };
+  const item = ingest(twoTilePng);
   const publish = IrisVault.prototype.publishCold;
   let publishedFirst = null, count = 0;
   t.mock.method(IrisVault.prototype, "publishCold", function(artifact, ...rest) {
@@ -541,10 +554,10 @@ test("R2-P1-01 & R3-P1-01: tampered sidecar immediately after publishCold or bef
     }
     return out;
   });
-  const fullSel = selection(item, box), tile1Sel = selection(item, { x: 0, y: 0, w: 980, h: 100 });
+  const fullSel = selection(item, twoTiles), tile1Sel = selection(item, firstTile);
   assert.deepEqual((await wait(fullSel, tile1Sel)).states, ["cold", "cold"]);
   assert.equal(count, 2);
-  assert.equal(validCache(vault, publishedFirst, 980, 100), false);
+  assert.equal(validCache(vault, publishedFirst, firstTile.w, firstTile.h), false);
   // Subsequent revision reusing same attempt must also stay cold.
   assert.deepEqual((await wait(fullSel, tile1Sel)).states, ["cold", "cold"]);
   const events = flush(vault);
@@ -570,12 +583,12 @@ test("R2-P2-01 & R3-P2-01: reused direct downgrades if original vanishes; shared
   assert.deepEqual((await wait(selSmall)).states, ["cold"]);
 
   // 1 free slot (maxCrops=2 with 1 pre-filled): shared flight serves full ROI + tile 1 + tile 2.
-  const wide = ingest(image(2000, 100));
+  const wide = ingest(twoTilePng);
   generateCrops(vault, vault.resolveRef(wide.sha256), { boxes: [pixel] });
   process.env.AGY_IRIS_MAX_CROPS = "2";
-  const fullSel = selection(wide, { x: 0, y: 0, w: 1900, h: 100 });
-  const tile1Sel = selection(wide, { x: 0, y: 0, w: 980, h: 100 });
-  const tile2Sel = selection(wide, { x: 920, y: 0, w: 980, h: 100 });
+  const fullSel = selection(wide, twoTiles);
+  const tile1Sel = selection(wide, firstTile);
+  const tile2Sel = selection(wide, secondTile);
   assert.deepEqual((await wait(fullSel, tile1Sel, tile2Sel)).states, ["cold", "ready", "cold"]);
   assert.equal(jobs.filter(j => j.names).length, 1);
   const events = flush(vault);

@@ -42,7 +42,8 @@ function setup(t, legacy = false) {
     fs.unlinkSync(control);
     fs.unlinkSync(path.join(target, "assets", "app.html"));
     for (const mod of ["app-router", "app-catalog", "app-upload", "app-images", "image-worker", "prewarm",
-      "operation-log", "index-query", "consumption", "config", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance"]) {
+      "operation-log", "index-query", "consumption", "config", "governance", "conversation-aliases", "crop-evidence", "cache-maintenance",
+      "canvas-pack"]) {
       fs.unlinkSync(path.join(target, "src", mod + ".mjs"));
     }
     for (const name of ["plugin.json", "package.json"]) {
@@ -321,7 +322,7 @@ for (const phase of ["unchanged", "partial", "committed"]) {
 }
 
 for (const { rev, version, load } of upgradeCases) {
-  test(`${rev.slice(0, 7)} v${version} → v0.4.8: interrupted in-place upgrades retain exact historical evidence on either side of manifest publication`,
+  test(`${rev.slice(0, 7)} v${version} → v0.5.0: interrupted in-place upgrades retain exact historical evidence on either side of manifest publication`,
     t => interruptedUpgrade(t, version, load));
 }
 
@@ -341,7 +342,7 @@ async function interruptedUpgrade(t, version, load) {
     assert.deepEqual(snapshot(record.backupPath), before);
     const live = snapshot(target);
     assert.equal(live[manifest], phase === "committed" ? record.newManifestDigest : record.oldManifestDigest);
-    assert.equal(json(path.join(target, manifest)).version, phase === "committed" ? "0.4.8" : version);
+    assert.equal(json(path.join(target, manifest)).version, phase === "committed" ? "0.5.0" : version);
     if (phase === "committed") {
       assert.equal(live.src["governance.mjs"], sha(fs.readFileSync(path.join(root, "src/governance.mjs"))));
       assert.notEqual(live.assets["app.html"], before.assets["app.html"]);
@@ -387,7 +388,7 @@ test("CLI: migration success survives simultaneous staging cleanup and deploy un
   assert.equal(receipt.published, true);
   assert.equal(receipt.mode, "in-place");
   assert.equal(receipt.targetDir, state.target);
-  assert.equal(receipt.version, "0.4.8");
+  assert.equal(receipt.version, "0.5.0");
   assert.equal(receipt.cleanupCompleted, false);
   assert.equal(receipt.lockReleased, false);
   assert.equal(receipt.retryable, false);
