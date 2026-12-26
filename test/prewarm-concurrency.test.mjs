@@ -992,6 +992,7 @@ test("R4-P1-02: unrelated Vault A async unlock never delays Session B default in
   fs.writeFileSync(cfg2, JSON.stringify({ schemaVersion: 1, vaultDir: vB, revision: 1, locale: "auto", hoverDwellMs: 400 }));
   const opts2 = { home: home2, configPath: cfg2, legacyDir: path.join(home2, "legacy"), env: {} };
   const h2 = createMcpHandler({ configOptions: opts2 });
+  t.after(h2.close);
   h2.handlePayload(init); h2.handlePayload(ready);
   const { entered } = gate(t);
   await f.replace([f.item()]);
@@ -1011,6 +1012,12 @@ test("R4-P1-02: unrelated Vault A async unlock never delays Session B default in
   await published.promise;
   // Vault A is now in async unlock retry; Session B has no unlock barrier and must inspect synchronously into B!
   const resp = h2.handlePayload(rpc("inspect", { paths: [f.file], overview: false }));
+  // Switch before the next turn: an incorrect global barrier could redirect
+  // the in-flight request to C when the unrelated async unlock finishes.
+  assert.equal(fs.existsSync(f.vault.lockPath), true);
+  const switched = updateConfig({ expectedRevision: 1, vaultDir: vC }, opts2);
+  assert.equal(switched.reloadRequired, true);
+  assert.equal(JSON.parse(fs.readFileSync(cfg2, "utf8")).vaultDir, vC);
   assert.equal(resp instanceof Promise, false, "Session B must not wait on unrelated Vault A unlock");
   assert.equal(resp.result.isError, false);
   await f.idle();

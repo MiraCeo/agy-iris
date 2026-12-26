@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createDesktop } from "../app/desktop.mjs";
+import { createEdits } from "../app/edits.mjs";
 import { createGallery } from "../app/explorer.mjs";
 import { folderCard } from "../app/gallery.mjs";
 import { setLocale } from "../app/i18n.mjs";
@@ -120,6 +121,96 @@ test("touch uses the same occurrence within 350ms / 20px and suppresses the nati
   assert.equal(calls.length, 2);
   await openCard(a.tile);
   assert.equal(calls.length, 3);
+});
+
+test("selected folders expand; primary selection and live counts are independent of queue toggles", async t => {
+  const items = [{ ...project, name: "长标题".repeat(50) }, ...["a", "b"].map(groupKey => ({ ...image, groupKey }))];
+  const { n, cards: [folder, a, copy], queued, gallery } = await setup(t, items, { aux: true });
+  const summary = n.gallery.querySelector('[aria-live="polite"]');
+  selectCard(folder.tile);
+  assert.equal(folder.tile.dataset.expanded, "true");
+  assert.equal(folder.opener.getAttribute("aria-pressed"), "true");
+  assert.equal(summary.textContent, "已选 1 项 · 0 张图片");
+  n.list.click();
+  assert.equal(folder.tile.dataset.expanded, "true");
+  selectCard(copy.tile);
+  assert.equal(folder.tile.dataset.expanded, undefined);
+  assert.equal(folder.opener.getAttribute("aria-pressed"), "false");
+  queued.add(a.sha256);
+  gallery.refreshSelection();
+  assert.equal(a.tile.querySelector(".tile-queue").getAttribute("aria-pressed"), "true");
+  assert.equal(a.opener.getAttribute("aria-pressed"), "false");
+  assert.equal(copy.opener.getAttribute("aria-pressed"), "true");
+  selectCard(a.tile, { ctrlKey: true });
+  assert.equal(summary.textContent, "已选 2 项 · 1 张图片");
+  key("Escape");
+  assert.equal(summary.textContent, "已选 0 项 · 0 张图片");
+  selectCard(a.tile);
+  selectCard(a.tile, { ctrlKey: true });
+  assert.equal(summary.textContent, "已选 0 项 · 0 张图片");
+});
+
+test("pending F2 detail cannot open after selection moves, even back to the same occurrence", async t => {
+  let release;
+  const edits = createEdits({
+    isEnabled: () => true, notify: assert.fail,
+    call: () => new Promise(resolve => { release = () => resolve({
+      ...image, userTitle: "old", recordId: "a".repeat(64), noteRev: "b".repeat(64), metadataTruncated: {},
+    }); }),
+  });
+  const { cards: [a, b] } = await setup(t, ["a", "b"].map(groupKey => ({ ...image, groupKey })), { edits });
+  for (const back of [false, true]) {
+    selectCard(a.tile);
+    key("F2", {}, a.opener);
+    assert.ok(edits.isEditing());
+    selectCard(b.tile);
+    if (back) selectCard(a.tile);
+    const focus = (back ? a : b).opener;
+    focus.focus();
+    release();
+    await tick();
+    assert.equal(edits.isEditing(), false);
+    assert.equal(document.activeElement, focus);
+    assert.equal(document.querySelector(".tile-rename-input"), null);
+  }
+  key("F2", {}, a.opener);
+  release();
+  await tick();
+  const input = a.tile.querySelector(".tile-rename-input");
+  assert.ok(input);
+  input.value = "draft";
+  for (const flags of [{ keyCode: 229 }, { isComposing: true }]) {
+    key("Escape", flags, input);
+    assert.equal(document.activeElement, input);
+    assert.equal(a.tile.querySelector(".tile-rename-input")?.value, "draft");
+  }
+  key("Escape", {}, input);
+  assert.ok(!edits.isEditing());
+});
+
+test("upload completion coalesces behind the active draft; a later navigation supersedes it", async t => {
+  const edits = createEdits({
+    isEnabled: () => true, notify: assert.fail,
+    call: async () => ({ ...image, recordId: "a".repeat(64), noteRev: "b".repeat(64), metadataTruncated: {} }),
+  });
+  const { gallery, calls, pointer, n } = await setup(t, [image], { edits });
+  for (const navigate of [false, true]) {
+    const [card] = pointer.getCards();
+    selectCard(card.tile);
+    await edits.rename(card);
+    const input = document.activeElement;
+    input.value = "draft";
+    await gallery.refresh();
+    await gallery.refresh();
+    assert.equal(calls.length, 0);
+    assert.equal(document.activeElement, input);
+    assert.equal(card.tile.querySelector(".tile-rename-input")?.value, "draft");
+    if (navigate) await n.overview.click();
+    else key("Escape", {}, input);
+    await tick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls.pop()[1].groupBy, navigate ? "date" : undefined);
+  }
 });
 
 test("Ctrl/Cmd toggle, anchored Shift range, union and blank click operate on rendered occurrences", async t => {
@@ -320,6 +411,50 @@ test("blank menu uses the local refresh, shows clear only with selection and sur
   assert.equal(menu(), null);
 });
 
+test("queue ACK keeps the menu, bar and focus; command changes and resize close the menu", async t => {
+  const { gallery, cards: [a,b], queued, bar } = await setup(t, pictures, { aux: true });
+  selectCard(a.tile);
+  selectCard(b.tile, { ctrlKey: true });
+  const action = bar.querySelector("button"), popup = right(b.tile);
+  key("ArrowDown");
+  const focus = document.activeElement;
+  gallery.refreshSelection();
+  assert.equal(menu(), popup);
+  assert.equal(document.activeElement, focus);
+  assert.equal(bar.querySelector("button"), action);
+  queued.add(a.sha256);
+  gallery.refreshSelection();
+  assert.equal(menu(), null);
+  assert.equal(document.activeElement, b.opener);
+  right(a.tile);
+  window.dispatchEvent(new Event("resize"));
+  assert.equal(menu(), null);
+  assert.equal(document.activeElement, a.opener);
+});
+
+test("gallery commands stay out of queue, capture, toolbar and filter controls", async t => {
+  const { n, cards: [a], calls, selected } = await setup(t, pictures, { aux: true });
+  selectCard(a.tile);
+  const queue = document.createElement("button");
+  queue.className = "queue-open";
+  n.capture.append(queue);
+  for (const target of [n.capture, queue, a.tile.querySelector(".tile-queue"), n.refresh, n.grid, n.order]) {
+    target.focus();
+    for (const k of ["Delete", "F2", "a", "ArrowDown", " "]) {
+      assert.ok(!key(k, { ctrlKey: k === "a" }, target).defaultPrevented);
+    }
+    assert.ok(!key("Delete").defaultPrevented);
+    const slash = key("/", {}, target);
+    assert.ok(slash.defaultPrevented, "/ focuses search from " + (target.id || target.className));
+    assert.equal(document.activeElement, n.query);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(selected(), [a.id]);
+  a.opener.focus();
+  key("F2");
+  assert.equal(calls.pop()[0], "rename");
+});
+
 test("arrows follow geometry, Shift extends by render order; native actions, IME and editors keep their keys", async t => {
   const { n, cards: [a,b,c,d,e], selected, calls, events, gallery } = await setup(t);
   // Visual order deliberately differs from DOM order.
@@ -379,6 +514,15 @@ test("arrows follow geometry, Shift extends by render order; native actions, IME
   assert.ok(n.filters.hidden);
   assert.deepEqual(selected(), [a.id]);
   assert.deepEqual(calls, []);
+  assert.ok(!key("Escape").defaultPrevented, "filter toggle now has focus");
+  for (const control of [n["filter-toggle"], n.folders, n.refresh, n.back]) {
+    control.focus();
+    assert.ok(!key("Delete", {}, control).defaultPrevented, "gallery Delete stays scoped off " + (control.id || control.className));
+    const slash = key("/", {}, control);
+    assert.ok(slash.defaultPrevented);
+    assert.equal(document.activeElement, n.query);
+  }
+  a.opener.focus();
   key("Escape");
   assert.deepEqual(selected(), []);
   key("/");

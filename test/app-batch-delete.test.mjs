@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { App } from "@modelcontextprotocol/ext-apps";
 import { createDeleteCoordinator } from "../app/delete.mjs";
 import { setLocale } from "../app/i18n.mjs";
-import { dom, find } from "./app-fixture.mjs";
+import { dom, find, image, mountApp, selectCard } from "./app-fixture.mjs";
 
 const [a, b, c, d, e, f] = [..."abcdef"].map(ch => ch.repeat(64));
 const item = sha256 => ({ sha256, recordId: sha256.slice(1) + "0" });
@@ -274,9 +275,9 @@ test("cancelled preflight and external change during review leave no armed contr
   result(0);
 });
 
-test("committing batch defers mid-batch gallery refreshes, restores fallback focus on close, and never drops retired recovery notices", async t => {
+test("committing batch defers mid-batch gallery refreshes and restores fallback focus on close", async t => {
   const ctx = setup(t);
-  const { deletion, opener, open, state, btn, dialog, writes, result, notices } = ctx;
+  const { deletion, opener, open, state, btn, writes, result, notices } = ctx;
   deletion.observeDeleteGen(10);
   const deferred = [];
   state.confirm = sha => {
@@ -291,28 +292,115 @@ test("committing batch defers mid-batch gallery refreshes, restores fallback foc
   opener.isConnected = false;
   btn("cancel").onclick();
   assert.equal(ctx.fallbackFocused, 1, "closing the result dialog restores fallback focus when opener is detached");
-
-  // External deleteGen jump on receipt #1 stops the batch and keeps the result dialog open.
-  const ctx2 = setup(t);
-  ctx2.deletion.observeDeleteGen(20);
-  ctx2.state.confirm = sha => ({ ...receipt(sha), deleteGen: 23 });
-  await ctx2.open(a, b);
-  await ctx2.btn("confirm").onclick();
-  assert.deepEqual(ctx2.writes(), [a]);
-  assert.equal(ctx2.dialog().open, true, "jumped receipt deleteGen keeps result dialog open");
-  ctx2.result(1, 0, 1);
-
-  // Mid-dispatch capability loss still notifies the user about committed/recovery facts.
-  const ctx3 = setup(t);
-  ctx3.state.confirm = sha => {
-    ctx3.deletion.setEnabled(false);
-    return { ...receipt(sha), pendingRecovery: true, lockReleased: false };
-  };
-  await ctx3.open(a, b);
-  await ctx3.btn("confirm").onclick();
-  assert.deepEqual(ctx3.writes(), [a]);
-  assert.ok(ctx3.notices.length >= 1 && /离线锁恢复/.test(ctx3.notices.at(-1)));
-  ctx3.result(1, 0, 1, 1);
   assert.equal(writes().length, 2);
   assert.equal(notices.length, 0);
+});
+
+test("external deleteGen jump on receipt #1 stops the batch and keeps the result dialog open", async t => {
+  const { deletion, state, open, btn, writes, dialog, result } = setup(t);
+  deletion.observeDeleteGen(20);
+  state.confirm = sha => ({ ...receipt(sha), deleteGen: 23 });
+  await open(a, b);
+  await btn("confirm").onclick();
+  assert.deepEqual(writes(), [a]);
+  assert.equal(dialog().open, true);
+  result(1, 0, 1);
+});
+
+test("mid-dispatch capability loss still notifies the user about committed/recovery facts", async t => {
+  const { deletion, state, open, btn, writes, notices, result } = setup(t);
+  state.confirm = sha => {
+    deletion.setEnabled(false);
+    return { ...receipt(sha), pendingRecovery: true, lockReleased: false };
+  };
+  await open(a, b);
+  await btn("confirm").onclick();
+  assert.deepEqual(writes(), [a]);
+  assert.match(notices.at(-1), /离线锁恢复/);
+  result(1, 0, 1, 1);
+});
+
+test("batch receipts refresh once; only a newer host generation should invalidate the replacement list", async t => {
+  let gen = 4;
+  const server = {
+    version: "0.4.6", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_open") result._meta = { "agy-iris/delete-gen": gen, "agy-iris/governance": { delete: 1 } };
+      if (name === "iris_app_list") {
+        const items = [a, b, c].slice(gen - 4).map(sha => ({ ...image, ...item(sha) }));
+        Object.assign(result.structuredContent.data, { items, total: items.length });
+      }
+      if (name === "iris_app_manage") {
+        const data = args.action === "previewDelete" ? { ...preview(args.sha256), ...item(args.sha256) }
+          : { ...receipt(args.sha256), deleteGen: ++gen };
+        return { content: [], structuredContent: { ok: true, data } };
+      }
+      return result;
+    },
+  };
+  const { n, lists, change } = await mountApp(t, { aux: true, server });
+  const [first, second] = n.images.querySelectorAll(".tile");
+  selectCard(first);
+  selectCard(second, { ctrlKey: true });
+  await find(n.gallery, "selection-bar").querySelector('[aria-keyshortcuts="Delete"]').click();
+  const before = lists.length;
+  await find(document.body, "btn delete-confirm").onclick();
+  await tick();
+  assert.equal(gen, 6);
+  assert.equal(lists.length, before + 1, "the automatic host sample must not replay the receipt invalidation");
+  assert.deepEqual(n.images.querySelectorAll(".tile").map(tile => tile.dataset.id), [c]);
+  gen++;
+  change("A", "focus");
+  await tick();
+  assert.equal(lists.length, before + 2);
+  assert.equal(n.images.querySelectorAll(".tile").length, 0);
+});
+
+test("FE-P1-05: a peer delete during the first DELETE_BUSY refreshes stale cards once, without a local commit", async t => {
+  let gen = 4, release;
+  const writes = [];
+  const server = {
+    version: "0.4.6", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_open") result._meta = { "agy-iris/delete-gen": gen, "agy-iris/governance": { delete: 1 } };
+      if (name === "iris_app_list") {
+        const items = (gen === 4 ? [a, b] : [a]).map(sha => ({ ...image, ...item(sha) }));
+        Object.assign(result.structuredContent.data, { items, total: items.length });
+      }
+      if (name === "iris_app_manage") {
+        if (args.action === "previewDelete") return { content: [], structuredContent: { ok: true, data: preview(args.sha256) } };
+        writes.push(args.sha256);
+        return { content: [], isError: true, structuredContent: { ok: false, error: { code: "DELETE_BUSY" } } };
+      }
+      return result;
+    },
+  };
+  const { n, lists, change } = await mountApp(t, { aux: true, server });
+  const send = App.prototype.callServerTool;
+  t.mock.method(App.prototype, "callServerTool", async function(params, opts) {
+    const reply = await send.call(this, params, opts);
+    if (params.arguments.action === "confirmDelete") await new Promise(resolve => { release = resolve; });
+    return reply;
+  });
+  const [first, second] = n.images.querySelectorAll(".tile");
+  selectCard(first);
+  selectCard(second, { ctrlKey: true });
+  await find(n.gallery, "selection-bar").querySelector('[aria-keyshortcuts="Delete"]').click();
+  const before = lists.length;
+  const pending = find(document.body, "btn delete-confirm").onclick();
+  await tick();
+  assert.deepEqual(writes, [a]);
+  gen++;
+  change("A", "focus");
+  await tick();
+  assert.equal(lists.length, before, "defer until the in-flight receipt can explain the bump");
+  release();
+  await pending;
+  await tick();
+  assert.deepEqual(writes, [a]);
+  assert.equal(lists.length, before + 1);
+  assert.equal(n.images.querySelectorAll(".tile").length, 1);
+  change("A", "focus");
+  await tick();
+  assert.equal(lists.length, before + 1);
 });

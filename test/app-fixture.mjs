@@ -65,7 +65,8 @@ function dom(t, visible = () => false, overrides = {}) {
         remove(...keys) { for (const key of keys) this.toggle(key, false); },
         contains(key) { return this[key] ?? node.className.split(" ").includes(key); },
       },
-      value: "", attributes: {}, dataset: {}, style: { setProperty(key, value) { this[key] = value; } },
+      value: "", attributes: {}, dataset: {},
+      style: { setProperty(key, value) { this[key] = value; }, removeProperty(key) { delete this[key]; } },
       scrollTop: 0, offsetWidth: 160, offsetHeight: 50, clientHeight: 400,
       getBoundingClientRect() {
         const { top = 0, left = 0, bottom, right, width, height } = this.rect ?? {};
@@ -175,7 +176,7 @@ function dom(t, visible = () => false, overrides = {}) {
   function Option(_, value) { return Object.assign(element("option"), { value }); }
   const globals = { window: win, document: doc, ResizeObserver: Observer, Option,
     IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), cancelAnimationFrame() {},
-    IRIS_APP_VERSION: "0.4.5", ...overrides };
+    IRIS_APP_VERSION: "0.4.6", ...overrides };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
@@ -247,7 +248,8 @@ async function mountApp(t, { aux = false, initial = "A", server = { version: "0.
       } else if (params.name === "iris_app_settings") {
         const args = params.arguments;
         barriers.settings.push(args);
-        if (server.error) result = { content: [], isError: true, structuredContent: { ok: false, error: { code: server.error } } };
+        const code = server.error || (args.action === "update" && args.expectedRevision !== server.settings.revision && "CONFIG_CONFLICT");
+        if (code) result = { content: [], isError: true, structuredContent: { ok: false, error: { code } } };
         else if (args.action === "preview") {
           result = ok({ vaultDir: args.vaultDir + "-canonical", kind: "missing", needsCreate: true });
         } else {

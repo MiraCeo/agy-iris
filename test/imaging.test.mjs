@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
+import { getAppImage } from "../src/app-images.mjs";
 import {
   ALGO_VERSION,
   DEFAULT_OVERVIEW_MAX_SIDE,
@@ -20,8 +21,11 @@ import {
   encodePng,
   generateCrops,
   generateOverview,
+  planCropArtifacts,
   planOverviewScale,
+  saveCacheBytes,
   subdivideBox,
+  validCache,
 } from "../src/imaging.mjs";
 import { InvalidParamsError, IrisVault } from "../src/vault.mjs";
 
@@ -354,6 +358,60 @@ test("addOuterPixelRuler preserves pixels untouched and subdivideBox covers full
     () => subdivideBox({ x: 0, y: 0, w: 1_000_000, h: 1 }, 1_000_000, 1),
     /32 tiles/,
   );
+});
+
+test("grid overlap also controls automatic subdivisions, including an explicit zero", () => {
+  const item = { format: "png", bitDepth: 8, interlace: 0, width: 800, height: 12, bytes: 512 };
+  for (const overlap of [0, 15, undefined]) {
+    const grid = { cols: 2, rows: 1, overlap };
+    const tiles = planCropArtifacts(item, { grid, maxTileSide: 256, overlap: 30, autoTile: true });
+    const [a, b, c] = tiles.map(tile => tile.box);
+    assert.equal(a.x + a.w - b.x, overlap ?? 30);
+    assert.equal(b.x + b.w - c.x, 2 * (overlap ?? 30));
+  }
+});
+
+test("validCache resolves relative names under the vault and refuses either hardlinked companion", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-cache-links-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const vault = new IrisVault(path.join(tmp, "vault"));
+  vault.ensureLayout();
+  const file = path.join(vault.cropsDir, "sample.png");
+  const relative = path.relative(vault.root, file);
+  const bytes = PNG.sync.write(new PNG({ width: 2, height: 3 }));
+  saveCacheBytes(vault, file, bytes);
+  const copy = Buffer.alloc(bytes.length);
+  assert.equal(validCache(vault, relative, 2, 3, copy), true);
+  assert.deepEqual(copy, bytes);
+  const link = path.join(tmp, "alias");
+  for (const target of [file, file + ".sha256"]) {
+    fs.linkSync(target, link);
+    assert.equal(validCache(vault, file, 2, 3), false);
+    fs.unlinkSync(link);
+    assert.equal(validCache(vault, relative, 2, 3), true);
+  }
+});
+
+test("thumbnail hits touch mtime with wall-clock Dates", async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iris-thumb-clock-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const vault = new IrisVault(path.join(tmp, "vault"));
+  const input = path.join(tmp, "tiny.png");
+  const bytes = PNG.sync.write(new PNG({ width: 2, height: 3 }));
+  fs.writeFileSync(input, bytes);
+  const { sha256 } = vault.ingestFile(input);
+  const file = path.join(vault.thumbsDir, sha256 + "_th_t1_m320.png");
+  saveCacheBytes(vault, file, bytes, { mtime: new Date(0) });
+  const touches = t.mock.method(fs, "utimesSync");
+  const result = await getAppImage(vault, { sha256, tier: "thumb" });
+  assert.deepEqual(Buffer.from(result.base64, "base64"), bytes);
+  const [target, atime, mtime] = touches.mock.calls[0].arguments;
+  assert.equal(target, file);
+  assert.ok(mtime instanceof Date && atime === mtime);
+  assert.ok(Math.abs(fs.statSync(file).mtimeMs - mtime.getTime()) < 1);
+  fs.linkSync(file, path.join(tmp, "alias"));
+  await assert.rejects(getAppImage(vault, { sha256, tier: "thumb" }), { code: "UNSAFE_CACHE" });
+  assert.equal(touches.mock.callCount(), 1);
 });
 
 test("direct JPEG overview keeps the raw matrix orientation warning", t => {

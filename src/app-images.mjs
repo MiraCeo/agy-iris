@@ -301,10 +301,10 @@ async function thumbnail(vault, job, signal) {
     const { width, height } = job.plan.renderedSize;
     const stat = checkNode(vault.absPath(file));
     if (!stat || stat.size > MAX_CHUNK) return;
+    if (stat.nlink !== 1) throw failure("UNSAFE_CACHE");
     const png = Buffer.allocUnsafe(stat.size);
     if (!validCache(vault, file, width, height, png)) return;
-    if (stat.nlink !== 1) throw failure("UNSAFE_CACHE");
-    const now = (performance.timeOrigin + performance.now()) / 1000;
+    const now = new Date();
     fs.utimesSync(file, now, now);
     pruneThumbs(dir, file, vault.cachePolicy);
     return png;

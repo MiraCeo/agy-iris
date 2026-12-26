@@ -13,6 +13,7 @@ import { PNG } from "pngjs";
 
 const { chromium } = createRequire(import.meta.url)(process.env.IRIS_PLAYWRIGHT || "playwright");
 const cwd = fileURLToPath(new URL("../../", import.meta.url));
+const { version } = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
 const out = mkdtempSync(join(tmpdir(), "iris-edge-"));
 const html = readFileSync(join(cwd, "assets/app.html"), "utf8");
 const old = execFileSync("git", ["show", "v0.2.4:assets/app.html"], {
@@ -67,8 +68,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     covers: images.slice(i, i + i % 4 + 1), count: i + 3, activity: date, current: !i,
   }));
   const cachePolicy = {
-    crops: { limit: 200, source: "default" }, thumbs: { limit: 1000, source: "default" },
-    thumbBytes: { limit: 64 * 1024 * 1024, source: "config" },
+    crops: { limit: 120, source: "default" }, thumbs: { limit: 500, source: "default" },
+    thumbBytes: { limit: 128 * 1024 * 1024, source: "default" },
   };
   const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
     health: 0, logs: 0, detail: 0, manage: 0 };
@@ -118,7 +119,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
           errorCount: 0, warningCount: 18, temporaryFileCount: 0,
           warnings: Array.from({ length: 18 }, (_, i) => "fixture warning " + (i + 1)) });
         return ok({ totalItems: 48, totalBlobBytes: 294912, byNoteStatus: { "verified-1:1": 16, overview: 16, none: 16 },
-          cachePolicy, cropsBytes: 4096, thumbsBytes: 8192, cropSlots: { used: 8, limit: 200, protected: 0 },
+          cachePolicy, cropsBytes: 4096, thumbsBytes: 8192, cropSlots: { used: 8, limit: cachePolicy.crops.limit, protected: 0 },
           activeUploads: 0, reservedBytes: 0, committingUploads: 0, expiredUploads: 0, invalidUploads: 0,
           pending: 0, droppedEvents: 0, warnings: [] });
       }
@@ -979,7 +980,10 @@ async function check(width, height, aux) {
         const after = await measure();
         assert.deepEqual([before.stage, after.stage, after.toolbar], [216, 216, before.toolbar]);
         assert.deepEqual(await copies.locator(".tile-queue").allTextContents(), ["1", "1"]);
-        assert.equal(await copies.locator('[aria-pressed=true]').count(), 2);
+        // Selection belongs to one card; queue membership follows the SHA
+        // across both project groups. Both buttons now expose aria-pressed.
+        assert.equal(await copies.locator(".tile-open[aria-pressed=true]").count(), 1);
+        assert.equal(await copies.locator(".tile-queue[aria-pressed=true]").count(), 2);
         assert.equal(await f.locator(".queue-rail .queue-open").count(), 1);
         await first.hover();
         const dimensions = await copies.first().evaluate(tile => {
@@ -1000,7 +1004,8 @@ async function check(width, height, aux) {
         await shot("album-selected-88");
         await toggleQueue(copies.last());
         await f.waitForSelector("#capture[data-queued=false]");
-        assert.equal(await copies.locator('[aria-pressed=true]').count(), 0);
+        assert.equal(await copies.locator(".tile-open[aria-pressed=true]").count(), 1);
+        assert.equal(await copies.locator(".tile-queue[aria-pressed=true]").count(), 0);
         await page.setViewportSize({ width, height });
         await paint();
       }
@@ -1329,7 +1334,7 @@ async function checkWorkspace(width, height) {
         roi: get(".viewer-status").textContent, outline: get(".viewer-outline").style.cssText,
         draft: get(".metadata-userTitle").value, scroll: get(".viewer-info").scrollTop };
     });
-    assert.equal(await page.evaluate(() => window.version), "0.4.5");
+    assert.equal(await page.evaluate(() => window.version), version);
     assert.ok(await f.isHidden("#boot"));
     assert.equal(await page.evaluate(() => window.calls.health + window.calls.logs), 0);
     let before, settingsCalls;

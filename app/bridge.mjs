@@ -1,6 +1,8 @@
 import { t } from "./i18n.mjs";
 
 export const canRename = meta => meta?.["agy-iris/governance"]?.aliases === 1;
+export const isCommit = (name, args) => name === "manage" &&
+  (args.action === "confirmDelete" || args.action === "patchMetadata");
 
 // Keep four slots for the entire view, not four per component. Never start
 // another chunk of an obsolete read, including jobs waiting in this queue.
@@ -30,11 +32,8 @@ export function createCaller(app) {
       if (continuation && openError) { reject(openError); continue; }
       active++;
       const warmWait = name === "prewarm" && args.waitForResult === true ? new AbortController() : null;
-      // Cancellation can remove a queued confirmation, but cannot undo a
-      // dispatched blob unlink. Keep listening for the commit receipt even
-      // if the user leaves the Viewer before the transport acknowledges it.
-      const confirming = name === "manage" && args.action === "confirmDelete";
-      const callSignal = confirming ? undefined : warmWait ? warmWait.signal : signal;
+      // The editor can cancel a queued write, not a dispatched commit.
+      const callSignal = isCommit(name, args) ? undefined : warmWait ? warmWait.signal : signal;
       const forwardAbort = warmWait ? () => warmWait.abort(signal.reason) : null;
       if (warmWait) {
         activeWarmWait = warmWait;
@@ -173,13 +172,22 @@ export async function readImage(call, request, signal) {
   }
 }
 
+const hostColors = new WeakMap();
 export function applyTheme({ theme, styles } = {}, root = document.documentElement) {
+  let colors = hostColors.get(root);
+  if (!colors) hostColors.set(root, colors = new Set());
   if (theme === "dark" || theme === "light") {
+    if (theme !== root.dataset.theme) {
+      for (const key of colors) root.style.removeProperty(key);
+      colors.clear();
+    }
     root.dataset.theme = theme;
     root.style.colorScheme = theme;
   }
   for (const [key, value] of Object.entries(styles?.variables ?? {})) {
     if (!/^(?:--color-(?:background|text|border|ring)-[a-z-]+|--font-sans)$/.test(key)) continue;
-    if (typeof value === "string" && !/url\s*\(|[{};]/i.test(value)) root.style.setProperty(key, value);
+    if (typeof value !== "string" || /url\s*\(|[{};]/i.test(value)) continue;
+    if (key !== "--font-sans") colors.add(key);
+    root.style.setProperty(key, value);
   }
 }

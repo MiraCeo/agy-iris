@@ -60,10 +60,10 @@ function button(cls, label) {
 
 function committedNotice(receipt) {
   if (receipt.lockReleased === false) {
-    return msg(receipt.pendingRecovery ? "记录已删除。请离线恢复锁，再执行 rebuild-index。请勿重复删除。" :
-      "记录已删除。请离线恢复锁，请勿重复删除。");
+    return receipt.pendingRecovery ? msg("记录已删除。请离线恢复锁，再执行 rebuild-index。请勿重复删除。") :
+      msg("记录已删除。请离线恢复锁，请勿重复删除。");
   }
-  return msg(receipt.pendingRecovery ? "记录已删除。请执行 rebuild-index 完成恢复，请勿重复删除。" : "记录已永久删除");
+  return receipt.pendingRecovery ? msg("记录已删除。请执行 rebuild-index 完成恢复，请勿重复删除。") : msg("记录已永久删除");
 }
 
 export function createDeleteControl({ signal, canDelete, deletion }, sha256) {
@@ -113,8 +113,8 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     const id = el("code");
     header.append(heading, id);
     const body = el("div", "delete-body");
-    const warning = el("p", "delete-warning", msg(batch ? "将从整个资料库永久删除已核对的记录，无法撤销。" :
-      "将从整个资料库永久删除这条记录的原件、笔记和缓存，影响所有关联会话。此操作无法撤销。"));
+    const warning = el("p", "delete-warning", batch ? msg("将从整个资料库永久删除已核对的记录，无法撤销。") :
+      msg("将从整个资料库永久删除这条记录的原件、笔记和缓存，影响所有关联会话。此操作无法撤销。"));
     const details = el("div");
     const summary = el("div", "delete-summary");
     const status = el("div", "delete-status");
@@ -138,7 +138,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     };
     if (batch) check = () => {
       if (step === "committing") {
-        if (external(inFlight ? 1 : 0)) { externalStop = true; return false; }
+        if (external(inFlight ? 1 : 0)) externalStop = true;
         return true;
       }
       if (external(0)) retire();
@@ -155,7 +155,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     };
     function cancelDialog() {
       if (abort.aborted || step === "committing") return;
-      const restoreFallback = step === "result" && committed > 0;
+      const restoreFallback = step === "result" && (committed || externalStop);
       retire();
       if (opener && opener.isConnected !== false) opener.focus({ preventScroll: true });
       else if (restoreFallback) fallbackFocus?.();
@@ -297,6 +297,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
         if (externalStop || external()) break;
       }
       ready.length = 0;
+      externalStop ||= external();
       const skipped = batch.length - committed - failed;
       const summaryText = msg("已删除 {0} · 失败 {1} · 跳过 {2} · 待恢复 {3}", committed, failed, skipped, pendingRecovery);
       if (!abort.aborted) {
@@ -308,7 +309,9 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
       } else if (!destroyed && (committed || stopped || pendingRecovery)) {
         notify(stopped ?? summaryText);
       }
-      if (committed) return onBatchFinished?.({ committed, failed, skipped, pendingRecovery, open: !abort.aborted });
+      if (committed || externalStop) return onBatchFinished?.({
+        committed, failed, skipped, pendingRecovery, open: !abort.aborted, deleteGen: generation,
+      });
     }
   }
   return { open, openMany, observeDeleteGen, cancel: () => active?.abort(), setEnabled,

@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  MIME_BY_FORMAT, needsImageProbe, parseImageHeader, pixelOpsReason, pixelOpsSupported, probeImageFile,
+  MIME_BY_FORMAT, needsImageProbe, parseImageHeader, pixelOpsReason, pixelOpsSupported, probeImageFile, readExact,
 } from "./headers.mjs";
 import { fitsDirect, planOverviewScale, prepareOverview, saveCacheBytes, validCache } from "./imaging.mjs";
 import { uploadStats } from "./app-upload.mjs";
@@ -88,6 +88,7 @@ function unchanged(vault, file, identity) {
 }
 
 const HEX_PREFIX_RE = /^[0-9a-f]{8,64}$/;
+const isShaRef = ref => typeof ref === "string" && HEX_PREFIX_RE.test(ref.trim().toLowerCase());
 const VALID_LEVELS = new Set(["overview", "verified-1:1"]);
 const VALID_NOTE_STATUSES = new Set(["none", "overview", "verified-1:1"]);
 // Keep a leading BOM visible to JSON.parse (which rejects it), just as in
@@ -169,11 +170,7 @@ function readBlobInfo(filePath, expectedSha, needHeader = true) {
     const size = fs.fstatSync(fd).size;
     const hash = crypto.createHash("sha256");
     const chunk = Buffer.allocUnsafe(64 * 1024);
-    const readAt = (offset, length) => {
-      const buf = Buffer.alloc(length);
-      if (fs.readSync(fd, buf, 0, length, offset) !== length) throw new Error("Truncated container");
-      return buf;
-    };
+    const readAt = (offset, length) => readExact(fd, offset, length);
     let bytes = 0, prefix;
     for (;;) {
       const n = fs.readSync(fd, chunk, 0, chunk.length, bytes);
@@ -1247,7 +1244,8 @@ export class IrisVault {
       onStep?.("afterIndex");
 
       onStep?.("beforeGeneration");
-      const { deleteGen } = bumpGenerationLocked(this.root, "deleteGen");
+      const { deleteGen } = bumpGenerationLocked(this.root, "deleteGen", { syncDir: dir => this.syncDir(dir) });
+      status.deleteGen = deleteGen;
       onStep?.("afterGeneration");
 
       onStep?.("beforeBlob");
@@ -1283,6 +1281,7 @@ export class IrisVault {
       }
       if (status.pendingRecovery) status.recovery = "rebuild-index";
       if (err.directorySyncFailed || err.details?.dirSyncFailed) status.dirSyncFailed = true;
+      if (Number.isSafeInteger(err.details?.deleteGen)) status.deleteGen = err.details.deleteGen;
       const code = err instanceof InvalidVaultEntryError ? "UNSAFE_VAULT_ENTRY" : err.details?.code ?? "DELETE_FAILED";
       if (status.deleteCommitted) return { ...status, code };
       throw governanceError(code, status);
@@ -1639,7 +1638,7 @@ export class IrisVault {
         continue;
       }
       try {
-        const bySha = HEX_PREFIX_RE.test(ref.trim().toLowerCase());
+        const bySha = isShaRef(ref);
         const record = this.inspectRecord(ref, meta, bySha, reader);
         offline = record.lockReleased === false;
         const { item } = record;
@@ -1741,6 +1740,11 @@ export class IrisVault {
 
   edit(ref, meta, { snapshot = null, bySha = false, forcePath = false, noteAction = null, coverage } = {}) {
     try {
+      // Snapshot unambiguous paths before contending for the writer lock.
+      // Bare hex names still get an authoritative index lookup first.
+      if (snapshot === null && !bySha && (forcePath || !isShaRef(ref))) {
+        snapshot = this.probeLocalFile(ref, { stage: true });
+      }
       // Reject deterministic render failures before a fresh vault exists.
       if (snapshot) meta.beforeIngest?.({
         ...snapshot.header, sha256: snapshot.sha256, bytes: snapshot.bytes,
@@ -1754,7 +1758,7 @@ export class IrisVault {
           snapshot = this.probeLocalFile(ref, { stage: true });
         }
         return this.editLocked(index, match, snapshot, meta, bySha, noteAction, coverage);
-      }, { uploadOperation: snapshot?.uploadOperation });
+      }, { createRoot: true, uploadOperation: snapshot?.uploadOperation });
     } finally {
       cleanupTemp(snapshot?.stagedPath);
     }
@@ -1866,7 +1870,7 @@ export class IrisVault {
         bindImage(note, readBlobInfo(this.absPath(staged), sha));
       }
       this.#writeDocument(file, intent);
-      let durabilityError;
+      let durabilityError, durabilityCode;
       try {
         if (snapshot) {
           publishImmutableBlob(staged, this.absPath(blobPath), sha);
@@ -1894,14 +1898,19 @@ export class IrisVault {
           };
           throw err;
         }
-        if (err.directorySyncFailed) durabilityError = err;
+        const hardlinkCleanup = err.code === "HARDLINK_REPAIR_REQUIRED" || Boolean(err.details?.tempCleanupFailed);
+        if (err.directorySyncFailed || hardlinkCleanup) {
+          durabilityError = err;
+          if (hardlinkCleanup) durabilityCode = "HARDLINK_REPAIR_REQUIRED";
+        }
       }
       const result = {
         item, notePath, pending, sourcesCount: note.sources.length, deduplicated: !snapshot,
         archiveCommitted: true, noteCommitted: true, indexUpdated: true,
       };
       if (durabilityError) return {
-        ...result, indexUpdated: false, recovery: "rebuild-index", pendingRecovery: true, retryable: false,
+        ...result, ...(durabilityCode && { code: durabilityCode }),
+        indexUpdated: false, recovery: "rebuild-index", pendingRecovery: true, retryable: false,
         pendingError: shorten(durabilityError.message, 240),
       };
       index.items[sha] = item;
@@ -2481,7 +2490,7 @@ export class IrisVault {
   // caller's generation step. Leave a short read window for other completed batches.
   pruneCrops(protectedPaths = new Set(), { touch = true } = {}) {
     return this.withLock(() => {
-      const planned = new Set([...protectedPaths].map(p => path.resolve(p)));
+      const planned = new Set([...protectedPaths].map(p => physicalKey(path.resolve(p))));
       if (planned.size > this.maxCrops) {
         throw Object.assign(new Error(`Batch exceeds cache capacity (maxCrops=${this.maxCrops})`), {
           details: { code: "CACHE_BUSY" },
@@ -2489,17 +2498,22 @@ export class IrisVault {
       }
       const now = new Date();
       const evictable = [];
+      const removeOrphanDigest = digest => retryTransient(() => {
+        // Recheck both names on every retry. Even a disguised directory
+        // occupies the PNG name, and shared sidecars are never ours to unlink.
+        if (fs.lstatSync(digest.slice(0, -7), { throwIfNoEntry: false })) return;
+        const stat = fs.lstatSync(digest, { bigint: true, throwIfNoEntry: false });
+        if (stat?.isFile() && stat.nlink === 1n) fs.unlinkSync(digest);
+      });
       let count = planned.size;
       for (const { fp, name, stat, managed } of cropFiles(this)) {
-        if (name.endsWith(".sha256") && MANAGED_CROP_RE.test(name.slice(0, -7))) {
-          // Only a missing PNG makes an orphan. A directory with that name
-          // occupies no slot and is not permission to remove its companion.
-          if (!fs.lstatSync(fp.slice(0, -7), { throwIfNoEntry: false })) fs.rmSync(fp, { force: true });
-          continue;
-        }
-        if (!managed) continue;
         try {
-          if (planned.has(fp)) {
+          if (name.endsWith(".sha256") && MANAGED_CROP_RE.test(name.slice(0, -7))) {
+            removeOrphanDigest(fp);
+            continue;
+          }
+          if (!managed) continue;
+          if (planned.has(physicalKey(fp))) {
             if (touch) fs.utimesSync(fp, now, now);
             continue;
           }
@@ -2522,9 +2536,9 @@ export class IrisVault {
       for (const { fp } of evictable.slice(0, needed)) {
         try {
           const digest = this.absPath(fp + ".sha256");
-          fs.unlinkSync(fp);
-          if (checkNode(digest)) fs.unlinkSync(digest);
+          retryTransient(() => fs.unlinkSync(fp));
           removed++;
+          removeOrphanDigest(digest);
         } catch (err) {
           if (err.code !== "ENOENT") throw err;
         }

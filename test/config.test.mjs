@@ -28,6 +28,36 @@ function fixture(t, platform = "linux") {
   return { home, legacyDir, file, env, opts, write, read };
 }
 
+test("transient config lock mkdir failures contend until success or CONFIG_CONFLICT", t => {
+  const { opts, file } = fixture(t);
+  const mkdir = fs.mkdirSync;
+  const codes = ["EBUSY", "EPERM", "EACCES"];
+  t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    if (dir === file + ".lock" && codes.length) throw Object.assign(new Error(), { code: codes.shift() });
+    return mkdir(dir, ...args);
+  });
+  assert.equal(withConfigLock(current => current.revision, opts), 0);
+  assert.deepEqual(codes, []);
+  for (const code of ["EBUSY", "EPERM", "EACCES"]) {
+    codes.push(code);
+    assert.throws(() => withConfigLock(assert.fail, { ...opts, lockTimeoutMs: 0 }), { code: "CONFIG_CONFLICT" });
+  }
+  assert.equal(fs.existsSync(file + ".lock"), false);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("obsolete verify lease directories neither block a switch nor get reclaimed", t => {
+  const { opts, file, home } = fixture(t);
+  const old = file + ".verify";
+  fs.mkdirSync(old, { recursive: true });
+  const lease = path.join(old, "old.json");
+  const raw = JSON.stringify({ pid: process.pid, vaultKey: resolveConfig(opts).physicalKey });
+  fs.writeFileSync(lease, raw);
+  const result = updateConfig({ expectedRevision: 0, vaultDir: path.join(home, "new"), createIfMissing: true }, opts);
+  assert.equal(result.reloadRequired, true);
+  assert.equal(fs.readFileSync(lease, "utf8"), raw);
+});
+
 test("non-Windows uses home paths and never probes a Windows legacy directory", t => {
   const { home, opts, legacyDir } = fixture(t, "darwin");
   fs.writeFileSync(legacyDir, "not a directory");

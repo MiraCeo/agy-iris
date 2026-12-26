@@ -229,6 +229,27 @@ test("fitsDirect, not dimensions alone, determines applicable verified rows; ove
   assert.equal(vault.verify().ok, true);
 });
 
+test("without host metadata, explicit crop source fields support local ingestion and delivered 1:1 evidence", async t => {
+  const { session, vault, dir } = fixture(t);
+  const { deliver, run } = session(new CropEvidenceTracker());
+  const file = path.join(dir, "source.png");
+  fs.writeFileSync(file, PNG.sync.write(new PNG({ width: 2100, height: 12 })));
+  const source = { client: "local-mcp", project: "project-a", conversationId: thread };
+  const region = rect(11, 0, 300, 12);
+  const request = crop(file, [region], source);
+  delete request.params._meta;
+  const { sha256 } = await deliver(request);
+  const doc = vault.loadNoteDoc(sha256);
+  assert.equal(doc.sources[0].client, source.client);
+  assert.equal(doc.sources[0].conversationId, thread);
+  assert.deepEqual(doc.projects, [source.project]);
+  for (const [conversationId, expected] of [[thread, "covered"], ["other", "unverified"]]) {
+    const append = note(sha256, region, { conversationId });
+    delete append.params._meta;
+    assert.equal(body(await run(append)).cropEvidence, expected);
+  }
+});
+
 test("only reviewed and confirmed deliveries count; multiple deliveries stitch and matching cached tiles count again", async t => {
   const { png, session, vault } = fixture(t);
   const { sha256: ref } = png();

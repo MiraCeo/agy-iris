@@ -319,6 +319,64 @@ test("a corrupt index cannot redirect ordinary reads or appends to another image
   }
 });
 
+test("inspect, ingest and note stage local inputs once outside the lock; SHA edits stay index-first", t => {
+  const { vault, img } = sample(t);
+  const probe = vault.probeLocalFile.bind(vault);
+  const staged = [];
+  t.mock.method(vault, "probeLocalFile", (file, options) => {
+    assert.equal(fs.existsSync(vault.lockPath), false);
+    assert.equal(options.stage, true);
+    const snapshot = probe(file, { ...options, forceStream: true });
+    staged.push(snapshot.stagedPath);
+    return snapshot;
+  });
+  const [item] = vault.inspect([img]);
+  assert.equal(item.archiveCommitted, true);
+  assert.equal(vault.ingestFile(img).sha256, item.sha256);
+  assert.equal(vault.appendNote(img, { level: "overview", content: "local" }).sha256, item.sha256);
+  assert.equal(vault.updateMeta(" " + item.shortId.toUpperCase() + " ", { summary: "updated" }).summary, "updated");
+  assert.equal(staged.length, 3);
+  for (const file of staged) assert.equal(fs.existsSync(file), false);
+  assert.equal(vault.verify().ok, true);
+});
+
+test("invalid local paths create no vault; a busy writer leaves no staged file", t => {
+  const { vault, img } = sample(t);
+  const missing = img + ".missing";
+  assert.equal(vault.inspect([missing])[0].code, "ENOENT");
+  assert.throws(() => vault.ingestFile(missing), { code: "ENOENT" });
+  assert.throws(() => vault.appendNote(missing, { level: "overview", content: "x" }), { code: "ENOENT" });
+  assert.equal(fs.existsSync(vault.root), false);
+  vault.lockTimeoutMs = 0;
+  vault.directory(vault.lockPath, true);
+  const probe = vault.probeLocalFile.bind(vault);
+  let staged;
+  t.mock.method(vault, "probeLocalFile", (file, options) => {
+    const snapshot = probe(file, { ...options, forceStream: true });
+    staged = snapshot.stagedPath;
+    return snapshot;
+  });
+  assert.throws(() => vault.ingestFile(img), { code: "VAULT_BUSY" });
+  assert.ok(staged);
+  assert.equal(fs.existsSync(staged), false);
+  assert.equal(fs.existsSync(vault.lockPath), true);
+});
+
+test("blob header probing completes short reads but rejects premature EOF", t => {
+  const { vault, img } = sample(t);
+  const { sha256 } = vault.ingestFile(img);
+  const item = vault.loadIndex().items[sha256];
+  const read = fs.readSync;
+  let truncated = false;
+  t.mock.method(fs, "readSync", (fd, buf, offset, length, position) => {
+    if (truncated && offset > 0) return 0;
+    return read(fd, buf, offset, Math.min(length, 7), position);
+  });
+  assert.equal(vault.verifyBlob(item).width, 3);
+  truncated = true;
+  assert.throws(() => vault.verifyBlob(item), /truncated/i);
+});
+
 test("path replacement after probing cannot transfer inferred full verification to a large image", (t) => {
   const { vault, img } = sample(t);
   const original = fs.readFileSync(img);
@@ -732,6 +790,44 @@ test("readCropUsage counts top-level bytes and managed slots in one pass with a 
     assert.equal(scan.mock.callCount(), 1);
     assert.deepEqual(result, { cropsBytes: bytes, cropSlots: { ...empty, used, protected: protectedCount } });
   }
+});
+
+test("pruneCrops never unlinks shared sidecars, whether paired or orphaned", t => {
+  const { vault } = sample(t);
+  vault.maxCrops = 1;
+  vault.ensureLayout();
+  const prefix = path.join(vault.cropsDir, "a".repeat(64) + "_c_v4_");
+  const old = prefix + "old.png", orphan = prefix + "missing.png.sha256";
+  fs.writeFileSync(old, "old");
+  fs.utimesSync(old, 1, 1);
+  fs.writeFileSync(orphan, "shared");
+  fs.linkSync(orphan, old + ".sha256");
+  assert.equal(vault.pruneCrops(new Set([prefix + "new.png"])), 1);
+  assert.equal(fs.existsSync(old), false);
+  for (const digest of [orphan, old + ".sha256"]) assert.equal(fs.lstatSync(digest).nlink, 2);
+});
+
+test("pruneCrops protects planned Windows aliases and retries transient PNG and sidecar unlinks", t => {
+  const { vault } = sample(t);
+  vault.maxCrops = 1;
+  vault.ensureLayout();
+  const prefix = path.join(vault.cropsDir, "a".repeat(64) + "_c_v4_");
+  const keep = prefix + "keep.png", old = prefix + "old.png", orphan = prefix + "missing.png.sha256";
+  const alias = process.platform === "win32" ? keep.toUpperCase() : keep;
+  const pending = new Set([old, old + ".sha256", orphan]);
+  for (const file of [keep, ...pending]) {
+    fs.writeFileSync(file, "cache");
+    fs.utimesSync(file, 1, 1);
+  }
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", file => {
+    if (pending.delete(file)) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    unlink(file);
+  });
+  assert.equal(vault.pruneCrops(new Set([alias])), 1);
+  assert.equal(vault.pruneCrops(new Set([keep, alias])), 0);
+  assert.equal(pending.size, 0);
+  assert.deepEqual(fs.readdirSync(vault.cropsDir), [path.basename(keep)]);
 });
 
 test("pruneCrops tolerates concurrent removal and protects the active batch and unmanaged files", (t) => {

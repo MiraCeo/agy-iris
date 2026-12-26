@@ -181,7 +181,7 @@ function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
   if (!command || flags.help || command === "help") return printHelp();
   if (command === "mcp") return startStdioServer({ vaultDir: flags.vault });
-  const vault = new IrisVault(resolveConfig({ vaultDir: flags.vault, adopt: command !== "verify" }).root);
+  const vault = new IrisVault(resolveConfig({ vaultDir: flags.vault, forVerify: command === "verify" }).root);
   const started = performance.now();
   let result;
   try {

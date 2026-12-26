@@ -310,6 +310,7 @@ export function atomicWriteFile(filePath, content, { durable = false, exclusive 
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
   );
+  let failure;
   try {
     writeTemp(tmpPath, content, durable);
     // A speculative output must already be evictable when it becomes visible.
@@ -321,11 +322,20 @@ export function atomicWriteFile(filePath, content, { durable = false, exclusive 
       try { syncDir(dir); }
       catch (err) { err.directorySyncFailed = true; throw err; }
     }
+  } catch (err) {
+    failure = err;
+    throw err;
   } finally {
     try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      /* best-effort cleanup */
+      if (exclusive || fs.existsSync(tmpPath)) retryTransient(() => fs.unlinkSync(tmpPath));
+    } catch (err) {
+      // An exclusive publication leaves a second hard link until cleanup.
+      // Preserve any primary write/sync failure rather than masking it.
+      if (exclusive && err.code !== "ENOENT") {
+        if (failure) failure.details = { ...failure.details, tempCleanupFailed: true };
+        else throw Object.assign(new Error("Exclusive publication temp cleanup failed", { cause: err }),
+          { code: "HARDLINK_REPAIR_REQUIRED" });
+      }
     }
   }
 }

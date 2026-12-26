@@ -164,7 +164,7 @@ function persist(ctx, state, doc, epoch = state.epoch) {
 }
 
 function configSidecars(ctx) {
-  return [ctx.configPath, ctx.configPath + ".lock", ctx.configPath + ".vault-epoch", ctx.configPath + ".verify"];
+  return [ctx.configPath, ctx.configPath + ".lock", ctx.configPath + ".vault-epoch"];
 }
 
 function assertConfigBoundary(ctx, ...roots) {
@@ -207,8 +207,7 @@ function precheckBoundaries(ctx, extra = []) {
   assertConfigBoundary(ctx, ...roots);
 }
 
-// This synchronous, cross-process lock serializes settings changes, verify
-// leases and upload admission. It never takes or removes .vault.lock or steals a lock.
+// Serialize settings changes and upload admission without stealing a lock.
 function locked(ctx, fn, boundaryRoots = []) {
   precheckBoundaries(ctx, boundaryRoots);
   const dir = path.dirname(ctx.configPath), lock = ctx.configPath + ".lock";
@@ -221,7 +220,7 @@ function locked(ctx, fn, boundaryRoots = []) {
     for (;;) {
       try { fs.mkdirSync(lock); lockCreated = true; break; }
       catch (e) {
-        if (e.code !== "EEXIST") throw e;
+        if (e.code !== "EEXIST" && !TRANSIENT_FS_CODES.has(e.code)) throw e;
         if (performance.now() >= until) throw error("CONFIG_CONFLICT", "IRIS configuration is locked.");
         sleepSync(15);
       }
@@ -318,95 +317,6 @@ function locked(ctx, fn, boundaryRoots = []) {
   }
   if (primaryError) throw primaryError;
   return value;
-}
-
-const MAX_PID = 0x7fffffff;
-function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return false;
-  if (pid === process.pid) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (e) {
-    if (e?.code === "ESRCH" || e?.code === "EINVAL" || e?.code === "ERR_OUT_OF_RANGE") return false;
-    return true;
-  }
-}
-
-const retiredLocalLeases = new Set();
-
-function hasActiveVerifyLease(ctx, vaultKey) {
-  const dir = ctx.configPath + ".verify";
-  const stat = lstat(dir);
-  if (!stat) return false;
-  if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
-  let names;
-  try { names = fs.readdirSync(dir); } catch { return true; }
-  for (const name of names) {
-    const file = path.join(dir, name);
-    try {
-      const fstat = lstat(file);
-      if (!fstat || !fstat.isFile() || fstat.isSymbolicLink() || fstat.size > 4096) return true;
-      const lease = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (!lease || typeof lease.vaultKey !== "string" || !Number.isSafeInteger(lease.pid)) return true;
-      if (lease.pid === process.pid && typeof lease.leaseId === "string" && retiredLocalLeases.has(lease.leaseId)) {
-        try {
-          retryTransient(() => fs.unlinkSync(file));
-          retiredLocalLeases.delete(lease.leaseId);
-          continue;
-        } catch {
-          return true;
-        }
-      }
-      if (lease.vaultKey === vaultKey && processAlive(lease.pid)) return true;
-      if (!processAlive(lease.pid)) {
-        try { fs.unlinkSync(file); } catch { /* best-effort stale lease cleanup */ }
-      }
-    } catch {
-      return true;
-    }
-  }
-  try { fs.rmdirSync(dir); } catch { /* ignore non-empty */ }
-  return false;
-}
-
-export function acquireVerifyLease(vaultKey, options = {}) {
-  const ctx = context({ ...options, recover: true });
-  return locked(ctx, state => {
-    const current = resolveState(ctx, state, false);
-    if (!current.overridden && options.expectedEpoch !== undefined && state.epoch !== options.expectedEpoch) {
-      throw error("VAULT_CHANGED", "Vault changed before verification.");
-    }
-    if (current.physicalKey !== vaultKey) throw error("VAULT_CHANGED", "Vault changed before verification.");
-    if (hasActiveVerifyLease(ctx, vaultKey)) throw error("VERIFY_BUSY", "Verification already in progress.");
-    const lockStat = lstat(path.join(current.root, ".vault.lock"));
-    if (lockStat && lockStat.isDirectory() && !lockStat.isSymbolicLink()) {
-      throw error("VERIFY_BUSY", "Vault lock is held.");
-    }
-    const dir = ctx.configPath + ".verify";
-    fs.mkdirSync(dir, { recursive: true });
-    safeDirectory(dir);
-    const leaseId = randomUUID();
-    const file = path.join(dir, `${leaseId}.json`);
-    atomicWriteFile(file, JSON.stringify({ pid: process.pid, vaultKey, leaseId }) + "\n");
-    return { leaseId, leaseFile: file, leaseDir: dir };
-  });
-}
-
-export function releaseVerifyLease(lease) {
-  if (!lease?.leaseFile) return { leaseReleased: true };
-  if (lease.leaseId) retiredLocalLeases.add(lease.leaseId);
-  let leaseReleased = true;
-  try {
-    retryTransient(() => fs.unlinkSync(lease.leaseFile));
-    if (lease.leaseId) retiredLocalLeases.delete(lease.leaseId);
-  } catch (err) {
-    if (err?.code === "ENOENT") {
-      if (lease.leaseId) retiredLocalLeases.delete(lease.leaseId);
-    } else {
-      leaseReleased = false;
-    }
-  }
-  try { fs.rmdirSync(lease.leaseDir); } catch { /* ignore non-empty or missing */ }
-  return { leaseReleased };
 }
 
 function checkVaultStructure(root) {
@@ -524,7 +434,7 @@ function metadata(ctx, { doc, epoch }, root, source, vaultError) {
 }
 
 const shouldAdopt = (ctx, doc) => ctx.legacyDir && !ctx.override && !doc.vaultDir;
-function resolveState(ctx, state, adopt) {
+function resolveState(ctx, state, adopt, forVerify = false) {
   let { doc } = state;
   let selected = ctx.override || doc.vaultDir || ctx.defaultDir;
   let source = ctx.overrideSource || (doc.vaultDir ? "config" : "default");
@@ -552,6 +462,9 @@ function resolveState(ctx, state, adopt) {
       throw e;
     }
     assertConfigBoundary(ctx, root);
+    // Only the read-only CLI audit diagnoses missing roots and corrupt
+    // managed entries itself. Never bypass config or root safety checks.
+    if (forVerify) return metadata(ctx, state, root, source);
     // The default may be lazily initialized by the first write. A manually
     // selected, unavailable archive is not a request to create a new one.
     if (source === "config" && !lstat(root) && physicalKey(selected) !== physicalKey(ctx.defaultDir)) {
@@ -581,10 +494,10 @@ export function readVaultEpoch(configPath, options) {
 
 export function resolveConfig(options) {
   const ctx = context(options), state = snapshot(ctx);
-  if (options?.adopt !== false && shouldAdopt(ctx, state.doc)) {
+  if (!options?.forVerify && options?.adopt !== false && shouldAdopt(ctx, state.doc)) {
     return locked(ctx, fresh => resolveState(ctx, fresh, true));
   }
-  return resolveState(ctx, state, false);
+  return resolveState(ctx, state, false, options?.forVerify);
 }
 
 export const configPathOf = options => context(options).configPath;
@@ -596,7 +509,7 @@ export function needsAdoption(options) {
 
 export function withConfigLock(callback, options) {
   const ctx = context(options);
-  return locked(ctx, state => callback(resolveState(ctx, state, true)));
+  return locked(ctx, state => callback(resolveState(ctx, state, options?.adopt ?? true)));
 }
 
 // A speculative cache write is never an occasion for first-run adoption,
@@ -676,10 +589,7 @@ export function updateConfig(patch, options = {}) {
       const target = preview(vaultDir, ctx, current.root);
       root = target.vaultDir;
       reloadRequired = !!current.vaultError || physicalKey(root) !== current.physicalKey;
-      if (reloadRequired) {
-        if (hasActiveVerifyLease(ctx, current.physicalKey)) throw error("VAULT_BUSY", "Verification is in progress.");
-        options.beforeSwitch?.(current, target);
-      }
+      if (reloadRequired) options.beforeSwitch?.(current, target);
       checkWritable(target, createIfMissing);
       doc.vaultDir = root;
       source = "config";

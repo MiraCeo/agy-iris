@@ -52,7 +52,7 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
   const audit = window.audit = { updates: [], requests: [], errors: [], gen: 0, lists: 0, canDelete: true };
   const deleted = new Set();
   const rows = [discard, item, survivor];
-  let previews = 0, busy = !batch;
+  let previews = 0, busy = !batch || batch === "partial";
   window.addEventListener("message", ({ data, source }) => {
     const { id, method, params } = data;
     if (source !== frame.contentWindow || id === undefined) return;
@@ -97,9 +97,12 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
       case "iris_app_manage": {
         audit.requests.push(a);
         if (a.action === "previewDelete") {
-          if (batch && a.sha256 === other) return ok({ truncated: true });
+          if (batch === "source" && a.sha256 === other) return ok({ truncated: true });
           const ordinary = a.sha256 === scratch;
-          return ok({ ...(ordinary ? discard : item), action: a.action, ok: true,
+          const row = rows.find(r => r.sha256 === a.sha256);
+          // An otherwise complete preview for a different incarnation of the same SHA.
+          const stale = batch === "stale" && a.sha256 === other;
+          return ok({ ...row, recordId: stale ? "6".repeat(64) : row.recordId, action: a.action, ok: true,
             shortId: a.sha256.slice(0, 8), confirmShortId: a.sha256.slice(0, 12),
             sourceCount: ordinary ? 1 : 2, observationCount: ordinary ? 0 : 1,
             conversationIds: ordinary ? ["temp"] : conversationIds, conversationAliases: ordinary ? [null] : [alias, null],
@@ -112,13 +115,18 @@ function host({ html, aux, locale, sha256, other, scratch, conversationIds, rev,
           return reply({ content: [], isError: true, structuredContent: { ok: false, error: { code: "DELETE_BUSY" } } });
         }
         const commit = () => {
+          if (batch === "jump" && a.sha256 === scratch) {
+            // A peer deletes the third target before our first receipt.
+            deleted.add(other);
+            audit.gen++;
+          }
           audit.gen++;
           deleted.add(a.sha256);
           const pendingRecovery = a.sha256 === sha256 && !aux;
-          ok({ action: a.action, ok: true, sha256: a.sha256, deleteCommitted: true, noteRemoved: !pendingRecovery,
+          ok({ action: a.action, ok: true, sha256: a.sha256, deleteCommitted: true, deleteGen: audit.gen, noteRemoved: !pendingRecovery,
             indexUpdated: true, cacheCleared: true, pendingRecovery, retryable: false });
         };
-        if (audit.hold || (batch && a.sha256 === sha256)) { window.releaseCommit = commit; return; }
+        if (audit.hold || (batch === "source" && a.sha256 === sha256)) { window.releaseCommit = commit; return; }
         return commit();
       }
     }
@@ -340,9 +348,91 @@ async function check(width, height, aux, locale) {
   } finally { await context.close(); }
 }
 
-// Exercise this slice before the selection toolbar ships. Keep the shipped
-// bundle checks above separate: this fixture bundles the source coordinator
-// in memory, but uses a real dialog, SDK, bridge and the same offline host.
+// Full toolbar path: only the outer host is synthetic. The iframe runs the
+// release HTML, including selection, the queue, the coordinator and the SDK.
+async function checkShippedBatch(batch, confirmations, survivor, result) {
+  const tag = "batch-shipped-" + batch;
+  const context = await browser.newContext({ offline: true, viewport: { width: 1080, height: 900 },
+    locale: "en-US", serviceWorkers: "block" });
+  context.setDefaultTimeout(6000);
+  await context.route(/^https?:/i, route => { report.http.push(route.request().url()); return route.abort(); });
+  const page = await context.newPage(), errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  try {
+    await page.goto(pathToFileURL(blank).href);
+    await page.evaluate(host, { html, batch, aux: true, locale: "en-US", sha256, other, scratch, conversationIds, rev, version });
+    const f = page.frameLocator("iframe"), tiles = f.locator("#images .tile");
+    const bar = f.locator(".selection-bar"), modal = f.locator(".delete-dialog[open]");
+    const all = [scratch, sha256, other];
+    const ids = locator => locator.evaluateAll(nodes => nodes.map(node => node.dataset.id));
+    // Select back to front. Both the queue and the confirmation sequence
+    // must still follow visual order, not the order of mouse clicks.
+    await tiles.nth(2).locator(".tile-open").click();
+    await tiles.first().locator(".tile-open").click({ modifiers: ["Shift"] });
+    assert.deepEqual(await ids(f.locator("#images .tile[data-selected=true]")), all);
+    await bar.getByRole("button", { name: "Queue selected" }).click();
+    const attached = f.locator(".capture-state[data-status=attached]");
+    await attached.waitFor({ state: "attached" });
+    // In the clean case keep an unrelated queued record outside the batch.
+    const selected = batch === "clean" ? all.slice(0, 2) : all;
+    if (batch === "clean") await tiles.nth(2).locator(".tile-open").click({ modifiers: ["Control"] });
+    assert.deepEqual(await ids(f.locator("#images .tile[data-selected=true]")), selected);
+    await bar.locator('[aria-keyshortcuts="Delete"]').click();
+    const next = modal.locator(".delete-continue");
+    await next.waitFor();
+    const reviewed = batch === "stale" ? selected.slice(0, 2) : selected;
+    assert.deepEqual((await modal.locator("details summary").allTextContents()).map(s => s.slice(0, 12)),
+      reviewed.map(s => s.slice(0, 12)));
+    assert.equal(await modal.locator(".delete-summary").innerText(),
+      `Standard: 1 · High value: ${reviewed.length - 1} · No preview: ${selected.length - reviewed.length}`);
+    await next.click();
+    const submit = modal.locator(".delete-confirm");
+    await submit.waitFor();
+    assert.equal(await submit.innerText(), "Confirm permanent deletion");
+    assert.equal(await page.evaluate(() => window.audit.requests.length), selected.length);
+    await submit.click();
+    const close = modal.getByRole("button", { name: "Close", exact: true });
+    await close.waitFor();
+    assert.equal(await modal.locator(".delete-status").innerText(), result);
+    await page.waitForFunction(sha => {
+      const last = window.audit.updates.at(-1);
+      return last?.length === 1 && last[0].includes(sha);
+    }, survivor);
+    await attached.waitFor({ state: "attached" });
+    await f.locator("#images:not([aria-busy]) .tile img").first().waitFor();
+    assert.deepEqual(await ids(tiles), [survivor]);
+    assert.deepEqual(await f.locator(".queue-rail .queue-card").evaluateAll(nodes => nodes.map(n => n.dataset.sha256)), [survivor]);
+    assert.ok(await bar.isHidden());
+    await close.click();
+    await modal.waitFor({ state: "detached" });
+    assert.ok(await f.locator("#query").evaluate(el => document.activeElement === el));
+    const audit = await page.evaluate(() => window.audit);
+    assert.equal(audit.version, version);
+    assert.equal(audit.gen, 2);
+    assert.equal(audit.lists, 2, "initial list and one batch refresh");
+    const paneId = audit.requests[0].paneId;
+    assert.match(paneId, /^[\da-f-]{36}$/);
+    assert.deepEqual(audit.requests, [
+      ...selected.map(sha256 => ({ action: "previewDelete", paneId, sha256, vaultEpoch: 3 })),
+      ...confirmations.map(sha256 => ({ action: "confirmDelete", paneId, sha256, vaultEpoch: 3,
+        expectedRev: rev, confirmToken: String(selected.indexOf(sha256) + 1).padStart(64, "0") })),
+    ]);
+    const refs = audit.updates.map(update => update.map(text => /ref=([a-f0-9]{64})/.exec(text)?.[1]));
+    assert.deepEqual(refs[0], all);
+    assert.deepEqual(refs.at(-1), [survivor]);
+    assert.deepEqual([...audit.errors, ...errors], []);
+    const sizes = refs.map(update => update.length);
+    report.cases.push({ tag, sizes, result });
+    console.log(tag, "ok", sizes, result);
+  } catch (error) {
+    await page.screenshot({ path: join(out, tag + "-failure.png") });
+    console.error(tag, errors, await page.evaluate(() => window.audit));
+    throw error;
+  } finally { await context.close(); }
+}
+
+// Retain the isolated, in-memory coordinator check for duplicate targets
+// and an explicitly held receipt in a real narrow-screen dialog.
 async function checkBatch() {
   const sdk = "@modelcontextprotocol/ext-apps";
   const { outputFiles } = await build({
@@ -364,7 +454,7 @@ async function checkBatch() {
   page.on("pageerror", e => errors.push(e.message));
   try {
     await page.goto(pathToFileURL(blank).href);
-    await page.evaluate(host, { html: shell, batch: true, aux: true, locale: "zh-CN", narrow: true,
+    await page.evaluate(host, { html: shell, batch: "source", aux: true, locale: "zh-CN", narrow: true,
       sha256, other, scratch, conversationIds, rev, version });
     const f = page.frameLocator("iframe"), opener = f.locator("body > button");
     await opener.evaluate(async (opener, version) => {
@@ -423,6 +513,10 @@ try {
     }
   }
   await checkBatch();
+  await checkShippedBatch("clean", [scratch, sha256], other, "Deleted: 2 · Failed: 0 · Skipped: 0 · Recovery pending: 0");
+  await checkShippedBatch("stale", [scratch, sha256], other, "Deleted: 2 · Failed: 0 · Skipped: 1 · Recovery pending: 0");
+  await checkShippedBatch("partial", [scratch, sha256, other], sha256, "Deleted: 2 · Failed: 1 · Skipped: 0 · Recovery pending: 0");
+  await checkShippedBatch("jump", [scratch], sha256, "Deleted: 1 · Failed: 0 · Skipped: 2 · Recovery pending: 0");
   assert.deepEqual(report.http, []);
   console.log("Passed:", report.cases.length, "delete governance;", report.http.length, "HTTP requests");
 } finally {

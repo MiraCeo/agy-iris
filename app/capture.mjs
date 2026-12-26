@@ -64,15 +64,18 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const checks = new Map();
   const candidates = new Set();
   let deleteGen;
-  // Ignore late commit and detail replies without cancelling a real commit.
+  // A delete fences auto-attachment, not the commit or its receipt check.
   function invalidateCandidates(sha256) {
     for (const ui of candidates) {
-      if (sha256 && ui.sha256 !== sha256) {
-        if (!ui.sha256) ui.deleted.add(sha256);
-        continue;
+      if (sha256) {
+        if (ui.sha256 && ui.sha256 !== sha256) continue;
+        ui.deleted.add(sha256);
+        if (!ui.sha256) continue;
       }
-      ui.retire();
+      if (ui.attaching) ui.retire();
+      else candidates.delete(ui);
     }
+    if (checks.size) render();
   }
   const pills = new PillSet({
     updateModelContext, syncConversation, pendingHost, sendQueue, onChange: render,
@@ -251,7 +254,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (disposed) return;
     const items = pills.items;
     const empty = !items.length;
-    const busy = active.size || [...checks.values()].some(ticket => !pills.blocked(ticket));
+    const busy = active.size || [...checks].some(([ui, ticket]) => candidates.has(ui) && !pills.blocked(ticket));
     const retryable = ["pending", "failed"].includes(pills.status);
     root.dataset.queued = String(!empty);
     tray.hidden = empty && !busy && !!pills.conversationId && !retryable;
@@ -302,7 +305,6 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       candidates.delete(ui);
       ui.retired = true;
       row.remove();
-      if (checks.delete(ui)) render();
     } };
     function progress(text, fraction, cancellable = true) {
       setText(status, text);
@@ -469,6 +471,8 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     if (receipt.pendingRecovery || receipt.indexUpdated === false) {
       return ui.finish(msg("已入库 · 资料库需恢复，未添加到输入框"), true);
     }
+    if (!candidates.has(ui)) return ui.finish(msg("已入库"));
+    ui.attaching = true;
     await attachReceipt(receipt, ticket, ui, originalName, file);
   }
 

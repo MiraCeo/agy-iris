@@ -103,9 +103,7 @@ test("health audit distinguishes warnings, failed verification and failed lock r
   const unlock = auditStatus({ ...clean, warningCount: 1, lockReleased: false });
   assert.equal(unlock.tone, "error");
   assert.match(unlock.title, /离线恢复/);
-  const lease = auditStatus({ ...clean, leaseReleased: false });
-  assert.equal(lease.tone, "notice");
-  assert.match(lease.title, /校验租约释放失败/);
+  assert.deepEqual(auditStatus({ ...clean, leaseReleased: false }), auditStatus(clean));
 });
 
 test("health events, verification and warning counters follow the selected language", t => {
@@ -113,8 +111,6 @@ test("health events, verification and warning counters follow the selected langu
   setLocale("en");
   assert.equal(auditStatus({ ok: true }).title, "Vault verified");
   assert.match(auditStatus({ ok: true, lockReleased: false }).title, /Offline recovery/);
-  assert.equal(auditStatus({ ok: true, errorCount: 0, warningCount: 0, leaseReleased: false }).tone, "notice");
-  assert.match(auditStatus({ ok: true, errorCount: 0, warningCount: 0, leaseReleased: false }).title, /Verify lease could not be released/);
   assert.equal(translate("已加载 {0} / {1} 条", 5, 39), "Loaded 5 of 39");
   assert.equal(translate("定位原件"), "Reveal original");
   setLocale("zh");
@@ -170,6 +166,34 @@ test("Health loads lazily and preserves both scroll positions, filters and log c
   assert.equal(root.hidden, true);
   assert.equal(root.children.length, 0);
   assert.equal(calls.length, 3);
+});
+
+test("FE-P2-12: filtering cannot resurrect an expired cursor; refresh starts a new snapshot", async t => {
+  const { health: root } = dom(t);
+  const cursors = [];
+  const health = createHealth({
+    root,
+    async call(name, { cursor }) {
+      if (name === "health") return { warnings: [] };
+      cursors.push(cursor);
+      if (cursor) throw Object.assign(new Error(), { code: "LOG_CURSOR_EXPIRED" });
+      return { items: [{ recordedAt: "2026-01-01", event: "crop", ok: true }], total: 2, nextCursor: "snapshot:anchor" };
+    },
+  });
+  health.show();
+  await tick();
+  const more = find(root, "health-more"), event = find(root, "health-event");
+  await more.onclick();
+  event.value = "crop";
+  event.onchange();
+  assert.match(find(root, "health-counter").textContent, /匹配 1 条/);
+  assert.match(find(root, "health-log-error").textContent, /过期/);
+  assert.equal(more.hidden, true);
+  await more.onclick();
+  await find(root, "health-refresh").onclick();
+  assert.deepEqual(cursors, [undefined, "snapshot:anchor", undefined]);
+  assert.equal(more.hidden, false);
+  health.destroy();
 });
 
 test("Health retains a single verify or clear task across navigation without scrolling a hidden page", async t => {

@@ -606,17 +606,21 @@ function cacheHash(file) {
 // Validate the exact cache identity and bytes, without inflating the PNG.
 // Chunked hashing also bounds the scratch space for large autoTile:false crops.
 export function validCache(vault, file, width, height, destination = null) {
-  const png = checkNode(vault.absPath(file));
+  const absFile = vault.absPath(file);
   const sidecar = vault.absPath(file + ".sha256");
-  if (!png || png.size < 33 || checkNode(sidecar)?.size !== 64 ||
-      (destination && destination.length !== png.size)) return false;
+  const png = fs.lstatSync(absFile, { bigint: true, throwIfNoEntry: false });
+  if (!png?.isFile() || png.nlink !== 1n || png.size < 33n) return false;
+  const size = Number(png.size);
+  if (!Number.isSafeInteger(size) || (destination && destination.length !== size)) return false;
+  const sha = fs.lstatSync(sidecar, { bigint: true, throwIfNoEntry: false });
+  if (!sha?.isFile() || sha.nlink !== 1n || sha.size !== 64n) return false;
   const digest = fs.readFileSync(sidecar, "utf8");
-  const fd = fs.openSync(file, "r");
+  const fd = fs.openSync(absFile, "r");
   try {
-    const buf = Buffer.allocUnsafe(Math.min(png.size, 256 * 1024));
-    const hash = cacheHash(file);
-    for (let pos = 0; pos < png.size;) {
-      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, png.size - pos), pos);
+    const buf = Buffer.allocUnsafe(Math.min(size, 256 * 1024));
+    const hash = cacheHash(absFile);
+    for (let pos = 0; pos < size;) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
       if (!n) return false;
       if (!pos) {
         if (n < 33) return false;
@@ -631,7 +635,8 @@ export function validCache(vault, file, width, height, destination = null) {
       if (destination) buf.copy(destination, pos, 0, n);
       pos += n;
     }
-    return fs.fstatSync(fd).size === png.size && hash.digest("hex") === digest;
+    const after = fs.fstatSync(fd, { bigint: true });
+    return after.size === png.size && after.nlink === 1n && hash.digest("hex") === digest;
   } finally {
     fs.closeSync(fd);
   }
@@ -1047,9 +1052,10 @@ function planCrops(item, opts, maxCrops) {
     ANTIGRAVITY_LOSSLESS_MAX_SIDE,
   );
 
+  const ovInt = opts.grid?.overlap ?? overlap;
   let requestedBoxes = [];
   if (opts.grid && typeof opts.grid === "object") {
-    const { cols, rows, overlap: ovInt = overlap } = opts.grid;
+    const { cols, rows } = opts.grid;
     if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1 || cols > 8 || rows > 8) {
       throw new InvalidParamsError("grid.cols and grid.rows must be integers in 1..8");
     }
@@ -1091,7 +1097,7 @@ function planCrops(item, opts, maxCrops) {
   for (const b of requestedBoxes) {
     if (autoTile) {
       const remaining = MAX_TILES_PER_CALL - finalBoxes.length;
-      const tiles = subdivideBox(b, item.width, item.height, maxTileSide, overlap, remaining);
+      const tiles = subdivideBox(b, item.width, item.height, maxTileSide, ovInt, remaining);
       for (const tile of tiles) finalBoxes.push(tile);
     } else {
       finalBoxes.push(intersectBox(b, item.width, item.height));

@@ -126,18 +126,24 @@
 .metadata-ai bdi { display: block; color: var(--fg); font-size: 13px; }
 .metadata-owner { display: block; color: var(--green); margin-bottom: 4px; }
 .metadata-form { gap: 12px; font-size: 13px; font-weight: 550; }
-.tile-rename-input {
-  position: absolute; z-index: 2; left: 4px; width: calc(100% - 8px);
-  box-shadow: var(--shadow);
+.tile .tile-rename-input {
+  position: absolute; z-index: 2; left: 7px; width: calc(100% - 14px);
+  font-family: inherit; font-size: 13px; line-height: 20px; padding: 2px 6px;
+  border: 1.5px solid var(--accent); border-radius: 5px; outline: none;
+  color: var(--fg); background: var(--bg); box-shadow: 0 2px 8px #0002;
 }
-[data-layout=album] .tile-rename-input { bottom: 4px; }
+.tile-rename-input:is(:focus,:focus-visible) {
+  box-shadow: 0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent), 0 2px 8px #0002;
+}
+[data-layout=album] .tile-rename-input { left: 3px; width: calc(100% - 6px); bottom: 3px; }
+.tile[data-renaming] .tile-actions { display: none; }
 .alias-dialog textarea { font: inherit; color: inherit; min-height: 6em; resize: vertical; }
-.metadata-form textarea, .tile-rename-input {
+.metadata-form textarea {
+  width: 100%; min-height: 36px; resize: vertical;
   font-family: inherit; font-size: 13px; line-height: 1.5;
   border: 1px solid var(--line); border-radius: 8px; padding: 7px;
   color: var(--fg); background: var(--bg);
 }
-.metadata-form textarea { width: 100%; min-height: 36px; resize: vertical; }
 .metadata-form textarea:disabled { color: var(--muted); background: var(--soft); }
 small.metadata-blocked { color: var(--red); }
 small.metadata-current { white-space: pre-wrap; color: var(--accent); }

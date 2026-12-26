@@ -330,6 +330,73 @@ test("P2-08: identical legacy lines have independent anchors and stale snapshots
   assert.equal((await app("logs", { cursor: nextCursor })).structuredContent.error.code, "LOG_CURSOR_EXPIRED");
 });
 
+test("log rotation and lock release retry transient errors without losing the event", t => {
+  const { vault, lock, current, previous } = fixture(t);
+  vault.ensureLayout();
+  vault.directory(vault.logsDir, true);
+  fs.writeFileSync(current, "x".repeat(MAX_LOG_BYTES - 1) + "\n");
+  const before = droppedEvents, { renameSync, rmdirSync } = fs;
+  let rotations = 0, releases = 0;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (from === current && !rotations++) throw Object.assign(new Error("busy"), { code: "EACCES" });
+    return renameSync(from, to);
+  });
+  t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === lock && !releases++) throw Object.assign(new Error("busy"), { code: "EPERM" });
+    return rmdirSync(dir, ...args);
+  });
+  recordOperation(vault, "crop");
+  assert.deepEqual([rotations, releases, droppedEvents], [2, 2, before]);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(fs.statSync(previous).size, MAX_LOG_BYTES);
+  assert.equal(JSON.parse(read(current)).event, "crop");
+});
+
+test("log writer rechecks ownership on every release retry and leaves a replacement lock intact", t => {
+  const { vault, lock } = fixture(t);
+  vault.ensureLayout();
+  const rmdir = fs.rmdirSync;
+  let attempts = 0;
+  t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === lock && !attempts++) {
+      fs.renameSync(lock, lock + ".old");
+      fs.mkdirSync(lock);
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    }
+    return rmdir(dir, ...args);
+  });
+  recordOperation(vault, "crop");
+  assert.equal(attempts, 1);
+  assert.ok(fs.existsSync(lock));
+});
+
+test("log readers detect rotation across adjacent 64-bit inode numbers", t => {
+  const { vault, current } = fixture(t);
+  vault.ensureLayout();
+  recordOperation(vault, "crop");
+  const lstat = fs.lstatSync;
+  let ino = 2n ** 55n;
+  t.mock.method(fs, "lstatSync", (file, options) => {
+    const stat = lstat(file, options);
+    if (file === current) stat.ino = options?.bigint ? ino++ : Number(ino);
+    return stat;
+  });
+  assert.throws(() => readOperations(vault), { code: "LOG_BUSY" });
+});
+
+test("direct log page limits are clamped to 1..200 for both initial reads and cursor continuation", t => {
+  const { vault, current } = fixture(t);
+  vault.ensureLayout();
+  recordOperation(vault, "crop");
+  fs.writeFileSync(current, read(current).repeat(202));
+  const first = readOperations(vault, { limit: 0 });
+  const second = readOperations(vault, { limit: -1, cursor: first.nextCursor });
+  assert.equal(first.items.length, 1);
+  assert.equal(second.items.length, 1);
+  assert.notEqual(first.items[0].id, second.items[0].id);
+  assert.equal(readOperations(vault, { limit: 999 }).items.length, 200);
+});
+
 test("bounded JSONL rotates both 1 MiB generations and recovers a partial UTF-8 tail before appending", async t => {
   const { vault, current, previous } = fixture(t);
   vault.ensureLayout();

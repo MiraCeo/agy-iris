@@ -72,8 +72,6 @@ export const healthTranslations = {
   "存在过期或异常上传": "Expired or invalid uploads",
   "资料库锁释放失败 · 需离线恢复": "Could not release the vault lock · Offline recovery required",
   "校验未通过": "Verification failed",
-  "原件校验通过 · 校验租约释放失败": "Originals verified · Verify lease could not be released",
-  "校验租约释放失败，其他进程可能暂时将资料库视为繁忙，下次操作恢复后将自动清理。": "Could not release the verify lease. Other processes may treat the vault as busy until the next operation cleans it up.",
   "原件校验通过 · 有诊断提醒": "Originals verified · See warnings",
   "全库校验通过": "Vault verified",
   "图片总数": "Images",

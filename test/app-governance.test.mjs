@@ -7,11 +7,11 @@ import { createCaller } from "../app/bridge.mjs";
 import { createCapture } from "../app/capture.mjs";
 import { createThumbnails } from "../app/gallery.mjs";
 import { PillSet } from "../app/pills.mjs";
-import { dom, find, image, mountApp, project, root, thread } from "./app-fixture.mjs";
+import { dom, find, fire, image, mountApp, project, root, selectCard, thread } from "./app-fixture.mjs";
 import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
 for (const release of upgradeCases) {
-  test(`${release.version} vault → 0.4.5 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+  test(`${release.version} vault → 0.4.6 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
     t => upgradeVault(t, release));
 }
 
@@ -185,6 +185,45 @@ function captureFixture(t, extra) {
   return { capture, updates, root };
 }
 
+for (const stage of ["initial commit", "check offered", "check in flight"]) {
+  test("FE-P1-01: deleteGen during " + stage + " blocks only auto-attachment, not commit verification", async t => {
+    const calls = [], arrived = gate(), held = gate();
+    const { capture, root, updates } = captureFixture(t, async (name, args) => {
+      calls.push([name, args]);
+      if (calls.length === 1) {
+        arrived.release();
+        await held.promise;
+        throw new Error("lost receipt");
+      }
+      if (calls.length === 2) {
+        if (stage === "check in flight") capture.setDeleteGen(2);
+        throw Object.assign(new Error(), { code: "VAULT_BUSY" });
+      }
+      return { sha256: args.expectedSha256, attachAllowed: true, beginConversationId: "A" };
+    });
+    capture.setDeleteGen(1);
+    const [input, , jobs] = root.children;
+    input.files = [new File(["a"], "test.png")];
+    input.onchange();
+    await arrived.promise;
+    if (stage === "initial commit") capture.setDeleteGen(2);
+    held.release();
+    await tick();
+    if (stage === "check offered") capture.setDeleteGen(2);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      assert.equal(capture.busy, true);
+      const action = jobs.querySelector(".capture-action");
+      assert.equal(action.textContent, "核对入库状态");
+      assert.equal(calls.length, attempt, "no automatic replay");
+      await action.onclick();
+    }
+    assert.deepEqual(calls, Array(3).fill(["ingest_commit", calls[0][1]]));
+    assert.equal(capture.busy, false);
+    assert.equal(capture.queueSnapshot().items.length, 0);
+    assert.deepEqual(updates, []);
+  });
+}
+
 for (const stage of ["ingest_commit", "detail"]) {
   test("retired upload candidate ignores late " + stage + " after same-SHA delete", async t => {
     const held = gate(), arrived = gate();
@@ -250,20 +289,23 @@ test("gallery retires shared mosaic, thumbnail URLs and outstanding decodes befo
   assert.equal(releases, 2);
 });
 
-test("bridge cancels a queued delete but preserves the receipt after confirmation dispatch", async () => {
-  const held = gate(), requests = [];
-  const call = createCaller({ callServerTool({ arguments: args }) { requests.push(args); return held.promise; } });
-  const controller = new AbortController();
-  const confirmation = call("manage", { action: "confirmDelete" }, controller.signal);
-  const reads = Array.from({ length: 3 }, () => call("image", {}));
-  const queued = call("manage", { action: "confirmDelete" }, controller.signal);
-  controller.abort();
-  await assert.rejects(queued, { name: "AbortError" });
-  held.release(ok({ deleteCommitted: true }));
-  assert.equal((await confirmation).deleteCommitted, true);
-  await Promise.all(reads);
-  assert.equal(requests.length, 4);
-});
+for (const action of ["confirmDelete", "patchMetadata"]) {
+  test("bridge cancels a queued write but preserves a dispatched receipt: " + action, async () => {
+    const held = gate(), requests = [];
+    const call = createCaller({ callServerTool({ arguments: args }) { requests.push(args); return held.promise; } });
+    const controller = new AbortController();
+    const confirmation = call("manage", { action }, controller.signal);
+    const reads = Array.from({ length: 3 }, () => call("image", {}));
+    const queued = call("manage", { action }, controller.signal);
+    controller.abort();
+    await assert.rejects(queued, { name: "AbortError" });
+    const receipt = action === "confirmDelete" ? { deleteCommitted: true } : { noteCommitted: true };
+    held.release(ok(receipt));
+    assert.deepEqual(await confirmation, receipt);
+    await Promise.all(reads);
+    assert.equal(requests.length, 4);
+  });
+}
 
 // Run the actual entry point through the SDK transport, not a second UI
 // implementation. Vary generation and immutable identity independently.
@@ -285,15 +327,24 @@ async function mount(t, aux = true) {
       if (name === "iris_app_list") {
         const data = result.structuredContent.data;
         data.aliasRevision = 1;
-        if (args.view === "images") data.items = state.record ? [image] : [];
+        if (args.view === "images") {
+          data.items = state.record ? [{ ...image, recordId: state.record, userTitle: state.title }] : [];
+          if (state.multiple) data.items.push(other);
+        }
         data.breadcrumbs = args.nodeId === thread.nodeId ? [root, project, thread] :
           args.nodeId === project.nodeId ? [root, project] : [root];
         if (!state.record && args.nodeId === thread.nodeId) data.nodeMissing = true;
       }
       if (name === "iris_app_detail") return ok({ ...image, image, sources: [], observations: [], obsTotal: 0,
-        metadataTruncated: {}, noteRev: digest("d") });
+        sha256: args.sha256, recordId: state.record, userTitle: args.sha256 === sha ? state.title : undefined,
+        metadataTruncated: {}, noteRev: digest(state.title ? "e" : "d") });
       if (name !== "iris_app_manage") return result;
       commands.push(args);
+      if (args.action === "patchMetadata") {
+        state.title = args.patch.userTitle;
+        return state.error ? { content: [], isError: true, structuredContent: { ok: false,
+          error: { noteCommitted: true, ...state.error } } } : ok({ noteCommitted: true });
+      }
       if (args.action === "previewDelete") return ok({ ok: true, action: args.action, sha256: sha,
         confirmShortId: sha.slice(0, 12), width: 40, height: 20, bytes: 160, userTitle: "one", aiTitle: "two",
         originalNames: ["test.png"], projects: ["A"], conversationIds: ["first", "second"], conversationAliases: ["alias", null],
@@ -355,13 +406,89 @@ function holdReply(t, action) {
   const send = App.prototype.callServerTool;
   t.mock.method(App.prototype, "callServerTool", async function(params, opts) {
     const reply = await send.call(this, params, opts);
-    if (params.arguments.action === action) {
+    if ((params.arguments.action === action || params.name === action) && !Object.hasOwn(held, "signal")) {
       held.signal = opts.signal;
       await held.promise;
     }
     return reply;
   });
   return held;
+}
+
+async function inlineRename(tile) {
+  selectCard(tile);
+  fire(tile.querySelector(".tile-open"), "keydown", { key: "F2" });
+  await tick();
+  const input = tile.querySelector(".tile-rename-input");
+  assert.equal(document.activeElement, input);
+  return input;
+}
+
+for (const stage of ["patchMetadata", "iris_app_detail"]) {
+  test("FE-P1-02/04: late " + stage + " updates queue without retiring a newer draft", async t => {
+    const { n, state, commands, lists, updates } = await mount(t);
+    state.multiple = true;
+    await n.overview.click();
+    await toggleQueue(n);
+    const [a, b] = n.images.querySelectorAll(".tile");
+    const first = await inlineRename(a);
+    first.value = "Saved";
+    const held = holdReply(t, stage);
+    const saving = fire(first, "keydown", { key: "Enter" }).result;
+    await tick();
+    assert.ok(Object.hasOwn(held, "signal"));
+    fire(first, "keydown", { key: "Escape" });
+    assert.ok(!held.signal?.aborted);
+    const next = await inlineRename(b);
+    next.value = "Still editing";
+    const before = lists.length;
+    held.release();
+    await saving;
+    assert.equal(find(n.capture, "queue-name").textContent, "Saved");
+    assert.equal(updates.length, 1);
+    assert.equal(lists.length, before);
+    assert.equal(b.querySelector(".tile-rename-input"), next);
+    assert.equal(document.activeElement, next);
+    assert.equal(next.value, "Still editing");
+    fire(next, "keydown", { key: "Escape" });
+    await tick();
+    assert.equal(lists.length, before + 1);
+    assert.equal(lists.at(-1).snapshotId, undefined);
+    assert.equal(commands.length, 1);
+  });
+}
+
+for (const remount of [false, true]) {
+  test("FE-P1-04: dispatched viewer save belongs only to its vault; remount=" + remount, async t => {
+    const { n, state, server, change, lists, commands } = await mount(t);
+    state.error = { code: "LOCK_RELEASE_FAILED", lockReleased: false, indexUpdated: false };
+    await toggleQueue(n);
+    await openCard(n);
+    find(n.viewer, "btn metadata-edit").click();
+    find(n.viewer, "metadata-userTitle").value = "Saved";
+    const held = holdReply(t, "patchMetadata");
+    const saving = find(n.viewer, "btn primary metadata-save").click();
+    await tick();
+    assert.ok(Object.hasOwn(held, "signal"));
+    if (remount) {
+      server.settings.vaultEpoch++;
+      change("A", "focus");
+    } else find(n.viewer, "viewer-header").children[0].click();
+    await tick();
+    assert.ok(n.viewer.hidden);
+    const before = lists.length;
+    held.release();
+    await saving;
+    await tick();
+    assert.equal(commands.length, 1);
+    assert.equal(n.viewer.children.length, 0);
+    assert.equal(lists.length, before + Number(!remount));
+    if (remount) assert.ok(n.toast.hidden);
+    else {
+      assert.match(n.toast.textContent, /离线恢复/);
+      assert.equal(find(n.capture, "queue-name").textContent, "Saved");
+    }
+  });
 }
 
 test("aux SDK: A3 committed receipt closes viewer, expires cards and sends a single empty replacement", async t => {

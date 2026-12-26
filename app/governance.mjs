@@ -1,13 +1,13 @@
 import { bind, errorLabel, msg, setText } from "./i18n.mjs";
 import { folderName } from "./gallery.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
-import { button, el, formatBytes } from "./ui.mjs";
+import { button, composing, el, formatBytes } from "./ui.mjs";
 
 const invalid = /[\p{Cc}\p{Bidi_Control}\u2028\u2029\ud800-\udfff]/u;
 const pathOrWildcard = /^(?:[a-zA-Z]:[\\/]|(?:\.{1,2})?[\\/]|[?*]+$)/;
 const invalidText = msg("请检查长度、空行、换行或控制字符。");
 const lockFailure = "资料库锁释放失败 · 需离线恢复";
-export const refreshFailed = msg("已保存，详情刷新失败。请重新打开图片。");
+const refreshFailed = msg("已保存，详情刷新失败。请重新打开图片。");
 export const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 const sourceNames = { default: "默认值", config: "配置文件", env: "环境变量", explicit: "显式指定", legacy: "旧版资料库" };
@@ -105,7 +105,16 @@ export function createAliasEditor(call, notify, refresh) {
     clear.onclick = () => { input.value = ""; input.focus(); };
     latest.onclick = () => run(true);
     save.onclick = () => run(false);
-    input.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) return run(false); };
+    let held;
+    input.onkeyup = e => { if (e.key === "Enter") held = false; };
+    input.onblur = () => { held = false; };
+    input.onkeydown = e => {
+      if (e.key !== "Enter" || composing(e) || e.repeat || held) return;
+      held = true;
+      return run(false);
+    };
+    // Native button activation also repeats while Enter is held.
+    dialog.onkeydown = e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); };
     input.select();
 
     async function run(read) {
@@ -164,6 +173,12 @@ export function mustStop(r, code = r.code) {
     /RECOVERY|LOCK_|VAULT_CHANGED|HOST_CHANGED|GOVERNANCE_DISABLED|CAPABILITY_|DELETE_PENDING|UNSUPPORTED_ACTION/.test(code);
 }
 
+export function savedNotice(receipt, fresh) {
+  if (receipt.lockReleased === false) return msg(lockFailure);
+  if (receipt.indexUpdated === false || mustStop(receipt)) return msg("笔记已保存，索引待恢复。请重建索引，无需再次保存。");
+  if (!fresh) return refreshFailed;
+}
+
 export function invalidField(raw, length, problem = invalidText) {
   const value = raw.trim();
   if (invalid.test(raw) || value.length > 2 * length || [...value].length > length) return problem;
@@ -190,7 +205,7 @@ const metadataFields = [
 
 // Only this panel owns the draft. A capability change retires both the
 // visible controls and any save still queued behind a host identity sample.
-export function createMetadataPanel({ call, signal, metadata, onMetadataSaved }, detail, update) {
+export function createMetadataPanel({ call, signal, metadata, notify, onMetadataSaved }, detail, update) {
   const { sha256 } = detail;
   const panel = el("div", "metadata-panel");
   let editor, notice, latest = detail;
@@ -296,13 +311,7 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
       cancel.disabled = save.disabled = reload.disabled = true;
       for (const { input } of fields) input.readOnly = true;
       try {
-        let receipt;
-        if (!read) {
-          receipt = await patchMetadata(call, sha256, expectedRev, changes, active);
-          if (receipt.indexUpdated === false || receipt.pendingRecovery) {
-            notice = msg("笔记已保存，索引待恢复。请重建索引，无需再次保存。");
-          } else if (receipt.lockReleased === false) notice = msg(lockFailure);
-        }
+        const receipt = !read && await patchMetadata(call, sha256, expectedRev, changes, active);
         let fresh;
         try {
           // Once committed, refresh the queue and gallery even if the viewer
@@ -312,25 +321,27 @@ export function createMetadataPanel({ call, signal, metadata, onMetadataSaved },
           fresh = next;
         } catch (err) {
           if (read) throw err;
-          // Never offer to replay a successful write after a failed read.
-          notice ??= refreshFailed;
         }
+        const warning = !read && savedNotice(receipt, fresh);
         if (!active.aborted) {
+          notice = warning;
           if (fresh) {
             detail = latest = fresh;
             update(detail);
           }
           show(read ? changes : null);
-        }
+        } else if (warning) notify?.(warning);
         if (!read) await onMetadataSaved?.(fresh ?? { sha256 });
       } catch (err) {
         if (active.aborted) return;
         if (err.code === "NOTE_CONFLICT") reload.hidden = false;
         setText(status, () => errorLabel(err.code));
       } finally {
-        cancel.disabled = reload.disabled = false;
-        save.disabled = !reload.hidden;
-        for (const { input } of fields) input.readOnly = false;
+        if (!active.aborted) {
+          cancel.disabled = reload.disabled = false;
+          save.disabled = !reload.hidden;
+          for (const { input } of fields) input.readOnly = false;
+        }
       }
     }
   }

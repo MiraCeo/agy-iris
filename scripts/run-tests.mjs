@@ -14,9 +14,11 @@ if (!files.length) throw new Error("No test files found");
 // legacy archive or a developer's preferences. Adoption tests inject probes.
 const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "iris-suite-")));
 try {
-  const env = { ...process.env, HOME: sandbox, USERPROFILE: sandbox,
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/^AGY_IRIS_/i.test(key)) delete env[key];
+  Object.assign(env, { HOME: sandbox, USERPROFILE: sandbox,
     AGY_IRIS_CONFIG: join(sandbox, "settings", "config.json"),
-    AGY_IRIS_VAULT: join(sandbox, "vault") };
+    AGY_IRIS_VAULT: join(sandbox, "vault") });
   const result = spawnSync(process.execPath, ["--test", ...files], { cwd, env, stdio: "inherit", windowsHide: true });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;

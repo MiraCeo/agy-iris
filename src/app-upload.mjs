@@ -63,6 +63,7 @@ function alive(pid) {
 // its owner. Only a positively dead PID and the exact, unique marker permit
 // recovery; no mtime-based lock stealing or recursive removal.
 const OWNER = /^([1-9]\d{0,9})-([0-9a-f-]{36})$/;
+const staleOwner = (pid, marker) => pid === process.pid ? !activeLocks.has(marker) : !alive(pid);
 function releaseOwner(vault, lock, marker) {
   fs.rmdirSync(vault.directory(path.join(lock, marker)));
   try { fs.rmdirSync(vault.directory(lock)); }
@@ -75,12 +76,14 @@ function withUploadLock(vault, fn, create = false) {
   const lock = vault.directory(path.join(root, ".upload.lock"));
   const marker = process.pid + "-" + randomUUID();
   const candidate = vault.directory(path.join(root, ".upload-" + marker + ".tmp"));
-  fs.mkdirSync(candidate);
-  fs.mkdirSync(vault.directory(path.join(candidate, marker)));
-  const deadline = performance.now() + 500;
-  let acquired = false, failure;
+  let staged = false, marked = false, acquired = false, failure;
   activeLocks.add(marker);
   try {
+    fs.mkdirSync(candidate);
+    staged = true;
+    fs.mkdirSync(vault.directory(path.join(candidate, marker)));
+    marked = true;
+    const deadline = performance.now() + 500;
     while (!acquired) {
       try {
         if (checkNode(lock, "dir")) {
@@ -88,8 +91,7 @@ function withUploadLock(vault, fn, create = false) {
           if (entries.length === 1) {
             const owner = OWNER.exec(entries[0]);
             if (owner && ID.test(owner[2])) {
-              const pid = Number(owner[1]);
-              if (pid === process.pid ? !activeLocks.has(entries[0]) : !alive(pid)) releaseOwner(vault, lock, entries[0]);
+              if (staleOwner(Number(owner[1]), entries[0])) releaseOwner(vault, lock, entries[0]);
             }
           } else if (!entries.length) {
             // The owner may have exited between its two rmdir operations.
@@ -110,7 +112,10 @@ function withUploadLock(vault, fn, create = false) {
     throw err;
   } finally {
     activeLocks.delete(marker);
-    try { releaseOwner(vault, acquired ? lock : candidate, marker); }
+    try {
+      if (marked) releaseOwner(vault, acquired ? lock : candidate, marker);
+      else if (staged) fs.rmdirSync(vault.directory(candidate));
+    }
     catch (err) { if (!failure) throw err; }
   }
 }
@@ -216,10 +221,13 @@ function scan(vault, clean) {
     try {
       const tmp = /^\.upload-([1-9]\d{0,9})-([0-9a-f-]{36})\.tmp$/.exec(id);
       if (tmp && ID.test(tmp[2])) {
-        if (clean && !alive(Number(tmp[1]))) {
+        const marker = tmp[1] + "-" + tmp[2];
+        if (clean && staleOwner(Number(tmp[1]), marker)) {
           const dir = vault.directory(path.join(vault.uploadsDir, id));
-          if (fs.readdirSync(dir).length) releaseOwner(vault, dir, tmp[1] + "-" + tmp[2]);
-          else fs.rmdirSync(dir);
+          const entries = fs.readdirSync(dir);
+          if (!entries.length) fs.rmdirSync(dir);
+          else if (entries.length === 1 && entries[0] === marker) releaseOwner(vault, dir, marker);
+          else fail("INVALID_UPLOAD_SESSION");
         }
         continue;
       }

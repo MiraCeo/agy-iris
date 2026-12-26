@@ -42,18 +42,23 @@ test("fileView: the installed SDK accepts the lightweight extension schema, vali
   assert.equal(requests.length, 4);
 });
 
-test("theme: a partial host update affects only approved color and font variables", () => {
+test("FE-P2-10: partial colors survive within a theme but cannot leak across themes", () => {
   const vars = new Map();
-  const root = { style: { setProperty: (key, value) => vars.set(key, value) }, dataset: {} };
+  const root = { style: { setProperty: (key, value) => vars.set(key, value), removeProperty: key => vars.delete(key) }, dataset: {} };
   applyTheme({ theme: "light", styles: { variables: {
     "--color-text-info": "#666", "--font-sans": "system-ui", "--color-background-ghost": "url(invalid)",
-    "--color-border-primary": "#fff", "--other": "ignored", "--font-heading": "ignored",
+    "--color-background-primary": "#fff", "--other": "ignored", "--font-heading": "ignored",
   } } }, root);
+  applyTheme({ theme: "light", styles: { variables: { "--color-border-primary": "#eee" } } }, root);
+  assert.deepEqual(Object.fromEntries(vars), { "--color-text-info": "#666", "--font-sans": "system-ui",
+    "--color-background-primary": "#fff", "--color-border-primary": "#eee" });
   applyTheme({ theme: "dark", styles: { variables: { "--color-text-info": "#abc", "--color-ring-primary": "#eee" } } }, root);
   assert.equal(root.dataset.theme, "dark");
   assert.equal(root.style.colorScheme, "dark");
   assert.deepEqual(Object.fromEntries(vars), { "--color-text-info": "#abc", "--font-sans": "system-ui",
-    "--color-border-primary": "#fff", "--color-ring-primary": "#eee" });
+    "--color-ring-primary": "#eee" });
+  applyTheme({ theme: "light" }, root);
+  assert.deepEqual(Object.fromEntries(vars), { "--font-sans": "system-ui" });
 });
 
 test("gallery: small native fallback, GIF consent, large unsupported originals and old v1 hints", () => {
@@ -678,7 +683,7 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   assert.deepEqual(notices, ["已请求打开原图位置"]);
   pills.setConversation(null);
   assert.equal(regions.hidden, true);
-  assert.equal(main.attributes["aria-pressed"], undefined);
+  assert.equal(main.attributes["aria-pressed"], "true", "gallery selection survives queue retirement");
   assert.ok(order.disabled || order.hidden);
   selectCard(tile);
   assert.deepEqual(opened, [image.sha256]);
@@ -703,7 +708,7 @@ test("global gallery cards open details on double-click and have one location sh
   await openCard(main);
   assert.deepEqual(opened, [image.sha256]);
   assert.deepEqual(actions.children.map(b => b.attributes["aria-label"]), ["打开原图位置"]);
-  assert.equal(main.attributes["aria-pressed"], undefined);
+  assert.equal(main.attributes["aria-pressed"], "true");
   gallery.destroy();
 });
 

@@ -1131,6 +1131,7 @@ function publish(context, verifyDestination) {
     if (lstat(transactionPath)) reportInterrupted(target, transactionPath);
     try {
       fs.renameSync(next, target);
+      syncDirectory(path.dirname(target));
     } catch (err) {
       if (directoryIdentity(target) !== newDirectoryIdentity) throw err;
       return incomplete(result, { cleanupError: err.message });

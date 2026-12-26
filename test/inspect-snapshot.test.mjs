@@ -78,7 +78,8 @@ test("inspect invalidates even on failed ingest and preserves per-item metadata 
   assert.equal(before.sha256, sha);
   assert.equal(after.sha256, sha);
   assert.equal(after.seenCount, before.seenCount);
-  check(3, 1);
+  // A failed path probe invalidates reuse but takes no lock and reads no index itself.
+  check(2, 0);
   for (const meta of [{ tags: ["one"] }, { conversationId: "thread" },
     { client: "cli", userTitle: "manual", allowOverwriteUserTitle: true }]) {
     assert.ok(vault.inspect([sha, sha], meta).every(row => row.archiveCommitted));

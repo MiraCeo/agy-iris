@@ -198,6 +198,29 @@ test("parseImageHeader strictly validates WebP VP8X, VP8, and VP8L container len
   assert.throws(() => parseImageHeader(multi));
 });
 
+test("WebP bounds chunk count and buffers streamed headers and odd-byte padding", () => {
+  const webp = Buffer.alloc(30 + 100_000 * 10);
+  webp.write("RIFF");
+  webp.write("WEBPVP8X", 8);
+  webp.writeUInt32LE(10, 16);
+  webp.fill(Buffer.from("JUNK\x01\0\0\0x\0"), 30);
+  const end = webp.length - 10; // VP8X + 99,999 unknown chunks
+  webp.writeUInt32LE(end - 8, 4);
+  let reads = 0;
+  const stream = () => parseImageHeader(webp.subarray(0, 34), webp.length, (pos, n) => {
+    reads++;
+    assert.ok(n <= 65536 && pos + n <= end);
+    return webp.subarray(pos, pos + n);
+  });
+  assert.equal(stream().format, "webp");
+  assert.ok(reads > 0 && reads <= 16);
+  webp[end - 1] = 1;
+  assert.throws(stream, { code: "INVALID_IMAGE" });
+  webp[end - 1] = 0;
+  webp.writeUInt32LE(webp.length - 8, 4);
+  assert.throws(() => parseImageHeader(webp), { code: "INVALID_IMAGE" });
+});
+
 test("parseImageHeader strictly validates GIF (13B) and BMP (DIB size, positive width, signed height)", () => {
   const gif13 = Buffer.alloc(13);
   gif13.write("GIF89a", 0, "ascii");
@@ -368,6 +391,14 @@ test("JPEG SOF and SOS shape, component IDs, sampling factors and Adobe APP14 ga
   assert.throws(() => header([17], 0xc2, [], sos([1], 21, 20)));
   assert.throws(() => header([17, 17, 17], 0xc2, [], sos([1, 2, 3], 1, 63)));
   assert.throws(() => header([17], 0xc3, [], sos([1], 8, 0)));
+});
+
+test("JPEG permits an unused zero-symbol DHT but still charges the table and caps symbols", () => {
+  const real = makeJpeg(17, 19);
+  const withTable = data => parseImageHeader(Buffer.concat([soi, segment(0xc4, data), real.subarray(2)]));
+  const empty = withTable(Buffer.alloc(17));
+  assert.equal(empty.estimatedDecoderBytes, parseImageHeader(real).estimatedDecoderBytes + 16);
+  assert.throws(() => withTable([0, 255, 2, ...Buffer.alloc(14 + 257)]), { code: "INVALID_IMAGE" });
 });
 
 test("JPEG memory model matches jpeg-js byte boundary and includes every DQT/DHT definition", () => {

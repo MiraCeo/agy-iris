@@ -81,7 +81,7 @@ try {
   const f = page.frames()[1], mouse = page.mouse;
   const tiles = f.locator("#images .tile:not(.folder)"), rail = f.locator(".queue-rail");
   const grid = f.locator(".queue-dialog[open] .queue-grid");
-  assert.equal(await tiles.locator(".tile-queue").count(), 8, "Build the merged v0.4.5 app before testing");
+  assert.equal(await tiles.locator(".tile-queue").count(), 8, "Run npm run build:app before testing");
   const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   const move = async (locator, x = .5, y = .5) => {
     const box = await locator.boundingBox();

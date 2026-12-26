@@ -1,6 +1,6 @@
-import { digest, editDialog, invalidField, mustStop, patchMetadata, refreshFailed, targets } from "./governance.mjs";
+import { digest, editDialog, invalidField, mustStop, patchMetadata, savedNotice, targets } from "./governance.mjs";
 import { bind, errorLabel, msg, setText } from "./i18n.mjs";
-import { el } from "./ui.mjs";
+import { composing, el } from "./ui.mjs";
 
 const fold = s => s.toLowerCase().toUpperCase();
 
@@ -18,10 +18,16 @@ function merge(tags, additions) {
 }
 
 export function createEdits({ call, notify, onMetadataSaved, suppressPreview, isEnabled, signal }) {
-  let active, destroyed = signal?.aborted;
+  let active, deferred, destroyed = signal?.aborted;
   const cancel = () => active?.abort();
+  function defer(refresh) {
+    if (!active) return false;
+    deferred = refresh;
+    return true;
+  }
   function destroy() {
     destroyed = true;
+    deferred = null;
     cancel();
   }
   signal?.addEventListener("abort", destroy, { once: true });
@@ -37,6 +43,13 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       if (node.open) node.close();
       node.remove();
       release?.();
+      // A replacement edit may start in this same turn.
+      if (deferred) queueMicrotask(() => {
+        if (active || !deferred) return;
+        const refresh = deferred;
+        deferred = null;
+        refresh();
+      });
     };
     function close(focus) {
       if (abort.aborted) return;
@@ -57,7 +70,7 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
     return data;
   }
 
-  async function rename({ sha256, item, tile, opener, titleEl, album }) {
+  async function rename({ sha256, item, tile, opener, titleEl, album }, isCurrent = () => true) {
     const input = el("input", "tile-rename-input");
     const session = begin(input, opener ?? tile);
     if (!session) return;
@@ -65,22 +78,23 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
     const target = { sha256, recordId: item.recordId };
     const load = committed => read(target, "userTitle", committed ? signal : abort).catch(() => null);
     const unavailable = msg("无法读取图片详情");
-    let detail = await load(), composing, explicit;
+    let detail = await load(), ime, explicit;
+    if (!live() || !isCurrent() || tile.isConnected === false) return close();
     if (!detail) {
-      if (live()) notify(unavailable);
+      notify(unavailable);
       return close();
     }
-    if (!live() || tile.isConnected === false) return close();
     target.recordId = detail.recordId;
     input.value = detail.userTitle ?? "";
     bind(input, "aria-label", msg("自定义标题"));
-    if (!album && titleEl) input.style.top = Math.max(4, titleEl.offsetTop - 7) + "px";
-    input.oncompositionstart = () => { composing = true; };
-    input.oncompositionend = () => { composing = false; };
+    if (!album && titleEl) input.style.top = Math.max(4, titleEl.offsetTop - 3) + "px";
+    input.oncompositionstart = () => { ime = true; };
+    input.oncompositionend = () => { ime = false; };
     input.onkeydown = e => {
-      if (composing || e.isComposing || e.keyCode === 229 || !["Enter", "Escape"].includes(e.key)) return;
-      e.preventDefault?.();
+      if (!["Enter", "Escape"].includes(e.key)) return;
       e.stopPropagation?.();
+      if (ime || composing(e)) return;
+      e.preventDefault?.();
       if (e.key === "Escape") close(true);
       else if (!e.repeat) return commit(true);
     };
@@ -89,6 +103,8 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       await Promise.resolve();
       if (!explicit) return commit(false);
     };
+    tile.dataset.renaming = "true";
+    abort.addEventListener("abort", () => { delete tile.dataset.renaming; }, { once: true });
     tile.append(input);
     input.focus();
     input.select();
@@ -96,13 +112,14 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
     async function conflict() {
       input.readOnly = true;
       detail = await load();
-      if (live()) notify(detail ? msg("当前标题：{0}。按 Enter 覆盖。", detail.userTitle || "—") : unavailable);
+      if (!live()) return;
+      notify(detail ? msg("当前标题：{0}。按 Enter 覆盖。", detail.userTitle || "—") : unavailable);
       input.readOnly = false;
     }
 
     async function commit(enter) {
       // readOnly doubles as the synchronous saving latch for Enter + blur.
-      if (!live() || composing || input.readOnly) return;
+      if (!live() || ime || input.readOnly) return;
       if (tile.isConnected === false) return close();
       if (!detail) return conflict();
       const userTitle = input.value.trim();
@@ -125,8 +142,8 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       const fresh = await load(true);
       if (destroyed) return;
       close(enter);
-      if (!fresh) notify(refreshFailed);
-      else if (mustStop(receipt)) notify(msg("资料库需恢复"));
+      const warning = savedNotice(receipt, fresh);
+      if (warning) notify(warning);
       return onMetadataSaved?.(fresh ?? { sha256 });
     }
   }
@@ -157,7 +174,7 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       const additions = input.oninput();
       if (save.disabled) return;
       save.disabled = back.disabled = input.readOnly = true;
-      let saved = 0, unchanged = 0, conflicts = 0, skipped = 0;
+      let saved = 0, unchanged = 0, conflicts = 0, skipped = 0, warning;
       for (const item of list) {
         if (!live()) break;
         let receipt;
@@ -169,20 +186,22 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
           if (tags.length === data.tags.length) { unchanged++; continue; }
           receipt = await patchMetadata(call, item.sha256, data.noteRev, { tags }, abort);
           saved++;
+          warning = savedNotice(receipt, true);
         } catch (err) {
           if (abort.aborted) break;
           receipt = err;
           if (err.code === "NOTE_CONFLICT") conflicts++;
           else skipped++;
         }
-        if (mustStop(receipt.details ?? receipt, receipt.code)) break;
+        if (warning || mustStop(receipt.details ?? receipt, receipt.code)) break;
       }
       if (destroyed) return;
       close(true);
-      notify(msg("成功 {0} · 未变 {1} · 冲突 {2} · 跳过 {3} · 未执行 {4}",
-        saved, unchanged, conflicts, skipped, list.length - saved - unchanged - conflicts - skipped));
+      const summary = msg("成功 {0} · 未变 {1} · 冲突 {2} · 跳过 {3} · 未执行 {4}",
+        saved, unchanged, conflicts, skipped, list.length - saved - unchanged - conflicts - skipped);
+      notify(warning ? () => summary() + " · " + warning() : summary);
       if (saved) return onMetadataSaved?.();
     };
   }
-  return { rename, addTags, isEditing: () => !!active, cancel, destroy };
+  return { rename, addTags, isEditing: () => !!active, defer, cancel, destroy };
 }

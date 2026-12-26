@@ -37,15 +37,19 @@ function fixture(t, { fixed = true, columns, selected = [], fallback, aborted } 
   const scroller = fixed ? pane : page;
   scroller.scrollTop = 80;
   const root = node("capture", body), drop = node("capture-drop", root, "button");
-  const rail = node("queue-rail", root), dialog = node("queue-dialog", body, "dialog"), grid = node("queue-grid", dialog);
+  const rail = node("queue-rail", root), dialog = node("queue-dialog", body, "dialog");
+  const heading = node("queue-heading", dialog), grid = node("queue-grid", dialog);
+  grid.previousElementSibling = heading;
+  dialog.getBoundingClientRect = () => rect(0, 0, columns * 100, 10 + 640 / columns);
+  heading.getBoundingClientRect = () => rect(0, 0, columns * 100, 10);
   rail.getBoundingClientRect = () => rect(0, 0, 300, 80);
-  grid.getBoundingClientRect = () => rect(0, 10, columns * 100, 640 / columns);
+  grid.getBoundingClientRect = () => rect(0, 10 - dialog.scrollTop, columns * 100, 640 / columns);
   const items = Array.from({ length: 8 }, (_, i) => ({ instanceId: 20 + i }));
   const parent = columns ? grid : rail;
   for (const { instanceId } of items) {
     const i = parent.children.length, card = node("queue-card", parent);
     card.dataset.instanceId = String(instanceId);
-    card.getBoundingClientRect = () => columns ? rect(i % columns * 100, 10 + Math.floor(i / columns) * 80, 90, 70)
+    card.getBoundingClientRect = () => columns ? rect(i % columns * 100, 10 + Math.floor(i / columns) * 80 - dialog.scrollTop, 90, 70)
       : rect(i * 100 - rail.scrollLeft, 0, 90, 70);
     node("queue-order", node("queue-open", card, "button"));
   }
@@ -322,6 +326,35 @@ for (const columns of [2, 4]) {
     assert.equal(log.held, 0);
   });
 }
+
+test("compact queue ignores clipped rows and its sticky header, auto-scrolls only within the body", t => {
+  const { down, move, up, paint, log, overlay, parent, frames } = fixture(t, { columns: 2 });
+  const dialog = parent.parentNode, source = parent.children[2];
+  dialog.getBoundingClientRect = () => rect(0, 0, 200, 130);
+  dialog.scrollTop = 60;
+  for (const y of [5, 131]) {
+    down(source, 30, 60);
+    move(125, y);
+    paint();
+    assert.ok(overlay("queue-drop-indicator").hidden);
+    assert.equal(dialog.scrollTop, 60);
+    up(125, y);
+    assert.deepEqual(log.orders, []);
+  }
+  down(source, 30, 60);
+  move(125, 130);
+  paint();
+  assert.equal(dialog.scrollTop, 76);
+  const line = overlay("queue-drop-indicator");
+  assert.equal(parseInt(line.style.top) + parseInt(line.style.height), 130);
+  move(125, 10);
+  paint();
+  assert.equal(dialog.scrollTop, 60);
+  assert.equal(line.style.top, "10px");
+  up(125, 5);
+  assert.equal(frames.size, 0);
+  assert.deepEqual(log.orders, [], "release rechecks the sticky header even before the next frame");
+});
 
 for (const reason of ["pointercancel", "lostpointercapture", "blur", "hidden", "Escape", "cancel", "abort", "destroy"]) {
   test(reason + " retires the gesture, cancels RAF and restores pre-marquee selection exactly once", t => {

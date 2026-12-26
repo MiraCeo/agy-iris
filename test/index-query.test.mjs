@@ -185,6 +185,14 @@ test("observation hits include newest UTF-8 context, never backfill summary, and
   assert.equal(read.mock.callCount(), 4);
 });
 
+test("CLI and MCP trim and fold facets while preserving project substring and exact tag matching", t => {
+  const row = { projects: ["Die Straße"], tags: ["Σς"], clients: ["straße"] };
+  const { vault, query } = fixture(t, [row, { ...row, tags: ["Σςx"] }, { ...row, projects: ["other"] }]);
+  const filters = { project: "  STRASSE ", tag: " σσ\t", client: " STRASSE " };
+  assert.deepEqual(query({ ...filters, fields: [] }).items, [{ ref: ref(1) }]);
+  assert.deepEqual(vault.queryIndex(filters).items.map(it => it.shortId), [ref(1)]);
+});
+
 test("cheap filters and metadata coverage precede note I/O; both sources and observations qualify", t => {
   const good = { projects: ["Project1"], tags: ["ok"], noteStatus: "overview", summary: "NEEDLE" };
   const ctx = fixture(t, [

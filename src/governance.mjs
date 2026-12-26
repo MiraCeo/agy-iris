@@ -235,7 +235,7 @@ export function readGenerations(vaultDir) {
 
 // The caller owns the whole synchronous IrisVault.withLock transaction. Never
 // acquire a second lock, initialize a missing vault or replace corrupt state.
-export function bumpGenerationLocked(vaultDir, field) {
+export function bumpGenerationLocked(vaultDir, field, { syncDir } = {}) {
   if (!counters.includes(field)) throw new InvalidParamsError("Invalid generation field");
   const root = path.resolve(vaultDir);
   requireVaultLock(root);
@@ -244,7 +244,7 @@ export function bumpGenerationLocked(vaultDir, field) {
   doc[field]++;
   const file = generationsPath(root);
   try {
-    atomicWriteFile(file, JSON.stringify(doc) + "\n", { durable: true });
+    atomicWriteFile(file, JSON.stringify(doc) + "\n", { durable: true, ...(syncDir && { syncDir }) });
   } catch (err) {
     // A directory fsync error happens *after* the rename; do not invite replay.
     throw governanceError("GENERATION_WRITE_FAILED", err.directorySyncFailed

@@ -354,7 +354,7 @@ test("H6: advertised model schemas are closed recursively; unknown keys fail bef
     } } : {};
     const init = run({ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { ...initParams, protocolVersion: "2025-11-25", capabilities } });
-    assert.equal(init.result.serverInfo.version, "0.4.5");
+    assert.equal(init.result.serverInfo.version, "0.4.6");
     run({ jsonrpc: "2.0", method: "notifications/initialized" });
     const tools = run({ jsonrpc: "2.0", id: 2, method: "tools/list" }).result.tools;
     assert.equal(tools.length, ui ? 20 : 5);
@@ -692,6 +692,19 @@ test("inspect: recovery details outrank large tags and diagnostics in the final 
   assert.equal(last.lockRecovery, "offline-lock-recovery");
   assert.equal(last.recovery, "rebuild-index");
   assert.equal(last.retryable, false);
+});
+
+test("implicit note reads reject ambiguous source-only fields and empty tags before opening the vault", t => {
+  const { vaultDir, png, call } = fixture(t);
+  const ref = png("ambiguous", 12, 9);
+  for (const extra of [{ model: "m" }, { client: "reader" }, { conversationId: "t" }, { tags: [] }]) {
+    assert.throws(() => call("iris_note", { ref, ...extra }), InvalidParamsError);
+    assert.throws(() => resolveNoteAction(extra), InvalidParamsError);
+  }
+  assert.equal(fs.existsSync(vaultDir), false);
+  assert.equal(resolveNoteAction({ ref }), "read");
+  assert.equal(resolveNoteAction({ ref, tags: ["tag"] }), "meta");
+  assert.equal(resolveNoteAction({ ref, content: "note", level: "overview", model: "m" }), "append");
 });
 
 test("note read excludes write fields, prioritizes intact observations and marks only oversized text", t => {

@@ -4,7 +4,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { createAliasEditor } from "../app/governance.mjs";
 import { setLocale } from "../app/i18n.mjs";
 import { createViewer } from "../app/viewer.mjs";
-import { dom, find, image, mountApp, project, root, thread, unlinked } from "./app-fixture.mjs";
+import { dom, find, fire, image, mountApp, project, root, thread, unlinked } from "./app-fixture.mjs";
 
 const rename = node => find(node, "btn icon-only alias-rename");
 const save = dialog => find(dialog, "btn primary alias-save");
@@ -105,6 +105,30 @@ test("Explorer only enables alias writes on negotiated numeric 1 and retires a d
   assert.equal(rename(n.images), undefined);
   await save(dialog()).onclick();
   assert.deepEqual(writes, []);
+});
+
+test("FE-P1-03: IME and held Enter cannot confirm a conflicting alias revision", async t => {
+  const { n, state, writes, dialog } = await mount(t, 1);
+  rename(n.images).onclick();
+  const edit = dialog(), input = find(edit, "alias-input");
+  const enter = init => fire(input, "keydown", { key: "Enter", ...init }).result;
+  input.value = "Draft";
+  state.revision++;
+  await enter({ isComposing: true });
+  await enter({ keyCode: 229 });
+  await enter({ repeat: true });
+  assert.equal(writes.length, 0);
+  await enter();
+  assert.equal(edit.open, true);
+  await enter({ repeat: true });
+  await enter();
+  assert.ok(fire(save(edit), "keydown", { key: "Enter", repeat: true }).defaultPrevented);
+  assert.deepEqual(writes.map(w => w.expectedAliasRevision), [2]);
+  assert.equal(input.value, "Draft");
+  fire(input, "keyup", { key: "Enter" });
+  await enter();
+  assert.deepEqual(writes.map(w => w.expectedAliasRevision), [2, 3]);
+  assert.equal(edit.open, false);
 });
 
 test("alias dialog keeps a conflicting draft, refreshes the issued node, resaves and clears from the header", async t => {

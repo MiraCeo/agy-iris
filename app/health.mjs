@@ -3,20 +3,20 @@ import { bind, errorLabel, languageTag, msg, setText, t, translateTemplate } fro
 import { cachePolicyBlock, cacheReceipt } from "./governance.mjs";
 
 const operations = {
-  inspect: "检查图片", overview: "生成概览", crop: "像素裁切", note: "读写笔记",
-  "ingest.commit": "上传入库", "ingest.cancel": "取消上传", reveal: "定位原件",
-  verify: "全库校验", recover: "提交恢复", "rebuild-index": "重建索引", "alias.set": "重命名对话",
-  "metadata.patch": "编辑元数据", "record.delete": "删除记录", "cache.clear": "清理缓存",
+  inspect: msg("检查图片"), overview: msg("生成概览"), crop: msg("像素裁切"), note: msg("读写笔记"),
+  "ingest.commit": msg("上传入库"), "ingest.cancel": msg("取消上传"), reveal: msg("定位原件"),
+  verify: msg("全库校验"), recover: msg("提交恢复"), "rebuild-index": msg("重建索引"), "alias.set": msg("重命名对话"),
+  "metadata.patch": msg("编辑元数据"), "record.delete": msg("删除记录"), "cache.clear": msg("清理缓存"),
 };
 const sources = { mcp: "MCP", cli: "CLI", app: "App", prewarm: "预热" };
 const strategies = { single: "单图", fold: "折叠", pages: "分页", crop: "裁切" };
 
 const notices = {
-  VAULT_LOCK: "资料库锁占用", UPLOAD_LOCK: "上传锁占用", THUMB_LOCK: "缩略图锁占用",
-  LOG_LOCK: "日志锁占用", PENDING: "存在待恢复提交", PENDING_INVALID: "无法读取待恢复提交",
-  INDEX_UNAVAILABLE: "索引不可用", CROPS_UNAVAILABLE: "无法统计裁切缓存",
-  THUMBS_UNAVAILABLE: "无法统计缩略图缓存", UPLOADS_UNAVAILABLE: "无法读取上传会话",
-  UPLOADS_NEED_ATTENTION: "存在过期或异常上传",
+  VAULT_LOCK: msg("资料库锁占用"), UPLOAD_LOCK: msg("上传锁占用"), THUMB_LOCK: msg("缩略图锁占用"),
+  LOG_LOCK: msg("日志锁占用"), PENDING: msg("存在待恢复提交"), PENDING_INVALID: msg("无法读取待恢复提交"),
+  INDEX_UNAVAILABLE: msg("索引不可用"), CROPS_UNAVAILABLE: msg("无法统计裁切缓存"),
+  THUMBS_UNAVAILABLE: msg("无法统计缩略图缓存"), UPLOADS_UNAVAILABLE: msg("无法读取上传会话"),
+  UPLOADS_NEED_ATTENTION: msg("存在过期或异常上传"),
 };
 
 const number = value => Number.isFinite(value) ? value.toLocaleString(languageTag()) : "—";
@@ -39,10 +39,9 @@ export function requestLogPage(call, cursor) {
 }
 
 export function auditStatus(report) {
-  const { ok, errorCount = 0, warningCount = 0, lockReleased, leaseReleased } = report;
+  const { ok, errorCount = 0, warningCount = 0, lockReleased } = report;
   if (lockReleased === false) return { title: t("资料库锁释放失败 · 需离线恢复"), tone: "error" };
   if (!ok || errorCount) return { title: t("校验未通过"), tone: "error" };
-  if (leaseReleased === false) return { title: t("原件校验通过 · 校验租约释放失败"), tone: "notice" };
   if (warningCount) return { title: t("原件校验通过 · 有诊断提醒"), tone: "notice" };
   return { title: t("全库校验通过"), tone: "ok" };
 }
@@ -84,13 +83,13 @@ export function renderSummary(root, data, policy = root) {
   );
   const alert = el("div", "health-notices");
   const slotWarning = slots && (slots.protected >= slots.limit
-    ? "受保护的槽位已达上限，生成新概览或裁切图时可能遇到 CACHE_BUSY。"
-    : slots.used >= slots.limit ? "无空闲预热槽位，冷缓存仍可淘汰。" : null);
+    ? msg("受保护的槽位已达上限，生成新概览或裁切图时可能遇到 CACHE_BUSY。")
+    : slots.used >= slots.limit ? msg("无空闲预热槽位，冷缓存仍可淘汰。") : null);
   alert.dataset.tone = warnings.length || slotWarning ? "notice" : "ok";
-  if (slotWarning) alert.append(el("span", "", msg(slotWarning)));
+  if (slotWarning) alert.append(el("span", "", slotWarning));
   else if (!warnings.length) setText(alert, msg("无待处理告警"));
   for (const code of warnings) {
-    const warning = el("span", "", notices[code] ? msg(notices[code]) : code);
+    const warning = el("span", "", Object.hasOwn(notices, code) ? notices[code] : code);
     warning.title = code;
     alert.append(warning);
   }
@@ -107,9 +106,6 @@ function renderAudit(root, report) {
     el("p", "", msg("原件 {0} · 笔记 {1} · {2}", number(checkedBlobs), number(checkedNotes), bytes(totalBytes))),
     el("p", "", msg("错误 {0} · 提醒 {1} · 临时文件 {2}", number(errorCount), number(warningCount), number(temporaryFileCount))));
   if (report.lockError) root.append(el("p", "", report.lockError));
-  if (report.leaseReleased === false) {
-    root.append(el("p", "", msg("校验租约释放失败，其他进程可能暂时将资料库视为繁忙，下次操作恢复后将自动清理。")));
-  }
   for (const [name, rows, total] of [["错误详情", report.errors, errorCount], ["提醒详情", report.warnings, warningCount]]) {
     if (!rows?.length) continue;
     const group = el("details");
@@ -128,7 +124,7 @@ export function logRow(item) {
   const time = el("time", "", clock(date));
   time.dateTime = item.recordedAt;
   bind(time, "title", () => date.toLocaleString(languageTag()));
-  const event = el("td", "", operations[item.event] ? msg(operations[item.event]) : item.event);
+  const event = el("td", "", Object.hasOwn(operations, item.event) ? operations[item.event] : item.event);
   event.title = item.event;
   const source = sources[item.source], strategy = strategies[item.strategy];
   const cache = typeof item.cached === "boolean" && (item.cached ? "缓存命中" : "新生成");
@@ -206,7 +202,7 @@ function mount({ root, call, onBack, visible }) {
   verify.prepend(icon("shield", 16));
   for (const [id, label] of Object.entries(operations)) {
     const option = new Option("", id);
-    setText(option, msg(label));
+    setText(option, label);
     event.add(option);
   }
 
@@ -261,6 +257,7 @@ function mount({ root, call, onBack, visible }) {
       renderLogs(append);
     } catch (err) {
       if (err.code === "LOG_CURSOR_EXPIRED") {
+        next = null;
         more.hidden = true;
         setText(logError, msg("日志快照已过期，请刷新后重新浏览。"));
         return;
@@ -346,7 +343,7 @@ function mount({ root, call, onBack, visible }) {
   }
   refresh.onclick = () => run(refresh);
   verify.onclick = () => run(verify);
-  more.onclick = () => run(more);
+  more.onclick = () => next != null && run(more);
   function saveScroll() {
     saved = { body: body.scrollTop, overview: overview.scrollTop, scroll: scroll.scrollTop };
   }

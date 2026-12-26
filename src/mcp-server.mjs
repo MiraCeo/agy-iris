@@ -31,7 +31,7 @@ export { InvalidParamsError, truncateUtf8Safe };
 
 export const SERVER_INFO = {
   name: "agy-iris",
-  version: "0.4.5",
+  version: "0.4.6",
 };
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
@@ -121,7 +121,7 @@ export const TOOLS = [
         },
         overlap: { ...integer, description: "Always defaults to 60 px. For long strips consider 120. Grid expands both sides by overlap (internal shared width 2×overlap)." },
         autoTile: { type: "boolean", description: "Split boxes over 1800px (default true)." },
-        ...common,
+        ...source, ...common,
       },
       required: ["ref"],
     },
@@ -192,7 +192,13 @@ export function resolveNoteAction(opts = {}) {
     opts.summary !== undefined ||
     (Array.isArray(opts.tags) && opts.tags.length > 0) ||
     opts.project !== undefined;
-  return hasMeta ? "meta" : "read";
+  if (hasMeta) return "meta";
+  // Source-only fields and an empty tag list don't identify a write.
+  // Never silently reinterpret them as a read.
+  if (["model", "client", "conversationId", "tags"].some(key => opts[key] !== undefined)) {
+    throw new InvalidParamsError("Specify a note action for write fields");
+  }
+  return "read";
 }
 
 // Never turn a valid filesystem address into a different one by stripping
@@ -778,11 +784,10 @@ function runBoundModel(name, a, action, page, config, vault, context, queries, a
       const data = vault.inspect(a.paths, opts, join);
       return data instanceof Promise ? data.then(finish) : finish(data);
     }
-    const plan = name === "iris_crop"
-      ? prepareCropRef(vault, a.ref, opts, { client: "agy", onRecoveryLockFailure })
-      : prepareOverviewRef(vault, a.ref, opts, {
-        client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
-      });
+    const prepare = name === "iris_crop" ? prepareCropRef : prepareOverviewRef;
+    const plan = prepare(vault, a.ref, opts, {
+      client: a.client || "agy", project: a.project, conversationId: a.conversationId, onRecoveryLockFailure,
+    });
     // Pin the canonical source before a possible worker wait/cache hit.
     // This is not evidence until output review AND stdout delivery succeed.
     if (context?.batch) {

@@ -4,13 +4,13 @@ import { dismissPreview, suppressPreview } from "./hover-preview.mjs";
 import { createPointer } from "./pointer.mjs";
 import { createEdits } from "./edits.mjs";
 import { App } from "@modelcontextprotocol/ext-apps";
-import { applyTheme, canRename, createCaller, openFileView, readImage } from "./bridge.mjs";
+import { applyTheme, canRename, createCaller, isCommit, openFileView, readImage } from "./bridge.mjs";
 import { createCapture } from "./capture.mjs";
 import { createDeleteCoordinator } from "./delete.mjs";
 import { createGallery } from "./gallery.mjs";
 import { createHealth } from "./health.mjs";
 import { createViewer } from "./viewer.mjs";
-import { el, icon } from "./ui.mjs";
+import { composing, el, icon } from "./ui.mjs";
 
 const app = new App({ name: "IRIS Vault", version: IRIS_APP_VERSION }, {}, { autoResize: false, webMcpBridge: false });
 const get = name => document.getElementById(name);
@@ -73,7 +73,8 @@ async function start() {
 // the new session's bridge or deliver an old ticket to its composer.
 function mount(aux, postNotice = null) {
   const scope = new AbortController();
-  let vaultEpoch, initialSettings, aliases = false, metadata = false, canDelete = false, deleteGen;
+  let vaultEpoch, initialSettings, aliases = false, metadata = false, canDelete = false;
+  let observedDeleteGen, appliedDeleteGen;
   function reload(notice = null) {
     if (disposed) return;
     dispose();
@@ -86,10 +87,10 @@ function mount(aux, postNotice = null) {
     const abort = signal ? AbortSignal.any([scope.signal, signal]) : scope.signal;
     try {
       const data = await invoke(name, bound, abort, observe);
-      if (name === "manage" && args.action === "confirmDelete") scope.signal.throwIfAborted();
-      else abort.throwIfAborted();
+      (isCommit(name, args) ? scope.signal : abort).throwIfAborted();
       return data;
     } catch (err) {
+      scope.signal.throwIfAborted();
       if (guarded && err.code === "VAULT_CHANGED") reload();
       throw err;
     }
@@ -213,10 +214,14 @@ function mount(aux, postNotice = null) {
     fallbackFocus: focusQuery,
     onRecordDeleted: sha256 => capture?.deleteRecord(sha256),
     onBatchFinished(summary) {
-      if (disposed || !summary.committed) return;
+      // The last receipt can precede its first open sample. Mark this list
+      // refresh only; the queue still reconciles against the sampled host.
+      const generation = summary.deleteGen ?? observedDeleteGen;
+      if (disposed || (!summary.committed && generation === appliedDeleteGen)) return;
+      appliedDeleteGen = generation;
       retirePages();
       if (!summary.open) focusQuery();
-      syncConversation().catch(() => {});
+      if (summary.committed) syncConversation().catch(() => {});
     },
   });
   function onDeleted(sha256, receipt) {
@@ -285,10 +290,13 @@ function mount(aux, postNotice = null) {
     const next = meta?.["agy-iris/delete-gen"];
     const generation = Number.isSafeInteger(next) && next >= 0 ? next : undefined;
     const deferRefresh = deletion.observeDeleteGen(generation);
-    if (generation !== undefined && deleteGen !== generation) {
-      const initial = deleteGen === undefined;
-      deleteGen = generation;
-      if (!initial && !deferRefresh) retirePages();
+    if (generation !== undefined) {
+      observedDeleteGen = generation;
+      appliedDeleteGen ??= generation;
+      if (!deferRefresh && appliedDeleteGen !== generation) {
+        appliedDeleteGen = generation;
+        retirePages();
+      }
     }
     health?.setCacheClear(bound && meta?.["agy-iris/governance"]?.cacheClear === 1);
     if (editable !== metadata) {
@@ -492,7 +500,7 @@ function mount(aux, postNotice = null) {
   };
 
   function keydown(event) {
-    if (event.isComposing || event.defaultPrevented || event.repeat || booting || page === "gallery" ||
+    if (composing(event) || event.defaultPrevented || event.repeat || booting || page === "gallery" ||
         document.querySelector("dialog[open]")) return;
     if (event.key !== "Escape" && !(event.key === "ArrowLeft" && event.altKey && !event.ctrlKey && !event.metaKey)) return;
     event.preventDefault();

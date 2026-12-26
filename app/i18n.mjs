@@ -3,7 +3,7 @@ import { healthTranslations } from "./health-i18n.mjs";
 // Source strings double as the Chinese catalog. Only explicit messages and
 // static templates are translated; filenames, paths, titles and notes never
 // pass through the catalog, even when identical to a built-in label.
-const en = {
+export const en = {
   // template
   "正在连接…": "Connecting…",
   "刷新图库": "Refresh gallery",
@@ -476,6 +476,9 @@ const en = {
   ...healthTranslations,
 };
 
+// Build-time indices follow the same order as the source catalog. Dynamic
+// keys (including strings that look like numbers) always stay strings.
+const zh = Object.keys(en);
 let locale = "zh";
 export const languageTag = () => locale === "zh" ? "zh-CN" : "en";
 export function resolveLocale(pref, hostLocale) {
@@ -484,6 +487,7 @@ export function resolveLocale(pref, hostLocale) {
 
 const render = value => typeof value === "function" ? value() : value;
 export function t(key, ...args) {
+  if (typeof key === "number") key = zh[key];
   const format = locale === "en" && Object.hasOwn(en, key) ? en[key] : key;
   return args.length ? format.replace(/\{(\d+)\}/g, (_, index) => render(args[index])) : format;
 }
@@ -545,7 +549,7 @@ export function setLocale(next, doc = globalThis.document) {
   return changed;
 }
 
-const errors = {
+export const errors = {
   DELETE_TOKEN_EXPIRED: "确认已过期，请重新预览并核对。",
   DELETE_TOKEN_INVALID: "确认已失效，请重新预览并核对。",
   DELETE_CONFLICT: "记录已更改，未删除。请重新预览并核对。",

@@ -41,7 +41,7 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
   let enabled = false, pending = false, disposed = false, saved, checked, pref = "auto", timer, check;
   // A suspended edit owns both its draft and its original config revision.
   // Directory confirmation, unlike the draft, only lives while visible.
-  let editing = false, visible = false, scrollTop = 0, loading;
+  let editing = false, visible = false, scrollTop = 0, loading, observed = 0;
   get("settings-nav").hidden = health.hidden = aux;
   function select(current) {
     for (const category of categories) {
@@ -100,7 +100,13 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
     onChange?.();
     setText(status, action === "get" ? msg("正在读取设置…") : args.vaultDir ? msg("正在切换资料库…") : "");
     try {
-      const data = await call("settings", { action, ...args });
+      let data = await call("settings", { action, ...args }), retried;
+      // Coalesce newer host samples without flashing stale preferences or replaying writes.
+      while (!disposed && enabled && (!editing || !saved) && action === "get" && !data.reloadRequired &&
+        data.revision < observed && retried !== observed) {
+        retried = observed;
+        data = await call("settings", { action });
+      }
       if (disposed) return;
       const diagnostic = data.lockReleased === false
         ? msg("设置已保存，但配置锁释放失败，请离线检查残留配置锁。")
@@ -284,7 +290,8 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
       }
       // An unchanged revision does not generate another settings read.
       // Never overwrite the revision of an edit already shown to the user.
-      if (enabled && !editing && (!saved || data.settingsRevision > saved.revision)) {
+      if (Number.isSafeInteger(data.settingsRevision)) observed = Math.max(observed, data.settingsRevision);
+      if (enabled && !editing && (!saved || observed > saved.revision)) {
         if (!pending) loading = run("get", {}, accept);
         return loading;
       }

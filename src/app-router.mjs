@@ -168,7 +168,10 @@ export function serializeAppResult(name, data, id = null, meta, action) {
   if (name === "iris_app_manage" && governanceEvents.has(action)) {
     return success(governanceReceiptFields(data, action));
   }
-  if (name === "iris_app_ingest_commit") {
+  if (name === "iris_app_ingest_begin") {
+    const { uploadId, offset, chunkBytes, maxChunkBytes, minChunkBytes } = data;
+    data = { uploadId, offset, chunkBytes, maxChunkBytes, minChunkBytes, ...uploadRecoveryFields(data) };
+  } else if (name === "iris_app_ingest_commit") {
     // Also project retained receipts when replayed from session.json.
     const { bytes, blobPath, deduplicated, seenCount, beginConversationId, attachAllowed, reason } = data;
     data = { ...uploadRecoveryFields(data), bytes, blobPath, deduplicated, seenCount,
@@ -526,6 +529,7 @@ function previewDelete(vault, { action, vaultEpoch, paneId, sha256 }, { deleteTo
   const { bytes, width, height } = note.image;
   const data = {
     ok: true, action, sha256, shortId: sha256.slice(0, 8), confirmShortId: sha256.slice(0, 12), bytes, width, height,
+    recordId: recordId(vault, item),
     userTitle: note.userTitle, aiTitle: note.aiTitle, originalNames: note.originalNames, projects: note.projects,
     conversationIds, conversationAliases: conversationIds.map(key => aliases.entries.get(key) ?? null),
     sourceCount: note.sources.length, observationCount: note.observations.length, noteStatus: item.noteStatus,
@@ -556,8 +560,9 @@ function confirmDelete(vault, args, context) {
   if (!checkNode(vault.root, "dir")) throw governanceError("DELETE_CONFLICT");
   if (checkNode(vault.directory(vault.lockPath), "dir")) throw governanceError("DELETE_BUSY");
   let bytes;
-  const receipt = withSelection(vault, context, () => vault.withLock(() => tryThumbLock(vault, () => {
-    const current = resolveConfig({ ...configOptions, adopt: false });
+  const selection = { state, configOptions: { ...configOptions, adopt: false } };
+  const receipt = withSelection(vault, selection, () => vault.withLock(() => tryThumbLock(vault, () => {
+    const current = resolveConfig(selection.configOptions);
     if (current.physicalKey !== key || current.vaultEpoch !== config.vaultEpoch || observe(current) !== state) {
       throw governanceError("VAULT_CHANGED");
     }
@@ -800,7 +805,7 @@ function checkRecords(vault, items) {
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.5", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.6", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";

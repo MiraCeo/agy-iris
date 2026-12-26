@@ -21,6 +21,7 @@ export const MAX_DECODE_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_JPEG_DECODER_BYTES = 1024 ** 3;
 const MAX_PNG_ROWS = 1_000_000;
 const MAX_PNG_CHUNKS = 100_000;
+const MAX_WEBP_CHUNKS = 100_000;
 
 // Old schema-v1 projections do not carry these fields. Never infer decoder
 // eligibility from the extension, or treat an unknown interlace flag as zero.
@@ -82,7 +83,7 @@ function withInputFile(filePath, decode, fn) {
   }
 }
 
-function readExact(fd, offset, length, buffer = Buffer.allocUnsafe(length)) {
+export function readExact(fd, offset, length, buffer = Buffer.allocUnsafe(length)) {
   for (let pos = 0; pos < length;) {
     const n = fs.readSync(fd, buffer, pos, length - pos, offset + pos);
     if (!n) throw new Error("File truncated during read");
@@ -292,9 +293,19 @@ function parseWebp(buf, fileBytes, readAt) {
   if (riffEnd > fileBytes || (riffSize & 1) !== 0) return null;
   // Skip each payload, checking the chunk length and odd-byte padding even
   // when the verifier supplied only the beginning of a large WebP.
-  const range = (pos, n) => pos + n <= buf.length ? buf.subarray(pos, pos + n) : readAt?.(pos, n);
-  for (let pos = 12; pos < riffEnd;) {
-    if (pos + 8 > riffEnd) return null;
+  // Refill at the next needed header or pad byte, not once per tiny chunk.
+  let start = 0, window = buf;
+  function range(pos, n) {
+    if (pos + n > start + window.length) {
+      const length = Math.min(riffEnd - pos, 64 * 1024);
+      window = readAt?.(pos, length);
+      if (window?.length !== length) return null;
+      start = pos;
+    }
+    return window.subarray(pos - start, pos - start + n);
+  }
+  for (let pos = 12, count = 0; pos < riffEnd;) {
+    if (++count > MAX_WEBP_CHUNKS || pos + 8 > riffEnd) return null;
     const header = range(pos, 8);
     if (header?.length !== 8) return null;
     const size = header.readUInt32LE(4);
@@ -405,7 +416,7 @@ function jpegTableBytes(marker, data) {
       if (pos + 16 > data.length) return null;
       let symbols = 0;
       for (let i = 0; i < 16; i++) symbols += data[pos++];
-      if (!symbols || symbols > 256) return null;
+      if (symbols > 256) return null;
       pos += symbols;
       bytes += 16 + symbols;
     }

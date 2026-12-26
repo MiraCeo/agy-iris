@@ -4,7 +4,7 @@ import { createAliasEditor } from "./governance.mjs";
 import { createDesktop } from "./desktop.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 import { scrollState } from "./scroll-state.mjs";
-import { el, icon } from "./ui.mjs";
+import { composing as isComposing, el, icon } from "./ui.mjs";
 
 const root = { kind: "root", name: "资料库" };
 const CURRENT = { kind: "current", name: "当前对话" };
@@ -533,6 +533,10 @@ export function createGallery(options) {
     state.pages = pages(album());
     return load(force);
   }
+  function deferReload(fn) {
+    const ticket = revision;
+    return options.edits?.defer?.(() => { if (ticket === revision) return fn(); });
+  }
   function reset() {
     search.value = "";
     for (const key of filters) get(key).value = "";
@@ -645,7 +649,7 @@ export function createGallery(options) {
     input.oncompositionend = () => { composing = false; edited(null, key === "query"); };
     input.oninput = event => edited(event, key === "query");
     input.onkeydown = event => {
-      if (event.key === "Enter" && !composing && !event.isComposing) return key === "query" ? submit() : refresh();
+      if (event.key === "Enter" && !composing && !isComposing(event)) return key === "query" ? submit() : refresh();
     };
   }
   deep.onchange = () => {
@@ -671,7 +675,7 @@ export function createGallery(options) {
   };
 
   function keyboard(event) {
-    if (paused || event.isComposing || event.defaultPrevented || event.repeat || document.querySelector("dialog[open]")) return;
+    if (paused || isComposing(event) || event.defaultPrevented || event.repeat || document.querySelector("dialog[open]")) return;
     const back = event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft";
     if ((event.key === "Escape" || back) && !get("filters").hidden) {
       event.preventDefault();
@@ -703,7 +707,7 @@ export function createGallery(options) {
     refresh(force) {
       // An upload refreshes live results only. The other scope may own
       // a paused scan too, including its exact unconsumed page and progress.
-      if (!force && state.stopped) return;
+      if (!force && (state.stopped || deferReload(() => this.refresh()))) return;
       return refresh(force, !force && state.alternate?.stopped);
     },
     saveScroll,
@@ -745,6 +749,7 @@ export function createGallery(options) {
       for (const target of [overview, folders.current, ...folders.backStack, ...folders.forwardStack]) {
         rewind(target);
       }
+      if (!keepStopped && deferReload(load)) return;
       return load();
     },
     setAliases(enabled) {
@@ -783,6 +788,7 @@ export function createGallery(options) {
       return visibility();
     },
     destroy() {
+      revision++;
       editor.close();
       dismissPreview();
       scroll.destroy();

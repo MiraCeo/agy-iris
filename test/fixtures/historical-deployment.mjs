@@ -17,12 +17,25 @@ export function release032(t, tmp, vault, options) {
   return historicalInstaller(t, tmp, vault, release032Rev, release032Files, options);
 }
 
+// Only a local source export may skip a release or use the schema-v1 fallback.
+export function hasHistoricalObject(git, object) {
+  const probe = git(["cat-file", "-e", object], "ignore");
+  if (probe.status === 0) return true;
+  if (process.env.CI !== undefined || fs.existsSync(path.join(root, ".git")) ||
+      git(["rev-parse", "--git-dir"], "ignore").status === 0) {
+    throw new Error(`Required historical Git object unavailable: ${object}. Check Git and fetch full history (fetch-depth: 0).`,
+      { cause: probe.error });
+  }
+  return false;
+}
+
 export async function historicalInstaller(t, tmp, vault, rev, extraFiles = [], { skipMissing = true } = {}) {
   const git = (args, stdio) => spawnSync("git", args, {
     cwd: root, windowsHide: true, stdio, env: { ...process.env, GIT_NO_LAZY_FETCH: "1", AGY_IRIS_VAULT: vault },
   });
-  if (git(["cat-file", "-e", rev + ":scripts/deployment.mjs"], "ignore").status !== 0) {
-    if (skipMissing) t.skip("Historical checkout unavailable: " + rev);
+  const object = rev + ":scripts/deployment.mjs";
+  if (!hasHistoricalObject(git, object)) {
+    if (skipMissing) t.skip("Local source export without historical Git object: " + object);
     return;
   }
   const source = path.join(tmp, rev);

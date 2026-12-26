@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createEdits } from "../app/edits.mjs";
@@ -41,18 +42,6 @@ function setup(t, ...notes) {
     document.body.append(tile);
     return { id: sha256, sha256, tile, titleEl, opener, item: { sha256, recordId, userTitle: "stale" } };
   });
-  // The shared fake DOM has a no-op remove(). Model actual detachment so
-  // stale handlers and out-of-order reads cannot hide a leaked overlay.
-  const { body, createElement } = document;
-  t.mock.method(document, "createElement", tag => {
-    const el = createElement(tag);
-    el.remove = () => {
-      for (const node of [body, ...cards.map(c => c.tile)]) {
-        node.children = node.children.filter(child => child !== el);
-      }
-    };
-    return el;
-  });
   const edits = createEdits({
     signal: mount.signal, isEnabled: () => state.enabled,
     notify: label => notices.push(typeof label === "function" ? label() : label),
@@ -70,7 +59,7 @@ function setup(t, ...notes) {
   }
   function tags(items = cards.map(c => c.item)) {
     edits.addTags(items, cards[0].opener);
-    const dialogs = body.children.filter(el => el.tagName === "DIALOG" && el.open);
+    const dialogs = document.body.children.filter(el => el.tagName === "DIALOG" && el.open);
     assert.equal(dialogs.length, 1);
     const [dialog] = dialogs;
     const input = child(dialog, el => el.tagName === "TEXTAREA");
@@ -87,6 +76,11 @@ test("F2 starts from raw detail only, even on an album card, and Escape restores
   card.album = true;
   const input = await rename();
   assert.equal(input.tagName, "INPUT");
+  assert.equal(card.tile.dataset.renaming, "true");
+  assert.equal(input.style.top, undefined);
+  const css = readFileSync(new URL("../app/viewer.css", import.meta.url), "utf8");
+  assert.match(css, /\.tile\[data-renaming\] \.tile-actions\s*\{\s*display:\s*none/);
+  assert.match(css, /\[data-layout=album\] \.tile-rename-input\s*\{[^}]*bottom:\s*3px/);
   assert.ok(card.tile.children.includes(input));
   assert.ok(!card.opener.contains(input));
   assert.equal(input.value, "");
@@ -95,6 +89,7 @@ test("F2 starts from raw detail only, even on an album card, and Escape restores
   type(input, "discard");
   key(input, "Escape");
   assert.equal(document.activeElement, card.opener);
+  assert.equal(card.tile.dataset.renaming, undefined);
   assert.equal(inline(card), undefined);
   assert.equal(edits.isEditing(), false);
   assert.equal(state.suppressed, 0);
@@ -105,8 +100,10 @@ test("F2 starts from raw detail only, even on an album card, and Escape restores
 
 test("IME confirmation never submits; a 160-code-point title commits once on Enter + blur", async t => {
   const original = note(1, { userTitle: "Raw" });
-  const { state, rename, calls, saved, edits } = setup(t, original);
+  const { state, rename, calls, saved, edits, cards: [card] } = setup(t, original);
+  card.titleEl.offsetTop = 76;
   const input = await rename(), value = "🌱".repeat(160);
+  assert.equal(input.style.top, "73px");
   assert.equal(input.value, "Raw");
   type(input, "typing");
   input.oncompositionstart();
@@ -257,18 +254,25 @@ test("conflict refresh failure leaves Enter as a read-only retry before reconfir
   assert.deepEqual(saved, [[fresh]]);
 });
 
-for (const errorReceipt of [false, true]) {
-  test("a failed refresh cannot replay a committed rename; error receipt: " + errorReceipt, async t => {
+for (const [label, receipt, expected] of [
+  ["ordinary receipt", () => committed, /已保存.*刷新失败/],
+  ["index stale", () => ({ ...committed, indexUpdated: false }), /重建索引/],
+  ["pending recovery", () => fail("PENDING_RECOVERY", { noteCommitted: true, pendingRecovery: true }), /重建索引/],
+  ["recovery code", () => fail("VAULT_RECOVERY", { noteCommitted: true }), /重建索引/],
+  ["lock failure before index", () => ({ ...committed, lockReleased: false, indexUpdated: false }), /离线恢复/],
+]) {
+  test("G-P1-03: failed readback never masks a committed rename or permits replay: " + label, async t => {
     const original = note(1);
     const { state, rename, calls, notices, edits } = setup(t, original);
     const input = await rename();
-    if (errorReceipt) state.write = () => fail("PENDING_RECOVERY", { noteCommitted: true, pendingRecovery: true });
+    state.write = receipt;
     state.read = () => fail("PENDING_RECOVERY");
     type(input, "Saved");
     const staleBlur = input.onblur;
     key(input);
     await tick();
-    assert.match(notices.join(" "), /已保存.*刷新失败/);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], expected);
     assert.equal(edits.isEditing(), false);
     staleBlur();
     await tick();
@@ -393,14 +397,16 @@ test("committed errors without a stop flag count once; no-op batches do not refr
   assert.deepEqual(saved, [[]]);
 });
 
-test("missing metadataTruncated is rejected and mid-read batch cancel counts remaining items as not run", async t => {
+test("missing metadataTruncated is rejected", async t => {
   const missing = note(1);
   delete missing.metadataTruncated;
   const { rename, notices, calls } = setup(t, missing);
   await rename();
   assert.equal(calls.length, 1);
   assert.match(notices.at(-1), /无法读取图片详情/);
+});
 
+test("mid-read batch cancel counts remaining items as not run", async t => {
   const n1 = note(1), n2 = note(2), n3 = note(3);
   const ctx = setup(t, n1, n2, n3);
   let abortRead;

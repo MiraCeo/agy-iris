@@ -42,8 +42,9 @@ export function indexFilters(args) {
   }
   const defaults = ["date", "title", "preview"];
   if (args.includeObservations) defaults.push("hit");
+  const facet = value => value === undefined ? undefined : fold(value.trim());
   return {
-    client: args.client?.trim().toLowerCase(), project: args.project?.toLowerCase(), tag: args.tag?.toLowerCase(),
+    client: facet(args.client), project: facet(args.project), tag: facet(args.tag),
     conversationId: args.conversationId?.trim().toLowerCase(), noteStatus: args.noteStatus, tokens,
     since, until, sortBy: args.sortBy ?? "lastSeenAt", includeObservations: args.includeObservations ?? false,
     fields: args.fields ? [...new Set(args.fields)] : defaults,
@@ -92,9 +93,9 @@ export function inConversation(doc, id) {
 export function indexCandidates(index, f, capture = entry => entry) {
   const rows = [];
   for (const it of Object.values(index.items)) {
-    if (f.client && !it.clients.some(c => c.toLowerCase() === f.client)) continue;
-    if (f.project && !it.projects.some(p => p.toLowerCase().includes(f.project))) continue;
-    if (f.tag && !it.tags.some(t => t.toLowerCase() === f.tag)) continue;
+    if (f.client && !it.clients.some(c => fold(c) === f.client)) continue;
+    if (f.project && !it.projects.some(p => fold(p).includes(f.project))) continue;
+    if (f.tag && !it.tags.some(t => fold(t) === f.tag)) continue;
     if (f.noteStatus && it.noteStatus !== f.noteStatus) continue;
     const time = timestamp(it[f.sortBy]);
     if (f.since !== null && (time === null || time < f.since)) continue;

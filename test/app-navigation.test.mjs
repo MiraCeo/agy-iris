@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createViewer } from "../app/viewer.mjs";
@@ -11,7 +12,7 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.5", gen: 1, replyDetail: true,
+    version: "0.4.6", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);
@@ -131,7 +132,46 @@ test("active entries do not stack; direct switches unwind, preserving the Galler
   assert.equal(lists.at(-1).snapshotId, lists[1].snapshotId);
 });
 
-test("Settings → Health → Back retains draft, category, scroll and revision but never directory confirmation", async t => {
+test("FE-P2-09: host revision bumps during a background settings read coalesce into one fresh get", async t => {
+  const { n, server, barriers, change } = await workspace(t);
+  barriers.holdSettings = "get";
+  for (const revision of [10, 11, 12, 10]) {
+    server.settings.revision = revision;
+    change("A", "focus");
+    await tick();
+  }
+  assert.equal(barriers.settings.length, 2);
+  Object.assign(server.settings, { revision: 12, hoverDwellMs: 800 });
+  barriers.releaseSettings();
+  await tick();
+  assert.equal(n["hover-dwell"].value, "800");
+  change("A", "focus");
+  await tick();
+  assert.deepEqual(barriers.settings.map(row => row.action), ["get", "get", "get"]);
+});
+
+test("opening Settings while a stale background get is in flight catches up to observed revision", async t => {
+  const { n, settings, server, barriers, change } = await workspace(t);
+  barriers.holdSettings = "get";
+  server.settings.revision = 10;
+  change("A", "focus");
+  await tick();
+  server.settings.revision = 12;
+  server.settings.hoverDwellMs = 800;
+  change("A", "focus");
+  await tick();
+  const opening = settings();
+  barriers.releaseSettings();
+  await opening;
+  assert.equal(n["hover-dwell"].value, "800");
+  n["settings-nav-display"].onclick();
+  n["hover-dwell"].value = "200";
+  await n["hover-dwell"].onchange();
+  assert.equal(barriers.settings.at(-1).expectedRevision, 12);
+  assert.deepEqual([server.settings.revision, server.settings.hoverDwellMs], [13, 200]);
+});
+
+test("Settings → Health → Back retains the draft and revision; stale updates conflict until reopened", async t => {
   const { n, settings, barriers, server, change, calls } = await workspace(t);
   await settings();
   n["vault-dir"].value = "/draft";
@@ -148,6 +188,7 @@ test("Settings → Health → Back retains draft, category, scroll and revision 
   assert.equal(document.activeElement, find(n.health, "health-maintenance"));
   assert.ok(!calls.includes("iris_app_manage"));
   server.settings.revision++;
+  server.settings.hoverDwellMs = 800;
   change("A", "focus");
   await tick();
   find(n.health, "health-back").onclick();
@@ -164,10 +205,20 @@ test("Settings → Health → Back retains draft, category, scroll and revision 
   n["hover-dwell"].value = "200";
   await n["hover-dwell"].onchange();
   assert.equal(barriers.settings.at(-1).expectedRevision, 9);
+  assert.match(n["settings-status"].textContent, /设置已更改/);
+  assert.equal(n["hover-dwell"].value, "400");
+  assert.deepEqual([server.settings.revision, server.settings.hoverDwellMs], [10, 800]);
   press();
   await settings();
   assert.equal(n["vault-dir"].value, "/fixture");
   assert.equal(barriers.settings.at(-1).action, "get");
+  assert.equal(n["settings-status"].textContent, "");
+  assert.equal(n["hover-dwell"].value, "800");
+  n["settings-nav-display"].onclick();
+  n["hover-dwell"].value = "200";
+  await n["hover-dwell"].onchange();
+  assert.equal(barriers.settings.at(-1).expectedRevision, 10);
+  assert.deepEqual([server.settings.revision, server.settings.hoverDwellMs], [11, 200]);
 });
 
 test("refresh preflight and a rejected clipboard promise cannot reopen Viewer through another page", async t => {
@@ -431,6 +482,36 @@ test("Viewer clears ROI before Back even when the canvas does not own focus", as
   }
   press();
   page(n, "gallery");
+});
+
+test("FE-P2-08: rejected decode releases its Blob and abort listener immediately, even racing close", async t => {
+  const n = dom(t), make = document.createElement, revoked = [];
+  let reject, signal, listeners, count = 0;
+  document.createElement = tag => Object.assign(make(tag), {
+    decode: () => new Promise((_, fail) => { reject = fail; }),
+  });
+  t.mock.method(URL, "createObjectURL", () => "blob:" + ++count);
+  t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
+  const viewer = createViewer({
+    root: n.viewer, call: async () => ({ ...detail, pixelOpsSupported: true }),
+    async loadImage(_, current) {
+      signal = current;
+      listeners = getEventListeners(signal, "abort");
+      return { blob: new Blob(["invalid"]) };
+    },
+  });
+  await viewer.open(detail.sha256);
+  reject(new Error("decode"));
+  await tick();
+  assert.match(find(n.viewer, "viewer-hint").textContent, /预览失败/);
+  assert.deepEqual(getEventListeners(signal, "abort"), listeners);
+  assert.deepEqual(revoked, ["blob:1"]);
+  viewer.close();
+  await viewer.open(detail.sha256);
+  viewer.close();
+  reject(new Error("aborted decode"));
+  await tick();
+  assert.deepEqual(revoked, ["blob:1", "blob:2"]);
 });
 
 test("suspended decode defers initial ROI until a measurable resume; only close releases the Blob", async t => {

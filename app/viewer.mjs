@@ -34,18 +34,27 @@ function button(label, glyph, action, compact = false) {
 async function picture(ctx, args, signal) {
   const { blob, ...meta } = await ctx.loadImage(args, signal);
   signal.throwIfAborted();
-  const url = URL.createObjectURL(blob);
+  let url = URL.createObjectURL(blob);
   const img = node("img", "image");
   img.alt = "";
   img.draggable = false;
-  signal.addEventListener("abort", () => {
+  function release() {
+    if (!url) return;
+    signal.removeEventListener("abort", release);
     img.removeAttribute("src");
     URL.revokeObjectURL(url);
-  }, { once: true });
-  img.src = url;
-  await img.decode();
-  signal.throwIfAborted();
-  return { img, meta };
+    url = null;
+  }
+  signal.addEventListener("abort", release);
+  try {
+    img.src = url;
+    await img.decode();
+    signal.throwIfAborted();
+    return { img, meta };
+  } catch (err) {
+    release();
+    throw err;
+  }
 }
 
 function inspectPixels(ctx, detail, box) {

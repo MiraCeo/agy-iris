@@ -9,19 +9,21 @@ function place(node, x, y) {
 }
 
 // Closest row first, even at the empty end of a partial last row.
-function insertion(parent, x, y, line) {
+function insertion(parent, x, y, line, start, end) {
   let best = Infinity, distance = Infinity, slot, edge, row, height;
   Array.from(parent.children).forEach((card, i) => {
     const { top, bottom, left, right } = bounds(card);
+    if (bottom <= start || top >= end) return;
     const dy = y == null ? 0 : abs(y - (top + bottom) / 2), dx = x - (left + right) / 2;
     if (dy > best || (dy === best && abs(dx) >= distance)) return;
     best = dy;
     distance = abs(dx);
     slot = i + (dx >= 0);
     edge = dx < 0 ? left : right - 3;
-    row = top;
-    height = bottom - top;
+    row = max(top, start);
+    height = min(bottom, end) - row;
   });
+  if (slot == null) return;
   place(line, edge, row);
   line.style.height = height + "px";
   return slot;
@@ -118,20 +120,30 @@ export function createPointer({ gallery, capture, suppressPreview, signal }) {
     }
     function scroll(node, prop, position, start, end) {
       const before = node[prop];
-      const edge = min(max(position, start + 32), end - 32);
+      const margin = min(32, (end - start) / 2);
+      const edge = min(max(position, start + margin), end - margin);
       node[prop] += max(-16, min(16, (position - edge) / 2));
       if (node[prop] !== before) schedule();
     }
     function update(auto) {
       if (!marquee) place(box, x + 12, y + 12);
       if (card) {
-        const { left, top, right, bottom } = bounds(parent);
-        over = x >= left && x <= right && y >= top && y <= bottom;
-        line.hidden = !over;
-        if (over) {
-          if (auto && !grid) scroll(parent, "scrollLeft", x, left, right);
-          slot = insertion(parent, x, grid ? y : null, line);
+        let { left, top, right, bottom } = bounds(parent);
+        if (grid) {
+          // The grid scrolls behind its sticky heading inside the dialog.
+          top = max(top, bounds(grid.previousElementSibling).bottom);
+          bottom = min(bottom, bounds(layer).bottom);
         }
+        over = x >= left && x <= right && y >= top && y <= bottom;
+        if (over) {
+          if (auto) {
+            if (grid) scroll(layer, "scrollTop", y, top, bottom);
+            else scroll(parent, "scrollLeft", x, left, right);
+          }
+          slot = insertion(parent, x, grid ? y : null, line, top, bottom);
+          over = slot != null;
+        }
+        line.hidden = !over;
         return;
       }
       if (auto && (marquee || !fixed)) {

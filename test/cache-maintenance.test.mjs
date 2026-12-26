@@ -257,6 +257,40 @@ test("synchronous thumbnail lock refuses contention and never removes a replacem
   assert.ok(fs.existsSync(lock));
 });
 
+test("thumbnail lock mkdir treats Windows sharing violations as contention and release retries them", t => {
+  const { vault, thumbs } = fixture(t);
+  const lock = path.join(thumbs, ".cache.lock");
+  const { mkdirSync, rmdirSync } = fs;
+  const codes = ["EBUSY", "EPERM", "EACCES"];
+  const busy = t.mock.method(fs, "mkdirSync", (dir, ...args) => {
+    if (dir === lock) throw Object.assign(new Error("busy"), { code: codes.shift() });
+    return mkdirSync(dir, ...args);
+  });
+  for (let i = 0; i < 3; i++) assert.throws(() => tryThumbLock(vault, () => {}), { code: "CACHE_BUSY" });
+  busy.mock.restore();
+  let attempts = 0;
+  t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === lock && !attempts++) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return rmdirSync(dir, ...args);
+  });
+  assert.equal(tryThumbLock(vault, () => "done"), "done");
+  assert.equal(attempts, 2);
+  assert.ok(!fs.existsSync(lock));
+});
+
+test("clearCache distinguishes replaced cache inodes even when their Number representations collide", t => {
+  const { clear, put, crops } = fixture(t);
+  const file = put(crops, crop(1)), lstat = fs.lstatSync;
+  let ino = 2n ** 55n;
+  t.mock.method(fs, "lstatSync", (name, options) => {
+    const stat = lstat(name, options);
+    if (name === file) stat.ino = options?.bigint ? ino++ : Number(ino++);
+    return stat;
+  });
+  assert.deepEqual(clear("crops").crops, { ...empty, skippedUnsafe: 1 });
+  assert.ok(fs.existsSync(file));
+});
+
 const secret = "PRIVATE-CACHE-SENTINEL";
 const region = { x: 1, y: 1, w: 40, h: 8 };
 
@@ -390,6 +424,30 @@ test("clear receipts and cache.clear logs project counters only; override, epoch
   ]);
   const log = fs.readFileSync(path.join(vault.logsDir, "iris.jsonl"), "utf8");
   for (const value of [secret, ".png", ".sha256", vault.root, "target", "ref", "stack"]) assert.ok(!log.includes(value));
+});
+
+test("App clearCache keeps completed counts, flags a stranded thumbnail lock and skips logging", async t => {
+  const { clear, thumbs, pair, vault } = session(t);
+  const png = pair(thumbs, thumb(1));
+  const lock = path.join(thumbs, ".cache.lock"), rmdir = fs.rmdirSync;
+  let attempts = 0;
+  const fault = t.mock.method(fs, "rmdirSync", (dir, ...args) => {
+    if (dir === lock) {
+      attempts++;
+      throw Object.assign(new Error(secret), { code: "EPERM" });
+    }
+    return rmdir(dir, ...args);
+  });
+  const result = await clear("thumbs");
+  fault.mock.restore();
+  assert.ok(attempts > 1 && fs.existsSync(lock));
+  assert.ok(!fs.existsSync(png) && !fs.existsSync(vault.lockPath));
+  assert.deepEqual(result, {
+    ok: true, action: "clearCache", target: "thumbs", partial: true, code: "CACHE_CLEAR_PARTIAL",
+    crops: empty, thumbs: { ...empty, cleared: 1, bytesCleared: 7, failed: 1 },
+    lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+  });
+  assert.deepEqual(readOperations(vault).items, []);
 });
 
 test("clearing crops cancels unjoined speculation; a retained attempt remains cold without retry", async t => {

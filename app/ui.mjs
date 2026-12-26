@@ -1,5 +1,7 @@
 import { bind, setText } from "./i18n.mjs";
 
+export const composing = e => e.isComposing || e.keyCode === 229;
+
 const paths = {
   "arrow-left": "M20 12H4m7-7-7 7 7 7",
   "arrow-right": "M4 12h16m-7-7 7 7-7 7",

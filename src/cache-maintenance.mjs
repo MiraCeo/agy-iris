@@ -4,7 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { bumpGenerationLocked, governanceError } from "./governance.mjs";
-import { checkNode, dirIdentity, InvalidParamsError, InvalidVaultEntryError, sourceFileIdentity } from "./shared.mjs";
+import {
+  checkNode, dirIdentity, InvalidParamsError, InvalidVaultEntryError, retryTransient, sourceFileIdentity, TRANSIENT_FS_CODES,
+} from "./shared.mjs";
 
 export const DEFAULT_MAX_CROPS = 120;
 export const CROP_GRACE_MS = 5000;
@@ -32,7 +34,8 @@ const bucket = () => ({ cleared: 0, bytesCleared: 0, skippedProtected: 0, skippe
 const incomplete = b => b.skippedProtected || b.skippedActive || b.skippedUnsafe || b.failed;
 const unsafe = () => governanceError("CACHE_UNSAFE");
 const isUnsafe = err => err instanceof InvalidVaultEntryError || err.code === "CACHE_UNSAFE";
-const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+const lstat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+const offlineLock = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
 
 // No vault -> scheduler -> vault import cycle. Only a loaded prewarm lane
 // has flights; all such lanes must participate synchronously before unlink.
@@ -48,25 +51,29 @@ export function tryThumbLock(vault, fn) {
     lock = vault.directory(path.join(dir, ".cache.lock"));
     fs.mkdirSync(lock);
   } catch (err) {
-    if (err.code === "EEXIST") throw governanceError("CACHE_BUSY");
+    if (err.code === "EEXIST" || TRANSIENT_FS_CODES.has(err.code)) throw governanceError("CACHE_BUSY");
     if (err instanceof InvalidVaultEntryError) err.code = "CACHE_UNSAFE";
     throw err;
   }
   const owned = dirIdentity(lock);
-  if (!owned) throw unsafe();
+  if (!owned) throw governanceError("CACHE_UNSAFE", offlineLock);
   let result, failure;
   try { result = fn(dir); }
   catch (err) { failure = err; }
   try {
-    if (dirIdentity(vault.directory(lock)) !== owned) throw unsafe();
-    fs.rmdirSync(lock);
+    retryTransient(() => {
+      if (dirIdentity(vault.directory(lock)) !== owned) throw unsafe();
+      fs.rmdirSync(lock);
+    });
   } catch (err) {
     // A failed release must never replace the blob commit fact (or an
     // earlier error that already describes an outstanding delete intent).
-    const status = { lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false };
-    if (failure) failure.details = { ...failure.details, ...status };
-    else if (result?.deleteCommitted) Object.assign(result, status);
-    else throw err;
+    if (failure) failure.details = { ...failure.details, ...offlineLock };
+    else if (result?.deleteCommitted) Object.assign(result, offlineLock);
+    else {
+      err.details = { ...err.details, ...offlineLock };
+      throw err;
+    }
   }
   if (failure) throw failure;
   return result;
@@ -103,7 +110,7 @@ export function inspectDeleteCache(vault, sha256) {
         const file = vault.absPath(path.join(dir, name));
         const stat = lstat(file);
         if (!stat && !names.has(name)) continue;
-        if (!stat?.isFile() || stat.nlink !== 1 || !names.has(name)) reject();
+        if (!stat?.isFile() || stat.nlink !== 1n || !names.has(name)) reject();
         files.push({ file, identity: sourceFileIdentity(file), png: path.join(dir, base) });
       }
     }
@@ -134,6 +141,7 @@ function sweep(vault, dir, pattern, nowMs, active, result) {
   if (!parent) throw unsafe();
   const names = new Set(fs.readdirSync(dir));
   const entries = new Set();
+  const cutoffNs = BigInt(Math.floor(nowMs - CROP_GRACE_MS)) * 1_000_000n;
   for (const name of names) {
     if (dir === vault.thumbsDir && name === ".cache.lock") continue; // our lock
     const base = name.endsWith(".sha256") ? name.slice(0, -7) : name;
@@ -145,7 +153,7 @@ function sweep(vault, dir, pattern, nowMs, active, result) {
     const stat = lstat(file);
     // Match the actual spelling even on a case-insensitive filesystem.
     if (!stat) return;
-    if (!names.has(name) || !stat.isFile() || stat.nlink !== 1) throw unsafe();
+    if (!names.has(name) || !stat.isFile() || stat.nlink !== 1n) throw unsafe();
     return { file, stat };
   }
   for (const base of entries) {
@@ -154,7 +162,7 @@ function sweep(vault, dir, pattern, nowMs, active, result) {
       const png = inspect(base), sidecar = inspect(base + ".sha256");
       if (!png && !sidecar) continue;
       const files = [png, sidecar].filter(Boolean);
-      if (files.some(({ stat }) => nowMs - stat.mtimeMs < CROP_GRACE_MS)) {
+      if (files.some(({ stat }) => stat.mtimeNs > cutoffNs)) {
         result.skippedProtected++;
         continue;
       }
@@ -163,11 +171,11 @@ function sweep(vault, dir, pattern, nowMs, active, result) {
         // unlink, especially after removing a PNG and before its digest.
         if (dirIdentity(vault.directory(dir)) !== parent) throw unsafe();
         const current = lstat(file);
-        if (!current?.isFile() || current.nlink !== 1 || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size ||
-            current.ctimeMs !== stat.ctimeMs || current.mtimeMs !== stat.mtimeMs ||
+        if (!current?.isFile() || current.nlink !== 1n || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size ||
+            current.ctimeNs !== stat.ctimeNs || current.mtimeNs !== stat.mtimeNs ||
             (file === sidecar?.file && lstat(path.join(dir, base)))) throw unsafe();
         fs.unlinkSync(file);
-        result.bytesCleared += stat.size;
+        result.bytesCleared += Number(stat.size);
       }
       result.cleared++;
     } catch (err) {
@@ -191,12 +199,13 @@ export function clearCache(vault, request, { nowMs = Date.now() } = {}) {
   }
   return vault.withLock(() => {
     const crops = bucket(), thumbs = bucket();
-    let started = false, blocked;
+    let started = false, blocked, lockStatus;
     function attempt(result, clear) {
       try { clear(); }
       catch (err) {
         if (isUnsafe(err)) result.skippedUnsafe++;
         else result.failed++;
+        if (err.details?.lockReleased === false) lockStatus = offlineLock;
         blocked ??= isUnsafe(err) ? unsafe() : err;
       }
     }
@@ -215,9 +224,13 @@ export function clearCache(vault, request, { nowMs = Date.now() } = {}) {
     }));
     // Do not turn an already completed bucket into a failed request if
     // the second writer is busy or a later cleanup step fails.
-    if (!started) throw blocked ?? governanceError("CACHE_CLEAR_FAILED");
+    if (!started) {
+      const err = blocked ?? governanceError("CACHE_CLEAR_FAILED");
+      if (lockStatus) err.details = { ...err.details, ...lockStatus };
+      throw err;
+    }
     const partial = !!(incomplete(crops) || incomplete(thumbs));
     return { ok: true, action: "clearCache", target, crops, thumbs, partial,
-      ...(partial && { code: "CACHE_CLEAR_PARTIAL" }) };
+      ...(partial && { code: "CACHE_CLEAR_PARTIAL" }), ...lockStatus };
   }, { createRoot: false });
 }

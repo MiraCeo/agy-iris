@@ -269,6 +269,7 @@ function bindOpen(tile, main, select, open) {
   main.onclick = (event = {}) => {
     if (!select) {
       tile.dataset.selected = "true";
+      main.setAttribute("aria-pressed", "true");
       return;
     }
     handled = select(tile, event);

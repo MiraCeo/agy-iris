@@ -101,12 +101,13 @@
 .grid .tile-badge { left: 7px; }
 .grid .tile-extra { right: 7px; font-size: 11px; font-weight: 550; }
 .grid .tile-meta { gap: 3px; padding: 9px; align-content: start; }
+.grid .tile-title { flex: 1; }
 .grid .folder-thread { display: none; }
 .grid :is(.tile-title,.tile-hit) {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal;
   overflow-wrap: anywhere;
 }
-.tile[data-expanded] .tile-title { display:block; white-space:normal; overflow-wrap:anywhere; }
+.tile[data-expanded] .tile-title { display:block; white-space:normal; overflow-wrap:anywhere; -webkit-line-clamp: unset; }
 .grid .folder .tile-frame { padding: 17px 6px 6px; isolation: isolate; }
 .grid .folder .tile-frame::before,
 .grid .folder .tile-frame::after {
@@ -183,6 +184,7 @@
 .list .tile-frame > .tile-cover { width: 36px; height: 36px; border-radius: 5px; }
 .list .tile-mosaic { width: 40px; height: 40px; gap: 1px; font-size: 7px; }
 .list .tile[data-expanded] { height:auto; min-height:46px; }
+.list .folder[data-expanded] { min-height: 52px; }
 .list .tile-queue { top: calc(50% - 20px); left: 4px; width: 16px; height: 16px; font-size: 10px; }
 .list .tile-regions { top: 50%; left: 4px; font-size: 10px; padding: 0 3px; }
 .list .tile-queue:not([hidden]) ~ .tile-load { left:33px; min-width:18px; padding:0; }
@@ -233,6 +235,7 @@
   .list .folder .tile-meta { grid-template: "name thread metric current" / minmax(0,1fr) minmax(330px,1fr) 130px 60px; }
 }
 
+.selection-summary { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 .selection-bar, .tile-menu {
   z-index:8; background:var(--panel); border:1px solid var(--line); border-radius:9px;
   box-shadow:var(--shadow); padding:5px; font-size:13px;

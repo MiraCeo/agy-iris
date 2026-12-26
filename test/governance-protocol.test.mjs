@@ -6,6 +6,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { APP_TOOLS } from "../src/app-router.mjs";
+import { beginUpload, cleanupUploads } from "../src/app-upload.mjs";
 import { previewVault } from "../src/config.mjs";
 import {
   DeleteTokenStore, GENERATIONS_FILE, GOVERNANCE_CAPABILITIES, bumpGenerationLocked, computeNoteRevision,
@@ -55,6 +56,59 @@ function fixture(t) {
   }
   return { home, vault: new IrisVault(vaultDir), configOptions, session };
 }
+
+test("ingest_begin preserves the upload and offline recovery fields, never config unlock diagnostics", async t => {
+  const { configOptions, session } = fixture(t);
+  const { app } = session();
+  const rmdir = fs.rmdirSync;
+  t.mock.method(fs, "rmdirSync", (dir, ...rest) => {
+    if (dir === configOptions.configPath + ".lock") throw Object.assign(new Error("private lock failure"), { code: "EIO" });
+    return rmdir(dir, ...rest);
+  });
+  const { result } = await app("ingest_begin", { originalName: "one.png", via: "app-drop", bytes: 10 });
+  const { uploadId } = result.structuredContent.data;
+  assert.match(uploadId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(result.structuredContent.data, {
+    uploadId, offset: 0, chunkBytes: 524288, maxChunkBytes: 1048576, minChunkBytes: 65536,
+    lockReleased: false, lockRecovery: "offline-lock-recovery", retryable: false,
+  });
+  assert.ok(!JSON.stringify(result).includes("private lock failure"));
+});
+
+test("upload marker creation failure rolls back its empty candidate without publishing a quota lock", t => {
+  const { vault } = fixture(t);
+  const mkdir = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (dir, ...rest) => {
+    if (path.basename(path.dirname(dir)).startsWith(".upload-")) throw Object.assign(new Error(), { code: "EACCES" });
+    return mkdir(dir, ...rest);
+  });
+  assert.throws(() => beginUpload(vault, { originalName: "one.png", via: "app-drop", bytes: 10 }), { code: "EACCES" });
+  assert.deepEqual(fs.readdirSync(vault.uploadsDir), []);
+});
+
+test("upload scans reclaim only inactive same-process candidates, including interrupted marker creation", t => {
+  const { vault } = fixture(t);
+  vault.directory(vault.uploadsDir, true);
+  for (const marked of [false, true]) {
+    const marker = process.pid + "-" + randomUUID();
+    const dir = path.join(vault.uploadsDir, ".upload-" + marker + ".tmp");
+    fs.mkdirSync(dir);
+    if (marked) fs.mkdirSync(path.join(dir, marker));
+  }
+  const rename = fs.renameSync;
+  let nested = false;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (!nested && path.basename(dest) === ".upload.lock") {
+      nested = true;
+      cleanupUploads(vault);
+      assert.deepEqual(fs.readdirSync(vault.uploadsDir), [path.basename(src)]);
+    }
+    return rename(src, dest);
+  });
+  cleanupUploads(vault);
+  assert.equal(nested, true);
+  assert.deepEqual(fs.readdirSync(vault.uploadsDir), []);
+});
 
 function checkError({ result }, code, details = {}) {
   assert.deepEqual(result, { content: [], isError: true, structuredContent: { ok: false, error: { ...details, code } } });

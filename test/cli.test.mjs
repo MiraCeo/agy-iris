@@ -265,8 +265,40 @@ function commandFixture(t, maxCrops = 120, nodeArgs = []) {
     fs.writeFileSync(ref, PNG.sync.write(new PNG({ width, height: 90 })));
     return ref;
   };
-  return { tmp, vaultDir, spawn, png };
+  return { tmp, vaultDir, spawn, png, env };
 }
+
+test("CLI verify diagnoses configured roots without creating a vault or bypassing config boundaries", t => {
+  const { tmp, vaultDir, env, spawn } = commandFixture(t);
+  delete env.AGY_IRIS_VAULT;
+  const config = env.AGY_IRIS_CONFIG = path.join(tmp, "prefs.json");
+  const doc = { schemaVersion: 1, revision: 1, vaultDir, locale: "auto", hoverDwellMs: 400 };
+  fs.writeFileSync(config, JSON.stringify(doc));
+  function verify(code) {
+    const { status, out, err } = spawn("verify");
+    assert.equal(status, 1);
+    assert.equal(err, "");
+    assert.equal(out.ok, false);
+    assert.equal(out.code, code);
+    assert.ok(out.errors.length);
+  }
+  verify("VAULT_NOT_FOUND");
+  assert.equal(fs.existsSync(vaultDir), false);
+  fs.mkdirSync(vaultDir);
+  fs.writeFileSync(path.join(vaultDir, "notes"), "not a directory");
+  verify("UNSAFE_VAULT_ENTRY");
+  assert.deepEqual(fs.readdirSync(vaultDir), ["notes"]);
+  assert.equal(fs.readFileSync(config, "utf8"), JSON.stringify(doc));
+  assert.equal(fs.existsSync(config + ".lock"), false);
+  const alias = path.join(tmp, "alias");
+  fs.symlinkSync(vaultDir, alias, "junction");
+  fs.writeFileSync(config, JSON.stringify({ ...doc, vaultDir: alias }));
+  assert.equal(spawn("verify").err.code, "VAULT_INVALID");
+  fs.writeFileSync(config, JSON.stringify({ ...doc, vaultDir: tmp }));
+  assert.equal(spawn("verify").err.code, "CONFIG_INVALID");
+  fs.writeFileSync(config, "{");
+  assert.equal(spawn("verify").err.code, "CONFIG_INVALID");
+});
 
 test("CLI rebuild-index removes publication hardlinks only with an explicit --repair-links", t => {
   for (const command of ["verify", "index", "inspect", "overview", "crop", "note", "mcp", "help"]) {

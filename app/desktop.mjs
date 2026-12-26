@@ -1,5 +1,5 @@
-import { msg } from "./i18n.mjs";
-import { el } from "./ui.mjs";
+import { msg, setText } from "./i18n.mjs";
+import { composing, el } from "./ui.mjs";
 import { dismissPreview } from "./hover-preview.mjs";
 
 const modified = e => e.ctrlKey || e.metaKey;
@@ -14,29 +14,36 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
   const canDragToQueue = card => !!(aux && card?.sha256 && selection(card.sha256).canAttach);
   const isBlankMarqueeTarget = target => scrollRoot.contains(target) &&
     !target.closest(".tile,button,.selection-bar,#pages," + editing);
-  const bar = el("div", "selection-bar");
-  scrollRoot.prepend(bar);
-  let selected = new Set(), activeId, anchorId, revision = 0, menu, tap, gesture;
+  const bar = el("div", "selection-bar"), summary = el("span", "selection-summary");
+  summary.setAttribute("aria-live", "polite");
+  scrollRoot.prepend(bar, summary);
+  let selected = new Set(), activeId, anchorId, revision = 0, menu, tap, gesture, signature, countLabel;
   const chosen = () => getCards().filter(card => selected.has(card.id));
   function paint(ids, commit) {
-    for (const { id, tile, sha256 } of cards.values()) {
+    for (const { id, tile, opener } of cards.values()) {
       const data = tile.dataset;
       if (ids.has(id)) data.selected = "true";
       else delete data.selected;
       // Leave committed geometry intact during marquee hit testing.
-      if (commit && sha256) {
+      if (commit) {
+        opener.setAttribute("aria-pressed", String(!!data.selected));
         if (data.selected) data.expanded = "true";
         else delete data.expanded;
       }
     }
   }
   function commit(ids, id, anchor = id) {
+    const before = selected.size;
     selected = new Set(ids);
     tap = null;
     activeId = id;
     anchorId = anchor;
     revision++;
     paint(selected, true);
+    if (before || selected.size) {
+      countLabel = msg("已选 {0} 项 · {1} 张图片", selected.size, images(chosen()).length);
+      setText(summary, countLabel);
+    }
     update();
   }
   const clear = () => commit([]);
@@ -51,7 +58,7 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
       const range = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
       commit(union ? [...selected, ...range] : range, id, anchorId);
     } else {
-      const next = union ? selected : new Set();
+      const next = new Set(union ? selected : []);
       if (!next.delete(id)) next.add(id);
       commit(next, id);
     }
@@ -92,7 +99,10 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
       if (n) actions.push([single ? "移出队列" : "批量移出队列", () => queue(entries, false), " "]);
     }
     if (single && (first ? options.metadata : single.aliasRevision != null)) {
-      actions.push(["重命名", () => first ? edits.rename(first) : aliasEditor.edit(single.item, single.aliasRevision), "F2"]);
+      const ticket = revision;
+      actions.push(["重命名", () => first ? edits.rename(first,
+        () => ticket === revision && selected.has(first.id) && cards.get(first.tile) === first)
+        : aliasEditor.edit(single.item, single.aliasRevision), "F2"]);
     }
     if (first) {
       if (options.metadata) actions.push(["添加标签", () => edits.addTags(items, opener)]);
@@ -105,7 +115,7 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
   function draw(target, actions, count) {
     const version = revision;
     target.replaceChildren();
-    if (count) target.append(el("span", "", msg("已选 {0} 项 · {1} 张图片", selected.size, images(chosen()).length)));
+    if (count) target.append(el("span", "", countLabel));
     for (const [label, run, key] of actions) {
       const button = el("button", "", msg(label));
       if (target !== bar) button.setAttribute("role", "menuitem");
@@ -119,14 +129,20 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     }
   }
   function update() {
-    close();
+    // Delivery ACKs can refresh badges without changing any commands.
+    const actions = commands(chosen());
+    const next = revision + ":" + actions.map(a => a[0]);
+    if (next === signature) return;
+    signature = next;
+    close(true);
     bar.hidden = selected.size < 2;
-    if (!bar.hidden) draw(bar, [...commands(chosen()), ["取消选择", clear]], true);
+    if (!bar.hidden) draw(bar, [...actions, ["取消选择", clear]], true);
     else bar.replaceChildren();
   }
   function close(restore) {
     if (!menu) return;
     const { opener } = menu;
+    menu.resize.disconnect();
     menu.remove();
     menu = null;
     if (restore === true) opener?.focus({ preventScroll: true });
@@ -148,9 +164,14 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     menu.setAttribute("role", "menu");
     draw(menu, actions, card && selected.size > 1);
     document.body.append(menu);
-    const fit = n => Math.max(0, n) + "px";
-    menu.style.left = fit(Math.min(e.clientX, window.innerWidth - menu.offsetWidth));
-    menu.style.top = fit(Math.min(e.clientY, window.innerHeight - menu.offsetHeight));
+    const popup = menu, { clientX, clientY } = e;
+    function clamp() {
+      popup.style.left = Math.max(0, Math.min(clientX, window.innerWidth - popup.offsetWidth)) + "px";
+      popup.style.top = Math.max(0, Math.min(clientY, window.innerHeight - popup.offsetHeight)) + "px";
+    }
+    clamp();
+    menu.resize = new ResizeObserver(clamp); // translated labels can resize the menu
+    menu.resize.observe(menu);
     menu.querySelector("button").focus({ preventScroll: true });
   };
   const outside = e => { if (menu && (e.target === window || !menu.contains(e.target))) close(); };
@@ -159,6 +180,9 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
   document.addEventListener("focusin", outside, { signal });
   window.addEventListener("scroll", outside, { signal, capture: true });
   window.addEventListener("blur", close, { signal });
+  const resized = () => close(true);
+  window.addEventListener("resize", resized, { signal });
+  window.visualViewport?.addEventListener("resize", resized, { signal });
 
   function move(origin, e) {
     const horizontal = /Left|Right/.test(e.key), forward = /Right|Down/.test(e.key);
@@ -181,7 +205,9 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     }
   }
   function keyboard(e) {
-    const { key, target } = e;
+    const { key } = e;
+    const target = e.target === document || e.target === document.body ? document.activeElement ?? document.body : e.target;
+    if (composing(e)) return true;
     if (menu && e.altKey) close();
     if (menu) {
       const buttons = [...menu.querySelectorAll("button")];
@@ -200,6 +226,7 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     } else {
       if (target.closest(editing)) return true;
       if (e.altKey) return;
+      if (target !== document.body && (!scrollRoot.contains(target) || target.closest(".tile-queue"))) return;
       const card = getCardByElement(target) ?? getCards().find(c => c.id === activeId);
       if (modified(e)) {
         if (key.toLowerCase() !== "a") return;
@@ -242,8 +269,10 @@ export function createDesktop(options, cards, scrollRoot, aliasEditor, refresh) 
     },
   };
   return { select, pointer, keyboard, update, close, reset, destroy() {
+    close();
     listeners.abort();
     scrollRoot.onclick = scrollRoot.oncontextmenu = null;
     bar.remove();
+    summary.remove();
   } };
 }

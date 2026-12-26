@@ -96,8 +96,10 @@ test("read-only full-SHA preview includes all sources, observation-only IDs, ali
   assert.equal(lookup.mock.callCount(), 0);
   assert.ok(!fs.existsSync(vault.logsDir) && !fs.existsSync(configOptions.configPath));
   assert.match(p.confirmToken, /^[0-9a-f]{64}$/);
+  assert.match(p.recordId, /^[0-9a-f]{64}$/);
   assert.deepEqual(p, {
     ok: true, action: "previewDelete", sha256, shortId: sha256.slice(0, 8), confirmShortId: sha256.slice(0, 12),
+    recordId: p.recordId,
     bytes, width: 9, height: 11, userTitle: sentinel, aiTitle: "AI-" + sentinel,
     originalNames: [path.basename(file)], projects: [sentinel], conversationIds: ["source-" + sentinel, long, "only-in-overview"],
     conversationAliases: [null, sentinel, null], sourceCount: 2, observationCount: 2, noteStatus: "overview",
@@ -106,7 +108,7 @@ test("read-only full-SHA preview includes all sources, observation-only IDs, ali
   });
   const outcome = await confirm(p, {}, { id: hugeId });
   assert.deepEqual(outcome.data, { ok: true, action: "confirmDelete", sha256, deleteCommitted: true, indexUpdated: true,
-    noteRemoved: true, cacheCleared: true, pendingRecovery: false, retryable: false });
+    noteRemoved: true, cacheCleared: true, pendingRecovery: false, retryable: false, deleteGen: 1 });
   code(await confirm(p), invalid);
   const { items } = readOperations(vault);
   assert.equal(items.length, 2);
@@ -121,6 +123,45 @@ test("read-only full-SHA preview includes all sources, observation-only IDs, ali
   for (const secret of [sentinel, vault.root, p.noteRev, p.confirmToken, sha256, "only-in-overview"]) assert.ok(!log.includes(secret));
 });
 
+test("real batch receipts match record witnesses and expose a peer delete between confirmations", async t => {
+  const { sha256, ingest, call, preview, confirm, manage, configOptions } = fixture(t);
+  const second = ingest(10).sha256, peer = ingest(11).sha256;
+  const check = async () => (await call("consumption", { checkRecords: true,
+    items: [sha256, second, peer].map(sha256 => ({ sha256, region: null })),
+  })).data;
+  const initial = await check();
+  const first = await preview();
+  const next = (await manage({ action: "previewDelete", sha256: second })).data;
+  assert.deepEqual([first.recordId, next.recordId], initial.recordIds.slice(0, 2));
+  const receipt = (await confirm(first)).data;
+  assert.equal(receipt.deleteGen, initial.deleteGen + 1);
+
+  // A separate session has its own pane and token store but shares the durable generation.
+  const options = { configOptions, deleteTokens: new DeleteTokenStore() };
+  const other = { paneId: randomUUID(), vaultEpoch: 1, sha256: peer };
+  const peerCall = async args => (await executeAppTool("iris_app_manage", { ...other, ...args }, options)).structuredContent.data;
+  const { confirmToken, noteRev } = await peerCall({ action: "previewDelete" });
+  assert.equal((await peerCall({ action: "confirmDelete", confirmToken, expectedRev: noteRev })).deleteGen,
+    receipt.deleteGen + 1);
+  const last = (await confirm(next, { sha256: second })).data;
+  assert.equal(last.deleteCommitted, true);
+  assert.equal(last.deleteGen, receipt.deleteGen + 2);
+  const after = await check();
+  assert.equal(after.deleteGen, last.deleteGen);
+  assert.deepEqual(after.recordIds, [null, null, null]);
+});
+
+test("preview and confirmation never adopt an unconfigured Windows legacy vault", async t => {
+  const { vault, configOptions, manage, confirm } = fixture(t);
+  const options = { configOptions: { ...configOptions, vaultDir: undefined, legacyDir: vault.root, platform: "win32" } };
+  const { data } = await manage({ action: "previewDelete" }, options);
+  assert.equal(fs.existsSync(configOptions.configPath), false);
+  const result = await confirm(data, {}, options);
+  assert.equal(result.data?.deleteCommitted, true, JSON.stringify(result.error));
+  assert.equal(fs.existsSync(configOptions.configPath), false);
+  assert.equal(fs.existsSync(configOptions.configPath + ".lock"), false);
+});
+
 test("oversized provenance fails closed without truncating, minting a token or logging", async t => {
   const { vault, notePath, manage } = fixture(t);
   const note = json(notePath);
@@ -133,7 +174,7 @@ test("oversized provenance fails closed without truncating, minting a token or l
   assert.ok(!fs.existsSync(vault.logsDir));
 });
 
-test("the preview wire budget includes noteStatus before issuing a token", async t => {
+test("the preview wire budget includes recordId and noteStatus before issuing a token", async t => {
   const { preview, manage } = fixture(t);
   const data = await preview();
   assert.equal(data.noteStatus, "none");

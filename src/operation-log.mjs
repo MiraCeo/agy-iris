@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { GOVERNANCE_ERROR_CODES } from "./governance.mjs";
-import { checkNode } from "./shared.mjs";
+import { captureParentId, checkNode, dirIdentity, retryTransient } from "./shared.mjs";
 
 export const MAX_LOG_BYTES = 1024 * 1024;
 const MAX_EVENT_BYTES = 1024;
@@ -99,9 +99,9 @@ export function resultDiagnostics(event, result) {
 
 function logFile(vault, name) {
   const file = vault.absPath(path.join(vault.logsDir, name));
-  const stat = checkNode(file);
-  if (stat && (stat.nlink !== 1 || stat.size > MAX_LOG_BYTES)) throw new Error("Unsafe log file");
-  return { file, size: stat?.size ?? 0, inode: stat?.ino };
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1n || stat.size > MAX_LOG_BYTES)) throw new Error("Unsafe log file");
+  return { file, size: Number(stat?.size ?? 0), inode: stat?.ino };
 }
 
 // Only a crash tail needs repair. In the normal case read one byte, not 1 MiB.
@@ -142,12 +142,15 @@ export function recordOperation(vault, event, {
     const dir = vault.directory(vault.logsDir, true);
     const lock = vault.directory(path.join(dir, LOCK));
     fs.mkdirSync(lock); // one try; don't wait behind a writer or steal its lock
+    const owned = captureParentId(lock);
     try {
       const current = logFile(vault, CURRENT), previous = logFile(vault, PREVIOUS);
       const size = repairTail(current.file, current.size);
       const lines = [...deferredVerify, ...deferredPrewarm].filter(row => row.key === vault.physicalKey)
         .sort((a, b) => a.order - b.order).map(row => row.line).join("") + line;
-      if (size + Buffer.byteLength(lines) > MAX_LOG_BYTES) fs.renameSync(current.file, previous.file);
+      if (size + Buffer.byteLength(lines) > MAX_LOG_BYTES) {
+        retryTransient(() => fs.renameSync(current.file, previous.file));
+      }
       fs.appendFileSync(current.file, lines);
       for (const queue of [deferredVerify, deferredPrewarm]) {
         for (let i = queue.length - 1; i >= 0; i--) {
@@ -155,7 +158,10 @@ export function recordOperation(vault, event, {
         }
       }
     } finally {
-      fs.rmdirSync(vault.directory(lock));
+      retryTransient(() => {
+        if (dirIdentity(vault.directory(lock)) !== owned) throw new Error("Log lock changed");
+        fs.rmdirSync(lock);
+      });
     }
   } catch {
     droppedEvents++;
@@ -266,7 +272,8 @@ export function readOperations(vault, { cursor, offset = 0, limit = 100 } = {}) 
     window = { vault: vault.physicalKey, rows, invalid };
   }
   const total = window.rows.length;
-  const items = window.rows.slice(offset, offset + Math.min(200, limit)).map(row => ({ ...row }));
+  const pageSize = Math.max(1, Math.min(200, Math.trunc(limit) || 1));
+  const items = window.rows.slice(offset, offset + pageSize).map(row => ({ ...row }));
   const end = offset + items.length;
   const nextOffset = end < total ? end : null; // compatibility for previous clients
   const nextCursor = nextOffset === null ? null : key + ":" + items.at(-1).id;

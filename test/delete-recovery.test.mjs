@@ -511,7 +511,7 @@ test("stdout failure after a long escaped id: exact bounded receipt, one committ
   await assert.rejects(server, /broken pipe/);
   assert.equal(stillLocked, false);
   assert.deepEqual(received, { content: [], structuredContent: { ok: true, data: {
-    ok: true, action: "confirmDelete", sha256, deleteCommitted: true, indexUpdated: true,
+    ok: true, action: "confirmDelete", sha256, deleteCommitted: true, deleteGen: 1, indexUpdated: true,
     noteRemoved: true, cacheCleared: true, pendingRecovery: false, retryable: false,
   } } });
   assert.equal(readGenerations(vault.root).deleteGen, 1);
@@ -546,6 +546,34 @@ for (const target of ["intent", "index"]) {
     rebuildTwice(state, false);
   });
 }
+
+test("post-rename generation syncDir failure retains persisted deleteGen on the error receipt", async t => {
+  const state = fixture(t);
+  const { vault, intent, sha256 } = state;
+  const sync = IrisVault.prototype.syncDir;
+  let injected = false;
+  const fault = t.mock.method(IrisVault.prototype, "syncDir", function (dir) {
+    if (dir === vault.root && fs.existsSync(path.join(vault.root, ".iris-generations.json"))) {
+      injected = true;
+      throw io();
+    }
+    return sync.call(this, dir);
+  });
+  const result = await state.remove();
+  fault.mock.restore();
+  assert.ok(injected);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "GENERATION_WRITE_FAILED");
+  assert.equal(result.error.deleteCommitted, false);
+  assert.equal(result.error.indexUpdated, true);
+  assert.equal(result.error.dirSyncFailed, true);
+  assert.equal(result.error.pendingRecovery, true);
+  assert.equal(result.error.deleteGen, 1);
+  assert.equal(fs.existsSync(intent), true);
+  assert.equal(Object.hasOwn(json(vault.indexPath).items, sha256), false);
+  assert.equal(readGenerations(vault.root).deleteGen, 1);
+  rebuildTwice(state, false);
+});
 
 test("blob unlink reports EIO after it has taken effect: return the commit fact, recover 010", async t => {
   const state = fixture(t);
