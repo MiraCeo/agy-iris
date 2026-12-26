@@ -175,7 +175,7 @@ test("entrypoints do not leak between clients, resource is exact bundled text or
   ]);
   assert.ok(!session(standard).tools.some(t => t._meta?.[agy]));
   assert.deepEqual(await call("open", {}, "  CaseX  "), {
-    version: "0.5.0", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
+    version: "0.5.1", appProtocol: 1, surfaceHints: ["aux_pane", "global"], conversationId: "CaseX",
     vaultEpoch: 1, settingsRevision: 0, capabilities: { settings: true },
   });
   const [descriptor] = run(rpc(3, "resources/list")).result.resources;
@@ -429,6 +429,21 @@ test("history is opt-in, scoped and projected from the current read-only index w
   assert.deepEqual((await call("consumption", args, "a")).history, []);
   assert.deepEqual((await call("consumption", { ...args, vaultDir: path.join(tmp, "other") }, "A")).history, []);
   assert.equal(fs.readFileSync(vault.indexPath, "utf8"), snapshot);
+});
+
+test("App history returns the latest 64 raw reads before per-image grouping", async t => {
+  const { call, vault, ingest } = setup(t);
+  const earlier = ingest(1).sha256, sha256 = ingest(40).sha256;
+  const record = item => consumption.record(vault.physicalKey, "A", consumption.start(), [item]);
+  record({ sha256 }); // just outside the window
+  record({ sha256: earlier });
+  for (let x = 0; x < 63; x++) record({ sha256, region: { x, y: 0, w: 1, h: 1 } });
+
+  const { history } = await call("consumption", { items: [], includeHistory: true }, "A");
+  assert.equal(history.length, 64);
+  assert.deepEqual(history.slice(0, 63).map(row => row.region.x), Array.from({ length: 63 }, (_, i) => 62 - i));
+  assert.equal(history.at(-1).sha256, earlier);
+  assert.equal(history.at(-1).region, null);
 });
 
 test("App history reflects delivered reads, not a deleted record or a fresh import of identical bytes", async t => {

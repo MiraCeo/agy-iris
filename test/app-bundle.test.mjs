@@ -14,7 +14,7 @@ const assets = new URL("../assets/", import.meta.url);
 const file = new URL("app.html", assets);
 const shipped = fs.readFileSync(file);
 
-test("v0.5.0 App stays within the 474 KiB release regression budget", () => {
+test("v0.5.1 App stays within the 474 KiB release regression budget", () => {
   assert.ok(shipped.length <= 474 * 1024, `App: ${shipped.length} B`);
 });
 

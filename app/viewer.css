@@ -123,7 +123,7 @@
 }
 .viewer-model { min-width: 0; padding-inline: 10px; }
 .viewer-model [aria-expanded=true] svg { transform: rotate(180deg); }
-.viewer-model pre { margin: 4px 0 0; font: 12px/1.4 monospace; max-height: 5.6em; overflow: auto; }
+.viewer-model pre { margin: 4px 0 0; font: 12px/1.4 monospace; max-height: calc(5.6em + 15px); overflow: auto; }
 .viewer-sub, .metadata-ai, .metadata-owner, .metadata-form small, .metadata-status {
   font-size: 12px; color: var(--muted); font-weight: 400;
 }

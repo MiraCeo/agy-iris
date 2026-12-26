@@ -24,7 +24,7 @@ console.log(out);
 // Synthetic MCP host and generated fixtures only. Use the shipped script,
 // CSP, iframe transport, decoders and layout without opening any local file.
 function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true, matrix = false, provenance,
-  historyROI, model, emptyVault, emptyThread }) {
+  historyROI, model, metadataOnly, emptyVault, emptyThread }) {
   const frame = document.createElement("iframe");
   frame.style = "position:fixed;inset:0;width:100%;height:100%;border:none";
   const colors = ["#2b628c", "#267e7a", "#df9852", "#9d685f", "#667ac6"];
@@ -48,9 +48,10 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     width: 640, height: 360, bytes: 6144, lastSeenAt: date, pixelOpsSupported: true,
     noteStatus: ["overview", "verified-1:1", "none"][i % 3],
   }));
-  if (model === "unsupported") Object.assign(images[0], { pixelOpsSupported: false, browserPreviewEligible: true });
-  const history = historyROI ? [historyROI, null].map((region, i) => ({
-    ...images[i], userTitle: images[i].title, region, consumedAt: Date.now() - i * 1000,
+  if (model === "unsupported") Object.assign(images[0], { pixelOpsSupported: false, browserPreviewEligible: !metadataOnly });
+  // Three reads of one original: two distinct selections and a repeat.
+  const history = historyROI ? [historyROI, { ...historyROI, x: 168 }, historyROI].map((region, i) => ({
+    ...images[0], userTitle: images[0].title, region, consumedAt: Date.now() - i * 1000,
   })) : [];
   if (matrix) {
     const local = year => new Date(year, 11, 26, 0, 19, 49).toISOString(), year = new Date().getFullYear();
@@ -105,7 +106,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     }
     if (method === "ui/update-model-context") {
       calls.updateModelContext++;
-      if (historyROI) window.draft = params.content.map(item => item.text);
+      if (historyROI || model) window.draft = params.content;
       if (matrix) window.labels = params.content.map(item => item._meta["com.google.antigravity/ui"].label);
       return reply({});
     }
@@ -125,7 +126,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
         if (a.action === "preview") return ok({ kind: "missing", needsCreate: true, vaultDir: a.vaultDir });
         if (a.action === "get") return ok(settings);
         if (a.action === "update" && a.expectedRevision === settings.revision) {
-          const keys = ["gridSizeGlobal", "gridSizeAux", "showSeconds", "onboardingDismissed"].filter(k => k in a);
+          const keys = ["locale", "hoverDwellMs", "gridSizeGlobal", "gridSizeAux", "showSeconds", "onboardingDismissed"].filter(k => k in a);
           if (keys.length === 1) {
             window.settingsWrites.push(a);
             settings[keys[0]] = a[keys[0]];
@@ -1672,7 +1673,7 @@ async function checkWorkspace(width, height) {
 // Use a fresh host per scenario. Only the synthetic settings object survives
 // reloading the iframe; the App never receives a browser storage backend.
 async function checkRelease(tag, options, check) {
-  const context = await offlineContext(options.model || !options.aux ? 1280 : 360, 900);
+  const context = await offlineContext(options.width ?? (options.model || !options.aux ? 1280 : 360), options.height ?? 900);
   const page = await context.newPage(), errors = [];
   page.on("pageerror", error => errors.push(error.message));
   try {
@@ -1692,39 +1693,70 @@ async function checkRelease(tag, options, check) {
   } finally { await closeOffline(context); }
 }
 
-async function checkHistory(page, f, { historyROI }) {
+async function checkHistory(page, f) {
   const toggle = f.locator(".capture-history-toggle"), rail = f.locator(".capture-history");
   const tabs = f.locator(".capture-heading .switch button"), queued = f.locator(".queue-rail .queue-card");
+  const sent = "本对话已发 (1图·2选区)";
   await toggle.waitFor();
-  assert.equal(await toggle.innerText(), "本对话已发 (2) ▾");
-  assert.equal(await f.locator("#capture[data-queued=false] .capture-drop").evaluate(el => el.offsetHeight), 44);
-  assert.ok(await f.isHidden(".capture-tray") && await f.isVisible(".capture-more"));
-  await noOverflow(f, ["#capture"]);
+  const origin = await toggle.boundingBox();
+  async function empty(open) {
+    assert.equal(await toggle.innerText(), sent + (open ? " ▴" : " ▾"));
+    assert.equal(await toggle.getAttribute("aria-expanded"), String(open));
+    assert.deepEqual(await toggle.boundingBox(), origin);
+    assert.equal(await f.locator("#capture[data-queued=false] .capture-drop").evaluate(el => el.offsetHeight), 44);
+    assert.equal(await rail.isVisible(), open);
+    assert.equal(await f.isVisible(".capture-tray"), open);
+    assert.ok(await f.isVisible(".capture-more") && await f.isHidden(".capture-heading"));
+    assert.equal(await f.getByRole("button", { name: "待发送 (0)" }).count(), 0);
+    await noOverflow(f, ["#capture"]);
+  }
+  await empty(false);
   await toggle.click();
   await rail.locator("img").first().waitFor();
-  assert.deepEqual(await rail.locator(".queue-name").allTextContents(), ["水岸 · 色彩提案 1", "水岸 · 色彩提案 2"]);
-  assert.equal(await rail.locator(".queue-region").innerText(), "ROI");
-  assert.deepEqual(await tabs.allTextContents(), ["待发送 (0)", "本对话已发 (2)"]);
+  await empty(true);
+  assert.deepEqual(await rail.locator(".queue-name").allTextContents(), ["水岸 · 色彩提案 1"]);
+  assert.equal(await rail.locator(".queue-region").innerText(), "2选区");
+  await toggle.click();
+  await empty(false);
+  await toggle.click();
+  await rail.locator(".queue-open").focus();
+  await page.keyboard.press("Escape");
+  await empty(false);
+  assert.ok(await toggle.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Enter");
+  await empty(true);
   assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
-  await rail.getByRole("button", { name: "↺ 再次加入" }).first().click();
+  const add = rail.getByRole("button", { name: "↺ 再次加入" });
+  await add.click();
   await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
-  assert.deepEqual(await tabs.allTextContents(), ["待发送 (1)", "本对话已发 (2)"]);
+  assert.deepEqual(await tabs.allTextContents(), ["待发送 (1)", sent]);
+  assert.ok(await add.evaluate(el => el === document.activeElement));
+  const height = () => f.locator("#capture").evaluate(el => el.offsetHeight);
+  assert.equal(await height(), 216);
   await tabs.first().click();
+  assert.equal(await height(), 216);
   assert.equal(await tabs.first().getAttribute("aria-pressed"), "true");
   assert.ok(await rail.isHidden() && await toggle.isHidden() && await queued.isVisible());
-  assert.equal(await queued.getAttribute("data-sha256"), "1".padStart(64, "0"));
-  assert.equal(await queued.locator(".queue-region").innerText(), "区域 1");
-  const [text] = await page.evaluate(() => window.draft);
-  assert.ok(text.endsWith("iris_crop boxes=" + JSON.stringify([historyROI])));
+  const sha = "1".padStart(64, "0");
+  assert.equal(await queued.getAttribute("data-sha256"), sha);
+  assert.equal(await queued.locator(".queue-region").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.draft.map(item => item.text)), [
+    '[agy-iris] Original image 640×360.\nref=' + sha + '\nUse iris_inspect; use layout:"pages" for full reading.',
+  ]);
   await tabs.last().click();
   assert.equal(await tabs.last().getAttribute("aria-pressed"), "true");
   assert.ok(await rail.isVisible() && await queued.isHidden());
+  assert.equal(await height(), 216);
   await tabs.first().click();
   assert.ok(await queued.isVisible());
   assert.equal(await page.evaluate(() => window.calls.updateModelContext), 1, "switching tabs must not resend");
+  await queued.locator(".queue-remove").click();
+  await toggle.waitFor();
+  await empty(false);
+  assert.ok(await toggle.evaluate(el => el === document.activeElement));
 }
 
-async function checkModel(page, f, { model }) {
+async function openModel(f) {
   const tile = f.locator("#images .tile:not(.folder)").first();
   await tile.hover();
   await tile.getByRole("button", { name: "查看详情", exact: true }).click();
@@ -1732,6 +1764,22 @@ async function checkModel(page, f, { model }) {
   const button = name => f.getByRole("button", { name, exact: true });
   const toggle = button("模型视角"), strip = f.locator(".viewer-model"), prompt = strip.locator("pre");
   const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await stage.waitFor();
+  return { stage, image, button, toggle, strip, prompt, paint };
+}
+
+async function checkModel(page, f, { model, metadataOnly }) {
+  const { stage, image, button, toggle, strip, prompt, paint } = await openModel(f);
+  if (metadataOnly) {
+    assert.match(await stage.locator(".viewer-hint").innerText(), /超出预览范围/);
+    assert.ok(await f.isVisible(".viewer-card") && await f.isHidden(".viewer-marks"));
+    await toggle.click();
+    await prompt.waitFor();
+    assert.match(await strip.innerText(), /仅提供路径与元数据/);
+    assert.ok(await image.isHidden() && await f.isHidden(".viewer-marks"));
+    assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
+    return;
+  }
   await image.waitFor();
   const original = await image.getAttribute("src");
   assert.ok(await strip.isHidden());
@@ -1805,17 +1853,97 @@ async function checkModel(page, f, { model }) {
   assert.equal(await page.evaluate(() => window.calls.updateModelContext), 0);
 }
 
+async function checkModelLayout(page, f) {
+  const { stage, image, button, toggle, strip, prompt, paint } = await openModel(f);
+  const collapse = button("展开或收起提示文本"), outline = f.locator(".viewer-outline");
+  await image.waitFor();
+  await button("100%").click();
+  await button("框选").click();
+  await paint();
+  // At 100% the bitmap extends past the stage. Draw a selection near
+  // the bottom that the new header alone would otherwise fully clip.
+  const before = await stage.boundingBox();
+  const x = before.x + before.width / 2, y = before.y + before.height;
+  await page.mouse.move(x + 70, y - 24);
+  await page.mouse.down();
+  await page.mouse.move(x + 110, y - 6, { steps: 3 });
+  await page.mouse.up();
+  await outline.waitFor();
+  const original = await outline.boundingBox(), status = await f.innerText(".viewer-status");
+  await toggle.click();
+  await strip.waitFor();
+  await paint();
+  assert.ok(await prompt.isHidden());
+  assert.equal(await collapse.getAttribute("aria-expanded"), "false");
+  const area = await stage.boundingBox(), moved = await outline.boundingBox();
+  assert.ok(original.y >= area.y + area.height, "fixture must force the selection out of view");
+  assert.ok(Math.abs(moved.x + moved.width / 2 - area.x - area.width / 2) <= 1 &&
+    Math.abs(moved.y + moved.height / 2 - area.y - area.height / 2) <= 1, "selection was not centered");
+  assert.equal(await f.innerText(".viewer-reading"), "100%");
+  assert.equal(await f.innerText(".viewer-status"), status);
+  await collapse.click();
+  await prompt.waitFor();
+  assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+  async function attach(n) {
+    const preview = await prompt.textContent();
+    assert.match(preview, /iris_crop boxes=/);
+    assert.doesNotMatch(preview, /区域\d/);
+    await button("加入选区").click();
+    await page.waitForFunction(n => window.draft?.length === n, n);
+    await f.waitForSelector(".capture-state[data-status=attached]", { state: "attached" });
+    const item = await page.evaluate(() => window.draft.at(-1));
+    const label = item._meta["com.google.antigravity/ui"].label;
+    assert.ok(label.endsWith("区域" + n));
+    assert.equal(preview.slice(preview.indexOf("\n") + 1), item.text);
+    assert.equal(await prompt.textContent(), label + "\n" + item.text);
+  }
+  await attach(1);
+  await page.setViewportSize({ width: 360, height: 800 });
+  await paint();
+  // Horizontal scroll is necessary for the SHA, but all four lines
+  // must fit above the scrollbar. Content changes and reopening reset it.
+  async function scrollPrompt() {
+    assert.equal(await prompt.evaluate(el => el.scrollHeight - el.clientHeight), 0);
+    assert.ok(await prompt.evaluate(el => (el.scrollLeft = 80, el.scrollLeft > 0)));
+  }
+  await scrollPrompt();
+  await collapse.click();
+  await collapse.click();
+  assert.equal(await prompt.evaluate(el => el.scrollLeft), 0);
+  await scrollPrompt();
+  await f.locator(".viewer-card").first().click();
+  assert.equal(await prompt.evaluate(el => el.scrollLeft), 0);
+  assert.ok((await prompt.textContent()).endsWith('iris_crop boxes=[{"x":80,"y":40,"w":120,"h":60}]'));
+  await attach(2);
+  await button("返回图库").click();
+  await f.waitForSelector(".queue-rail .queue-region");
+  assert.deepEqual(await f.locator(".queue-rail .queue-region").allTextContents(), ["区域 1", "区域 2"]);
+  assert.equal(await page.evaluate(() => window.calls.updateModelContext), 2);
+}
+
 async function checkGuide(page, f, { aux, emptyVault, emptyThread }) {
   const dialog = f.locator("#onboarding-dialog[open]");
+  const start = dialog.getByRole("button", { name: "开始使用" });
+  const close = dialog.getByRole("button", { name: "关闭" });
+  async function checkTrap() {
+    await dialog.waitFor();
+    assert.equal(await dialog.locator("li").count(), 3);
+    assert.equal(await dialog.locator("li").nth(1).innerText(),
+      "在辅栏中点卡片左上角加入整图，或在详情中框选局部，按 1:1 发给模型。");
+    assert.ok(await start.evaluate(el => el === document.activeElement));
+    for (const key of ["Tab", "Shift+Tab"]) for (const target of [close, start]) {
+      await page.keyboard.press(key);
+      assert.ok(await target.evaluate(el => el === document.activeElement), key + " escaped the guide");
+    }
+  }
   assert.equal(await page.evaluate(() => window.savedSettings.onboardingDismissed), false);
   if (emptyVault || emptyThread) {
     // An empty thread is not proof of an empty vault.
     await page.waitForFunction(() => window.lastList.scope === "all" && window.lastList.limit === 1);
   }
   if (emptyVault) {
-    await dialog.waitFor();
-    assert.equal(await dialog.locator("li").count(), 3);
-    await dialog.getByRole("button", { name: "开始使用" }).click();
+    await checkTrap();
+    await start.click();
     await page.waitForFunction(() => window.savedSettings.onboardingDismissed === true);
     assert.deepEqual(await page.evaluate(() => window.settingsWrites), [
       { action: "update", expectedRevision: 1, onboardingDismissed: true, vaultEpoch: 1 },
@@ -1833,12 +1961,37 @@ async function checkGuide(page, f, { aux, emptyVault, emptyThread }) {
   await f.click("#settings-toggle");
   if (!aux) await f.click("#settings-nav-display");
   await f.getByRole("button", { name: "重新查看使用引导" }).click();
-  await dialog.waitFor();
+  await checkTrap();
   assert.equal(await dialog.locator("h2").innerText(), "欢迎使用 IRIS Vault");
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
   assert.ok(await f.isVisible("#settings"));
   assert.equal(await page.evaluate(() => window.settingsWrites.length), emptyVault ? 1 : 0);
+  if (!aux) {
+    for (const [id, value] of [["hover-dwell", "200"], ["grid-size-global", "large"], ["grid-size-aux", "small"],
+      ["show-seconds", "false"], ["locale", "en"]]) {
+      const control = f.locator("#" + id);
+      await control.focus();
+      await control.selectOption(value);
+      await f.waitForSelector("#" + id + ":enabled");
+      assert.equal(await control.inputValue(), value);
+      assert.ok(await control.evaluate(el => el === document.activeElement), id + " lost focus during save");
+    }
+    assert.equal(await page.evaluate(() => window.settingsWrites.length), 5);
+    await f.click("#replay-guide");
+    assert.match(await dialog.locator("li").nth(1).innerText(), /^In the side panel,/);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+  }
+}
+
+async function checkHealthLogs(page, f) {
+  await f.click("#health-toggle");
+  await f.waitForSelector(".health-more:enabled");
+  assert.equal(await f.innerText(".health-history h3"), "Activity log");
+  assert.equal(await f.locator(".health-scroll tbody tr").count(), 100);
+  await noOverflow(f, ["#health", ".health-history", ".health-scroll"]);
+  assert.equal(await f.locator(".health-scroll").evaluate(el => el.scrollWidth - el.clientWidth), 0);
 }
 
 try {
@@ -1846,9 +1999,12 @@ try {
   for (const model of ["direct", "single", "fold", "unsupported"]) {
     await checkRelease("2A-" + model, { aux: true, model }, checkModel);
   }
+  await checkRelease("2A-metadata", { aux: true, model: "unsupported", metadataOnly: true }, checkModel);
+  await checkRelease("2A-layout", { aux: true, model: "direct", height: 560 }, checkModelLayout);
   await checkRelease("3A-empty", { aux: true, emptyVault: true }, checkGuide);
   await checkRelease("3A-nonempty", { aux: false }, checkGuide);
   await checkRelease("3A-empty-thread", { aux: true, emptyThread: true }, checkGuide);
+  await checkRelease("3A-health", { aux: false, locale: "en-US", width: 900, height: 800 }, checkHealthLogs);
   for (const aux of [true, false]) await checkDesktop(aux);
   for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
     for (const aux of [true, false]) await check(w, h, aux);

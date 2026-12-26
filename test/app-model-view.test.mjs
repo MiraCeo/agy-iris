@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import { dom, image } from "./app-fixture.mjs";
+import { dom, fire, image, mountApp, openCard } from "./app-fixture.mjs";
 import { readImage } from "../app/bridge.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { makePill } from "../app/pills.mjs";
@@ -31,7 +31,7 @@ test("Model tier: only an empty final model response skips Blob creation; normal
   await assert.rejects(readImage(() => ({ ...part, totalBytes: 20 * 1024 ** 2 + 1 }), request), /分片信息无效/);
 });
 
-async function setup(t, strategy, loadModel, decode = async () => {}) {
+async function setup(t, strategy, loadModel, decode = async () => {}, previewSize = size) {
   const { viewer: root } = dom(t);
   const make = document.createElement, calls = [], copied = [], added = [], revoked = [], urls = [];
   document.createElement = tag => Object.assign(make(tag), { clientWidth: 400, decode });
@@ -43,13 +43,15 @@ async function setup(t, strategy, loadModel, decode = async () => {}) {
     userTitle: "长".repeat(70), pixelOpsSupported: !native, browserPreviewEligible: native, sources: [],
     observations: [other, "full"].map(region => ({ region, text: "verified", level: "overview" })), obsTotal: 2,
   };
+  const queued = rendered ? makePill(detail, roi, 4) : null;
   const viewer = createViewer({
     root, aux: true, call: async () => detail, selection: () => ({ canAttach: true }),
+    queued: key => queued?.key === key ? queued : null,
     copyPath: (...args) => copied.push(args), attach: (...args) => added.push(args), notify: assert.fail,
     loadImage: async ({ sha256, tier }, signal) => {
       assert.equal(sha256, detail.sha256);
       calls.push(tier);
-      if (tier !== "model") return { blob: new Blob(["source"]), renderedSize: size, scale, exifOrientation: rendered ? 6 : 1 };
+      if (tier !== "model") return { blob: new Blob(["source"]), renderedSize: previewSize, scale, exifOrientation: rendered ? 6 : 1 };
       if (loadModel) return loadModel(signal);
       const renderedSize = rendered ? { width: 940, height: 310 } : size;
       return { blob: rendered ? new Blob(["view"]) : null, renderedSize, scale: { p: 1, q: 3 },
@@ -99,7 +101,7 @@ for (const strategy of ["fold", "single"]) test("Model View: " + strategy + " us
   stage.onpointerup({ ...p, clientX: 100, clientY: 100 });
   const moved = preview.style.transform;
   assert.notEqual(moved, oneToOne);
-  const pill = makePill(detail, roi);
+  const pill = makePill(detail, roi, 4);
   assert.equal(prompt.textContent, pill.label + "\n" + pill.text);
   assert.equal(Array.from(pill.label).length, 60);
   await btn("复制文本").click();
@@ -123,10 +125,26 @@ for (const strategy of ["fold", "single"]) test("Model View: " + strategy + " us
   assert.ok(viewer.clearRegion());
   const [region, full] = root.querySelectorAll(".viewer-card");
   assert.ok(prompt.textContent.endsWith(makePill(detail).text));
+  window.innerWidth = 360;
+  strip.rect = { top: -200, bottom: -40 };
+  prompt.scrollLeft = 120;
+  prompt.scrollTop = 15;
   region.click();
+  assert.deepEqual([prompt.scrollLeft, prompt.scrollTop], [0, 0]);
+  assert.deepEqual(strip.scrolled, { block: "nearest" });
   assert.ok(prompt.textContent.endsWith(makePill(detail, other).text));
+  strip.rect = { top: 24, bottom: 184 };
+  strip.scrolled = false;
+  prompt.scrollLeft = 45;
   full.click();
+  assert.equal(prompt.scrollLeft, 0);
+  assert.equal(strip.scrolled, false);
   assert.ok(prompt.textContent.endsWith(makePill(detail).text));
+  collapse.click();
+  region.click();
+  prompt.scrollLeft = 70; // Edge retains the hidden pre's offset until it has a layout box again.
+  collapse.click();
+  assert.equal(prompt.scrollLeft, 0);
   assert.deepEqual(calls, ["preview", "model"]);
   assert.deepEqual(revoked, []);
   viewer.close();
@@ -158,6 +176,80 @@ for (const strategy of ["direct", "unsupported"]) test("Model View: " + strategy
   assert.equal(calls.filter(tier => tier === "model").length, 1);
 });
 
+test("Model View: short screens collapse the prompt and keep a clipped direct ROI visible at the same zoom", async t => {
+  const { stage, strip, prompt, toggle, btn, get } = await setup(t, "direct");
+  window.innerHeight = 560;
+  Object.defineProperty(stage, "clientHeight", { get: () => strip.hidden ? 400 : prompt.hidden ? 300 : 120 });
+  btn("100%").click();
+  fire(stage, "pointerdown", { button: 0, pointerId: 1, shiftKey: true, clientX: 310, clientY: 320 });
+  fire(stage, "pointerup", { pointerId: 1, clientX: 360, clientY: 360 });
+  const outline = get(".viewer-outline");
+  assert.equal(outline.style.transform, "translate(310px,320px)");
+  await toggle.click();
+  const collapse = btn("展开或收起提示文本");
+  assert.ok(prompt.hidden && !strip.hidden);
+  assert.equal(collapse.getAttribute("aria-expanded"), "false");
+  assert.equal(outline.style.transform, "translate(175px,130px)");
+  collapse.click();
+  assert.equal(prompt.hidden, false);
+  assert.equal(collapse.getAttribute("aria-expanded"), "true");
+  assert.equal(outline.style.transform, "translate(175px,40px)");
+  assert.equal(outline.style.width, "50px");
+  collapse.click();
+  await toggle.click();
+  assert.equal(outline.style.transform, "translate(175px,40px)", "a visible ROI must not jump");
+  stage.clientWidth = 170;
+  await toggle.click();
+  assert.equal(outline.style.transform, "translate(60px,130px)");
+});
+
+test("Model View: a tight stage collapses the prompt even on a taller screen", async t => {
+  const { stage, toggle, prompt } = await setup(t, "direct");
+  stage.clientHeight = 112;
+  await toggle.click();
+  assert.ok(prompt.hidden);
+});
+
+test("Model View: new regions do not claim a draft number; attached labels and text match the host", async t => {
+  const ok = data => ({ content: [], structuredContent: { ok: true, data } });
+  const detail = { ...image, image: { ...image, ...size }, sources: [], pixelOpsSupported: true,
+    observations: [{ region: other, text: "sample", level: "overview" }], obsTotal: 1 };
+  const { n, updates } = await mountApp(t, { aux: true, server: {
+    replyDetail: true, replyImage: true,
+    reply({ name, arguments: args }, result) {
+      if (name === "iris_app_detail") return ok(detail);
+      if (name === "iris_app_image") return ok({ ...args, mimeType: "image/png", eof: true, renderedSize: size, scale,
+        ...(args.tier === "model" ? { base64: "", totalBytes: 0, modelView: { strategy: "direct" } }
+          : { base64: "AA==", totalBytes: 1, bytes: 1, nextOffset: 1 }) });
+      return result;
+    },
+  } });
+  const make = document.createElement;
+  document.createElement = tag => Object.assign(make(tag), { clientWidth: 400, decode: async () => {} });
+  await n.overview.onclick();
+  await openCard(n.images.querySelector(".tile-open"));
+  await tick();
+  const stage = n.viewer.querySelector(".viewer-stage"), prompt = n.viewer.querySelector("pre");
+  const click = title => n.viewer.querySelectorAll("button").find(b => b.title === title).click();
+  await click("模型视角");
+  fire(stage, "pointerdown", { button: 0, pointerId: 1, shiftKey: true, clientX: 150, clientY: 170 });
+  fire(stage, "pointerup", { pointerId: 1, clientX: 240, clientY: 210 });
+  async function attach(number) {
+    const preview = prompt.textContent;
+    assert.doesNotMatch(preview, /区域\d/);
+    await click("加入选区");
+    const sent = updates.at(-1).params.content.at(-1);
+    const label = sent._meta["com.google.antigravity/ui"].label;
+    assert.ok(label.endsWith("区域" + number));
+    assert.equal(preview.slice(preview.indexOf("\n") + 1), sent.text);
+    assert.equal(prompt.textContent, label + "\n" + sent.text);
+  }
+  await attach(1);
+  await click("取消选区");
+  n.viewer.querySelector(".viewer-card").click();
+  await attach(2);
+});
+
 test("Model View: no duplicate fetch or stale Blob if closed while loading", async t => {
   let finish, signal;
   const { calls, viewer, toggle, urls, revoked } = await setup(t, "single", current => {
@@ -179,5 +271,72 @@ test("Model View: native decode failure leaves the hint and metadata route avail
   const { get, toggle, badges } = await setup(t, "unsupported", null, async () => { throw new Error("bad bitmap"); });
   await toggle.click();
   assert.match(get(".viewer-hint").textContent, /预览失败/);
+  assert.ok(get(".viewer-marks").hidden);
   assert.equal(badges()[0], "不支持像素裁切 · 仅提供路径与元数据");
+});
+
+test("Model View: a zero-size or metadata-only preview never shows orphan observation badges", async t => {
+  const { viewer, detail, get, toggle } = await setup(t, "unsupported", null, undefined, { width: 0, height: 0 });
+  assert.ok(get(".viewer-marks").hidden);
+  await toggle.click();
+  assert.ok(get(".viewer-marks").hidden);
+  detail.browserPreviewEligible = false;
+  await viewer.open(detail.sha256);
+  assert.ok(!get(".viewer-image") && get(".viewer-card"));
+  assert.ok(get(".viewer-marks").hidden);
+});
+
+test("Onboarding: Tab and Shift+Tab wrap within the dialog without intercepting Escape", async t => {
+  const { n } = await mountApp(t, { server: { settings: {
+    revision: 1, vaultEpoch: 1, vaultDir: "fixture", locale: "zh", hoverDwellMs: 400,
+  } } });
+  await n["settings-toggle"].click();
+  n["settings-nav-display"].click();
+  n["replay-guide"].click();
+  const guide = document.querySelector("#onboarding-dialog");
+  const [close, start] = guide.querySelectorAll("button");
+  start.focus();
+  for (const shiftKey of [false, true]) for (const button of [close, start]) {
+    assert.ok(fire(document.activeElement, "keydown", { key: "Tab", shiftKey }).defaultPrevented);
+    assert.equal(document.activeElement, button);
+  }
+  close.hidden = true;
+  assert.ok(fire(start, "keydown", { key: "Tab" }).defaultPrevented);
+  assert.equal(document.activeElement, start);
+  assert.equal(fire(start, "keydown", { key: "Escape" }).defaultPrevented, false);
+  start.click();
+  assert.equal(guide.open, false);
+});
+
+test("Model View: queued region prompt header adopts refreshed userTitle instead of stale draft copy", async t => {
+  const { viewer: root } = dom(t);
+  const make = document.createElement;
+  document.createElement = tag => Object.assign(make(tag), { clientWidth: 400, decode: async () => {} });
+  t.mock.method(URL, "createObjectURL", () => "blob:1");
+  t.mock.method(URL, "revokeObjectURL", () => {});
+  const detail = {
+    ...image, image: { ...image, ...size, format: "png" }, userTitle: "Old Title",
+    pixelOpsSupported: true, browserPreviewEligible: false, sources: [], observations: [], obsTotal: 0,
+  };
+  // Draft stays frozen on the pre-save title (simulating updateDetail running before capture.refreshTitle).
+  const staleDraft = makePill(detail, roi, 2);
+  const viewer = createViewer({
+    root, aux: true, call: async () => ({ ...detail }), selection: () => ({ canAttach: true }),
+    queued: key => (staleDraft.key === key ? { ...staleDraft } : null),
+    copyPath() {}, attach() {}, notify: assert.fail,
+    loadImage: async ({ tier }) => tier === "model"
+      ? { blob: null, renderedSize: size, scale, modelView: { strategy: "direct", renderedSize: size, strips: 1, cached: false, pixelExact: true } }
+      : { blob: new Blob(["x"]), renderedSize: size, scale, exifOrientation: 1 },
+  });
+  t.after(() => viewer.close());
+  await viewer.open(detail.sha256, roi);
+  await tick();
+  const btn = title => root.querySelectorAll("button").find(b => b.title === title);
+  await btn("模型视角").click();
+  assert.match(root.querySelector("pre").textContent, /^▣ Old Title · 区域2\n/);
+  detail.userTitle = "New Title";
+  await viewer.open(detail.sha256, roi);
+  await tick();
+  await btn("模型视角").click();
+  assert.match(root.querySelector("pre").textContent, /^▣ New Title · 区域2\n/);
 });

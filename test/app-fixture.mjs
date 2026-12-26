@@ -176,7 +176,7 @@ function dom(t, visible = () => false, overrides = {}) {
   function Option(_, value) { return Object.assign(element("option"), { value }); }
   const globals = { window: win, document: doc, ResizeObserver: Observer, Option,
     IntersectionObserver: Intersections, requestAnimationFrame: fn => fn(), cancelAnimationFrame() {},
-    IRIS_APP_VERSION: "0.5.0", ...overrides };
+    IRIS_APP_VERSION: "0.5.1", ...overrides };
   for (const [key, value] of Object.entries(globals)) {
     const old = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });

@@ -247,23 +247,18 @@ export function createSettings({
     if (change.disabled) return;
     return update({ vaultDir: checked.vaultDir, ...(checked.needsCreate && { createIfMissing: true }) });
   };
-  locale.onchange = () => {
-    if (!visible || locale.disabled) return;
-    pref = locale.value;
-    applyLanguage();
-    return update({ locale: pref });
-  };
-  dwell.onchange = () => {
-    if (!visible || dwell.disabled) return;
-    const hoverDwellMs = Number(dwell.value);
-    setHoverDwellMs(hoverDwellMs);
-    return update({ hoverDwellMs });
-  };
-  function changeDisplay(control, patch) {
+  async function changeDisplay(control, patch) {
     if (!visible || control.disabled) return;
-    applyDisplay({ ...saved, ...patch });
-    return update(patch);
+    const focused = document.activeElement === control;
+    preferences({ ...saved, ...patch });
+    await update(patch);
+    const current = document.activeElement;
+    if (focused && visible && !disposed && !control.disabled && (!current || current === document.body)) {
+      control.focus({ preventScroll: true });
+    }
   }
+  locale.onchange = () => changeDisplay(locale, { locale: locale.value });
+  dwell.onchange = () => changeDisplay(dwell, { hoverDwellMs: Number(dwell.value) });
   globalSize.onchange = () => changeDisplay(globalSize, { gridSizeGlobal: globalSize.value });
   auxSize.onchange = () => changeDisplay(auxSize, { gridSizeAux: auxSize.value });
   seconds.onchange = () => changeDisplay(seconds, { showSeconds: seconds.value === "true" });

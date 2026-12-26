@@ -3,7 +3,7 @@ import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect }
 import { createMetadataPanel } from "./governance.mjs";
 import { createDeleteControl } from "./delete.mjs";
 import { imageTitle } from "./gallery.mjs";
-import { formatPillLabel, makePill } from "./pills.mjs";
+import { formatPillLabel, formatQueueName, makePill } from "./pills.mjs";
 import { el, icon } from "./ui.mjs";
 
 const node = (tag, cls, text) => {
@@ -36,6 +36,7 @@ async function picture(ctx, args, signal) {
   const { blob, ...meta } = await ctx.loadImage(args, signal);
   signal.throwIfAborted();
   if (blob === null && args.tier === "model") return { meta };
+  if (meta.renderedSize?.width === 0 || meta.renderedSize?.height === 0) throw new Error();
   let url = URL.createObjectURL(blob);
   const img = node("img", "image");
   img.alt = "";
@@ -209,7 +210,6 @@ function workspace(ctx, detail, target, initialRegion) {
   const marks = button("观察框", "layers", () => {
     showMarks = !showMarks;
     marks.setAttribute("aria-pressed", String(showMarks));
-    overlays.hidden = !showMarks;
     draw();
   });
   marks.setAttribute("aria-pressed", "true");
@@ -226,11 +226,16 @@ function workspace(ctx, detail, target, initialRegion) {
   const strip = div("model"), header = div("anchors"), prompt = node("pre");
   strip.hidden = true;
   strip.append(header, prompt);
+  function resetScroll() { prompt.scrollTop = prompt.scrollLeft = 0; }
+  function setCollapsed(hidden) {
+    prompt.hidden = hidden;
+    collapse.setAttribute("aria-expanded", String(!hidden));
+    if (!hidden) resetScroll();
+  }
   const collapse = button("展开或收起提示文本", "chevron-down", () => {
-    prompt.hidden = !prompt.hidden;
-    collapse.setAttribute("aria-expanded", String(!prompt.hidden));
+    setCollapsed(!prompt.hidden);
+    layout();
   }, true);
-  collapse.setAttribute("aria-expanded", "true");
   let model, original, promptDetail, promptRegion, pill;
   const activeRegion = () => roi || (selected && selected.region !== full ? selected.region : null);
   function syncPrompt() {
@@ -239,7 +244,10 @@ function workspace(ctx, detail, target, initialRegion) {
     pill = makePill(detail, region);
     promptDetail = detail;
     promptRegion = region;
-    setText(prompt, () => formatPillLabel(pill) + "\n" + pill.text);
+    // Only the draft knows a region's number; use fresh pill metadata for titles.
+    const item = region ? ctx.queued?.(pill.key) : pill;
+    setText(prompt, () => (item ? formatPillLabel(pill, item.number) : "▣ " + formatQueueName(pill)) + "\n" + pill.text);
+    resetScroll();
   }
   const modelBtn = button("模型视角", null, action(async () => {
     if (!model) {
@@ -266,11 +274,11 @@ function workspace(ctx, detail, target, initialRegion) {
     strip.hidden = !on;
     modelBtn.setAttribute("aria-pressed", String(on));
     syncPrompt();
-    if (!model.img) return;
+    if (on && !prompt.hidden) setCollapsed(window.innerHeight <= 560 || stage.clientHeight < 160);
+    if (!model.img) return layout();
     stopDrag();
     model.img.hidden = !on;
     bitmap.img.hidden = select.disabled = marks.disabled = orientation.disabled = hd.disabled = on;
-    overlays.hidden = on || !showMarks;
     if (on) {
       original = { transform, fitting, mode };
       transform = model.transform;
@@ -290,7 +298,7 @@ function workspace(ctx, detail, target, initialRegion) {
   toolbar.append(marks, orientation, modelBtn);
   stage.tabIndex = 0;
   stage.append(state, overlays, outline);
-  outline.hidden = true;
+  overlays.hidden = outline.hidden = true;
   const reading = div("reading");
   const status = div("status");
   function clearRegion() {
@@ -312,7 +320,7 @@ function workspace(ctx, detail, target, initialRegion) {
   const attachRegion = aux && backend && button("加入选区", "paperclip", action(() => {
     if (!noRegion()) return attach(detail, activeRegion(), source());
   }, noRegion));
-  function refreshSelection() {
+  function syncAttach() {
     if (attachFull) attachFull.disabled = !!attachFull.dataset.busy || noSession();
     if (attachRegion) attachRegion.disabled = !!attachRegion.dataset.busy || noRegion();
   }
@@ -325,7 +333,7 @@ function workspace(ctx, detail, target, initialRegion) {
     attachRegion.classList.add("primary");
     footer.append(attachRegion);
   }
-  refreshSelection();
+  syncAttach();
   pane.append(toolbar, stage, strip, footer);
   const obsTitle = node("h3", null, msg("对话核验记录"));
   const count = node("small", "sub");
@@ -387,7 +395,12 @@ function workspace(ctx, detail, target, initialRegion) {
     renderInfo();
   }
   let scrollTop, center = backend && initialRegion;
-  const controls = { refreshSelection, setDelete: deletion.setDelete, clearRegion,
+  const controls = { setDelete: deletion.setDelete, clearRegion,
+    refreshSelection() {
+      syncAttach();
+      promptDetail = null;
+      syncPrompt();
+    },
     setMetadata(enabled) {
       ctx.metadata = enabled;
       editor.setMetadata(enabled);
@@ -426,7 +439,8 @@ function workspace(ctx, detail, target, initialRegion) {
       frame = null;
       const { zoom, scale } = transform;
       (original ? model : bitmap).img.style.transform = "matrix(" + imageMatrix(transform).join(",") + ")";
-      if (showMarks && !original) {
+      overlays.hidden = !showMarks || !!original;
+      if (!overlays.hidden) {
         for (const entry of entries) {
           const box = origRectToDisplayRect(entry.region, transform);
           bounds(entry.mark, box);
@@ -440,7 +454,7 @@ function workspace(ctx, detail, target, initialRegion) {
         outline.dataset.small = String(box.w < 8 || box.h < 8);
       }
       clear.hidden = !roi;
-      refreshSelection();
+      syncAttach();
       reading.textContent = Math.round(zoom * scale.p / scale.q * 1000) / 10 + "%";
       setText(status, () => roi ? t("选区 {0}", coords(roi)) : selected ? t("观察 {0}", coords(selected.row.region)) :
         t(original ? "模型视角" : native ? "原件预览" : scale.p === scale.q ? "原始分辨率" : "缩放预览") + t(mode === "pan" ? " · 拖动平移" : " · 拖动框选"));
@@ -498,6 +512,7 @@ function workspace(ctx, detail, target, initialRegion) {
   }
 
   function choose(entry, fromImage) {
+    const showPrompt = !fromImage && !strip.hidden && !prompt.hidden;
     selected = entry;
     roi = null;
     highlight(entry);
@@ -506,9 +521,10 @@ function workspace(ctx, detail, target, initialRegion) {
       if (!showMarks) marks.click();
       if (entry.row.region === "full" || !entry.row.region) fit();
       else focusRegion(entry.region, Math.max(2, transform.zoom));
-      if (stage.getBoundingClientRect().bottom < 80) stage.scrollIntoView({ block: "center" });
+      if (!showPrompt && stage.getBoundingClientRect().bottom < 80) stage.scrollIntoView({ block: "center" });
     }
     draw();
+    if (showPrompt && strip.getBoundingClientRect().bottom <= 0) strip.scrollIntoView?.({ block: "nearest" });
   }
 
   function appendRows(rows, unlinkedNodeId = detail.unlinkedNodeId) {
@@ -608,7 +624,8 @@ function workspace(ctx, detail, target, initialRegion) {
     e.preventDefault();
   };
   function layout() {
-    if (!transform || signal.aborted || ctx.suspended() || !stage.clientWidth || !stage.clientHeight) return;
+    const { w, h } = size();
+    if (!transform || signal.aborted || ctx.suspended() || !w || !h) return;
     if (center && !original) {
       // A decode can finish behind another page. Consume the initial
       // original-pixel box only once the stage actually has dimensions.
@@ -616,7 +633,13 @@ function workspace(ctx, detail, target, initialRegion) {
       center = null;
       focusRegion(roi, Math.max(32, transform.scale.q / transform.scale.p));
     } else if (fitting) fit();
-    else move(transform.pan.x, transform.pan.y);
+    else {
+      const { x, y } = transform.pan;
+      const b = roi && !original && origRectToDisplayRect(roi, transform);
+      if (b && (b.x >= w || b.y >= h || b.x + b.w <= 0 || b.y + b.h <= 0)) {
+        move(x + (w - b.w) / 2 - b.x, y + (h - b.h) / 2 - b.y);
+      } else move(x, y);
+    }
   }
   const resize = new ResizeObserver(layout);
   resize.observe(stage);
@@ -655,7 +678,7 @@ function workspace(ctx, detail, target, initialRegion) {
   return controls;
 }
 
-export function createViewer({ root, aux, call, loadImage, attach, selection, fileView, notify, copyPath, onBack, onOpenFolder,
+export function createViewer({ root, aux, call, loadImage, attach, selection, queued, fileView, notify, copyPath, onBack, onOpenFolder,
   metadata = false, onMetadataSaved, canDelete = false, deletion }) {
   let current, controls, suspended = false;
   function suspend() {
@@ -713,7 +736,7 @@ export function createViewer({ root, aux, call, loadImage, attach, selection, fi
         if (!signal.aborted) notify(t(result?.mode === "folder" ? "已打开所在文件夹" : "已请求打开原图位置"));
       }), true),
         button("复制原图路径", "copy", action(() => copyPath(detail.blobPath)), true));
-      controls = workspace({ root, signal, call, loadImage, aux, attach, selection, action, copyPath, notify, suspended: () => suspended,
+      controls = workspace({ root, signal, call, loadImage, aux, attach, selection, queued, action, copyPath, notify, suspended: () => suspended,
         heading, metadata, onMetadataSaved, canDelete, deletion, onOpenFolder }, detail, content, region);
     } catch (err) {
       if (signal.aborted) return;

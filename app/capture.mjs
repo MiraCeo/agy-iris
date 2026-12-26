@@ -8,14 +8,14 @@ import { queuePreview } from "./queue-preview.mjs";
 import { CANCELABLE_COMMIT_ERRORS, fileProblem, TERMINAL_COMMIT_ERRORS, uploadFile } from "./upload.mjs";
 
 const labels = {
-  attached: "已添加到输入框",
-  duplicate: "此图片已在待发送队列",
-  full: "待发送图片已达 8 张上限",
-  changed: "已入库 · 对话已切换，未添加到输入框",
-  cleared: "已入库 · 已清空，未添加到输入框",
-  missing: "当前无对话，无法添加到输入框",
-  failed: "添加失败，请重试",
-  unsupported: "此格式仅支持加入整图",
+  attached: msg("已添加到输入框"),
+  duplicate: msg("此图片已在待发送队列"),
+  full: msg("待发送图片已达 8 张上限"),
+  changed: msg("已入库 · 对话已切换，未添加到输入框"),
+  cleared: msg("已入库 · 已清空，未添加到输入框"),
+  missing: msg("当前无对话，无法添加到输入框"),
+  failed: msg("添加失败，请重试"),
+  unsupported: msg("此格式仅支持加入整图"),
 };
 
 // Completion-based scheduling: even a suspended host cannot stack polls.
@@ -58,6 +58,29 @@ export function monitorConsumption(pills, visible, clock = globalThis) {
     else return check();
   }
   return { schedule, check, resume, stop() { stopped = true; cancel(); } };
+}
+
+function aggregateHistory(raw) {
+  // Newest first: the first occurrence supplies both the latest metadata
+  // and the maximum consumedAt, and Map keeps that order across images.
+  const groups = new Map(), seen = new Set();
+  for (const item of raw) {
+    const { sha256, consumedAt, region } = item;
+    let group = groups.get(sha256);
+    if (!group) {
+      group = { item, sha256, consumedAt, hasFull: false, regions: [] };
+      groups.set(sha256, group);
+    }
+    if (!region) group.hasFull = true;
+    else {
+      const { x, y, w, h } = region;
+      const key = [sha256, x, y, w, h].join();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      group.regions.push({ x, y, w, h });
+    }
+  }
+  return [...groups.values()];
 }
 
 export function createCapture({ root, call, loadImage, open, updateModelContext, syncConversation, pendingHost,
@@ -243,9 +266,10 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const count = el("span", "capture-count");
   const state = el("span", "capture-state");
   state.setAttribute("role", "status");
+  const actionButton = text => el("button", "capture-action", text);
   const retry = el("button", "capture-action capture-retry");
   retry.onclick = () => pills.retry();
-  const clear = el("button", "capture-action", msg("清空"));
+  const clear = actionButton(msg("清空"));
   bind(clear, "title", msg("清空队列"));
   clear.onclick = () => pills.clear();
   const note = el("button", "capture-info", "ⓘ");
@@ -255,13 +279,15 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   note.onclick = () => notify(note.title);
   const film = el("div", "capture-film");
   const queue = createQueue({ root: film, open, loadImage, retryWarm, remove: key => pills.remove(key) });
-  const expand = el("button", "capture-action", msg("展开全部"));
+  const expand = actionButton(msg("展开全部"));
   expand.setAttribute("aria-haspopup", "dialog");
   expand.onclick = queue.expand;
   const toggle = el("button", "capture-history-toggle");
   const tabs = el("div", "switch");
   const pendingTab = el("button"), sentTab = el("button");
   const rail = el("div", "capture-history");
+  rail.id = "capture-history";
+  toggle.setAttribute("aria-controls", rail.id);
   const caption = el("small", "", msg("仅记录当前进程内已被模型读取的图片"));
   // Native files have no server thumbnail. Use the queue's bounded,
   // still-frame snapshot instead of playing GIFs or retaining originals.
@@ -275,20 +301,22 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   root.replaceChildren(input, drop, jobs, tray, toggle);
 
   let history = [], historyOpen = false, conversation = null, read, afterPrune, shown, compact = false;
-  pendingTab.onclick = () => {
-    historyOpen = false;
+  function showHistory(value) {
+    if (historyOpen === value) return;
+    historyOpen = value;
     render();
-    if (!toggle.hidden) toggle.focus?.();
-  };
-  function openHistory() {
-    const collapsed = !toggle.hidden;
-    historyOpen = true;
-    render();
-    if (collapsed) sentTab.focus?.();
-    return refreshHistory();
+    if (value) return refreshHistory();
   }
-  toggle.onclick = () => historyOpen ? pendingTab.onclick() : openHistory();
-  sentTab.onclick = () => historyOpen ? (!pills.size && pendingTab.onclick()) : openHistory();
+  pendingTab.onclick = () => showHistory(false);
+  sentTab.onclick = () => showHistory(true);
+  toggle.onclick = () => showHistory(!historyOpen);
+  root.addEventListener?.("keydown", e => {
+    if (e.key === "Escape" && historyOpen && !pills.size) {
+      e.stopPropagation();
+      showHistory(false);
+      toggle.focus();
+    }
+  }, { signal: listeners.signal });
 
   // A legacy backend rejecting includeHistory must not interrupt delivery.
   async function refreshHistory() {
@@ -300,8 +328,9 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     try { result = await call("consumption", { items: [], includeHistory: true }, signal); }
     catch { return; }
     if (signal.aborted || result?.conversationId !== conversation || !Array.isArray(result.history)) return;
-    if (JSON.stringify(result.history) !== JSON.stringify(history)) {
-      history = result.history;
+    const groups = aggregateHistory(result.history);
+    if (JSON.stringify(groups) !== JSON.stringify(history)) {
+      history = groups;
       render();
     }
   }
@@ -314,21 +343,31 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     render();
   }
 
-  function historyCard(item) {
-    const { sha256, region } = item;
+  function historyCard(group) {
+    const { item, sha256, hasFull, regions, consumedAt } = group;
+    const n = regions.length, single = n === 1;
     const card = el("div"), main = el("button", "queue-open"), cover = el("span", "queue-cover");
-    const badges = [el("span", "queue-warm", () => formatLabelTime(item.consumedAt, { showSeconds: getShowSeconds() }))];
-    if (region) badges.push(el("span", "queue-region", "ROI"));
+    const badges = [el("span", "queue-warm", () => formatLabelTime(consumedAt, { showSeconds: getShowSeconds() }))];
+    if (n) {
+      badges.push(el("span", "queue-region", single ? msg("1选区") : msg("{0}选区", n)));
+      bind(main, "title", hasFull
+        ? (single ? msg("整图 + 1 个选区") : msg("整图 + {0} 个选区", n))
+        : (single ? msg("1 个选区") : msg("{0} 个选区", n)));
+    } else bind(main, "title", msg("整图"));
+    const target = !hasFull && single ? regions[0] : null;
+    const named = target === item.region ? item : { ...item, region: target };
     const placeholder = () => cover.replaceChildren(icon("image"), ...badges);
     placeholder();
-    main.append(cover, el("bdi", "queue-name", () => formatQueueName(item)));
-    const current = () => !disposed && historyOpen && history.includes(item);
-    main.onclick = () => current() && open(sha256, region);
-    const add = el("button", "capture-action", msg("↺ 再次加入"));
-    add.onclick = () => current() && attach(item, region);
+    main.append(cover, el("bdi", "queue-name", () => formatQueueName(named)));
+    const current = () => !disposed && historyOpen && history.includes(group);
+    main.onclick = () => current() && open(sha256, target);
+    const add = actionButton(msg("↺ 再次加入"));
+    // Stable focus targets even when a refresh changes the order of cards.
+    main.id = "sent-view-" + sha256;
+    add.id = "sent-add-" + sha256;
+    add.onclick = () => current() && attach(item, null);
     card.append(main, add);
     rail.append(card);
-    // Share the read and URL across all regions of the same original.
     thumbs.observe({ item, tier: previewTier(item, true), failed: placeholder, release: placeholder,
       show(meta, url) {
         const img = el("img");
@@ -353,6 +392,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
 
   function render() {
     if (disposed) return;
+    const focused = document.activeElement;
     const items = pills.items;
     const empty = !items.length;
     const busy = active.size || [...checks].some(([ui, ticket]) => candidates.has(ui) && !pills.blocked(ticket));
@@ -363,47 +403,65 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       history = [];
       refreshHistory();
     }
-    const m = history.length;
-    if (!m) historyOpen = false;
+    const imageCount = history.length;
+    if (!imageCount) historyOpen = false;
     setCompact(compact);
-    root.dataset.queued = String(!empty || historyOpen);
+    root.dataset.queued = String(!empty);
     tray.hidden = empty && !historyOpen && !busy && !!pills.conversationId && !retryable;
-    toggle.hidden = !tray.hidden || !m;
-    tabs.hidden = !m;
-    label.hidden = !!m;
-    if (m) {
-      setText(pendingTab, msg("待发送 ({0})", items.length));
-      setText(sentTab, msg("本对话已发 ({0})", m));
-      setText(toggle, () => t("本对话已发 ({0})", m) + " ▾");
+    toggle.hidden = !empty || !imageCount;
+    heading.hidden = empty && historyOpen;
+    title.hidden = empty;
+    tabs.hidden = empty || !imageCount;
+    label.hidden = !!imageCount;
+    toggle.setAttribute("aria-expanded", String(historyOpen));
+    if (imageCount) {
+      const regionTotal = history.reduce((n, g) => n + g.regions.length, 0);
+      const sentLabel = !regionTotal ? msg("本对话已发 ({0})", imageCount)
+        : regionTotal === 1 ? msg("本对话已发 ({0}图·1选区)", imageCount)
+        : msg("本对话已发 ({0}图·{1}选区)", imageCount, regionTotal);
+      if (!empty) setText(pendingTab, msg("待发送 ({0})", items.length));
+      setText(sentTab, sentLabel);
+      setText(toggle, () => sentLabel() + (historyOpen ? " ▴" : " ▾"));
       pendingTab.setAttribute("aria-pressed", String(!historyOpen));
       sentTab.setAttribute("aria-pressed", String(historyOpen));
     }
     caption.hidden = rail.hidden = !historyOpen;
-    if (shown !== (historyOpen && history)) {
-      shown = historyOpen && history;
-      thumbs.clear();
-      rail.replaceChildren();
-      if (shown) history.forEach(historyCard);
-    }
-    root.dataset.clearing = String(tray.hidden && pills.status === "syncing");
+    const clearing = tray.hidden && pills.status === "syncing";
+    root.dataset.clearing = String(clearing);
     // Use the existing subtitle line rather than growing an empty tray.
-    setText(subtitle, tray.hidden && pills.status === "syncing" ? msg("正在清空…") : hint);
-    title.hidden = empty && !historyOpen;
-    count.hidden = empty || !!m;
+    setText(subtitle, clearing ? msg("正在清空…") : hint);
+    count.hidden = empty || !!imageCount;
     note.hidden = expand.hidden = film.hidden = empty || historyOpen;
     count.textContent = empty ? "" : items.length + "/" + MAX_PILLS;
     clear.disabled = clear.hidden = historyOpen || (empty && (!busy || !pills.conversationId));
     state.hidden = historyOpen;
     state.dataset.status = pills.status;
-    setText(state, msg({
+    setText(state, {
       attached: labels.attached,
-      idle: pills.conversationId ? (busy ? "清空可阻止上传后自动添加" : "") : "当前无对话，投递后仅入库。",
-      pending: "已切回此对话",
-      syncing: empty ? "正在清空…" : "正在添加…",
-      failed: empty ? "清空失败，请重试" : labels.failed,
-    }[pills.status]));
+      idle: pills.conversationId ? (busy ? msg("清空可阻止上传后自动添加") : "") : msg("当前无对话，投递后仅入库。"),
+      pending: msg("已切回此对话"),
+      syncing: empty ? msg("正在清空…") : msg("正在添加…"),
+      failed: empty ? msg("清空失败，请重试") : labels.failed,
+    }[pills.status]);
     retry.hidden = !retryable || historyOpen;
-    setText(retry, msg(empty ? "重试清空" : pills.status === "pending" ? "重新添加" : "重试"));
+    setText(retry, empty ? msg("重试清空") : pills.status === "pending" ? msg("重新添加") : msg("重试"));
+    const fallback = !toggle.hidden ? toggle : !tabs.hidden ? (historyOpen ? sentTab : pendingTab) : drop;
+    const hiddenFocus = (toggle.hidden && focused === toggle) ||
+      ((tabs.hidden || heading.hidden || tray.hidden) && tabs.contains(focused)) ||
+      ((film.hidden || tray.hidden) && film.contains(focused)) ||
+      [clear, note, expand, retry].some(b => focused === b && (b.hidden || heading.hidden || tray.hidden));
+    if (hiddenFocus) fallback.focus();
+    if (shown !== (historyOpen && history)) {
+      const restore = rail.contains(focused);
+      shown = historyOpen && history;
+      thumbs.clear();
+      rail.replaceChildren();
+      if (shown) history.forEach(historyCard);
+      if (restore) {
+        const match = focused.id && rail.querySelector("#" + focused.id);
+        (match || fallback).focus();
+      }
+    }
     queue.render(items);
     monitor.schedule();
     reconcilePrewarm();
@@ -412,13 +470,13 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
 
   async function attach(detail, region = null, preview, ticket = pills.ticket(), receipt) {
     const result = await pills.add(detail, region, ticket, receipt, preview);
-    if (!receipt && labels[result]) notify(t(labels[result]));
+    if (!receipt && labels[result]) notify(labels[result]());
     return result;
   }
 
   async function toggleFull(item, preview) {
     const result = await pills.toggleFull(item, preview);
-    if (labels[result]) notify(t(labels[result]));
+    if (labels[result]) notify(labels[result]());
     return result;
   }
 
@@ -427,7 +485,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     const name = el("span", "capture-filename", file.name);
     name.title = file.name + " · " + formatBytes(file.size);
     const status = el("span", "capture-message", msg("等待上传"));
-    const action = el("button", "capture-action", msg("取消"));
+    const action = actionButton(msg("取消"));
     const meter = el("progress");
     meter.max = 1;
     row.append(name, status, action, meter);
@@ -463,7 +521,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   async function attachReceipt(receipt, ticket, ui, originalName, file) {
     if (ui.retired) return;
     const blocked = pills.blocked(ticket, receipt);
-    if (blocked) return ui.finish(msg(blocked === "missing" ? "已入库 · 当前无对话" : labels[blocked]));
+    if (blocked) return ui.finish(blocked === "missing" ? msg("已入库 · 当前无对话") : labels[blocked]);
     ui.progress(msg("已入库 · 正在添加"), 1, false);
     const wait = pills.watchRemoval(receipt.sha256);
     try {
@@ -476,10 +534,10 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
       if (["attached", "failed", "duplicate", "superseded"].includes(result)) {
         // ACK and retry status now belong to the tray, not the upload.
         ui.retire();
-        if (result === "duplicate") notify(t("已入库 · {0}", msg(labels.duplicate)));
-        if (result === "attached") notify(t(labels.attached));
+        if (result === "duplicate") notify(t("已入库 · {0}", labels.duplicate));
+        if (result === "attached") notify(labels.attached());
       } else {
-        ui.finish(msg(labels[result]));
+        ui.finish(labels[result]);
       }
     } catch {
       if (wait.removed || ui.retired) return ui.retire();
@@ -610,7 +668,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   const waiting = new Set();
   const pending = el("div", "capture-job");
   const summary = el("span", "capture-message");
-  const cancelAll = el("button", "capture-action", msg("取消等待"));
+  const cancelAll = actionButton(msg("取消等待"));
   pending.append(summary, cancelAll);
   cancelAll.onclick = () => {
     for (const ui of waiting) ui.action.onclick();

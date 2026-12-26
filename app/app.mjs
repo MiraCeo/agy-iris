@@ -396,13 +396,20 @@ function mount(aux, postNotice = null) {
     header.append(el("h2", "", title), button("x", msg("关闭"), close));
     for (const text of [
       msg("点击辅栏上传区、拖入或按 Ctrl+V 粘贴截图，原像素无损入库。"),
-      msg("点卡片左上角加入整图，或在详情中框选局部，按 1:1 发给模型。"),
+      msg("在辅栏中点卡片左上角加入整图，或在详情中框选局部，按 1:1 发给模型。"),
       msg("切换文件夹与总览，慢单击或按 F2 重命名，右键打开菜单，框选批量操作。"),
     ]) tips.append(el("li", "", text));
     start.autofocus = true;
     start.onclick = close;
     panel.append(header, tips, start);
     guide.append(panel);
+    guide.onkeydown = e => {
+      if (e.key !== "Tab") return;
+      e.preventDefault();
+      const tabs = [...guide.querySelectorAll("button")].filter(b => !b.hidden && !b.disabled && b.offsetWidth);
+      if (e.shiftKey) tabs.reverse();
+      (tabs[tabs.indexOf(document.activeElement) + 1] || tabs[0])?.focus();
+    };
     guide.onclick = e => { if (e.target === guide) close(); };
     guide.onclose = () => { guide.remove(); onclose?.(); };
     document.body.append(guide);
@@ -592,6 +599,7 @@ function mount(aux, postNotice = null) {
     if (disposed) return;
     viewer = createViewer({
       root: view, aux, call, loadImage, copyPath, notify, selection: capture?.selection,
+      queued: key => capture?.queueSnapshot().items.find(item => item.key === key),
       onBack: back,
       async onOpenFolder(target, signal) {
         const entry = active, origin = pageRevision, epoch = hostEpoch;

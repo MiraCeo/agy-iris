@@ -22,6 +22,8 @@ export const release045Rev = "7b45d5e47695625b677560a274df9cec75f3d10c";
 export const release046Rev = "bcd4a721cbabd19104ed26c86ed2b045ab794aa6";
 export const release047Rev = "a50d89c65db46259b6a7ae2a560775a0fb23740d";
 export const release048Rev = "f1d1c8a846368be21e9f29c460d9fefedb12c943";
+export const release050Rev = "388657c42ece691e9e8d5adae604ac2472d5d7df";
+export const release050Files = [...release041Files, "src/canvas-pack.mjs"];
 export const upgradeCases = [
   { version: "0.3.2", rev: release032Rev, load: release032 },
   { version: "0.4.2", rev: release042Rev, load: (t, tmp, vault, options) =>
@@ -38,6 +40,8 @@ export const upgradeCases = [
     historicalInstaller(t, tmp, vault, release047Rev, release041Files, options) },
   { version: "0.4.8", rev: release048Rev, load: (t, tmp, vault, options) =>
     historicalInstaller(t, tmp, vault, release048Rev, release041Files, options) },
+  { version: "0.5.0", rev: release050Rev, load: (t, tmp, vault, options) =>
+    historicalInstaller(t, tmp, vault, release050Rev, release050Files, options) },
 ];
 
 const read = file => fs.readFileSync(file);
@@ -111,7 +115,7 @@ export async function upgradeVault(t, { version: previous, rev, load }) {
     return body.data;
   };
   const { version, vaultEpoch } = await app("open");
-  assert.equal(version, "0.5.0");
+  assert.equal(version, "0.5.1");
   const manage = (action, args) => app("manage", { vaultEpoch, action, ...args });
   const folders = await app("list", { scope: "all", view: "folders" });
   const detail = await app("detail", { sha256: edit.sha256 });

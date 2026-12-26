@@ -303,6 +303,22 @@ test("history snapshots are scoped, newest by delivery then start, and do not ad
   assert.equal(tracker.history("other", "A")[0].startedSeq, peer);
 });
 
+test("history defaults to 64 raw entries so many crops leave room for earlier images", () => {
+  const tracker = new ConsumptionTracker(() => 10);
+  const record = item => tracker.record("vault", "A", tracker.start(), [item]);
+  const earlier = "b".repeat(64), sha256 = "c".repeat(64);
+  record({ sha256: "a".repeat(64) });
+  record({ sha256: earlier });
+  for (let x = 0; x < 63; x++) record({ sha256, region: { x, y: 0, w: 1, h: 1 } });
+
+  const history = tracker.history("vault", "A");
+  assert.equal(history.length, 64);
+  assert.deepEqual(history.slice(0, 63).map(row => row.region.x), Array.from({ length: 63 }, (_, i) => 62 - i));
+  assert.equal(history.at(-1).sha256, earlier);
+  assert.deepEqual(tracker.history("vault", "A", 20), history.slice(0, 20));
+  assert.equal(tracker.history("vault", "A", 65).length, 65);
+});
+
 test("4096-entry LRU, absolute 45-minute TTL, out-of-order deliveries and process epochs", () => {
   let now = 0;
   const tracker = new ConsumptionTracker(() => now);
@@ -312,7 +328,7 @@ test("4096-entry LRU, absolute 45-minute TTL, out-of-order deliveries and proces
   tracker.record("vault", "A", second, Array.from({ length: 4096 }, (_, i) => item(i)));
   tracker.record("vault", "A", first, [item(0)]);
   assert.deepEqual(read(0).consumed, [second]);
-  assert.equal(tracker.history("vault", "A").length, 20);
+  assert.equal(tracker.history("vault", "A").length, 64);
   tracker.record("vault", "A", tracker.start(), [item(4096)]);
   assert.deepEqual(read(0, 1, 2).consumed, [second, null, second]);
   now = 45 * 60 * 1000 - 1;

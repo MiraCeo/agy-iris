@@ -107,7 +107,7 @@ export class ConsumptionTracker {
     }
   }
 
-  history(vault, conversation, max = 20) {
+  history(vault, conversation, max = 64) {
     if (!conversation) return [];
     this.#expire(this.#now());
     // Don't refresh LRU order or advance the delivery fence. Check identities

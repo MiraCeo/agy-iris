@@ -4,39 +4,15 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createCapture } from "../app/capture.mjs";
-import { refreshBindings } from "../app/i18n.mjs";
+import { refreshBindings, setLocale } from "../app/i18n.mjs";
 import { formatLabelTime, formatQueueName, getShowSeconds, setShowSeconds } from "../app/pills.mjs";
 import { createPointer } from "../app/pointer.mjs";
+import { dom, fire } from "./app-fixture.mjs";
 
 function setup(t, call, { history = async () => ({}), ...hooks } = {}) {
-  function element(tag) {
-    const flags = new Set(), attrs = {};
-    return {
-      tagName: typeof tag === "string" ? tag.toUpperCase() : "",
-      children: [], hidden: false, dataset: {}, style: {}, attributes: attrs,
-      setAttribute(name, value) { attrs[name] = String(value); },
-      getAttribute(name) { return attrs[name] ?? null; },
-      remove() {},
-      append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
-      classList: {
-        add(name) { flags.add(name); },
-        toggle(name, value) { if (value) flags.add(name); else flags.delete(name); },
-        contains: name => flags.has(name),
-      },
-    };
-  }
-  const doc = Object.assign(new EventTarget(), {
-    createElement: element, createElementNS: element, body: element(), hidden: false,
-  });
-  const globals = { document: doc, window: new EventTarget(), ResizeObserver: class { observe() {} disconnect() {} } };
   let capture;
   t.after(() => capture?.destroy());
-  for (const [key, value] of Object.entries(globals)) {
-    const before = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true });
-    t.after(() => before ? Object.defineProperty(globalThis, key, before) : delete globalThis[key]);
-  }
-  const root = element();
+  const root = dom(t).capture;
   capture = createCapture({
     root, syncConversation: async () => "A", updateModelContext: async () => ({}), notify() {}, refresh() {},
     // Keep optional history reads separate from delivery watermarks and file transfers.
@@ -45,7 +21,7 @@ function setup(t, call, { history = async () => ({}), ...hooks } = {}) {
     ...hooks,
   });
   capture.setConversation("A");
-  return { root, capture, doc };
+  return { root, capture, doc: document };
 }
 
 test("setCompact is opt-in and survives warning tray and queue changes without replacing the drop target", async t => {
@@ -83,65 +59,246 @@ const sent = {
   originalNames: ["screenshot.png"], region: { x: 3, y: 5, w: 160, h: 40 },
   firstSeenAt: 1730602800000, consumedAt: 1730603035000,
 };
+const full = { ...sent, sha256: "d".repeat(64), region: null, userTitle: "Full" };
+const watermark = async (_, { items }) => ({
+  epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: items.map(() => null),
+});
 function visible(node) {
   return node.hidden ? [] : [node, ...node.children.flatMap(visible)];
 }
 const byClass = (node, name) => visible(node).find(n => n.className?.split(" ").includes(name));
 const byText = (node, text) => visible(node).find(n => n.textContent === text);
 
-test("1A: history keeps the compact drop target, refreshes on open and re-attaches the exact ROI", async t => {
+test("empty queue keeps the same compact toggle; Escape from a card or the toggle collapses locally", async t => {
+  const { root, doc } = setup(t, watermark, {
+    history: async () => ({ conversationId: "A", history: [full] }),
+  });
+  await tick();
+  const [, drop, , tray, toggle] = root.children;
+  const [heading, film, rail, caption] = tray.children;
+  assert.ok(rail.id);
+  assert.equal(toggle.getAttribute("aria-controls"), rail.id);
+  function check(open) {
+    assert.equal(byClass(root, "capture-history-toggle"), toggle);
+    assert.equal(toggle.hidden, false);
+    assert.equal(toggle.textContent, "本对话已发 (1) " + (open ? "▴" : "▾"));
+    assert.equal(toggle.getAttribute("aria-expanded"), String(open));
+    assert.equal(root.children[1], drop);
+    assert.equal(root.dataset.compact, "true");
+    assert.equal(root.dataset.queued, "false");
+    assert.equal(tray.hidden, !open);
+    assert.equal(rail.hidden, !open);
+    assert.equal(caption.hidden, !open);
+    assert.equal(film.hidden, true);
+    assert.equal(byClass(root, "capture-heading"), undefined);
+    assert.equal(byText(root, "待发送 (0)"), undefined);
+    assert.equal(doc.activeElement, toggle);
+  }
+  toggle.focus();
+  check(false);
+  await toggle.click();
+  check(true);
+  assert.equal(heading.hidden, true);
+  assert.equal(byClass(rail, "queue-region"), undefined);
+  assert.equal(byClass(rail, "queue-open").title, "整图");
+  await toggle.click();
+  check(false);
+
+  let escaped = 0;
+  doc.addEventListener("keydown", e => { if (e.key === "Escape") escaped++; });
+  for (const fromRail of [false, true]) {
+    await toggle.click();
+    check(true);
+    const target = fromRail ? byClass(rail, "queue-open") : toggle;
+    target.focus();
+    fire(target, "keydown", { key: "Escape" });
+    assert.equal(escaped, 0);
+    check(false);
+  }
+  fire(toggle, "keydown", { key: "Escape" });
+  assert.equal(escaped, 1, "collapsed history must not consume Escape");
+});
+
+test("a lone area opens that selection, but re-adding queues one full image and keeps history active", async t => {
   const reads = [], opens = [], thumbs = [];
   const previous = getShowSeconds();
   t.after(() => setShowSeconds(previous));
   setShowSeconds(true);
-  const { root, capture } = setup(t, async () => ({
-    epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: [],
-  }), {
+  const { root, capture, doc } = setup(t, watermark, {
     history: async args => { reads.push(args); return { conversationId: "A", history: [sent] }; },
     open: (...args) => opens.push(args),
     loadImage: async args => { thumbs.push(args); return { blob: new Blob(["thumb"]) }; },
   });
-  capture.setCompact(true);
-  const [, drop, , tray] = root.children;
   await tick();
   assert.deepEqual(reads, [{ items: [], includeHistory: true }]);
-  assert.equal(root.dataset.compact, "true");
-  assert.equal(root.dataset.queued, "false");
-  assert.equal(tray.hidden, true);
   const toggle = byClass(root, "capture-history-toggle");
-  assert.equal(toggle.textContent, "本对话已发 (1) ▾");
-  toggle.onclick();
+  assert.equal(toggle.textContent, "本对话已发 (1图·1选区) ▾");
+  await toggle.click();
   await tick();
   assert.equal(reads.length, 2);
   const rail = byClass(root, "capture-history");
   assert.ok(byText(root, "仅记录当前进程内已被模型读取的图片"));
-  assert.ok(byClass(rail, "queue-region"));
+  const cover = byClass(rail, "queue-cover");
+  assert.equal(byClass(cover, "queue-region").textContent, "1选区");
   assert.ok(thumbs.some(args => args.sha256 === sent.sha256 && args.tier === "thumb"));
   const name = byClass(rail, "queue-name");
-  const time = byText(rail, formatLabelTime(sent.consumedAt));
+  const time = byClass(cover, "queue-warm");
+  assert.equal(time.textContent, formatLabelTime(sent.consumedAt));
   assert.equal(name.textContent, formatQueueName(sent));
   setShowSeconds(false);
   refreshBindings({ body: root });
   assert.equal(time.textContent, formatLabelTime(sent.consumedAt, { showSeconds: false }));
   assert.equal(name.textContent, formatQueueName(sent));
-  byClass(rail, "queue-open").onclick();
+  const main = byClass(rail, "queue-open");
+  assert.equal(main.title, "1 个选区");
+  t.after(() => setLocale("zh", null));
+  setLocale("en");
+  assert.equal(toggle.textContent, "Sent (1 img · 1 area) ▴");
+  assert.equal(byClass(cover, "queue-region").textContent, "1 area");
+  assert.equal(main.title, "1 area");
+  setLocale("zh");
+  main.click();
   assert.deepEqual(opens, [[sent.sha256, sent.region]]);
-  byText(root, "待发送 (0)").onclick();
-  assert.equal(tray.hidden, true);
-  assert.equal(root.children[1], drop);
-  byClass(root, "capture-history-toggle").onclick();
-  await tick();
-  await byText(root, "↺ 再次加入").onclick();
-  await tick();
-  const [queued] = capture.queueSnapshot().items;
-  assert.equal(queued.sha256, sent.sha256);
-  assert.deepEqual(queued.region, sent.region);
+  const add = byText(root, "↺ 再次加入");
+  add.focus();
+  assert.equal(await add.click(), "attached");
+  assert.equal(doc.activeElement, add);
+  assert.deepEqual(capture.queueSnapshot().items.map(({ sha256, region }) => ({ sha256, region })),
+    [{ sha256: sent.sha256, region: null }]);
+  assert.equal(toggle.hidden, true);
+  assert.equal(rail.hidden, false);
   const heading = byClass(root, "capture-heading");
-  byText(heading, "待发送 (1)").onclick();
+  const pending = byText(heading, "待发送 (1)"), history = byText(heading, "本对话已发 (1图·1选区)");
+  assert.equal(history.getAttribute("aria-pressed"), "true");
+  await history.click();
+  assert.equal(reads.length, 2);
+  assert.equal(rail.hidden, false);
+  pending.focus();
+  pending.click();
   assert.ok(byClass(root, "capture-film"));
-  byText(heading, "本对话已发 (1)").onclick();
-  assert.ok(byClass(root, "capture-history"));
+  assert.equal(rail.hidden, true);
+  await history.click();
+  assert.equal(rail.hidden, false);
 });
+
+test("history groups by newest image and counts distinct coordinates, not deliveries or full images", async t => {
+  const opens = [];
+  const older = { ...sent, consumedAt: sent.consumedAt - 60000, userTitle: "Old" };
+  let history = [
+    { ...sent, userTitle: "Newest" },
+    { ...older, region: { h: 40, w: 160, y: 5, x: 3 } },
+    { ...older, region: { ...sent.region, x: 4 } },
+    { ...older, region: { ...sent.region, w: 161 } },
+  ];
+  const { root, capture } = setup(t, watermark, {
+    history: async () => ({ conversationId: "A", history }),
+    open: (...args) => opens.push(args),
+  });
+  t.after(() => setLocale("zh", null));
+  await tick();
+  const toggle = byText(root, "本对话已发 (1图·3选区) ▾");
+  await toggle.click();
+  const rail = byClass(root, "capture-history");
+  assert.equal(rail.children.length, 1);
+  const main = byClass(rail, "queue-open");
+  assert.equal(byClass(main, "queue-name").textContent, "Newest");
+  assert.equal(byClass(main, "queue-warm").textContent, formatLabelTime(sent.consumedAt));
+  const badge = byClass(main, "queue-region");
+  assert.equal(badge.textContent, "3选区");
+  assert.equal(main.title, "3 个选区");
+  main.click();
+  setLocale("en");
+  assert.equal(toggle.textContent, "Sent (1 img · 3 areas) ▴");
+  assert.equal(badge.textContent, "3 areas");
+  assert.equal(main.title, "3 areas");
+  setLocale("zh");
+  await byText(rail, "↺ 再次加入").click();
+  const items = capture.queueSnapshot().items;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].region, null);
+  assert.equal(items[0].title, "Newest");
+
+  history = [full, ...history, { ...older, region: null }];
+  await capture.checkConsumption();
+  assert.ok(byText(root, "本对话已发 (2图·3选区)"));
+  assert.deepEqual(rail.children.map(card => byClass(card, "queue-name").textContent), ["Full", "Newest"]);
+  assert.equal(byClass(rail.children[0], "queue-region"), undefined);
+  assert.equal(byClass(rail.children[1], "queue-open").title, "整图 + 3 个选区");
+  byClass(rail.children[0], "queue-open").click();
+  history = [{ ...full, region: sent.region, consumedAt: sent.consumedAt + 1 }, ...history];
+  await capture.checkConsumption();
+  assert.ok(byText(root, "本对话已发 (2图·4选区)"), "equal coordinates on another image count separately");
+  await byText(rail.children[0], "↺ 再次加入").click();
+  assert.deepEqual(capture.queueSnapshot().items.map(item => item.region), [null, null]);
+  assert.ok(byText(root, "待发送 (2)"));
+  assert.equal(rail.hidden, false);
+  history = [sent, { ...older, region: null }];
+  await capture.checkConsumption();
+  const mixed = byClass(rail, "queue-open");
+  assert.equal(mixed.title, "整图 + 1 个选区");
+  mixed.click();
+  assert.deepEqual(opens, [[sent.sha256, null], [full.sha256, null], [sent.sha256, null]]);
+});
+
+test("history refresh follows the focused SHA and button across reorder, then falls back to a visible control", async t => {
+  let history = [sent, full];
+  const { root, capture, doc } = setup(t, watermark, {
+    history: async () => ({ conversationId: "A", history }),
+  });
+  await tick();
+  const [, drop, , , toggle] = root.children;
+  await toggle.click();
+  const rail = byClass(root, "capture-history");
+  const [first] = rail.children;
+  byClass(first, "queue-open").focus();
+  history = [{ ...full, consumedAt: full.consumedAt + 1 }, sent];
+  await capture.checkConsumption();
+  assert.notEqual(first, rail.children[1]);
+  assert.equal(doc.activeElement, byClass(rail.children[1], "queue-open"));
+  byText(rail.children[1], "↺ 再次加入").focus();
+  history = [{ ...sent, consumedAt: sent.consumedAt + 2 }, full];
+  await capture.checkConsumption();
+  assert.equal(doc.activeElement, byText(rail.children[0], "↺ 再次加入"));
+  history = [full];
+  await capture.checkConsumption();
+  assert.equal(doc.activeElement, toggle);
+  assert.equal(toggle.textContent, "本对话已发 (1) ▴");
+  byClass(rail, "queue-open").focus();
+  history = [];
+  await capture.checkConsumption();
+  assert.equal(doc.activeElement, drop);
+  assert.equal(toggle.hidden, true);
+
+  history = [sent, full];
+  await capture.checkConsumption();
+  assert.equal(doc.activeElement, drop, "a background refresh must not steal focus");
+  await toggle.click();
+  const add = byText(rail.children[0], "↺ 再次加入");
+  add.focus();
+  await add.click();
+  history = [full];
+  await capture.checkConsumption();
+  assert.equal(doc.activeElement, byText(root, "本对话已发 (1)"));
+  assert.notEqual(doc.activeElement, doc.body);
+});
+
+for (const hasHistory of [true, false]) {
+  test("clearing from the film or Clear restores focus to " + (hasHistory ? "history" : "drop"), async t => {
+    const { root, capture, doc } = setup(t, watermark, {
+      history: async () => ({ conversationId: "A", history: hasHistory ? [sent] : [] }),
+    });
+    const [, drop, , , toggle] = root.children;
+    for (const fromFilm of [false, true]) {
+      await capture.attach(full);
+      const target = fromFilm ? byClass(root, "queue-remove") : byText(root, "清空");
+      target.focus();
+      await target.click();
+      assert.equal(capture.queueSnapshot().items.length, 0);
+      assert.equal(doc.activeElement, hasHistory ? toggle : drop);
+      assert.notEqual(doc.activeElement, doc.body);
+    }
+  });
+}
 
 test("1A: unavailable history does not block capture; a consuming poll discovers history without manual refresh", async t => {
   let poll, consumed = false;
@@ -163,7 +320,7 @@ test("1A: unavailable history does not block capture; a consuming poll discovers
   assert.ok(byClass(root, "capture-history-toggle"));
 });
 
-test("1A: shared thumbnails are lazy and released on deletion; stale cards cannot queue a deleted record", async t => {
+test("1A: one lazy thumbnail per image is released on deletion; stale cards cannot queue a deleted record", async t => {
   const urls = [], revoked = [], reads = [];
   t.mock.method(URL, "createObjectURL", () => "blob:" + urls.push(1));
   t.mock.method(URL, "revokeObjectURL", url => revoked.push(url));
@@ -177,7 +334,7 @@ test("1A: shared thumbnails are lazy and released on deletion; stale cards canno
   const rail = byClass(root, "capture-history");
   const add = byText(rail, "↺ 再次加入");
   assert.deepEqual(reads, [{ sha256: sent.sha256, tier: "thumb" }]);
-  assert.deepEqual(rail.children.map(card => byClass(card, "queue-cover").children[0].src), ["blob:1", "blob:1"]);
+  assert.deepEqual(rail.children.map(card => byClass(card, "queue-cover").children[0].src), ["blob:1"]);
   capture.deleteRecord(sent.sha256);
   assert.deepEqual(revoked, ["blob:1"]);
   assert.equal(rail.children.length, 0);
@@ -226,6 +383,9 @@ test("the 44px unqueued strip stays compact during internal drags, not external 
   assert.match(compact, /\.capture-drop\s*\{[^}]*height:\s*44px/);
   assert.match(compact, /\.capture-invitation\s*\{[^}]*display:\s*none/);
   assert.match(compact, /\.capture-more\s*\{[^}]*display:\s*block[^}]*white-space:\s*nowrap/);
+  assert.ok(compact.includes("#capture:has(.capture-history-toggle:not([hidden]))"));
+  assert.match(css, /\.capture-history-toggle\s*\{[^}]*grid-area:\s*1\/2/);
+  assert.match(css, /\.capture-tray small\s*\{[^}]*display:\s*block[^}]*line-height:\s*14px/);
 });
 
 test("P2-01: detail cancels the poll timer and blocks focus checks; returning checks immediately and resumes", async t => {
@@ -357,11 +517,7 @@ test("an internal drag uses neither OS drag events nor file jobs; OS drop remain
     throw new Error("stop before transfer");
   });
   const [, drop, jobs] = root.children;
-  doc.scrollingElement = { scrollTop: 0 };
-  doc.body.append = () => {};
   doc.elementFromPoint = () => drop;
-  root.contains = node => node === drop;
-  root.classList.remove = name => root.classList.toggle(name, false);
   const source = { id: "src", sha256: "f".repeat(64) }, batches = [];
   const gallery = {
     getCards: () => [source], getSelectedIds: () => new Set(), getCardByElement: () => source,
@@ -370,17 +526,17 @@ test("an internal drag uses neither OS drag events nor file jobs; OS drop remain
   };
   const engine = createPointer({ gallery, capture, suppressPreview: () => () => {} });
   t.after(() => engine.destroy());
-  const target = { closest: () => null, setPointerCapture() {}, releasePointerCapture() {} };
+  const target = doc.createElement("div");
+  doc.body.append(target);
   const file = new File(["test"], "demo.png", { type: "image/png" });
   const data = { types: ["Files"], files: [file] };
   function send(type, clientY) {
-    const event = new Event(type, { cancelable: true });
+    const event = new Event(type, { bubbles: true, cancelable: true });
     if (type.startsWith("pointer")) {
       Object.assign(event, { pointerId: 1, button: 0, isPrimary: true, clientY, clientX: 20 });
-      Object.defineProperty(event, "target", { value: target });
       Object.defineProperty(event, "dataTransfer", { get() { assert.fail("unexpected file drag access"); } });
     } else event.dataTransfer = data;
-    doc.dispatchEvent(event);
+    target.dispatchEvent(event);
     return event.defaultPrevented;
   }
   const globals = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
@@ -479,4 +635,68 @@ test("1A history cards apply EXIF orientation and clicking active sentTab stays 
   assert.ok(img, "expected rotated thumbnail img");
   assert.ok(img.style.transform.startsWith("matrix("));
   assert.equal(img.classList.contains("swap"), true);
+});
+
+test("1A audit P2: multi-region/mixed placeholder cards show full dimensions; focus restores on hidden controls without stealing visible clear", async t => {
+  const sha = "e".repeat(64);
+  const now = Date.now();
+  const base = {
+    sha256: sha, userTitle: "", aiTitle: null, originalNames: ["image.png"], pillNameHint: null,
+    width: 640, height: 480, format: "png", bytes: 100, firstSeenAt: now - 5000,
+    pixelOpsSupported: true, browserPreviewEligible: false,
+  };
+  let releaseUpload;
+  const uploadPending = new Promise(r => { releaseUpload = r; });
+  const { root, capture, doc } = setup(t, async (name, args) => {
+    if (name === "ingest_begin") {
+      await uploadPending;
+      throw new Error("cancelled");
+    }
+    if (name === "consumption") {
+      return { epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: args.items.map(() => null) };
+    }
+    throw new Error("unexpected " + name);
+  }, {
+    history: async () => ({
+      epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: [], history: [
+        { ...base, region: { x: 10, y: 20, w: 160, h: 40 }, consumedAt: now },
+        { ...base, region: null, consumedAt: now - 1000 },
+      ],
+    }),
+  });
+  await tick();
+  const [picker, drop, , tray, toggle] = root.children;
+  const heading = tray.children[0];
+  const [, , note, , retry, expand, clear] = heading.children;
+  const rail = tray.children[2];
+  await toggle.onclick();
+  await tick();
+  // Mixed (full + region) unnamed screenshot card must display full 640x480, not newest region 160x40.
+  const name = rail.children[0].children[0].children[1].textContent;
+  assert.match(name, /640×480/);
+  assert.doesNotMatch(name, /160×40/);
+  // Close history, attach an item, focus note/expand, then clear -> focus restores to toggle (not body).
+  toggle.onclick();
+  await capture.attach({ sha256: "f".repeat(64), width: 10, height: 10, pixelOpsSupported: false });
+  await tick();
+  expand.focus();
+  assert.equal(doc.activeElement, expand);
+  await clear.onclick();
+  await tick();
+  assert.equal(doc.activeElement, toggle);
+  // While empty-queue upload keeps clear visible, re-rendering must NOT steal focus from clear.
+  picker.files = [new File(["x"], "u.png", { type: "image/png" })];
+  picker.onchange();
+  await tick();
+  assert.equal(clear.hidden, false);
+  clear.focus();
+  assert.equal(doc.activeElement, clear);
+  capture.setCompact(true); // triggers render() while clear is visible and empty === true
+  assert.equal(doc.activeElement, clear);
+  // Focusing note/retry when hidden restores to fallback rather than body.
+  releaseUpload();
+  await tick();
+  assert.equal(clear.hidden, true);
+  assert.equal(doc.activeElement, toggle);
+  assert.ok(note && retry);
 });

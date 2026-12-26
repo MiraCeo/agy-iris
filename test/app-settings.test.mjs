@@ -5,11 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { PNG } from "pngjs";
+import { createSettings } from "../app/settings.mjs";
 import { uploadStats } from "../src/app-upload.mjs";
 import { updateConfig } from "../src/config.mjs";
 import { createMcpHandler } from "../src/mcp-server.mjs";
 import { readOperations } from "../src/operation-log.mjs";
 import { IrisVault, sha256Buffer } from "../src/vault.mjs";
+import { dom } from "./app-fixture.mjs";
 import { runNode } from "./run-node.mjs";
 
 const upload = { originalName: "draft.png", bytes: 8, via: "app-picker" };
@@ -85,6 +87,46 @@ test("Settings advertises optional display preferences without adding MCP tools"
   }
   assert.equal(properties.showSeconds.type, "boolean");
   assert.deepEqual(properties.onboardingDismissed, { type: "boolean" });
+});
+
+test("Display selects recover lost keyboard focus after saving but respect navigation", async t => {
+  const n = dom(t);
+  const page = createSettings({
+    blocked: () => false, hostLocale: () => "zh",
+    call: (_, patch) => ({ revision: 1, vaultDir: "fixture", locale: "zh", hoverDwellMs: 400, ...patch }),
+  });
+  t.after(() => page.destroy());
+  await page.observe({ capabilities: { settings: true } });
+  await page.show();
+  n["settings-nav-display"].click();
+  for (const [id, value] of [["grid-size-global", "large"], ["grid-size-aux", "small"],
+    ["show-seconds", "false"], ["hover-dwell", "200"], ["locale", "auto"]]) {
+    const control = n[id];
+    control.focus();
+    control.value = value;
+    const saving = control.onchange();
+    assert.equal(control.disabled, true);
+    // Native selects lose focus on disable; the fixture needs an explicit blur.
+    if (id === "locale") control.blur();
+    else document.body.focus();
+    await saving;
+    assert.equal(control.disabled, false);
+    assert.equal(document.activeElement?.id, id);
+    assert.deepEqual(control.focusOptions, { preventScroll: true });
+  }
+  const saving = n.locale.onchange();
+  n["vault-dir"].focus();
+  await saving;
+  assert.equal(document.activeElement.id, "vault-dir");
+  document.body.focus();
+  await n.locale.onchange();
+  assert.equal(document.activeElement, document.body);
+  n.locale.focus();
+  const leaving = n.locale.onchange();
+  document.body.focus();
+  page.hide();
+  await leaving;
+  assert.equal(document.activeElement, document.body);
 });
 
 test("Settings is action-strict, app-only and does not put paths into open", async t => {

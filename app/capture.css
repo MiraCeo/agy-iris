@@ -22,7 +22,8 @@
 .capture-more { color: var(--accent); font-weight: 550; }
 [data-queued=false] .capture-more, [data-queued=true] .capture-invitation { display: none; }
 /* Internal queue drags only highlight the strip. Expand on drop, not on hover. */
-#capture[data-compact=true][data-queued=false]:not([data-clearing=true]):not(:has(.capture-tray:not([hidden]), .capture-jobs:not(:empty), .capture-drop.is-dragging)) {
+#capture[data-compact=true][data-queued=false]:not([data-clearing=true]):not(:has(.capture-tray:not([hidden]), .capture-jobs:not(:empty), .capture-drop.is-dragging)),
+#capture:has(.capture-history-toggle:not([hidden])) {
   & .capture-drop { height: 44px; }
   & .capture-invitation { display: none; }
   & .capture-more {
@@ -39,18 +40,22 @@
   border-radius: 20px; background: var(--soft); color: var(--muted); font-size: 12px;
 }
 .capture-history-toggle:hover { color: var(--accent); }
-.capture-history { display: flex; gap: 10px; overflow: auto; scrollbar-width: thin; --frame-h: 54px; }
-.capture-history .queue-cover img.swap { width: var(--frame-h); height: 120px; }
-.capture-history > div { flex: 0 0 120px; min-width: 0; text-align: center; }
-.capture-history .queue-region { top: 4px; bottom: auto; }
-.capture-heading > div { display: contents; }
-.capture-heading .switch button { min-height: 24px; font-size: 12px; padding: 2px 5px; white-space: nowrap; }
+.capture-history {
+  display: flex; gap: 10px; overflow: auto; scrollbar-width: thin; --frame-h: 54px;
+  & .queue-cover img.swap { width: var(--frame-h); height: 120px; }
+  & > div { flex: 0 0 120px; min-width: 0; text-align: center; }
+  & .queue-region { top: 4px; bottom: auto; }
+}
+/* 36px heading + 100px cards + 10px thin scrollbar + 14px caption = 160px. */
+.capture-tray small { display: block; line-height: 14px; }
 [data-queued=true] .capture-tray { min-height: var(--tray); }
 .capture-heading {
-  display: flex; gap: 6px; align-items: center; min-height: 36px;
-  flex-wrap: wrap; row-gap: 0; font-size: 12px;
+  display: flex; gap: 0 6px; align-items: center; min-height: 36px;
+  flex-wrap: wrap; font-size: 12px;
+  & > div { display: contents; }
+  & .switch button { min-height: 24px; font-size: 12px; padding: 2px 5px; white-space: nowrap; }
+  & strong { font-size: 13px; font-weight: 600; }
 }
-.capture-heading strong { font-size: 13px; font-weight: 600; }
 .capture-info, .capture-count, .capture-state, .capture-tray small { color: var(--muted); }
 .capture-count { font-variant-numeric: tabular-nums; }
 .capture-info { font-size: 15px; width: 20px; height: 26px; }
@@ -73,7 +78,7 @@
 .capture-message { grid-column: 1; color: var(--muted); }
 .capture-job .capture-action { grid-column: 2; grid-row: 1/3; }
 .capture-job progress { grid-column: 1/-1; width: 100%; height: 4px; accent-color: var(--accent); }
-@container capture (max-width: 475px) {
+@container capture (max-width: 520px) {
   [data-queued=true] .capture-state:is([data-status=syncing],[data-status=attached]) {
     overflow: hidden; width: 0; height: 0;
   }
@@ -87,6 +92,12 @@
   [data-queued=true] .capture-state[data-status=failed] { order: 1; flex: 1 0 65%; }
   .capture-heading:has([data-status=failed]) .capture-info { margin-right: auto; }
   .capture-state[data-status=failed] + .capture-retry { order: 2; }
+}
+@container capture (max-width: 380px) {
+  .capture-heading:has(.switch:not([hidden])) {
+    gap: 2px;
+    & button { font-size: 11px; padding-inline: 1px; letter-spacing: -.3px; }
+  }
 }
 @container capture (max-width: 300px) {
   .capture-heading { gap: 2px; font-size: 11px; }

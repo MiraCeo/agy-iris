@@ -2,6 +2,19 @@
 
 Notable changes to [agy-iris](README.md), following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.1] - 2026-12-26
+
+### Changed
+
+- **Sent history:** `iris_app_consumption` with `includeHistory: true` returns up to 64 recent whole-image or region reads per vault and conversation. The side pane groups them by image, newest first. One image with N distinct regions has a single card (`本对话已发 (1图·N选区)`, badge `N选区`). **↺ Queue again** adds the full image, even if the model read only regions.
+- **Empty queue:** The history toggle stays in place beside the 44px upload strip in `#capture` (▾ / ▴), without a **Queued (0)** tab. Esc collapses history and focuses the toggle.
+
+### Fixed
+
+- **Side pane:** History refreshes and queue changes recover keyboard focus. With drafts queued, switching between **Queued** and **Sent** keeps the standard 216px height stable.
+- **Model view:** The prompt starts collapsed in short windows. Resizing the canvas pans an off-screen selection back into view. The prompt’s `pre` leaves room for a horizontal scrollbar and resets to the start when expanded or updated. Region numbers match the queue; unqueued regions show no number. Images without a preview no longer show observation overlays.
+- **Keyboard and layout:** Tab and Shift+Tab stay inside the welcome guide, which now explains that the side pane is where you attach images. Display dropdowns regain focus after saving unless you moved it elsewhere. Health & Log uses 8px horizontal cell padding to fit the English log table at 900 × 800.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
@@ -292,6 +305,7 @@ First public open-source release, licensed under [MIT](LICENSE).
 
 - Serialized vault writes with a lock and provided `verify` and `rebuild-index` for non-destructive checks and recovery.
 
+[0.5.1]: https://github.com/MiraCeo/agy-iris/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MiraCeo/agy-iris/compare/v0.4.8...v0.5.0
 [0.4.8]: https://github.com/MiraCeo/agy-iris/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/MiraCeo/agy-iris/compare/v0.4.6...v0.4.7

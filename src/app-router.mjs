@@ -827,7 +827,7 @@ function historyRow({ sha256, region, consumedAt }, item) {
 // Both opt-ins share a single read-only index snapshot and deletion fence.
 function consumptionDetails(vault, { items, checkRecords, includeHistory }, conversationId) {
   const { deleteGen } = readGenerations(vault.root);
-  const entries = includeHistory === true && conversationId ? consumption.history(vault.physicalKey, conversationId, 20) : null;
+  const entries = includeHistory === true && conversationId ? consumption.history(vault.physicalKey, conversationId, 64) : null;
   const index = checkRecords || entries?.length ? appIndex(vault) : null;
   const result = {};
   if (checkRecords) {
@@ -847,7 +847,7 @@ function consumptionDetails(vault, { items, checkRecords, includeHistory }, conv
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.5.0", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.5.1", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";
