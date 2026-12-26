@@ -60,7 +60,7 @@
   background: var(--panel); color: var(--fg); box-shadow: 0 1px 4px #0004;
 }
 .queue-warm[data-state=warming] { color: var(--accent); }
-.queue-warm[data-state=ready] { color: var(--green); }
+.queue-warm[data-state=ready] { color: var(--green); box-shadow: 0 1px 2px rgb(0 0 0 / .12); }
 /* The sibling retry replaces the cold badge in the same half of the cover. */
 .queue-region + .queue-warm, .queue-region:has(+ .queue-warm:is(:not([hidden]),[data-state=cold])) {
   max-width: calc(50% - 8px); padding-inline: 3px; line-height: 12px;

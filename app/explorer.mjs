@@ -92,13 +92,13 @@ export function createGallery(options) {
     paused = next;
     thumbs.pause(paused);
     if (paused) {
-      desktop.reset();
+      desktop.suspend();
       dismissPreview();
       cancelRead();
     }
     // A settled page, stopped scan or unsubmitted draft has no work to
     // resume. load (not refresh) keeps every acknowledged cursor and offset.
-    else if (resume) return load(resume.force, resume.position, resume.focus, resume.jump);
+    else if (resume) return load(resume);
     else scroll.flush();
   }
   document.addEventListener("visibilitychange", visibility);
@@ -193,7 +193,7 @@ export function createGallery(options) {
     for (const key of filters) get(key).value = state.filters[key] ?? "";
     filterPanel(false);
     composing = false;
-    return load(false, state.position, undefined, jump);
+    return load({ position: state.position, jump });
   }
   function switchTab(toAlbum) {
     if (toAlbum === album()) return;
@@ -245,7 +245,7 @@ export function createGallery(options) {
     state.stopped = !!next?.stopped;
     state.images = next?.images ?? { ...state.images };
     state.pages = next?.pages ?? pages();
-    return load(false, next?.position);
+    return load({ position: next?.position });
   }
 
   function message(title, hint, action, label) {
@@ -433,18 +433,22 @@ export function createGallery(options) {
     cancelRead();
     resume = nextRead;
     previous.disabled = more.disabled = busy = true;
+    if (!nextRead?.preserve) clearResults();
+    controls();
+  }
+  function clearResults() {
     pager.hidden = empty.hidden = scan.hidden = get("all-in-thread").hidden = get("unresolved").hidden = true;
     get("all-in-thread").onclick = null;
     get("range").textContent = "";
     images.removeAttribute("aria-busy");
     clearCards();
-    controls();
   }
 
   function saveScroll() {
     return resume?.position ?? scroll.save();
   }
   function showStopped() {
+    options.onHasItems?.(false);
     images.removeAttribute("aria-busy");
     scan.hidden = stop.hidden = false;
     meter.hidden = true;
@@ -452,8 +456,8 @@ export function createGallery(options) {
     setText(get("checked"), msg("已停止 · {0}/{1}", p?.scanned ?? 0, p?.totalCandidates ?? "…"));
     setText(stop, msg("继续检查"));
   }
-  async function load(force = false, position = { scrollTop: 0 }, focus, jump = false) {
-    invalidate(state.stopped ? undefined : { force, position, focus, jump });
+  async function load({ force = false, position = { scrollTop: 0 }, focus, jump = false, preserve = false } = {}) {
+    invalidate(state.stopped ? undefined : { force, position, focus, jump, preserve });
     if (state.stopped) {
       showStopped();
       scroll.restore(position, focus);
@@ -463,7 +467,8 @@ export function createGallery(options) {
     listing = new AbortController();
     const { signal } = listing;
     const type = view();
-    images.setAttribute("aria-busy", "true");
+    let deferred = false;
+    if (!preserve) images.setAttribute("aria-busy", "true");
     if (state.deep) {
       scan.hidden = stop.hidden = meter.hidden = false;
       setText(stop, msg("停止"));
@@ -497,7 +502,14 @@ export function createGallery(options) {
         state.browseNode = state.path.at(-1);
         return refresh(false, local());
       }
+      // Keep the old page mounted throughout a metadata read. In particular,
+      // the click that blurred a rename input may select a different card.
+      // A second F2 in the meantime owns its draft until it closes.
+      if (preserve && deferReload(reloadMetadata)) { deferred = true; return; }
+      const snapshot = preserve && desktop.capture(focus);
+      if (preserve) clearResults();
       results(data, matches);
+      if (snapshot) focus = desktop.restore(snapshot) ?? (snapshot.focusId ? search : focus);
     } catch (err) {
       if (signal.aborted) return;
       listing.abort();
@@ -511,7 +523,7 @@ export function createGallery(options) {
         notify?.(t("分页快照已过期，已返回第一页"));
         return refresh(true);
       }
-      clearCards();
+      clearResults();
       if (options.hostUnconfirmed?.()) {
         message("尚未确认当前对话", "请重新确认对话后再浏览图库。", () => refresh(true), "重新确认");
       } else message("无法读取图库", () => errorLabel(err.code, "请检查资料库连接后重试。"), () => refresh(true), "重新加载");
@@ -522,7 +534,8 @@ export function createGallery(options) {
         busy = false;
         scan.hidden = true;
         images.removeAttribute("aria-busy");
-        scroll.restore(position, focus);
+        options.onHasItems?.(cards.size > 0);
+        if (!deferred) scroll.restore(position, focus);
       }
     }
   }
@@ -531,11 +544,14 @@ export function createGallery(options) {
     if (!album() && !keepAlternate) state.alternate = null;
     state.stopped = false;
     state.pages = pages(album());
-    return load(force);
+    return load({ force });
   }
   function deferReload(fn) {
     const ticket = revision;
     return options.edits?.defer?.(() => { if (ticket === revision) return fn(); });
+  }
+  function reloadMetadata() {
+    return load({ preserve: true, position: saveScroll() });
   }
   function reset() {
     search.value = "";
@@ -649,7 +665,7 @@ export function createGallery(options) {
     input.oncompositionend = () => { composing = false; edited(null, key === "query"); };
     input.oninput = event => edited(event, key === "query");
     input.onkeydown = event => {
-      if (event.key === "Enter" && !composing && !isComposing(event)) return key === "query" ? submit() : refresh();
+      if (event.key === "Enter" && !event.repeat && !composing && !isComposing(event)) return key === "query" ? submit() : refresh();
     };
   }
   deep.onchange = () => {
@@ -668,6 +684,7 @@ export function createGallery(options) {
     // Stopping is a newer user decision even without a navigation.
     revision++;
     cancelRead();
+    if (resume?.preserve) clearResults();
     resume = undefined;
     updateNavRefresh();
     state.stopped = true;
@@ -675,30 +692,39 @@ export function createGallery(options) {
   };
 
   function keyboard(event) {
-    if (paused || isComposing(event) || event.defaultPrevented || event.repeat || document.querySelector("dialog[open]")) return;
-    const back = event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft";
-    if ((event.key === "Escape" || back) && !get("filters").hidden) {
+    const { key, altKey, ctrlKey, metaKey, shiftKey } = event;
+    if (paused || isComposing(event) || event.defaultPrevented || document.querySelector("dialog[open]") ||
+        (event.repeat && (altKey || ctrlKey || metaKey || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)))) return;
+    const alt = altKey && !ctrlKey && !metaKey, cmd = metaKey && !ctrlKey && !altKey;
+    if (!get("filters").hidden && (key === "Escape" || (alt && key === "ArrowLeft"))) {
+      if (key === "Escape" && desktop.menuOpen) return desktop.keyboard(event, toggle);
       event.preventDefault();
       return filterPanel(false, true);
     }
-    if (desktop.keyboard(event) || event.ctrlKey || event.metaKey) return;
-    if (!album() && event.altKey && ["ArrowLeft", "ArrowRight", "ArrowUp"].includes(event.key)) {
+    if (desktop.keyboard(event)) return;
+    if (!album() && ((alt && ["ArrowLeft", "ArrowRight", "ArrowUp"].includes(key)) ||
+        (cmd && ["[", "]", "ArrowUp"].includes(key)))) {
       event.preventDefault();
-      if (event.key !== "ArrowUp") return travel(event.key === "ArrowRight");
+      if (key !== "ArrowUp") return travel(key === "ArrowRight" || key === "]");
       return openPath(state.path.length - 2);
     }
-    if (event.key === "/" && !event.altKey) {
+    const find = (ctrlKey || metaKey) && !altKey && !shiftKey && key.toLowerCase() === "f";
+    if (find || (key === "/" && !altKey && !ctrlKey && !metaKey)) {
       event.preventDefault();
       search.focus();
+      if (find) search.select();
     }
   }
   function outside(event) {
     if (get("filters").hidden || event.target.closest("#facets,#filter-toggle")) return;
+    if (desktop.menuOpen && event.target.closest(".tile-menu")) return;
+    if (event.type === "focusin") return filterPanel(false);
     if (!event.target.closest("button,input,select,textarea,a,[tabindex]")) event.preventDefault();
     filterPanel(false, true);
   }
   document.addEventListener("keydown", keyboard);
   document.addEventListener("pointerdown", outside);
+  document.addEventListener("focusin", outside);
   window.addEventListener("scroll", positionPanel);
   return {
     pointer: desktop.pointer,
@@ -741,7 +767,13 @@ export function createGallery(options) {
           rewind(target.overview);
           return rewind(target.priorFolder);
         }
+        const old = target.pages;
         target.pages = pages(!!target.groupBy);
+        // Keep ordinary page offsets on the live page, never a frozen
+        // snapshot ID. Deep cursors count scan candidates and must restart.
+        if (!keepStopped && !paused && target === state && !target.deep) {
+          for (const type of Object.keys(target.pages)) target.pages[type].stack = old[type].stack;
+        }
         target.position = { scrollTop: 0 };
         if (!keepStopped) target.stopped = false;
         if (target.alternate) rewind(target.alternate);
@@ -749,13 +781,13 @@ export function createGallery(options) {
       for (const target of [overview, folders.current, ...folders.backStack, ...folders.forwardStack]) {
         rewind(target);
       }
-      if (!keepStopped && deferReload(load)) return;
-      return load();
+      if (keepStopped) return load();
+      if (!deferReload(reloadMetadata)) return reloadMetadata();
     },
     setAliases(enabled) {
       aliases = enabled;
       editor.close();
-      return load(false, saveScroll());
+      return load({ position: saveScroll() });
     },
     setDelete(enabled) {
       if (desktopOptions.canDelete === enabled) return;
@@ -778,6 +810,9 @@ export function createGallery(options) {
       for (const card of cards.values()) card.refreshSelection?.();
       desktop.update();
     },
+    refreshDisplay() {
+      for (const card of cards.values()) card.refreshDisplay?.();
+    },
     setHidden(value, previous) {
       get("gallery").hidden = hidden = value;
       if (hidden) filterPanel(false);
@@ -797,6 +832,7 @@ export function createGallery(options) {
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("keydown", keyboard);
       document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
       window.removeEventListener("scroll", positionPanel);
       clearCards();
       desktop.destroy();

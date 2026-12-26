@@ -5,7 +5,9 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { PNG } from "pngjs";
-import { deploymentPaths, previewVault, resolveConfig, updateConfig, withConfigLock } from "../src/config.mjs";
+import {
+  deploymentPaths, previewVault, readSettings, resolveConfig, updateConfig, updateSettings, withConfigLock,
+} from "../src/config.mjs";
 import { beginUpload, cancelUpload } from "../src/app-upload.mjs";
 import { executeTool, startStdioServer } from "../src/mcp-server.mjs";
 import { recordOperation } from "../src/operation-log.mjs";
@@ -13,6 +15,8 @@ import { physicalKey } from "../src/shared.mjs";
 import { IrisVault } from "../src/vault.mjs";
 
 const prefs = { schemaVersion: 1, revision: 1, locale: "zh", hoverDwellMs: 200 };
+const displayDefaults = { gridSizeGlobal: "medium", gridSizeAux: "medium", showSeconds: true };
+const display = ({ gridSizeGlobal, gridSizeAux, showSeconds }) => ({ gridSizeGlobal, gridSizeAux, showSeconds });
 function fixture(t, platform = "linux") {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "iris-preferences-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -65,9 +69,73 @@ test("non-Windows uses home paths and never probes a Windows legacy directory", 
   assert.deepEqual(current, {
     root: path.join(home, ".agy-iris-vault"), physicalKey: physicalKey(path.join(home, ".agy-iris-vault")),
     source: "default", revision: 0, locale: "auto", hoverDwellMs: 400, overridden: false,
+    ...displayDefaults,
     configPath: path.join(home, ".agy-iris", "config.json"), vaultEpoch: 1,
   });
   assert.deepEqual(fs.readdirSync(home), ["legacy"]);
+});
+
+test("v0.4.7 defaults only missing display fields in v0.4.6 and partial v1 preferences without rewriting the file", t => {
+  const { opts, write, read } = fixture(t);
+  for (const saved of [
+    {}, { gridSizeGlobal: "large" }, { gridSizeAux: "small" }, { showSeconds: false },
+    { gridSizeGlobal: "small", gridSizeAux: "large" },
+  ]) {
+    const doc = { ...prefs, ...saved };
+    write(doc);
+    const current = readSettings(opts);
+    assert.deepEqual(display(current), { ...displayDefaults, ...saved });
+    assert.equal(current.revision, 1);
+    assert.deepEqual(read(), doc);
+    const next = updateSettings({ expectedRevision: 1, locale: "en" }, opts);
+    assert.deepEqual(display(next), display(current));
+    assert.deepEqual(read(), { ...doc, revision: 2, locale: "en" });
+  }
+});
+
+test("display patches preserve the vault, locale, dwell and epoch and use the same revision CAS", t => {
+  const { home, opts, write, read } = fixture(t);
+  const vaultDir = path.join(home, "saved");
+  fs.mkdirSync(vaultDir);
+  let saved = { ...prefs, vaultDir };
+  write(saved);
+  for (const patch of [
+    { gridSizeGlobal: "small" }, { gridSizeAux: "large" }, { showSeconds: false },
+    { showSeconds: false }, { gridSizeGlobal: "large", gridSizeAux: "small", showSeconds: true },
+    { gridSizeGlobal: "medium", gridSizeAux: "medium" },
+  ]) {
+    const next = updateConfig({ expectedRevision: saved.revision, ...patch }, opts);
+    saved = { ...saved, ...patch, revision: saved.revision + 1 };
+    assert.deepEqual(read(), saved);
+    assert.deepEqual(display(next), display({ ...displayDefaults, ...saved }));
+    assert.equal(next.revision, saved.revision);
+    assert.equal(next.root, vaultDir);
+    assert.equal(next.locale, prefs.locale);
+    assert.equal(next.hoverDwellMs, prefs.hoverDwellMs);
+    assert.equal(next.vaultEpoch, 1);
+    assert.equal(next.reloadRequired, false);
+    assert.deepEqual(next, { ...resolveConfig(opts), reloadRequired: false });
+  }
+  assert.throws(() => updateConfig({ expectedRevision: 1, showSeconds: false }, opts), { code: "CONFIG_CONFLICT" });
+  assert.deepEqual(read(), saved);
+});
+
+test("invalid display values fail both updates and disk validation without changing the config", t => {
+  const { opts, write, read } = fixture(t);
+  for (const patch of [
+    { gridSizeGlobal: "SMALL" }, { gridSizeGlobal: 0 }, { gridSizeGlobal: null },
+    { gridSizeAux: "tiny" }, { gridSizeAux: ["medium"] }, { gridSizeAux: null },
+    { showSeconds: 1 }, { showSeconds: "false" }, { showSeconds: null },
+  ]) {
+    write();
+    assert.throws(() => updateConfig({ expectedRevision: 1, locale: "en", ...patch }, opts), { code: "CONFIG_INVALID" });
+    assert.deepEqual(read(), prefs);
+    const broken = { ...prefs, ...patch };
+    write(broken);
+    assert.throws(() => resolveConfig(opts), { code: "CONFIG_INVALID" });
+    assert.throws(() => updateConfig({ expectedRevision: 1, ...displayDefaults }, opts), { code: "CONFIG_INVALID" });
+    assert.deepEqual(read(), broken);
+  }
 });
 
 test("explicit > env > saved; overrides canonicalize aliases and never overwrite the preference", t => {
@@ -224,6 +292,8 @@ test("malformed, oversized, mistyped, unsupported or unknown preferences are nev
   for (const value of [
     "{", "null", Buffer.from([0xff]), Buffer.alloc(65537, 32), { ...prefs, revision: 0 }, { ...prefs, revision: 1.5 },
     JSON.stringify(prefs).replace("{", '{"schemaVersi\\u006fn":2,'),
+    JSON.stringify({ ...prefs, showSeconds: false }).replace("{", '{"show\\u0053econds":true,'),
+    JSON.stringify({ ...prefs, ...displayDefaults }).padEnd(65537),
     { ...prefs, schemaVersion: 2 }, { ...prefs, schemaVersion: "1" }, { ...prefs, extra: 1 },
     { ...prefs, vaultDir: "relative" }, { ...prefs, vaultDir: null }, { ...prefs, locale: "fr" },
     { ...prefs, locale: undefined }, { ...prefs, hoverDwellMs: "200" }, { ...prefs, hoverDwellMs: 600 },

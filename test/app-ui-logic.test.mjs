@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { File } from "node:buffer";
 import { createHash, randomBytes, webcrypto } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { displayBoxToOrigRect, displaySize, imageMatrix, origRectToDisplayRect } from "../app/coords.mjs";
 import {
   classifyPlaceholder, formatLabelTime, formatPillLabel, formatPlaceholder, formatQueueName,
-  makePill, MAX_LABEL_POINTS, pillLabel, PillSet, resolveLabelTime, resolvePillName,
+  getShowSeconds, makePill, MAX_LABEL_POINTS, pillLabel, PillSet, resolveLabelTime, resolvePillName, setShowSeconds,
 } from "../app/pills.mjs";
 import { chunkDigest, uploadFile } from "../app/upload.mjs";
 import { createCapture, monitorConsumption } from "../app/capture.mjs";
@@ -14,6 +15,38 @@ import { msg, setLocale, setText } from "../app/i18n.mjs";
 import { dom } from "./app-fixture.mjs";
 import { createSettings } from "../app/settings.mjs";
 import { setImmediate as tick } from "node:timers/promises";
+
+const stylesheet = name => readFileSync(new URL("../app/" + name + ".css", import.meta.url), "utf8");
+
+test("toolbar: quiet actions retain hover and keyboard feedback without flattening search or view switches", () => {
+  const css = stylesheet("style");
+  const [idle, feedback] = css.match(/\.head-actions \.btn\.icon-only[^{}]*\{[^}]*\}/g);
+  for (const selector of [".head-actions .btn.icon-only", ".sort", "#order", "#filter-toggle:not(.active)"]) {
+    assert.ok(idle.includes(selector), selector);
+    const focus = selector === ".sort" ? ":focus-within" : ":focus-visible";
+    assert.ok(feedback.includes(selector + ":is(:hover," + focus + ")"), selector);
+  }
+  assert.doesNotMatch(idle, /\.search|\.switch|#scope|#folders|#overview/);
+  assert.match(idle, /border-color:\s*transparent/);
+  assert.match(idle, /background:\s*transparent/);
+  assert.match(feedback, /background:\s*var\(--soft\)/);
+  assert.match(css, /@media\(620px <= width < 640px\)[\s\S]*?\.search\s*\{\s*grid-column:2\/-1/);
+  assert.match(css, /@media\(640px <= width < 930px\)[\s\S]*?minmax\(var\(--search-min/);
+});
+
+test("visual feedback: dark shadows, selection bar clearance and quieter success indicators", () => {
+  const css = stylesheet("style"), health = stylesheet("health");
+  assert.match(css, /--shadow:[^;]*light-dark\(rgb\(15 23 42 \/ \.12\), rgb\(0 0 0 \/ \.45\)\)/);
+  assert.match(css, /\.selection-bar\s*\{\s*anchor-name:\s*--selection-bar/);
+  const toast = css.match(/:has\(\.selection-bar:not\(\[hidden\]\)\) #toast\s*\{[^}]+\}/)[0];
+  assert.match(toast, /position-anchor:\s*--selection-bar/);
+  assert.match(toast, /position-area:\s*top span-all;/);
+  assert.match(toast, /margin-block:\s*12px/);
+  assert.match(toast, /position-try-fallbacks:\s*flip-block/);
+  assert.doesNotMatch(health, /\.health-scroll\s*\{[^}]*border:/);
+  assert.match(health, /\.health-result\[data-tone=ok\]\s*\{[^}]*currentColor 4%/);
+  assert.match(stylesheet("queue"), /\.queue-warm\[data-state=ready\]\s*\{[^}]*box-shadow:\s*0 1px 2px/);
+});
 
 function transform(width, height, p = 1, q = 1, exifOrientation = 1, zoom = 1, x = 0, y = 0) {
   return {
@@ -212,6 +245,28 @@ test("pills: first seen, then file mtime, never last seen; strict UTC legacy par
   assert.equal(makePill(screenshot).label, "🖼 Clipboard · 1920×1080");
   assert.equal(makePill({ ...source, originalName: "screenshot.png" }, pixelBox, 3).label,
     "▣ Screenshot 01-02 03:04:05 · 99×15 · Region 3");
+});
+
+test("pills: precision applies to existing drafts and generic names unless explicitly overridden", t => {
+  t.after(() => setShowSeconds(true));
+  assert.equal(getShowSeconds(), true);
+  const firstSeenAt = new Date(2026, 11, 26, 0, 19, 49).getTime();
+  const draft = makePill({ ...screenshot, firstSeenAt });
+  assert.equal(formatQueueName(draft), "剪贴板 12-26 00:19:49 · 1920×1080");
+  setShowSeconds(0);
+  assert.equal(getShowSeconds(), false);
+  assert.equal(formatQueueName(draft), "剪贴板 12-26 00:19 · 1920×1080");
+  assert.equal(formatPillLabel(draft), "🖼 剪贴板 12-26 00:19 · 1920×1080");
+  for (const [originalName, source] of [["image.png", "剪贴板"], ["clipboard.png", "剪贴板"], ["screenshot.png", "截图"]]) {
+    const item = { ...screenshot, originalName, firstSeenAt };
+    assert.equal(formatPlaceholder(item, { showDimensions: false }), source + " 12-26 00:19");
+    assert.equal(formatPlaceholder(item, { showSeconds: null }), source + " 12-26 00:19 · 1920×1080");
+    assert.equal(formatPlaceholder(item, { showSeconds: true }), source + " 12-26 00:19:49 · 1920×1080");
+  }
+  assert.equal(formatPlaceholder({ ...draft, userTitle: "12-26 00:19:49" }), "12-26 00:19:49");
+  setShowSeconds(1);
+  assert.equal(getShowSeconds(), true);
+  assert.equal(formatPillLabel(draft), draft.label);
 });
 
 test("pills: first stored placeholder outranks a later paste, but not a meaningful filename or explicit title", () => {

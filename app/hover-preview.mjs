@@ -97,7 +97,7 @@ export function bindPreview(anchor, item, title, source) {
     window.addEventListener("keydown", event => {
       if (event.isComposing || event.defaultPrevented || event.repeat) return;
       if (event.key !== "Escape" && !(event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowLeft")) return;
-      if (active?.popup) {
+      if (event.key === "Escape" && active?.popup) {
         event.preventDefault();
         event.stopImmediatePropagation();
       }

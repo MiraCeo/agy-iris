@@ -10,6 +10,10 @@ export const MAX_PILLS = 8;
 export const MAX_LABEL_POINTS = 60;
 const pillKey = (sha256, regionKey = "full") => sha256 + ":" + regionKey;
 
+let showSeconds = true;
+export function getShowSeconds() { return showSeconds; }
+export function setShowSeconds(value) { showSeconds = Boolean(value); }
+
 function milliseconds(value) {
   if (Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime())) return value;
   return timestamp(value);
@@ -31,12 +35,13 @@ export function formatLabelTime(ms, { showSeconds = true } = {}) {
 }
 
 // Only placeholders are localized. Keep the raw name on the draft and
-// format it at render/send time, not as an edit when the locale changes.
-export function formatPlaceholder(item, { showDimensions = true, showSeconds = true } = {}) {
+// format it at render/send time, not as an edit when display settings change.
+export function formatPlaceholder(item, options = {}) {
   const { nameKind, title } = resolvePillName(item);
   if (nameKind === "name" || nameKind === "sha") return title;
+  const { showDimensions = true } = options;
   const source = t(nameKind === "screenshot" ? "截图" : "剪贴板");
-  const when = formatLabelTime(resolveLabelTime(item), { showSeconds });
+  const when = formatLabelTime(resolveLabelTime(item), { showSeconds: options.showSeconds ?? getShowSeconds() });
   const label = source + (when ? " " + when : "");
   if (!showDimensions) return label;
   const { width, height } = item.image ?? item;

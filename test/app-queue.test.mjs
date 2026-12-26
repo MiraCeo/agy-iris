@@ -254,7 +254,7 @@ test("queue: stable cards, numbering, keyboard hover, strip-only scrolling, moda
   }
   const alt = Object.assign(new Event("keydown", { cancelable: true }), { key: "ArrowLeft", altKey: true });
   window.dispatchEvent(alt);
-  assert.ok(alt.defaultPrevented && dialog.open && dialog.children.length === 2);
+  assert.ok(!alt.defaultPrevented && dialog.open && dialog.children.length === 2);
   expanded.children[0].focus();
   fire();
   window.dispatchEvent(esc);

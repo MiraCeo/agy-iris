@@ -19,7 +19,7 @@
   --red: var(--color-text-danger, light-dark(#ba363d,#ff969d));
   --ring: var(--color-ring-primary, var(--accent));
   --tint: color-mix(in srgb, var(--accent) 9%, var(--panel));
-  --shadow: 0 12px 38px color-mix(in srgb, var(--fg) 12%, transparent);
+  --shadow: 0 12px 38px light-dark(rgb(15 23 42 / .12), rgb(0 0 0 / .45));
   --r: 12px;
   --pad: clamp(14px, 3.4vw, 54px);
   --work-height: calc(100dvh - 110px);
@@ -59,6 +59,13 @@ input::placeholder { color: var(--muted); opacity: .92; }
 h1 { font-size: 19px; letter-spacing: -.55px; white-space: nowrap; }
 #status { color: var(--muted); border-left: 1px solid var(--line); padding-left: 16px; font-size: 13px; }
 .head-actions { margin-left: auto; gap: 8px; }
+.head-actions .btn.icon-only, .sort, #order, #filter-toggle:not(.active) {
+  border-color: transparent; background: transparent;
+}
+.head-actions .btn.icon-only:is(:hover,:focus-visible), .sort:is(:hover,:focus-within),
+#order:is(:hover,:focus-visible), #filter-toggle:not(.active):is(:hover,:focus-visible) {
+  background: var(--soft);
+}
 .head-actions .btn[aria-current=page] { color:var(--accent); background:var(--tint); border-color:var(--accent); }
 #health-toggle svg { color: var(--green); }
 #settings-toggle, #dismiss-update { font-size:19px; line-height:1; }
@@ -120,6 +127,10 @@ body[data-surface=aux_pane] #settings-content > section + section { margin-top:1
   .settings-workspace { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); gap:8px; }
   #settings-nav { flex-direction:row; gap:2px; }
   #settings-nav button { flex:1; text-align:center; font-size:13px; padding:7px 3px; }
+}
+@media(max-width:500px) {
+  #settings-display label { flex-direction:column; align-items:stretch; gap:4px; }
+  #settings-display select { width:100%; }
 }
 @media(max-width:380px) {
   #health-toggle { font-size:0; gap:0; }
@@ -227,7 +238,19 @@ body.fixed[data-page=gallery] #gallery-scroll { flex:1; min-height:0; overflow:a
 [data-layout=grid] .alias-rename { position:absolute; top:19px; right:9px; }
 .copy-dialog textarea { display:block; font:inherit; width:100%; margin-block:12px; min-height:90px; color:var(--fg); background:var(--soft); border:1px solid var(--line); padding:8px; }
 #pages { margin:18px auto 5px; gap:10px; font-size:13px; color:var(--muted); justify-content:center; flex-wrap:wrap; }
-#toast { position: fixed; width:max-content; max-width:90vw; left:50%; translate:-50%; bottom:20px; z-index:200; background:var(--fg); color:var(--panel); padding:9px 16px; border-radius:10px; box-shadow:var(--shadow); pointer-events:none; font-size:13px; }
+#toast { position: fixed; width:max-content; max-width:90vw; inset-inline:0; margin-inline:auto; bottom:20px; z-index:200; background:var(--fg); color:var(--panel); padding:9px 16px; border-radius:10px; box-shadow:var(--shadow); pointer-events:none; font-size:13px; }
+/* Follow the bar even when its translated actions wrap. Flip below a top-stuck bar if needed. */
+.selection-bar { anchor-name: --selection-bar; }
+body[data-page=gallery]:has(.selection-bar:not([hidden])) #toast {
+  bottom: 156px;
+  @supports (position-area: top span-all) {
+    position-anchor: --selection-bar;
+    position-area: top span-all;
+    position-try-fallbacks: flip-block;
+    bottom: auto;
+    margin-block: 12px;
+  }
+}
 body[data-page=viewer] #toast { bottom: min(28dvh, 140px); }
 body[data-surface=aux_pane] { --pad:14px; }
 body[data-surface=aux_pane] #capture { margin-bottom:18px; }
@@ -249,11 +272,12 @@ body[data-surface=aux_pane] #capture { margin-bottom:18px; }
   .tools:has(#run-search:not([hidden])) #sorting { flex-wrap:wrap; justify-content:flex-end; }
 }
 @media(620px <= width < 640px) {
-  .tools { grid-template-columns:auto 1fr auto; }
+  /* Keep both rows aligned while the filter and sort controls share the second row. */
+  .tools { grid-template-columns:max-content minmax(0,1fr) max-content; }
   .search { grid-column:2/-1; }
   #filter-toggle { grid-column:1/3; justify-self:end; }
 }
-@media(max-width:640px) {
+@media(width < 640px) {
   :root { --work-height:calc(100dvh - 82px); --r:10px; }
   .top-inner { min-height:52px; gap:8px; }
   h1 { font-size:17px; gap:8px; }

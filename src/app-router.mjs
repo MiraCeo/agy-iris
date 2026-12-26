@@ -16,7 +16,7 @@ import { inspectDeleteCache, resolveCachePolicy, tryThumbLock } from "./cache-ma
 import { consumption, conversationField, conversationKey } from "./consumption.mjs";
 import { cropEvidence } from "./crop-evidence.mjs";
 import {
-  configPathOf, needsAdoption, previewVault, readVaultEpoch, resolveConfig, updateConfig, withConfigLock,
+  configPathOf, gridSizes, needsAdoption, preferenceKeys, previewVault, readVaultEpoch, resolveConfig, updateConfig, withConfigLock,
 } from "./config.mjs";
 import { ALIASES_FILE, readAliases, setConversationAliasLocked } from "./conversation-aliases.mjs";
 import {
@@ -75,6 +75,7 @@ export const APP_TOOLS = [
     action: choice("get", "preview", "update"), expectedRevision: offset,
     vaultDir: { ...string, pattern: "\\S" }, createIfMissing: { type: "boolean" },
     locale: choice("auto", "zh", "en"), hoverDwellMs: { type: "integer", enum: [0, 200, 400, 800] },
+    gridSizeGlobal: choice(...gridSizes), gridSizeAux: choice(...gridSizes), showSeconds: { type: "boolean" },
   }, ["action"]), false),
   tool("consumption", "Check delivered image and selection reads in this conversation.", object({
     vaultDir: { ...string, pattern: "\\S" },
@@ -643,7 +644,7 @@ function validateRequest(name, args) {
     const hasDir = Object.hasOwn(values, "vaultDir");
     const valid = action === "get" ? !Object.keys(values).length :
       action === "preview" ? hasDir && Object.keys(values).length === 1 :
-      values.expectedRevision !== undefined && (hasDir || values.locale !== undefined || values.hoverDwellMs !== undefined) &&
+      values.expectedRevision !== undefined && (hasDir || preferenceKeys.some(key => Object.hasOwn(values, key))) &&
         (hasDir || values.createIfMissing === undefined);
     if (!valid) throw new InvalidParamsError("Invalid settings action parameters");
   }
@@ -749,6 +750,7 @@ function settings(args, options) {
     vaultDir: result.root, vaultSource: result.source, vaultOverridden: result.overridden,
     cachePolicy: resolveCachePolicy(options),
     locale: result.locale, hoverDwellMs: result.hoverDwellMs, reloadRequired: !!result.reloadRequired,
+    gridSizeGlobal: result.gridSizeGlobal, gridSizeAux: result.gridSizeAux, showSeconds: result.showSeconds,
     ...(result.vaultError && { vaultError: result.vaultError.code ?? "VAULT_INVALID" }),
     ...(result.lockReleased === false && {
       lockReleased: false, lockRecovery: result.lockRecovery ?? "offline-lock-recovery", retryable: false,
@@ -805,7 +807,7 @@ function checkRecords(vault, items) {
 }
 
 export async function executeAppTool(name, args = {}, {
-  meta, id, antigravity, version = "0.4.6", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
+  meta, id, antigravity, version = "0.4.7", signal, binding, configOptions, launcher, prewarm = defaultPrewarm,
   governanceHandlers = defaultGovernanceHandlers, deleteTokens = defaultDeleteTokens, onDeleteStep, evidenceTracker,
 } = {}) {
   const manage = name === "iris_app_manage";

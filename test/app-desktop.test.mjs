@@ -41,7 +41,7 @@ async function setup(t, items = pictures, options = {}) {
       cancel() { events.editing = false; },
     },
     deletion: {
-      open: ({ sha256, opener }) => calls.push(["delete", sha256, opener]),
+      open: ({ sha256, opener, returnFocus }) => calls.push(["delete", sha256, opener, returnFocus]),
       openMany: ({ items, opener }) => calls.push(["batch", items, opener]),
     },
     open: sha => calls.push(["open", sha]),
@@ -127,6 +127,7 @@ test("selected folders expand; primary selection and live counts are independent
   const items = [{ ...project, name: "长标题".repeat(50) }, ...["a", "b"].map(groupKey => ({ ...image, groupKey }))];
   const { n, cards: [folder, a, copy], queued, gallery } = await setup(t, items, { aux: true });
   const summary = n.gallery.querySelector('[aria-live="polite"]');
+  for (const card of [folder, a, copy]) assert.equal(card.opener.getAttribute("aria-pressed"), "false");
   selectCard(folder.tile);
   assert.equal(folder.tile.dataset.expanded, "true");
   assert.equal(folder.opener.getAttribute("aria-pressed"), "true");
@@ -143,6 +144,12 @@ test("selected folders expand; primary selection and live counts are independent
   assert.equal(copy.opener.getAttribute("aria-pressed"), "true");
   selectCard(a.tile, { ctrlKey: true });
   assert.equal(summary.textContent, "已选 2 项 · 1 张图片");
+  for (const card of [a, copy]) {
+    assert.equal(card.tile.dataset.expanded, undefined);
+    assert.equal(card.opener.getAttribute("aria-pressed"), "true");
+  }
+  selectCard(a.tile, { ctrlKey: true });
+  assert.equal(copy.tile.dataset.expanded, "true");
   key("Escape");
   assert.equal(summary.textContent, "已选 0 项 · 0 张图片");
   selectCard(a.tile);
@@ -173,7 +180,9 @@ test("pending F2 detail cannot open after selection moves, even back to the same
     assert.equal(document.activeElement, focus);
     assert.equal(document.querySelector(".tile-rename-input"), null);
   }
+  selectCard(b.tile);
   key("F2", {}, a.opener);
+  assert.equal(a.tile.dataset.selected, "true");
   release();
   await tick();
   const input = a.tile.querySelector(".tile-rename-input");
@@ -337,7 +346,8 @@ test("marquee paints only highlight until commit and cancel restores the exact p
   ids.clear();
   assert.deepEqual(selected(), [b.id, c.id]);
   assert.equal(a.tile.dataset.expanded, undefined);
-  assert.equal(c.tile.dataset.expanded, "true");
+  assert.equal(b.tile.dataset.expanded, undefined);
+  assert.equal(c.tile.dataset.expanded, undefined);
   assert.equal(bar.hidden, false);
 });
 
@@ -378,8 +388,6 @@ test("a single viewport-clamped context menu wraps, restores focus, and respects
   const reduced = right(a.tile, -10, -50);
   assert.deepEqual(labels(reduced), ["打开", "打开原图位置"]);
   assert.deepEqual([reduced.style.left, reduced.style.top], ["0px", "0px"]);
-  fire(n["gallery-scroll"], "scroll");
-  assert.equal(menu(), null);
   right(c.tile);
   window.dispatchEvent(new Event("blur"));
   assert.equal(menu(), null);
@@ -390,6 +398,25 @@ test("a single viewport-clamped context menu wraps, restores focus, and respects
   key("Delete");
   key(" ");
   assert.deepEqual(calls, []);
+});
+
+test("the fixed context menu keeps its target and focus through late, pane and window scrolls", async t => {
+  const { n, cards: [a] } = await setup(t);
+  const pane = n["gallery-scroll"];
+  pane.scrollTop = 172;
+  window.scrollY = 33;
+  const popup = right(a.tile);
+  for (const source of [pane, window]) {
+    fire(source, "scroll");
+    if (source === pane) pane.scrollTop++;
+    else window.scrollY--;
+    fire(source, "scroll");
+    assert.equal(menu(), popup);
+    assert.equal(document.activeElement, popup.querySelector("button"));
+  }
+  key("Escape");
+  assert.equal(menu(), null);
+  assert.equal(document.activeElement, a.opener);
 });
 
 test("blank menu uses the local refresh, shows clear only with selection and survives English localization", async t => {
@@ -432,13 +459,13 @@ test("queue ACK keeps the menu, bar and focus; command changes and resize close 
   assert.equal(document.activeElement, a.opener);
 });
 
-test("gallery commands stay out of queue, capture, toolbar and filter controls", async t => {
+test("gallery commands stay out of capture, queue panel, toolbar and filter controls", async t => {
   const { n, cards: [a], calls, selected } = await setup(t, pictures, { aux: true });
   selectCard(a.tile);
   const queue = document.createElement("button");
   queue.className = "queue-open";
   n.capture.append(queue);
-  for (const target of [n.capture, queue, a.tile.querySelector(".tile-queue"), n.refresh, n.grid, n.order]) {
+  for (const target of [n.capture, queue, n.refresh, n.grid, n.order]) {
     target.focus();
     for (const k of ["Delete", "F2", "a", "ArrowDown", " "]) {
       assert.ok(!key(k, { ctrlKey: k === "a" }, target).defaultPrevented);
@@ -453,6 +480,55 @@ test("gallery commands stay out of queue, capture, toolbar and filter controls",
   a.opener.focus();
   key("F2");
   assert.equal(calls.pop()[0], "rename");
+});
+
+test("Tab focus overrides stale selection for Delete, Cmd+Backspace, queue Space and F2", async t => {
+  const { cards: [a,b,c], calls, selected } = await setup(t, pictures, { aux: true });
+  selectCard(a.tile);
+  selectCard(b.tile, { ctrlKey: true });
+  c.opener.focus();
+  for (const [k, init] of [["Delete", {}], ["Backspace", { metaKey: true }]]) {
+    assert.ok(key(k, init).defaultPrevented);
+    assert.deepEqual(calls.pop(), ["delete", c.sha256, c.opener, c.opener]);
+  }
+  for (const init of [{}, { ctrlKey: true }, { metaKey: true, altKey: true }, { metaKey: true, repeat: true }]) {
+    assert.ok(!key("Backspace", init).defaultPrevented);
+  }
+  key(" ");
+  assert.deepEqual(calls.pop(), ["queue", true, [c.sha256]]);
+  assert.deepEqual(selected(), [a.id, b.id]);
+  b.opener.focus();
+  key("Backspace", { metaKey: true });
+  assert.deepEqual(calls.pop(), ["batch", [a.item, b.item], a.opener]);
+  c.opener.focus();
+  key("F2");
+  assert.deepEqual(calls.pop(), ["rename", c]);
+  assert.deepEqual(selected(), [c.id]);
+  assert.deepEqual(calls, []);
+});
+
+test("Tab then Shift+Arrow anchors at focus; tile-queue keeps native activation and shares navigation", async t => {
+  const { cards, selected, calls } = await setup(t, pictures, { aux: true });
+  const [a, b, c] = cards, queue = a.tile.querySelector(".tile-queue");
+  cards.forEach((card, i) => { card.tile.rect = { left: i * 210 }; });
+  a.opener.focus();
+  key("ArrowRight", { shiftKey: true });
+  assert.deepEqual(selected(), [a.id, b.id]);
+  key("ArrowRight", { repeat: true });
+  assert.equal(document.activeElement, c.opener);
+  assert.deepEqual(selected(), [c.id]);
+  queue.focus();
+  for (const k of ["Enter", " ", "Delete", "F2"]) assert.ok(!key(k).defaultPrevented);
+  assert.ok(key("a", { metaKey: true }).defaultPrevented);
+  assert.equal(selected().length, cards.length);
+  assert.ok(key("Escape").defaultPrevented);
+  assert.deepEqual(selected(), []);
+  assert.ok(key("ArrowRight").defaultPrevented);
+  assert.equal(document.activeElement, b.opener);
+  assert.deepEqual(selected(), [b.id]);
+  for (const k of ["Enter", "Delete", "F2", "Escape", " "]) assert.ok(!key(k, { repeat: true }).defaultPrevented);
+  assert.deepEqual(selected(), [b.id]);
+  assert.deepEqual(calls, []);
 });
 
 test("arrows follow geometry, Shift extends by render order; native actions, IME and editors keep their keys", async t => {
@@ -478,10 +554,9 @@ test("arrows follow geometry, Shift extends by render order; native actions, IME
   key("F2");
   assert.deepEqual(calls.pop(), ["rename", a]);
   key("Delete");
-  const [name, sha, opener] = calls.pop();
-  assert.deepEqual([name, sha], ["delete", a.sha256]);
-  assert.ok(a.tile.contains(opener));
-  for (const button of [a.reveal, opener, n.grid]) {
+  assert.deepEqual(calls.pop(), ["delete", a.sha256, a.opener, a.opener]);
+  const trash = a.tile.querySelector('[aria-haspopup="dialog"]');
+  for (const button of [a.reveal, trash, n.grid]) {
     for (const k of ["Enter", " "]) assert.ok(!key(k, {}, button).defaultPrevented);
   }
   const rich = document.createElement("div");
@@ -555,7 +630,41 @@ test("folder commands require an issued conversation and retain the revision of 
   assert.equal(n.back.disabled, false);
 });
 
-test("layouts preserve selection; page, sort, search, filter, tab, group, folder, hide, host and destroy retire it", async t => {
+test("suspending for Viewer closes menus but keeps selection for immediate F2 or Delete on return", async t => {
+  const { gallery, cards: [a], selected, calls } = await setup(t);
+  right(a.tile);
+  gallery.setHidden(true);
+  assert.equal(menu(), null);
+  assert.deepEqual(selected(), [a.id]);
+  assert.ok(!key("Delete").defaultPrevented);
+  await gallery.setHidden(false, { position: { scrollTop: 0 }, focus: a.opener });
+  assert.equal(document.activeElement, a.opener);
+  assert.deepEqual(selected(), [a.id]);
+  key("F2");
+  key("Delete");
+  assert.deepEqual(calls, [["rename", a], ["delete", a.sha256, a.opener, a.opener]]);
+});
+
+test("metadata refresh prunes missing selections, retains the Shift anchor and does not steal search focus", async t => {
+  const items = [...pictures];
+  const { n, gallery, pointer, cards: [a,b,c,d], selected } = await setup(t, items);
+  selectCard(b.tile);
+  selectCard(d.tile, { shiftKey: true });
+  d.opener.focus();
+  items.splice(3, 1);
+  await gallery.metadataChanged();
+  const [newA, , newC] = pointer.getCards();
+  assert.deepEqual(selected(), [b.id, c.id]);
+  assert.equal(document.activeElement, newC.opener);
+  selectCard(newA.tile, { shiftKey: true });
+  assert.deepEqual(selected(), [a.id, b.id]);
+  n.query.focus();
+  await gallery.metadataChanged();
+  assert.deepEqual(selected(), [a.id, b.id]);
+  assert.equal(document.activeElement, n.query);
+});
+
+test("layouts preserve selection; page, sort, search, filter, tab, group, folder, host and destroy retire it", async t => {
   const { n, gallery, selected, pointer } = await setup(t, [project, image]);
   const first = () => pointer.getCards()[0];
   selectCard(first().tile);
@@ -567,7 +676,7 @@ test("layouts preserve selection; page, sort, search, filter, tab, group, folder
     () => n.more.click(), () => n.order.click(), () => n.noteStatus.onchange(),
     () => openCard(first().tile), () => n.back.click(), () => n.overview.click(),
     () => { n.groupBy.value = "project"; return n.groupBy.onchange(); },
-    () => gallery.setHidden(true), () => gallery.hostChanged(),
+    () => gallery.hostChanged(),
     () => { n.query.value = "image"; n.query.oninput(); return n.query.onkeydown({ key: "Enter" }); },
     () => gallery.destroy(),
   ]) {
@@ -579,7 +688,6 @@ test("layouts preserve selection; page, sort, search, filter, tab, group, folder
     assert.equal(menu(), null);
     assert.equal(tile.dataset.selected, undefined);
     await pending;
-    if (n.gallery.hidden) await gallery.setHidden(false);
   }
   assert.ok(!key("a", { ctrlKey: true }).defaultPrevented);
 });
@@ -614,4 +722,145 @@ test("switching Grid <-> List cancels any open inline rename", async t => {
   cancelled = 0;
   n.list.click();
   assert.equal(cancelled, 1, "switching layout cancels any open inline rename");
+});
+
+test("slow second click on a selected Album chip renames only that occurrence", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { n, calls, pointer } = await setup(t);
+  await n.overview.click();
+  calls.length = 0;
+  const [a] = pointer.getCards(), chip = a.tile.querySelector(".tile-chip");
+  const click = () => fire(chip, "click", { detail: 1, button: 0, pointerType: "mouse" });
+  click();
+  t.mock.timers.tick(500);
+  assert.deepEqual(calls, []);
+  assert.equal(a.tile.dataset.expanded, "true");
+  click();
+  t.mock.timers.tick(380);
+  assert.deepEqual(calls, [["rename", a]]);
+});
+
+test("Windows-style slow second click on .tile-title enters rename for selected image or conversation folder only", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const { cards: [a, b], calls, selected, pointer, gallery, n } = await setup(t, [photo(1), photo(2)]);
+  const titleClick = (card, init = {}) => fire(card.titleEl, "click", { detail: 1, button: 0, pointerType: "mouse", ...init });
+
+  // 1. First click on unselected .tile-title only selects; never schedules rename.
+  titleClick(a);
+  assert.deepEqual(selected(), [a.id]);
+  t.mock.timers.tick(500);
+  assert.deepEqual(calls, []);
+
+  // 2. Second slow click on already-solely-selected image .tile-title enters rename at 380ms.
+  titleClick(a);
+  t.mock.timers.tick(379);
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls.splice(0), [["rename", a]]);
+
+  // 3. Thumbnail/opener click, modified click, detail:0 keyboard click, touch, and multi-selection never schedule rename.
+  fire(a.opener, "click", { detail: 1, button: 0, pointerType: "mouse" });
+  titleClick(a, { ctrlKey: true });
+  selectCard(a.tile);
+  titleClick(a, { shiftKey: true });
+  titleClick(a, { altKey: true });
+  titleClick(a, { detail: 0 });
+  titleClick(a, { pointerType: "touch" });
+  selectCard(b.tile, { ctrlKey: true });
+  titleClick(a); // collapses multi-select to [a]; wasSole was false
+  t.mock.timers.tick(500);
+  assert.deepEqual(calls, []);
+
+  // 4. Fast double-click on .tile-title (detail:2 / dblclick) cancels pending rename and opens Viewer.
+  titleClick(a);
+  t.mock.timers.tick(150);
+  titleClick(a, { detail: 2 });
+  await openCard(a.tile);
+  t.mock.timers.tick(500);
+  assert.deepEqual(calls.splice(0), [["open", a.sha256]]);
+
+  // Direct dblclick without click(detail:2) also cancels pending rename.
+  titleClick(a);
+  t.mock.timers.tick(150);
+  await openCard(a.tile);
+  t.mock.timers.tick(500);
+  assert.deepEqual(calls.splice(0), [["open", a.sha256]]);
+
+  // 5. Interrupting events cancel pending slow-click rename.
+  for (const interrupt of [
+    () => selectCard(b.tile),
+    () => { pointer.onGestureStart(); pointer.onGestureEnd(); },
+    () => { right(a.tile); key("Escape"); },
+    () => key("Escape"),
+    () => fire(n.query, "pointerdown"),
+    () => fire(n.query, "focusin"),
+    () => window.dispatchEvent(new Event("scroll")),
+    () => window.dispatchEvent(new Event("resize")),
+    () => window.dispatchEvent(new Event("blur")),
+  ]) {
+    selectCard(a.tile);
+    titleClick(a);
+    t.mock.timers.tick(150);
+    interrupt();
+    t.mock.timers.tick(500);
+    assert.deepEqual(calls, []);
+  }
+
+  // 6. Folder cards: conversation folder with aliasRevision renames; project/unlinked folder is a no-op.
+  const root = document.createElement("div");
+  document.body.append(root);
+  const cards = new Map(), renamed = [], entered = [];
+  const desk = createDesktop({ paused: () => false }, cards, root, {
+    edit: (...args) => renamed.push(args),
+  });
+  t.after(() => { desk.destroy(); root.remove(); });
+  const projCard = folderCard(project, { enter: it => entered.push(it), select: desk.select });
+  const convCard = folderCard(thread, { enter: it => entered.push(it), select: desk.select });
+  convCard.aliasRevision = 4;
+  cards.set(projCard.tile, projCard);
+  cards.set(convCard.tile, convCard);
+  root.append(projCard.tile, convCard.tile);
+
+  // Project folder: slow title click is a no-op.
+  titleClick(projCard);
+  titleClick(projCard);
+  t.mock.timers.tick(500);
+  assert.deepEqual(renamed, []);
+
+  // Conversation folder: slow title click triggers aliasEditor.edit after 380ms.
+  titleClick(convCard);
+  t.mock.timers.tick(500);
+  assert.deepEqual(renamed, []);
+  titleClick(convCard);
+  t.mock.timers.tick(380);
+  assert.deepEqual(renamed.splice(0), [[thread, 4]]);
+
+  // desk.reset() cancels pending rename timer.
+  titleClick(convCard);
+  t.mock.timers.tick(100);
+  desk.reset();
+  t.mock.timers.tick(500);
+  assert.deepEqual(renamed, []);
+
+  // Conversation folder fast double-click opens folder and cancels pending rename.
+  selectCard(convCard.tile);
+  titleClick(convCard);
+  t.mock.timers.tick(100);
+  openCard(convCard.tile);
+  t.mock.timers.tick(500);
+  assert.deepEqual(renamed, []);
+  assert.deepEqual(entered, [thread]);
+});
+
+test("v0.4.7 audit: Alt/Cmd arrow repeats and Ctrl+Shift+F never hijack navigation or IDE Find in Files", async t => {
+  const { n, calls } = await setup(t, [project, thread]);
+  assert.ok(!key("f", { ctrlKey: true, shiftKey: true }).defaultPrevented);
+  assert.ok(!key("f", { metaKey: true, shiftKey: true }).defaultPrevented);
+  assert.notEqual(document.activeElement, n.query);
+  for (const mod of [{ altKey: true }, { metaKey: true }]) {
+    assert.ok(!key("ArrowLeft", { ...mod, repeat: true }).defaultPrevented);
+    assert.ok(!key("ArrowUp", { ...mod, repeat: true }).defaultPrevented);
+  }
+  assert.deepEqual(calls, []);
 });

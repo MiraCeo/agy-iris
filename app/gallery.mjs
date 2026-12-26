@@ -2,7 +2,7 @@ import { bind, errorLabel, languageTag, msg, setText, t } from "./i18n.mjs";
 import { el, formatBytes, icon } from "./ui.mjs";
 import { imageMatrix } from "./coords.mjs";
 import { bindPreview, dismissPreview } from "./hover-preview.mjs";
-import { formatPlaceholder, resolvePillName } from "./pills.mjs";
+import * as pills from "./pills.mjs";
 import { timestamp } from "../src/timestamp.mjs";
 
 export function previewTier(item, animated = false) {
@@ -238,7 +238,9 @@ function metric(item, field) {
   const date = new Date(ms), year = date.getFullYear();
   const pad = n => String(n).padStart(2, "0");
   return (year === new Date().getFullYear() ? "" : String(year).padStart(4, "0") + "/") +
-    pad(date.getMonth() + 1) + "/" + pad(date.getDate());
+    pad(date.getMonth() + 1) + "/" + pad(date.getDate()) + " " +
+    pad(date.getHours()) + ":" + pad(date.getMinutes()) +
+    ((pills.getShowSeconds?.() ?? true) ? ":" + pad(date.getSeconds()) : "");
 }
 
 function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, revoke, failed, ready) {
@@ -266,6 +268,7 @@ function mountImage(cover, item, { renderedSize, scale, exifOrientation }, url, 
 // A touch double tap may open the card before a synthetic dblclick.
 function bindOpen(tile, main, select, open) {
   let handled;
+  main.setAttribute("aria-pressed", "false");
   main.onclick = (event = {}) => {
     if (!select) {
       tile.dataset.selected = "true";
@@ -275,7 +278,10 @@ function bindOpen(tile, main, select, open) {
     handled = select(tile, event);
     if (handled) return open();
   };
-  main.ondblclick = () => { if (!handled) return open(); };
+  main.ondblclick = () => {
+    select?.cancel?.();
+    if (!handled) return open();
+  };
 }
 
 export function folderCard(item, { enter, select }) {
@@ -319,19 +325,19 @@ export function folderCard(item, { enter, select }) {
   if (item.current) info.append(el("span", "folder-current", msg("当前对话")));
   main.append(frame, info);
   tile.append(main);
-  return { tile, cells, opener: main, item, open, id: tile.dataset.id };
+  return { tile, cells, opener: main, titleEl: label, item, open, id: tile.dataset.id };
 }
 
 const titles = { "verified-1:1": "1:1 已核验", overview: "仅概览" };
 export function imageTitle(item) {
-  const text = formatPlaceholder(item, { showDimensions: false });
+  const text = pills.formatPlaceholder(item, { showDimensions: false, showSeconds: pills.getShowSeconds?.() ?? true });
   const dot = text.lastIndexOf(".");
   if (dot <= 0) return text;
   const ext = text.slice(dot + 1).toLowerCase(), format = (item.image ?? item).format;
   if (ext !== format && !(format === "jpeg" && ext === "jpg")) return text;
   // The format is authoritative, but only an actual filename can be elided.
   // Literal titles and older, unproven display strings are never rewritten.
-  return resolvePillName(item).filenameTitle === true ? text.slice(0, dot).trimEnd() : text;
+  return pills.resolvePillName(item).filenameTitle === true ? text.slice(0, dot).trimEnd() : text;
 }
 
 export function imageCard(item, {
@@ -364,11 +370,11 @@ export function imageCard(item, {
     bind(main, "aria-label", () => [name(), titles[noteStatus] && t(titles[noteStatus]),
       regionCount && t("{0} 个区域", regionCount)].filter(Boolean).join(" · "));
   }
-  refreshSelection();
   const view = () => { if (!retired) return open(sha256); };
   bindOpen(tile, main, select, view);
   main.append(frame);
-  const titleEl = el("bdi", album ? "tile-chip" : "tile-title", name);
+  const titleEl = el("bdi", album ? "tile-chip" : "tile-title");
+  let metricEl;
   if (album) main.append(titleEl);
   else {
     if (titles[noteStatus]) {
@@ -381,7 +387,8 @@ export function imageCard(item, {
     const info = el("span", "tile-meta");
     const row = el("span", "tile-title-row"), stats = el("span", "tile-stats");
     row.append(titleEl, el("span", "tile-format", format === "jpeg" ? "JPG" : format.toUpperCase()));
-    stats.append(el("span", "tile-info", () => metric(item, sortBy)));
+    metricEl = el("span", "tile-info");
+    stats.append(metricEl);
     if (Number.isSafeInteger(item.seenCount) && item.seenCount > 0) {
       stats.append(el("span", "tile-usage", msg("引用 {0} 次", item.seenCount)));
     }
@@ -389,6 +396,12 @@ export function imageCard(item, {
     if (item.hit) info.append(el("span", "tile-hit", item.hit.text));
     main.append(info);
   }
+  function refreshDisplay() {
+    setText(titleEl, name);
+    if (metricEl) setText(metricEl, () => metric(item, sortBy));
+    refreshSelection(); // Accessible names include the same placeholder as the title.
+  }
+  refreshDisplay();
   const actions = el("div", "tile-actions");
   function shortcut(glyph, label, run) {
     const control = el("button", "btn icon-only");
@@ -401,7 +414,14 @@ export function imageCard(item, {
       control.disabled = true;
       try { await run(); }
       catch (err) { notify(err.code || glyph === "folder" ? errorLabel(err.code || "REVEAL_FAILED") : t("{0}失败，请在详情中重试", t(label))); }
-      finally { control.disabled = false; }
+      finally {
+        control.disabled = false;
+        // Disabling Reveal blurs the button. Do not reclaim focus from a newer interaction.
+        const active = document.activeElement;
+        if (control === reveal && !retired && (!active || active === document.body || active === control)) {
+          main.focus({ preventScroll: true });
+        }
+      }
     };
     actions.append(control);
     return control;
@@ -422,14 +442,15 @@ export function imageCard(item, {
     if (!deletion || retired || quick) return;
     const opener = shortcut("trash", "快捷删除");
     const owner = new AbortController();
-    quick = { opener, owner };
-    opener.setAttribute("aria-haspopup", "dialog");
     // Leave the opener focusable even while the preview is pending.
-    opener.onclick = () => {
+    const remove = (returnFocus = opener) => {
       if (owner.signal.aborted) return;
       dismissPreview();
-      return deletion.open({ sha256, opener, signal: owner.signal });
+      return deletion.open({ sha256, opener: returnFocus, returnFocus, signal: owner.signal });
     };
+    quick = { opener, owner, remove };
+    opener.setAttribute("aria-haspopup", "dialog");
+    opener.onclick = () => remove();
   }
   setDelete(canDelete);
   tile.append(main, actions);
@@ -450,9 +471,9 @@ export function imageCard(item, {
   }
   const card = {
     item, tile, id: tile.dataset.id, sha256, opener: main, titleEl, album, open: view, reveal,
-    refreshSelection, setDelete, tier: previewTier(item),
+    refreshDisplay, refreshSelection, setDelete, tier: previewTier(item),
     get preview() { return preview; },
-    remove: () => quick?.opener.click(),
+    remove: returnFocus => quick?.remove(returnFocus),
     dismiss: () => dismissPreview(main),
     retire() {
       retired = true;

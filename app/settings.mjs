@@ -1,6 +1,7 @@
 import { errorLabel, msg, resolveLocale, setLocale, setText } from "./i18n.mjs";
 import { dismissPreview, setHoverDwellMs } from "./hover-preview.mjs";
 import { cachePolicyBlock, sourceLabel } from "./governance.mjs";
+import { setShowSeconds } from "./pills.mjs";
 import { el } from "./ui.mjs";
 
 const get = id => document.getElementById(id);
@@ -28,7 +29,9 @@ export function versionNotice(appVersion) {
   };
 }
 
-export function createSettings({ aux = false, call, blocked, reload, hostLocale, notify, onBack, onHealth, onChange }) {
+export function createSettings({
+  aux = false, call, blocked, reload, hostLocale, notify, onBack, onHealth, onChange, onDisplayChange,
+}) {
   const back = get("settings-back"), health = get("settings-health"), content = get("settings-content");
   const categories = ["vault", "cache", "display"].map(name => ({
     button: get("settings-nav-" + name), section: get("settings-" + name),
@@ -38,6 +41,8 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
   const canonical = get("vault-canonical"), active = get("vault-active"), source = get("vault-source");
   const budget = get("settings-budget");
   const locale = get("locale"), dwell = get("hover-dwell");
+  const globalSize = get("grid-size-global"), auxSize = get("grid-size-aux"), seconds = get("show-seconds");
+  const displayControls = [locale, dwell, globalSize, auxSize, seconds];
   let enabled = false, pending = false, disposed = false, saved, checked, pref = "auto", timer, check;
   // A suspended edit owns both its draft and its original config revision.
   // Directory confirmation, unlike the draft, only lives while visible.
@@ -60,11 +65,22 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
   function applyLanguage() {
     if (setLocale(resolveLocale(pref, hostLocale()))) dismissPreview();
   }
+  function applyDisplay(data) {
+    const gridSizeGlobal = data.gridSizeGlobal ?? "medium", gridSizeAux = data.gridSizeAux ?? "medium";
+    const showSeconds = data.showSeconds ?? true;
+    globalSize.value = gridSizeGlobal;
+    auxSize.value = gridSizeAux;
+    seconds.value = String(showSeconds);
+    document.body.dataset.cardSize = aux ? gridSizeAux : gridSizeGlobal;
+    setShowSeconds(showSeconds);
+    onDisplayChange?.();
+  }
   function preferences(data) {
     pref = locale.value = data.locale;
     setHoverDwellMs(data.hoverDwellMs);
     dwell.value = String(data.hoverDwellMs);
     applyLanguage();
+    applyDisplay(data);
   }
   function refresh() {
     if (disposed) return;
@@ -78,7 +94,7 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
     preview.disabled = pending || locked || busy || !!pathError(dir.value);
     change.disabled = pending || locked || busy || !checked || checked.input !== dir.value ||
       (checked.needsCreate && !create.checked);
-    locale.disabled = dwell.disabled = pending || !visible || !enabled || !saved;
+    for (const control of displayControls) control.disabled = pending || !visible || !enabled || !saved;
     back.disabled = health.disabled = pending;
     for (const category of categories) category.button.disabled = pending;
   }
@@ -243,6 +259,14 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
     setHoverDwellMs(hoverDwellMs);
     return update({ hoverDwellMs });
   };
+  function changeDisplay(control, patch) {
+    if (!visible || control.disabled) return;
+    applyDisplay({ ...saved, ...patch });
+    return update(patch);
+  }
+  globalSize.onchange = () => changeDisplay(globalSize, { gridSizeGlobal: globalSize.value });
+  auxSize.onchange = () => changeDisplay(auxSize, { gridSizeAux: auxSize.value });
+  seconds.onchange = () => changeDisplay(seconds, { showSeconds: seconds.value === "true" });
   async function show() {
     if (disposed || !enabled || visible) return;
     visible = true;
@@ -277,6 +301,7 @@ export function createSettings({ aux = false, call, blocked, reload, hostLocale,
       dir.value = "";
     }
   }
+  refresh();
   return {
     show, hide,
     get enabled() { return enabled; },

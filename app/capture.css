@@ -21,6 +21,14 @@
 .capture-invitation > span { color: var(--muted); font-size: 12px; }
 .capture-more { color: var(--accent); font-weight: 550; }
 [data-queued=false] .capture-more, [data-queued=true] .capture-invitation { display: none; }
+/* Internal queue drags only highlight the strip. Expand on drop, not on hover. */
+#capture[data-compact=true][data-queued=false]:not([data-clearing=true]):not(:has(.capture-tray:not([hidden]), .capture-jobs:not(:empty), .capture-drop.is-dragging)) {
+  & .capture-drop { height: 44px; }
+  & .capture-invitation { display: none; }
+  & .capture-more {
+    display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+}
 /* Keep an empty tray's status (notably "no conversation") inside the same
    stage as the invitation, rather than pushing the navigator down a row. */
 [data-queued=false]:has(.capture-tray:not([hidden])) .capture-drop { height: calc(var(--stage) - 36px); }

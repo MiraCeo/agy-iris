@@ -336,6 +336,8 @@ async function check(width, height, aux, locale) {
       assert.ok(audit.updates.at(-2).some(text => text.includes("iris_crop")));
       assert.ok(audit.updates.at(-1).every(text => text.includes(other) && !text.includes(sha256)));
       assert.equal(await f.locator(".queue-rail .queue-card").count(), Number(keep));
+      // The vault still has the survivor. Only a retained queue keeps the full stage.
+      assert.equal((await f.locator("#capture").boundingBox()).height, keep ? 216 : 44);
     }
     assert.deepEqual([...audit.errors, ...errors], []);
     await shot("done");

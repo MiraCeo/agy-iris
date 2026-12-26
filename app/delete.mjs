@@ -102,7 +102,7 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
     return open({ opener }, targets(items));
   }
 
-  function open({ sha256, opener, signal }, batch) {
+  function open({ sha256, opener, returnFocus, signal }, batch) {
     if (destroyed || active || canDelete !== true || !paneId || signal?.aborted ||
         opener?.isConnected === false || !(batch ? batch.length : digest(sha256))) return;
     const owner = active = new AbortController();
@@ -157,7 +157,8 @@ export function createDeleteCoordinator({ call, paneId, canDelete, onDeleted, on
       if (abort.aborted || step === "committing") return;
       const restoreFallback = step === "result" && (committed || externalStop);
       retire();
-      if (opener && opener.isConnected !== false) opener.focus({ preventScroll: true });
+      const target = returnFocus ?? opener;
+      if (target && target.isConnected !== false) target.focus({ preventScroll: true });
       else if (restoreFallback) fallbackFocus?.();
     }
     dialog.oncancel = e => { e.preventDefault(); cancelDialog(); };

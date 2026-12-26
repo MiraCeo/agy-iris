@@ -60,6 +60,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     Object.assign(images[4], { userTitle: "image.png", title: "image.png" });
     Object.assign(images[5], { format: "jpeg", title: "image.png", truncated: true,
       pillNameHint: { nameKind: "name", title: "photo.JpEg", filenameTitle: true } });
+    Object.assign(images[11], filename("Map.png"));
     window.warm = [];
   } else if (aux && innerWidth === 360) images[0].originalNames = ["长".repeat(246) + ".png"];
   const folders = images.slice(0, 24).map((it, i) => ({
@@ -73,6 +74,8 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
   };
   const calls = window.calls = { open: 0, settings: 0, consumption: 0, updateModelContext: 0, list: 0,
     health: 0, logs: 0, detail: 0, manage: 0 };
+  const settings = { revision: 1, vaultEpoch: 1, vaultSource: "default", cachePolicy,
+    vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" };
   window.imageCalls = 0;
   window.conversation = provenance?.source.conversationId ?? "A";
   if (provenance) images[0].sha256 = provenance.sha256;
@@ -101,7 +104,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
     const a = params.arguments;
     switch (params.name) {
       case "iris_app_open": return ok({ conversationId: window.conversation, version: mismatch ? "older" : window.version,
-        vaultEpoch: 1, settingsRevision: 1, capabilities: { settings: true } },
+        vaultEpoch: 1, settingsRevision: settings.revision, capabilities: { settings: true } },
         { "agy-iris/governance": { aliases: 1, cacheClear: 1, metadata: 1, ...(canDelete && { delete: 1 }) },
           ...(matrix && { "agy-iris/prewarm": 1, "agy-iris/prewarm-result": 1, "agy-iris/crop-gen": 1 }) });
       case "iris_app_prewarm":
@@ -110,9 +113,24 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
           states: a.items.map(item => item.region && !window.acceptRetry ? "cold" : "ready") });
       case "iris_app_settings": {
         if (a.action === "preview") return ok({ kind: "missing", needsCreate: true, vaultDir: a.vaultDir });
-        if (a.action === "get") return ok({ revision: 1, vaultEpoch: 1, vaultSource: "default", cachePolicy,
-          vaultOverridden: false, locale: "auto", hoverDwellMs: 400, vaultDir: "/fixture/vault" });
+        if (a.action === "get") return ok(settings);
+        if (a.action === "update" && a.expectedRevision === settings.revision) {
+          const keys = ["gridSizeGlobal", "gridSizeAux", "showSeconds"].filter(k => k in a);
+          if (keys.length === 1) {
+            settings[keys[0]] = a[keys[0]];
+            settings.revision++;
+            return ok(settings);
+          }
+        }
         return window.failures.push(a.action);
+      }
+      case "iris_app_manage": {
+        const image = images.find(it => it.sha256 === a.sha256);
+        if (a.action !== "patchMetadata" || !image || a.expectedRev !== (image.noteRev ?? "a".repeat(64)) || !a.patch?.userTitle)
+          return window.failures.push(a);
+        image.title = image.userTitle = a.patch.userTitle;
+        image.noteRev = "b".repeat(64);
+        return ok({ noteCommitted: true, indexUpdated: true });
       }
       case "iris_app_health": {
         if (a.mode === "verify") return ok({ ok: true, checkedBlobs: 48, checkedNotes: 32, totalBytes: 294912,
@@ -197,7 +215,7 @@ function host({ source, aux, dark, mismatch, locale = "zh-CN", canDelete = true,
             nextObsOffset: obsOffset ? null : 2 });
         }
         return ok({ ...image, image, userTitle: matrix ? image.userTitle : image.title,
-          noteRev: "a".repeat(64), metadataTruncated: {},
+          recordId: image.sha256, noteRev: image.noteRev ?? "a".repeat(64), metadataTruncated: {},
           sources: [{ client: "test", originalName: "底部.png" }],
           obsTotal: 6, observations: images.slice(0, 6).map(it => ({
             level: "overview", region: "full", recordedAt: date, text: it.title,
@@ -216,7 +234,7 @@ const browser = await chromium.launch({
   args: ["--disable-background-networking", "--disable-component-update", "--host-resolver-rules=MAP * ~NOTFOUND"],
 });
 const report = { version: browser.version(), sha256: createHash("sha256").update(html).digest("hex"),
-  http: [], cases: [], touch: [], workspaces: [], matrix: [], provenance: [] };
+  http: [], cases: [], touch: [], workspaces: [], matrix: [], provenance: [], desktop: [] };
 
 async function offlineContext(width, height, hasTouch = false) {
   const context = await browser.newContext({ offline: true, serviceWorkers: "block", viewport: { width, height }, hasTouch });
@@ -226,7 +244,10 @@ async function offlineContext(width, height, hasTouch = false) {
 }
 
 const openCard = tile => tile.locator(".tile-open").dblclick();
-const toggleQueue = tile => tile.locator(".tile-queue").click();
+async function toggleQueue(tile) {
+  await tile.hover();
+  await tile.locator(".tile-queue").click();
+}
 
 async function selectCard(page, tile, target = ".tile-open") {
   const effects = () => page.evaluate(() => [window.calls.list, window.calls.detail, window.calls.updateModelContext]);
@@ -519,12 +540,19 @@ function layoutProbe({ mode, aux, labels }) {
       verify([6, 7].includes(parseFloat(getComputedStyle(get(".tools")).columnGap)), "compact gap");
     }
   }
-  if (aux) verify(box("#capture").height === (innerHeight < 600 ? 194 : 216), "capture height");
+  if (aux) {
+    const queued = !album && mode !== "folders";
+    verify(get("#capture").dataset.queued === String(queued), "unexpected queue state");
+    verify(box("#capture").height === (queued ? (innerHeight < 600 ? 194 : 216) : 44), "capture height");
+  }
   const cards = Array.from(document.querySelectorAll("#images .tile")), tile = cards[0];
   const rect = tile.getBoundingClientRect(), width = rect.width;
   if (mode === "folders" || mode === "grid") {
-    verify(cards.every(card => card.getBoundingClientRect().width === 200), "nonuniform tracks");
-    verify(close(rect.left, box("#images").left) && getComputedStyle(get("#images")).gap === "17px", "grid alignment");
+    const grid = box("#images"), style = getComputedStyle(get("#images"));
+    verify(cards.every(card => card.getBoundingClientRect().width === (aux ? 184 : 200)), "nonuniform tracks");
+    const last = cards.map(c => c.getBoundingClientRect()).filter(r => r.top === rect.top).at(-1);
+    verify(style.gap === "12px" && style.justifyContent === "center" &&
+      close(rect.left - grid.left, grid.right - last.right), "grid alignment");
   }
   if (mode === "folders") return { query, width };
   const buttons = [...tile.querySelectorAll(".tile-actions button")];
@@ -744,9 +772,9 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     const text = (i, selector) => tiles.nth(i).locator(selector).textContent();
     assert.equal(await text(0, ".tile-title"), title);
     assert.equal(await text(0, ".tile-frame .tile-extra"), "640×360");
-    assert.equal(await text(0, ".tile-stats .tile-info"), "12/26");
+    assert.equal(await text(0, ".tile-stats .tile-info"), "12/26 00:19:49");
     assert.equal(await text(0, ".tile-stats .tile-usage"), zh ? "引用 4 次" : "Used 4×");
-    assert.equal(await text(1, ".tile-info"), (new Date().getFullYear() - 1) + "/12/26");
+    assert.equal(await text(1, ".tile-info"), (new Date().getFullYear() - 1) + "/12/26 00:19:49");
     assert.equal(await text(2, ".tile-stats"), "—");
     assert.equal(await tiles.nth(2).locator(".tile-badge,.tile-usage").count(), 0);
     assert.doesNotMatch(await tiles.nth(2).locator(".tile-open").getAttribute("aria-label"), /无记录|No notes/);
@@ -757,10 +785,27 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
       ["011", "wrong.jpg", "image.png", "photo"]);
     await first.locator("img").waitFor();
     await checkWhiteMat(first);
+    if (aux) {
+      const queueVis = tile => tile.locator(".tile-queue").evaluate(el => {
+        const s = getComputedStyle(el);
+        return [Number(s.opacity), s.pointerEvents !== "none"];
+      });
+      await page.mouse.move(0, 0);
+      assert.deepEqual(await queueVis(first), [0, false], "unqueued + stays hidden until hover");
+      await first.hover();
+      assert.deepEqual(await queueVis(first), [1, true], "unqueued + appears on hover");
+    }
     await selectCard(page, first);
     if (aux) {
       await toggleQueue(first);
       await f.waitForSelector(".queue-rail .queue-name");
+      await f.focus("#query");
+      await page.mouse.move(0, 0);
+      const queuedVis = await first.locator(".tile-queue").evaluate(el => {
+        const s = getComputedStyle(el);
+        return [Number(s.opacity), s.pointerEvents !== "none"];
+      });
+      assert.deepEqual(queuedVis, [1, true], "queued badge stays permanently visible");
       await first.hover();
       await first.locator(".tile-actions button").first().click();
     } else await openCard(first);
@@ -800,7 +845,7 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
         title.clientHeight >= title.scrollHeight - 1 && title.clientWidth >= title.scrollWidth - 1),
         "selected " + layout + " title expands in place");
     }
-    assert.equal((await long.boundingBox()).width, 200);
+    assert.equal((await long.boundingBox()).width, aux ? 184 : 200);
     await f.selectOption("#sortBy", "bytes");
     await first.locator('.tile-info:text("6 KiB")').waitFor();
     await f.fill("#query", "Deep");
@@ -817,6 +862,105 @@ async function checkMatrix({ aux, locale, canDelete, tag }) {
     report.matrix.push(...cases);
     console.log(tag, cases.length, "viewports; minimum query",
       Math.floor(Math.min(...cases.flatMap(c => [c.folders, c.album, c.albumDraft, c.grid, c.list, c.deep].map(m => m.query)))), "px");
+  } catch (error) {
+    console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
+    await page.screenshot({ path: join(out, tag + "-failure.png") });
+    throw error;
+  } finally { await context.close(); }
+}
+
+async function checkDesktop(aux) {
+  const tag = (aux ? "aux" : "global") + "-desktop";
+  const context = await offlineContext(1000, 800), page = await context.newPage(), errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.evaluate(host, { source: html, aux, matrix: true });
+    await page.frameLocator("iframe").locator(".tile").first().waitFor();
+    const f = page.frames()[1], tiles = f.locator("#images .tile:not(.folder)"), first = tiles.first();
+    const paint = () => f.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    if (!aux) await openCard(f.locator(".folder").first());
+    await first.waitFor();
+    const metric = first.locator(".tile-info"), title = first.locator(".tile-title");
+    assert.equal(await metric.textContent(), "12/26 00:19:49");
+    const reads = await page.evaluate(() => window.calls.list);
+    await f.click("#settings-toggle");
+    await f.waitForSelector("#settings-back:enabled");
+    if (!aux) await f.click("#settings-nav-display");
+    // A legacy settings response lacks all three keys. Even the suspended
+    // gallery must update before navigating back, without another list read.
+    for (const [control, value] of [["#grid-size-global", "large"], ["#grid-size-aux", "small"], ["#show-seconds", "false"]]) {
+      assert.equal(await f.inputValue(control), control === "#show-seconds" ? "true" : "medium");
+      await f.selectOption(control, value);
+      await f.waitForSelector(control + ":enabled");
+      assert.equal(await f.inputValue(control), value);
+      assert.equal(await f.getAttribute("body", "data-card-size"), !aux ? "large" : control === "#grid-size-global" ? "medium" : "small");
+    }
+    assert.equal(await metric.textContent(), "12/26 00:19");
+    assert.equal(await title.textContent(), "截图 12-26 00:19");
+    await f.click("#settings-back");
+    await first.waitFor();
+    assert.equal((await first.boundingBox()).width, aux ? 156 : 248);
+    assert.equal(await page.evaluate(() => window.calls.list), reads);
+
+    await f.click("#list");
+    await paint();
+    const pane = f.locator("#gallery-scroll"), bar = f.locator(".selection-bar");
+    const top = (await first.boundingBox()).y;
+    await selectCard(page, first);
+    await tiles.nth(2).locator(".tile-open").click({ modifiers: ["Control"] });
+    await bar.waitFor();
+    assert.equal((await first.boundingBox()).y, top, "selection bar moved the first row");
+    assert.ok(await bar.evaluate(el => {
+      const r = el.getBoundingClientRect(), pane = el.parentElement, p = pane.getBoundingClientRect();
+      return Math.abs(r.left + r.width / 2 - p.left - pane.clientWidth / 2) <= 1 && Math.abs(r.bottom - p.bottom) <= 12;
+    }), "selection bar must be centered at the bottom of the scroll pane");
+    await first.locator('[aria-label="打开原图位置"]').click();
+    await f.waitForSelector("#toast:visible");
+    const toast = await f.locator("#toast").boundingBox();
+    assert.ok(toast.y >= 0 && toast.y + toast.height < (await bar.boundingBox()).y, "toast obscures selection");
+
+    await tiles.nth(2).locator(".tile-open").click({ button: "right" });
+    const menu = f.locator(".tile-menu");
+    await menu.waitFor();
+    const rect = await menu.boundingBox();
+    await pane.evaluate(el => el.scrollTop = 360);
+    await paint();
+    assert.equal(await pane.evaluate(el => el.scrollTop), 360);
+    assert.deepEqual(await menu.boundingBox(), rect, "scroll displaced or dismissed the menu");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached" });
+    assert.ok(await tiles.nth(2).locator(".tile-open").evaluate(el => document.activeElement === el));
+
+    const row = tiles.nth(11), label = row.locator(".tile-title");
+    const original = await label.textContent(), id = await row.getAttribute("data-id");
+    assert.equal(original, "Map", "display title omits the matching filename suffix");
+    await selectCard(page, row);
+    await bar.waitFor({ state: "hidden" });
+    await label.click(); // A separate title click, not a double-click or F2.
+    const input = row.locator(".tile-rename-input");
+    assert.equal(await input.inputValue(), original);
+    await input.fill("已改名");
+    await input.press("Enter");
+    await row.locator('.tile-title:text-is("已改名")').waitFor();
+    await paint();
+    assert.equal(await page.evaluate(() => window.calls.manage), 1);
+    assert.equal(await pane.evaluate(el => el.scrollTop), 360);
+    assert.deepEqual(await f.locator(".tile[data-selected]").evaluateAll(nodes => nodes.map(n => n.dataset.id)), [id]);
+
+    await page.setViewportSize({ width: 260, height: 800 });
+    await paint();
+    const normal = tiles.nth(12).locator(".tile-title");
+    const narrow = await normal.boundingBox();
+    assert.ok(narrow?.width > 0 && narrow.x >= 0 && narrow.x + narrow.width <= 260 && await normal.isVisible());
+    assert.ok(await normal.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }), "narrow List title is covered or outside the viewport");
+    await noOverflow(f, ["#gallery-scroll", "#images"]);
+    assert.deepEqual(await page.evaluate(() => window.failures), []);
+    assert.deepEqual(errors, []);
+    report.desktop.push({ tag, titleWidth: narrow.width });
+    console.log(tag, "display, selection, toast, menu, rename; 260px List title", narrow.width, "px");
   } catch (error) {
     console.error(tag, errors, await page.evaluate(() => [window.calls, window.failures]));
     await page.screenshot({ path: join(out, tag + "-failure.png") });
@@ -851,6 +995,7 @@ async function check(width, height, aux) {
     const top = Math.max(0, pane?.getBoundingClientRect().top ?? 0);
     return {
       height: tiles[0].height, visible: tiles.filter(r => r.top >= top && r.bottom <= innerHeight).length,
+      space: innerHeight - tiles[0].top, contentWidth: get("images").getBoundingClientRect().width,
       in600: tiles.filter(r => r.bottom <= tiles[0].top + 600).length,
       stage: get("capture").offsetHeight, toolbar: get("scope").getBoundingClientRect().y,
       fixed: getComputedStyle(document.body).overflowY === "hidden", top,
@@ -978,7 +1123,7 @@ async function check(width, height, aux) {
         await f.waitForSelector(".queue-rail img:not([hidden])");
         await paint();
         const after = await measure();
-        assert.deepEqual([before.stage, after.stage, after.toolbar], [216, 216, before.toolbar]);
+        assert.deepEqual([before.stage, after.stage, after.toolbar], [44, 216, before.toolbar + 216 - 44]);
         assert.deepEqual(await copies.locator(".tile-queue").allTextContents(), ["1", "1"]);
         // Selection belongs to one card; queue membership follows the SHA
         // across both project groups. Both buttons now expose aria-pressed.
@@ -1116,9 +1261,12 @@ async function check(width, height, aux) {
     const folder = await measure();
     assert.equal(folder.height, 52);
     assert.equal(folder.in600, 11);
-    // At 1280×500 the five fixed 200px tracks and five complete list
-    // rows tie. Compare density over the full 600px reference as well.
-    assert.ok(folder.visible >= grid.visible && folder.in600 > grid.in600, JSON.stringify({ folder, grid }));
+    // Six 184px columns can beat List. This fixture fits two Grid rows in
+    // 600px; only the first row has the taller current-conversation badge.
+    const columns = Math.floor((grid.contentWidth + 12) / ((aux ? 184 : 200) + 12));
+    assert.equal(grid.in600, columns * 2);
+    assert.equal(grid.visible % columns, 0);
+    assert.equal(folder.visible, Math.floor(folder.space / 52));
     assert.equal(folder.overflow, 0);
     const id = await f.locator(".folder-thread").first().evaluate(el => [el.textContent, el.scrollWidth <= el.clientWidth]);
     assert.deepEqual(id, ["会话 ID：00000000-1234-4123-8888-e1e210abcdef", width > 360]);
@@ -1137,14 +1285,16 @@ async function check(width, height, aux) {
     assert.equal(await f.locator('[data-layout=list] .tile-actions button[aria-label="快捷删除"][aria-haspopup=dialog]').count(), 48);
     assert.equal(await f.isVisible("#pages"), false);
     await shot("images");
+    const fullStage = height < 600 ? 194 : 216;
+    const toolbar = rows.toolbar + (aux ? fullStage - 44 : 0);
     if (aux) {
-      assert.equal(rows.stage, height < 600 ? 194 : 216);
+      assert.equal(rows.stage, 44);
       await toggleQueue(f.locator(".tile").first());
       await f.waitForSelector(".queue-rail img:not([hidden])");
       await paint();
       const queued = await measure();
-      assert.equal(queued.stage, rows.stage);
-      assert.equal(queued.toolbar, rows.toolbar);
+      assert.equal(queued.stage, fullStage);
+      assert.equal(queued.toolbar, toolbar);
       await shot("queued");
       if (width === 620) {
         await f.click(".capture-action[aria-haspopup=dialog]");
@@ -1164,7 +1314,7 @@ async function check(width, height, aux) {
     await paint();
     const scrolled = await measure();
     assert.equal(scrolled.y, 360);
-    assert.equal(scrolled.toolbar, rows.toolbar - (rows.fixed ? 0 : 360));
+    assert.equal(scrolled.toolbar, toolbar - (rows.fixed ? 0 : 360));
     // Use a fully visible target so automation doesn't scroll before pointerdown.
     const target = f.locator(".tile").nth(8);
     const inspect = () => aux ? target.locator('.tile-actions [aria-label="查看详情"]').click() : openCard(target);
@@ -1212,8 +1362,8 @@ async function check(width, height, aux) {
         await paint();
       }
       const pending = await measure();
-      assert.equal(pending.stage, rows.stage);
-      assert.equal(pending.toolbar, rows.toolbar);
+      assert.equal(pending.stage, fullStage);
+      assert.equal(pending.toolbar, toolbar);
       assert.equal(await f.textContent(".capture-retry"), "重新添加");
       assert.ok(await f.locator(".capture-heading").evaluate(el =>
         el.offsetHeight === 36 && el.scrollWidth <= el.clientWidth &&
@@ -1479,6 +1629,10 @@ async function checkWorkspace(width, height) {
 }
 
 try {
+  for (const aux of [true, false]) await checkDesktop(aux);
+  for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
+    for (const aux of [true, false]) await check(w, h, aux);
+  }
   for (const aux of [true, false]) for (const locale of ["en-US", "zh-CN"]) {
     for (const dark of [false, true]) await checkProvenance(aux, locale, dark);
   }
@@ -1489,12 +1643,9 @@ try {
     await checkTouch(mode);
   }
   for (const [w, h] of [[1440, 900], [1920, 1080], [1280, 500]]) await checkWorkspace(w, h);
-  for (const [w, h] of [[360, 720], [620, 800], [900, 900], [1280, 800], [360, 480], [1280, 500]]) {
-    for (const aux of [true, false]) await check(w, h, aux);
-  }
   assert.deepEqual(report.http, []);
   console.log("Passed:", report.provenance.length, "provenance,", report.matrix.length, "matrix,", report.cases.length, "gallery,", report.touch.length,
-    "touch,", report.workspaces.length, "workspace;", report.http.length, "HTTP requests");
+    "touch,", report.workspaces.length, "workspace,", report.desktop.length, "desktop;", report.http.length, "HTTP requests");
 } finally {
   writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));
   await browser.close();

@@ -129,6 +129,19 @@ test("FE-P1-03: IME and held Enter cannot confirm a conflicting alias revision",
   await enter();
   assert.deepEqual(writes.map(w => w.expectedAliasRevision), [2, 3]);
   assert.equal(edit.open, false);
+
+  // After ALIAS_CONFLICT, clearing back to the original empty value still writes to overwrite remote change.
+  state.alias = "";
+  rename(n.images).onclick();
+  const conflictEdit = dialog(), conflictInput = find(conflictEdit, "alias-input");
+  conflictInput.value = "Temp";
+  state.revision++;
+  await save(conflictEdit).onclick();
+  assert.equal(conflictEdit.open, true);
+  conflictInput.value = "";
+  await save(conflictEdit).onclick();
+  assert.equal(conflictEdit.open, false);
+  assert.equal(writes.at(-1).label, "");
 });
 
 test("alias dialog keeps a conflicting draft, refreshes the issued node, resaves and clears from the header", async t => {

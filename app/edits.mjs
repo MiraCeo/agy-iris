@@ -85,9 +85,19 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       return close();
     }
     target.recordId = detail.recordId;
-    input.value = detail.userTitle ?? "";
+    const fallback = detail.userTitle ? "" : (titleEl?.textContent?.trim() || "");
+    input.value = detail.userTitle || fallback;
     bind(input, "aria-label", msg("自定义标题"));
-    if (!album && titleEl) input.style.top = Math.max(4, titleEl.offsetTop - 3) + "px";
+    bind(input, "placeholder", msg("留空恢复自动命名"));
+    if (!album && titleEl) {
+      const row = titleEl.closest?.(".tile-title-row");
+      if (row && tile.closest?.("[data-layout=list]")) {
+        // The title column and input share the positioned tile as their offset parent.
+        input.style.top = Math.max(0, row.offsetTop - 1) + "px";
+        input.style.left = Math.max(0, row.offsetLeft - 4) + "px";
+        input.style.width = Math.max(120, row.offsetWidth + 8) + "px";
+      } else input.style.top = Math.max(4, titleEl.offsetTop - 3) + "px";
+    }
     input.oncompositionstart = () => { ime = true; };
     input.oncompositionend = () => { ime = false; };
     input.onkeydown = e => {
@@ -98,6 +108,21 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       if (e.key === "Escape") close(true);
       else if (!e.repeat) return commit(true);
     };
+    // Blur runs on pointerdown. Even a very fast save must leave the pressed
+    // card mounted until click has applied its selection (including modifiers).
+    let pendingClick;
+    document.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !event.target.closest?.(".tile-open")) return;
+      pendingClick = new Promise(resolve => {
+        const once = { once: true, signal: abort };
+        document.addEventListener("click", resolve, once);
+        // Releasing outside the button may not produce a click.
+        document.addEventListener("pointerup", () => setTimeout(resolve, 0), once);
+        document.addEventListener("pointercancel", resolve, once);
+        window.addEventListener("blur", resolve, once);
+        abort.addEventListener("abort", resolve, { once: true });
+      });
+    }, { signal: abort });
     // A synchronous focus change during teardown may precede cancel().
     input.onblur = async () => {
       await Promise.resolve();
@@ -123,7 +148,8 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       if (tile.isConnected === false) return close();
       if (!detail) return conflict();
       const userTitle = input.value.trim();
-      if (input.value === detail.userTitle || userTitle === (detail.userTitle ?? "")) return close(enter);
+      if (input.value === detail.userTitle || userTitle === (detail.userTitle ?? "") ||
+          (!detail.userTitle && fallback && userTitle === fallback)) return close(enter);
       const invalid = invalidField(input.value, 160);
       if (invalid) return notify(invalid);
       input.readOnly = true;
@@ -140,8 +166,10 @@ export function createEdits({ call, notify, onMetadataSaved, suppressPreview, is
       }
       // A committed refresh belongs to the mount, not the editable card.
       const fresh = await load(true);
+      if (pendingClick) await pendingClick;
       if (destroyed) return;
-      close(enter);
+      // A different card may already have focus by the time the write returns.
+      close(enter && document.activeElement === input);
       const warning = savedNotice(receipt, fresh);
       if (warning) notify(warning);
       return onMetadataSaved?.(fresh ?? { sha256 });

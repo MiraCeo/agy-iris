@@ -143,11 +143,13 @@ try {
   await second.hover();
   await f.waitForSelector(".hover-preview canvas");
   await f.evaluate(() => {
-    // Check intermediate frames too; an empty tray must not push the gallery down even briefly.
+    // Check every frame, including active target hover and the first delivery.
     const samples = window.positions = [];
     function sample() {
-      const capture = document.querySelector("#capture").getBoundingClientRect();
-      samples.push([capture.top, capture.height, document.querySelector("#gallery").getBoundingClientRect().top]);
+      const root = document.querySelector("#capture"), capture = root.getBoundingClientRect();
+      const stage = root.classList.contains("capture-drop-active") ? "over" :
+        root.dataset.queued === "true" ? "queued" : "compact";
+      samples.push([stage, capture.top, capture.height, document.querySelector("#gallery").getBoundingClientRect().top]);
       window.sampling = requestAnimationFrame(sample);
     }
     sample();
@@ -160,13 +162,20 @@ try {
   assert.equal(await f.locator(".hover-preview").count(), 0);
   await move(f.locator("#capture"));
   await f.waitForSelector("#capture.capture-drop-active");
+  await paint();
+  assert.equal(await cards(rail).count(), 0, "hover queued the batch before release");
   await mouse.up();
   expected.push(...ids.slice(0, 2));
   await delivered();
   assert.deepEqual(await selected(), expected, "drop collapsed the selection");
   const positions = await f.evaluate(() => { cancelAnimationFrame(window.sampling); return window.positions; });
-  assert.ok(positions.length > 2);
-  for (const sample of positions) assert.deepEqual(sample, positions[0], "capture/gallery shifted vertically");
+  const phases = positions.map(([stage]) => stage);
+  assert.deepEqual(phases.filter((stage, i) => stage !== phases[i - 1]), ["compact", "over", "queued"]);
+  const [, top, , galleryTop] = positions[0];
+  for (const [stage, ...geometry] of positions) {
+    const height = stage === "queued" ? 216 : 44;
+    assert.deepEqual(geometry, [top, height, galleryTop + height - 44], "capture/gallery jitter: " + stage);
+  }
 
   for (let i = 2; i < 8; i++) {
     await tiles.nth(i).hover();
@@ -220,7 +229,7 @@ try {
   assert.deepEqual(http, []);
   assert.deepEqual(await f.evaluate(() => window.storageAccess), []);
   assert.deepEqual(await context.storageState(), { cookies: [], origins: [] });
-  console.log("Passed: marquee, batch drop, stable stage, 8-card rail, 4/2-column dialog, hover, 0 HTTP, 0 storage");
+  console.log("Passed: marquee, batch drop, stable drag (44→216 only on drop), 8-card rail, 4/2-column dialog, hover, 0 HTTP, 0 storage");
 } finally {
   await browser.close();
 }

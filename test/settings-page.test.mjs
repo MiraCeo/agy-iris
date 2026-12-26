@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { setLocale } from "../app/i18n.mjs";
+import { en, setLocale } from "../app/i18n.mjs";
+import { getShowSeconds, setShowSeconds } from "../app/pills.mjs";
 import { createSettings } from "../app/settings.mjs";
 import { dom } from "./app-fixture.mjs";
 
@@ -8,11 +10,11 @@ const prefs = { revision: 7, vaultDir: "/fixture", vaultSource: "config", vaultO
   locale: "zh", hoverDwellMs: 400 };
 const sample = { capabilities: { settings: true }, settingsRevision: 7 };
 
-function fixture(t, reply, aux = false) {
+function fixture(t, reply, aux = false, onDisplayChange) {
   const n = dom(t), calls = [], routes = [];
   document.body.append(...Object.values(n));
   const page = createSettings({
-    aux, hostLocale: () => "zh", blocked: () => false,
+    aux, hostLocale: () => "zh", blocked: () => false, onDisplayChange,
     call(name, args, signal) {
       assert.equal(name, "settings");
       calls.push(args);
@@ -22,8 +24,89 @@ function fixture(t, reply, aux = false) {
     notify: assert.fail, reload: assert.fail,
   });
   t.after(() => page.destroy());
+  t.after(() => setShowSeconds(true));
   return { n, calls, routes, page };
 }
+
+test("Display rows use stable option values and translated labels", () => {
+  const html = readFileSync(new URL("../app/index.html", import.meta.url), "utf8");
+  const display = html.match(/<section id="settings-display">([\s\S]*?)<\/section>/)[1];
+  const sizes = [["small", "小"], ["medium", "中"], ["large", "大"]];
+  for (const [id, title, choices] of [
+    ["grid-size-global", "全页卡片尺寸", sizes],
+    ["grid-size-aux", "辅栏卡片尺寸", sizes],
+    ["show-seconds", "时间与命名精度", [["true", "显示秒（HH:mm:ss）"], ["false", "精简（HH:mm）"]]],
+  ]) {
+    const row = display.match(new RegExp('<label>([^<]+)<select id="' + id + '">([\\s\\S]*?)</select>\\s*</label>'));
+    assert.equal(row[1].trim(), title);
+    assert.deepEqual(Array.from(row[2].matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g),
+      ([, value, label]) => [value, label]), choices);
+    for (const key of [title, ...choices.map(([, label]) => label)]) assert.match(en[key], /[a-z]/i, key);
+  }
+});
+
+const displayIds = ["grid-size-global", "grid-size-aux", "show-seconds"];
+for (const aux of [false, true]) {
+  test("Display changes immediately, saving only the edited preference: " + (aux ? "aux" : "global"), async t => {
+    let saved = { ...prefs, gridSizeGlobal: "large", gridSizeAux: "small", showSeconds: false };
+    const renders = [];
+    const { page, calls, n } = fixture(t, ({ action, expectedRevision, ...patch }) => {
+      if (action === "update") saved = { ...saved, ...patch, revision: saved.revision + 1 };
+      return saved;
+    }, aux, () => renders.push([document.body.dataset.cardSize, getShowSeconds()]));
+    const controls = displayIds.map(id => n[id]);
+    const checkDisabled = disabled => controls.forEach(control => assert.equal(control.disabled, disabled));
+    checkDisabled(true);
+    await page.observe(sample);
+    assert.deepEqual(renders, [[aux ? "small" : "large", false]]);
+    checkDisabled(true);
+    await page.show();
+    checkDisabled(false);
+    assert.deepEqual(controls.map(control => control.value), ["large", "small", "false"]);
+
+    for (const [control, value, patch, size, seconds] of [
+      [controls[0], "medium", { gridSizeGlobal: "medium" }, aux ? "small" : "medium", false],
+      [controls[1], "large", { gridSizeAux: "large" }, aux ? "large" : "medium", false],
+      [controls[2], "true", { showSeconds: true }, aux ? "large" : "medium", true],
+      [controls[2], "false", { showSeconds: false }, aux ? "large" : "medium", false],
+    ]) {
+      const expectedRevision = saved.revision;
+      control.value = value;
+      renders.length = 0;
+      const pending = control.onchange();
+      assert.deepEqual(renders, [[size, seconds]]);
+      assert.deepEqual(calls.at(-1), { action: "update", expectedRevision, ...patch });
+      checkDisabled(true);
+      await pending;
+      checkDisabled(false);
+      assert.deepEqual(renders.at(-1), [size, seconds]);
+      assert.equal(control.value, value);
+    }
+    page.hide();
+    checkDisabled(true);
+  });
+}
+
+test("Older settings default to medium and seconds, and a failed save restores the display", async t => {
+  const { page, n } = fixture(t, ({ action }) => {
+    if (action === "update") throw new Error("offline");
+    return prefs;
+  });
+  await page.observe(sample);
+  await page.show();
+  const defaults = () => {
+    assert.deepEqual(displayIds.map(id => n[id].value), ["medium", "medium", "true"]);
+    assert.equal(document.body.dataset.cardSize, "medium");
+    assert.equal(getShowSeconds(), true);
+  };
+  defaults();
+  for (const [id, value] of [["grid-size-global", "large"], ["show-seconds", "false"]]) {
+    n[id].value = value;
+    await n[id].onchange();
+    assert.match(n["settings-status"].textContent, /设置保存失败/);
+    defaults();
+  }
+});
 
 test("Settings adopts an outstanding host read and blocks navigation only once visible", async t => {
   let finish;

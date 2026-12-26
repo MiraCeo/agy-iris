@@ -78,12 +78,16 @@ test("F2 starts from raw detail only, even on an album card, and Escape restores
   assert.equal(input.tagName, "INPUT");
   assert.equal(card.tile.dataset.renaming, "true");
   assert.equal(input.style.top, undefined);
+  assert.equal(input.style.left, undefined);
+  assert.equal(input.style.width, undefined);
   const css = readFileSync(new URL("../app/viewer.css", import.meta.url), "utf8");
   assert.match(css, /\.tile\[data-renaming\] \.tile-actions\s*\{\s*display:\s*none/);
+  assert.match(css, /\.tile\[data-renaming\] :is\(\.tile-title-row,\.tile-chip\)\s*\{\s*visibility:\s*hidden/);
   assert.match(css, /\[data-layout=album\] \.tile-rename-input\s*\{[^}]*bottom:\s*3px/);
   assert.ok(card.tile.children.includes(input));
   assert.ok(!card.opener.contains(input));
-  assert.equal(input.value, "");
+  assert.equal(input.value, "Formatted fallback");
+  assert.equal(input.placeholder, "留空恢复自动命名");
   assert.equal(edits.isEditing(), true);
   assert.equal(state.suppressed, 1);
   type(input, "discard");
@@ -96,6 +100,68 @@ test("F2 starts from raw detail only, even on an album card, and Escape restores
   input.onblur?.();
   await tick();
   assert.deepEqual(calls, [read(original)]);
+  const unchanged = await rename();
+  assert.equal(unchanged.value, "Formatted fallback");
+  key(unchanged, "Enter");
+  await tick();
+  assert.equal(edits.isEditing(), false);
+  assert.deepEqual(calls, [read(original), read(original)]);
+  const cleared = await rename();
+  type(cleared, "");
+  key(cleared, "Enter");
+  await tick();
+  assert.equal(edits.isEditing(), false);
+  assert.deepEqual(calls, [read(original), read(original), read(original)]);
+});
+
+test("UX-P2-01: List F2 overlays just the title column without releasing action widths", async t => {
+  const { cards: [card], rename } = setup(t, note(1));
+  const list = document.createElement("div"), row = document.createElement("span");
+  list.dataset.layout = "list";
+  document.body.append(list);
+  list.append(card.tile);
+  row.className = "tile-title-row";
+  row.offsetLeft = 48;
+  row.offsetTop = 14;
+  row.offsetWidth = 180;
+  card.titleEl.offsetTop = 14;
+  card.opener.append(row);
+  row.append(card.titleEl);
+  let input = await rename();
+  assert.equal(input.style.top, "13px");
+  assert.equal(input.style.left, "44px");
+  assert.equal(input.style.width, "188px");
+  key(input, "Escape");
+  row.offsetWidth = 70;
+  input = await rename();
+  assert.equal(input.style.width, "120px");
+  key(input, "Escape");
+  list.dataset.layout = "grid";
+  input = await rename();
+  assert.equal(input.style.left, undefined);
+  assert.equal(input.style.width, undefined);
+  assert.equal(input.style.top, "11px");
+
+  const css = readFileSync(new URL("../app/viewer.css", import.meta.url), "utf8");
+  const actions = css.match(/\[data-layout=list\] \.tile\[data-renaming\] \.tile-actions\s*\{([^}]*)\}/)[1];
+  assert.match(actions, /display:\s*flex/);
+  assert.match(actions, /visibility:\s*hidden/);
+  assert.match(actions, /pointer-events:\s*none/);
+});
+
+test("UX-P1-01: a pending rename never takes focus back from the newly clicked card", async t => {
+  const { cards: [a, b], rename, state, saved } = setup(t, note(1), note(2));
+  let release;
+  state.write = () => new Promise(resolve => { release = () => resolve(committed); });
+  const input = await rename(a);
+  type(input, "Saved");
+  const saving = key(input);
+  await tick();
+  b.opener.focus();
+  release();
+  await saving;
+  assert.equal(saved.length, 1);
+  assert.equal(document.activeElement, b.opener);
 });
 
 test("IME confirmation never submits; a 160-code-point title commits once on Enter + blur", async t => {
@@ -128,6 +194,7 @@ test("IME confirmation never submits; a 160-code-point title commits once on Ent
   assert.deepEqual(saved, [[fresh]]);
   assert.equal(state.suppressed, 0);
   assert.equal(edits.isEditing(), false);
+  assert.equal(document.activeElement, card.opener);
 });
 
 test("outside blur skips unchanged input but blanking a custom title clears only userTitle", async t => {

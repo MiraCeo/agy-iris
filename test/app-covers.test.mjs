@@ -45,9 +45,10 @@ test("folder cards build 1–4 cell mosaics, expose short and full IDs, and ente
     assert.equal(part(card, "folder-current").textContent, "当前对话");
     assert.equal(card.refreshSelection, undefined);
     const button = part(card, "tile-open");
-    assert.equal(button.attributes["aria-pressed"], undefined);
+    assert.equal(button.attributes["aria-pressed"], "false");
     selectCard(card.tile);
     assert.equal(card.tile.dataset.selected, "true");
+    assert.equal(button.attributes["aria-pressed"], "true");
     assert.deepEqual(entered, []);
     openCard(card.tile);
     assert.deepEqual(entered, [item]);
@@ -63,8 +64,9 @@ test("card stats pair a compact local date (or binary size) with usage; deep hit
     firstSeenAt: new Date(year, 0, 1, 0, 2).toISOString(), lastSeenAt: new Date(year, 11, 26, 23, 39).toISOString(),
     fileMtime: new Date(year - 1, 6, 2).toISOString(), conversationActivity: new Date(year, 1, 8).toISOString() };
   for (const [sortBy, expected] of Object.entries({
-    bytes: "3.5 MiB", pixels: "12/26", name: "12/26",
-    firstSeenAt: "01/01", lastSeenAt: "12/26", fileMtime: year - 1 + "/07/02", conversationActivity: "02/08",
+    bytes: "3.5 MiB", pixels: "12/26 23:39:00", name: "12/26 23:39:00",
+    firstSeenAt: "01/01 00:02:00", lastSeenAt: "12/26 23:39:00",
+    fileMtime: year - 1 + "/07/02 00:00:00", conversationActivity: "02/08 00:00:00",
   })) {
     const card = imageCard(item, { sortBy });
     assert.deepEqual(part(card, "tile-stats").children.map(node => node.textContent), [expected, "引用 42 次"]);

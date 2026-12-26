@@ -1,4 +1,4 @@
-import { errorLabel, msg, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
+import { errorLabel, msg, refreshBindings, resolveLocale, setLocale, setText, t, translateTemplate } from "./i18n.mjs";
 import { createSettings, versionNotice } from "./settings.mjs";
 import { dismissPreview, suppressPreview } from "./hover-preview.mjs";
 import { createPointer } from "./pointer.mjs";
@@ -202,7 +202,6 @@ function mount(aux, postNotice = null) {
   const edits = createEdits({ call, notify, onMetadataSaved, suppressPreview, isEnabled: () => metadata, signal });
   function onMetadataSaved(result) {
     if (disposed) return;
-    invalidateGalleryReturn();
     // A committed save whose detail refresh failed only returns { sha256 }.
     // Don't replace a known queue label with the short SHA in that case.
     const fresh = result?.noteRev && result;
@@ -381,6 +380,7 @@ function mount(aux, postNotice = null) {
     return confirmedHost();
   }
   const settings = createSettings({ aux, call, blocked: () => !!capture?.busy, reload, hostLocale: () => locale, notify,
+    onDisplayChange: () => { refreshBindings(); gallery?.refreshDisplay?.(); },
     onBack: back, onHealth: () => navigate("health", { cache: true }), onChange: settingsChanged });
 
   function renderTop() {
@@ -594,6 +594,7 @@ function mount(aux, postNotice = null) {
       if (!disposed && pageRevision === revision && page === "viewer") view.scrollIntoView({ block: "start" });
     }
     gallery = createGallery({ aux, call, loadImage, open, notify, aliases, metadata, edits, canDelete, deletion, confirmedHost: confirmBrowseHost,
+      onHasItems: has => capture?.setCompact?.(has),
       hostUnconfirmed: () => hostUnconfirmed,
       hasConversation: () => !hostUnconfirmed && !!hostConversationId,
       selection: capture?.selection, toggleFull: capture?.toggleFull, setFull: capture?.setFull });

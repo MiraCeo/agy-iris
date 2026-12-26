@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { File } from "node:buffer";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createCapture } from "../app/capture.mjs";
@@ -35,6 +36,48 @@ function setup(t, call) {
   capture.setConversation("A");
   return { root, capture, doc };
 }
+
+test("setCompact is opt-in and survives warning tray and queue changes without replacing the drop target", async t => {
+  const { root, capture } = setup(t, async () => ({
+    epoch: "E", vaultKey: "V", conversationId: "A", seq: 1, consumed: [],
+  }));
+  const [, drop, , tray] = root.children;
+  assert.equal(root.dataset.compact, "false");
+  capture.setCompact(1);
+  assert.equal(root.dataset.compact, "true");
+  assert.equal(root.dataset.queued, "false");
+  assert.equal(tray.hidden, true);
+  assert.equal(drop.children[1].className, "capture-more");
+  assert.ok(drop.children[1].textContent);
+
+  capture.setConversation(null);
+  assert.equal(tray.hidden, false);
+  assert.equal(root.dataset.compact, "true");
+  capture.setConversation("A");
+  const image = { sha256: "a".repeat(64), width: 12, height: 32, pixelOpsSupported: false };
+  assert.equal(await capture.attach(image), "attached");
+  assert.equal(root.dataset.queued, "true");
+  assert.equal(root.dataset.compact, "true");
+  assert.equal((await capture.setFull([image], false)).removed, 1);
+  assert.equal(root.dataset.queued, "false");
+  assert.equal(tray.hidden, true);
+  assert.equal(root.dataset.compact, "true");
+  capture.setCompact(0);
+  assert.equal(root.dataset.compact, "false");
+  assert.equal(root.children[1], drop);
+});
+
+test("the 44px unqueued strip stays compact during internal drags, not external file drops", () => {
+  const css = readFileSync(new URL("../app/capture.css", import.meta.url), "utf8");
+  const compact = css.match(/#capture\[data-compact=true\][\s\S]*?^}/m)?.[0] ?? "";
+  assert.ok(compact.includes("[data-queued=false]"));
+  assert.ok(compact.includes(":not([data-clearing=true])"));
+  assert.ok(!compact.includes(".capture-drop-active"));
+  assert.ok(compact.includes(":not(:has(.capture-tray:not([hidden]), .capture-jobs:not(:empty), .capture-drop.is-dragging))"));
+  assert.match(compact, /\.capture-drop\s*\{[^}]*height:\s*44px/);
+  assert.match(compact, /\.capture-invitation\s*\{[^}]*display:\s*none/);
+  assert.match(compact, /\.capture-more\s*\{[^}]*display:\s*block[^}]*white-space:\s*nowrap/);
+});
 
 test("P2-01: detail cancels the poll timer and blocks focus checks; returning checks immediately and resumes", async t => {
   const timers = new Set(), calls = [];

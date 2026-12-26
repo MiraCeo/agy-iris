@@ -80,6 +80,14 @@ export const en = {
   "跟随宿主": "Follow host",
   "悬停预览延迟": "Hover preview delay",
   "禁用": "Off",
+  "全页卡片尺寸": "Full-page card size",
+  "辅栏卡片尺寸": "Side panel card size",
+  "小": "Small",
+  "中": "Medium",
+  "大": "Large",
+  "时间与命名精度": "Time & naming precision",
+  "显示秒（HH:mm:ss）": "Show seconds (HH:mm:ss)",
+  "精简（HH:mm）": "Compact (HH:mm)",
   "切换资料库": "Switch vault",
   "先清空待发送队列并等待上传、发送和回执核对完成。": "Clear queued images and wait for uploads, pending edits and receipt checks to finish.",
   "IRIS Vault 已更新，请重启 Antigravity 以加载匹配的 MCP 服务。": "IRIS Vault was updated. Restart Antigravity to load the matching MCP server.",
@@ -537,14 +545,19 @@ export function translateTemplate(root) {
   });
 }
 
+export function refreshBindings(doc = globalThis.document) {
+  if (!doc?.body) return;
+  walk(doc.body, node => {
+    for (const [prop, value] of bindings.get(node) ?? []) write(node, prop, value);
+  });
+}
+
 export function setLocale(next, doc = globalThis.document) {
   const changed = locale !== next;
   locale = next;
   if (doc) {
     doc.documentElement.lang = languageTag();
-    if (changed) walk(doc.body, node => {
-      for (const [prop, value] of bindings.get(node) ?? []) write(node, prop, value);
-    });
+    if (changed) refreshBindings(doc);
   }
   return changed;
 }

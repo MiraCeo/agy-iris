@@ -14,8 +14,8 @@ const assets = new URL("../assets/", import.meta.url);
 const file = new URL("app.html", assets);
 const shipped = fs.readFileSync(file);
 
-test("v0.4.6 App stays within the 458 KiB release regression budget", () => {
-  assert.ok(shipped.length <= 458 * 1024, `App: ${shipped.length} B`);
+test("v0.4.7 App stays within the 466 KiB release regression budget", () => {
+  assert.ok(shipped.length <= 466 * 1024, `App: ${shipped.length} B`);
 });
 
 test("T-P2-09: attribution groups repository, SDK and Zod inputs by path boundary", () => {
@@ -156,6 +156,7 @@ test("--check twice is read-only and reports deterministic, fully attributed App
     "Bundler overhead", "HTML shell", "Inline transformation delta"]) {
     const [, name, bytes] = lines.shift().match(/^(.+): (-?\d+) B$/);
     assert.equal(name, group);
+    if (group === "Other vendor") assert.equal(Number(bytes), 0, "Option 2A permits no other vendor code");
     if (group !== "Inline transformation delta") assert.ok(Number(bytes) >= 0);
     sum += Number(bytes);
   }

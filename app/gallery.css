@@ -1,5 +1,6 @@
 .tile { position: relative; min-width: 0; }
 .tile-open { text-align: left; height: 100%; border-radius: inherit; touch-action:manipulation; }
+.tile-open:focus-visible { outline-offset: -2px; }
 .tile[data-selected]::after {
   content: ""; position: absolute; inset: 0; pointer-events: none;
   border-radius: inherit; box-shadow: inset 0 0 0 2px var(--accent);
@@ -39,10 +40,12 @@
 .tile-title { font-size: 14px; font-weight: 600; color: var(--fg); }
 .tile-format {
   flex: none; font-size: 10px; line-height: 17px; font-weight: 650; letter-spacing: .3px;
-  padding-inline: 5px; margin-top: 2px; border-radius: 4px; background: var(--soft); color: var(--muted);
+  padding-inline: 5px; margin-top: 2px; border-radius: 4px; color: var(--muted);
+  background: color-mix(in srgb, var(--soft) 55%, transparent);
 }
 .tile-stats { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
-.tile-info { flex: none; }
+.tile-info { min-width: 0; }
+.tile-usage { flex: none; }
 .tile-extra { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tile-badge { display: flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; }
 .tile-badge[data-level="verified-1:1"] { color: var(--green); }
@@ -59,9 +62,10 @@
 .tile-mosaic[data-size="3"] > :first-child { grid-row: span 2; }
 .tile-mosaic img { object-fit: cover; }
 .folder-id, .folder-thread bdi { font: 12px/18px Consolas, monospace; }
+.folder-id { font-size: 11px; line-height: 17px; }
 .folder-current {
   padding: 1px 5px; border-radius: 5px; font-size: 11px; font-weight: 600;
-  justify-self: end; color: var(--accent); background: var(--tint);
+  justify-self: end; color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, var(--panel));
 }
 .tile-actions { display: flex; gap: 4px; }
 .tile-actions .btn { border-radius: 6px; }
@@ -74,11 +78,16 @@
 #images[data-layout=grid] {
   --card-w: 200px;
   display: grid;
-  gap: 17px;
+  gap: 12px;
   grid-template-columns: repeat(auto-fill, min(var(--card-w), 100%));
-  justify-content: start;
+  justify-content: center;
   align-items: stretch;
 }
+body[data-card-size=small] #images { --card-w: 168px; }
+body[data-card-size=large] #images { --card-w: 248px; }
+body[data-surface=aux_pane] #images { --card-w: 184px; }
+body[data-surface=aux_pane][data-card-size=small] #images { --card-w: 156px; }
+body[data-surface=aux_pane][data-card-size=large] #images { --card-w: 220px; }
 .grid .tile { border-radius: var(--r); }
 .grid .tile:not(.folder) {
   display: grid; grid-template: auto 1fr / minmax(0,1fr); background: var(--panel); border: 1px solid var(--line);
@@ -96,10 +105,10 @@
 }
 .grid :is(.tile-extra,.tile-badge) {
   position: absolute; bottom: 7px; padding: 2px 6px; border-radius: 5px; line-height: 16px;
-  background: var(--panel); box-shadow: 0 1px 4px #0003;
+  background: var(--panel); box-shadow: none;
 }
 .grid .tile-badge { left: 7px; }
-.grid .tile-extra { right: 7px; font-size: 11px; font-weight: 550; }
+.grid .tile-extra { right: 7px; font-size: 11px; font-weight: 400; padding: 1px 4px; }
 .grid .tile-meta { gap: 3px; padding: 9px; align-content: start; }
 .grid .tile-title { flex: 1; }
 .grid .folder-thread { display: none; }
@@ -127,10 +136,17 @@
 .grid .tile-actions { position: absolute; right: 8px; top: 8px; }
 .list .tile-actions .btn.icon-only,
 .grid .tile-actions .btn.icon-only { min-width: 30px; min-height: 30px; padding: 5px; }
+/* Leave room for the queue and region indicators on the 156px aux tier. */
+body[data-surface=aux_pane][data-card-size=small] .grid .tile-actions { right: 5px; gap: 2px; }
+body[data-surface=aux_pane][data-card-size=small] .grid .tile-actions .btn.icon-only {
+  min-width: 24px; min-height: 24px; padding: 3px;
+}
 @media (hover:hover) {
   #address:not(:hover,:focus-within) #crumbs .alias-rename,
   [data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions,
   [data-layout=album] .tile:not(:hover,:focus-within) .tile-actions,
+  [data-layout=grid] .tile:not(:hover,:focus-within) .tile-queue[aria-pressed=false],
+  [data-layout=album] .tile:not(:hover,:focus-within) .tile-queue[aria-pressed=false],
   [data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename { opacity: 0; pointer-events: none; }
 }
 
@@ -159,7 +175,7 @@
 .tile-chip { display:none; }
 [data-expanded] .tile-chip {
   display:block; position:absolute; inset:auto 31px 3px 3px; background:var(--panel); border-radius:4px;
-  font:11px/13px system-ui; max-height:26px; padding-inline:3px; overflow:hidden; pointer-events:none;
+  font:11px/13px system-ui; max-height:26px; padding-inline:3px; overflow:hidden; pointer-events:auto;
 }
 .album .tile-actions { position: absolute; right: 4px; top: 4px; gap: 2px; }
 .album .tile-actions .btn.icon-only {
@@ -214,23 +230,41 @@
 .list .tile-hit { grid-area: hit; }
 .list .folder-thread { grid-area: thread; }
 .list .folder-current { grid-area: current; }
-@container rows (width < 520px) {
+@container rows (width < 540px) {
   .list .tile-actions { gap: 2px; }
   .list .tile-actions .btn.icon-only { min-width: 28px; min-height: 28px; padding: 4px; }
+  /* A third shortcut must still leave room for the 120px rename field. */
+  .list .tile-actions:has(> :nth-child(3)) .btn.icon-only { min-width: 24px; min-height: 24px; padding: 3px; }
+}
+@container rows (width < 520px) {
   .tile-meta, .list .tile:not(.folder) .tile-open { font-size: 11px; }
-  .list .tile:not(.folder) .tile-open:has(.tile-hit) { grid-template-columns: 36px minmax(0,1fr) minmax(60px,.8fr); }
+  .list .tile:not(.folder) { height: auto; min-height: 46px; }
+  .list .tile:not(.folder) .tile-open { height: auto; align-self: stretch; }
+  .list .tile-stats { flex-wrap: wrap; gap: 0 3px; }
+}
+@container rows (320px <= width < 520px) {
+  .list .tile:not(.folder) .tile-open:has(.tile-hit) { grid-template-columns: 36px minmax(120px,1fr) minmax(48px,.8fr); }
   .list .tile-hit { grid-area: size; }
   .tile-open:has(.tile-hit) .tile-extra { display: none; }
 }
+@container rows (width < 320px) {
+  .list .tile:not(.folder) .tile-open {
+    grid-template: "cover name" "cover metric" / 32px minmax(0,1fr);
+    column-gap: 4px; padding-inline: 4px;
+  }
+  .list .tile-frame > .tile-cover { width: 32px; height: 32px; }
+  .list .tile-hit { grid-area: 3 / 2; }
+  .list .tile-badge, .list .tile-extra, .list .tile-actions .btn:not(:first-child) { display: none; }
+}
 @container rows (min-width:520px) {
   .list .tile:not(.folder) .tile-open {
-    grid-template: "cover name metric badge" "cover hit size badge" / 36px minmax(0,1fr) 145px 64px;
+    grid-template: "cover name metric badge" "cover hit size badge" / 36px minmax(0,1fr) 192px 64px;
   }
   .list .tile-meta:not(:has(.tile-hit)) .tile-title-row { grid-row: 1/-1; }
 }
 @container rows (min-width:760px) {
   .list .tile:not(.folder) .tile-open {
-    grid-template: "cover name metric size badge" "cover hit metric size badge" / 36px minmax(0,1fr) 150px 120px 70px;
+    grid-template: "cover name metric size badge" "cover hit metric size badge" / 36px minmax(0,1fr) 200px 120px 70px;
   }
   .list .folder .tile-meta { grid-template: "name thread metric current" / minmax(0,1fr) minmax(330px,1fr) 130px 60px; }
 }
@@ -240,7 +274,12 @@
   z-index:8; background:var(--panel); border:1px solid var(--line); border-radius:9px;
   box-shadow:var(--shadow); padding:5px; font-size:13px;
 }
-.selection-bar { position:sticky; top:0; display:flex; align-items:center; flex-wrap:wrap; gap:4px; margin-bottom:6px; }
+/* The scroll root is a column. Fill any spare room before the final sticky item. */
+#gallery-scroll:has(> .selection-bar:not([hidden]))::after { content: ""; flex: 1; }
+.selection-bar {
+  position: sticky; order: 1; top: auto; bottom: 0; align-self: center; max-width: 100%; margin: 6px 0 0;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+}
 .tile-menu { position:fixed; z-index:100; max-width:100vw; max-height:100vh; overflow:auto; }
 .tile-menu button, .selection-bar button { padding:5px 7px; border-radius:5px; }
 .tile-menu button { display:block; width:100%; text-align:left; }

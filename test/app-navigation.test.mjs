@@ -3,7 +3,7 @@ import { getEventListeners } from "node:events";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createViewer } from "../app/viewer.mjs";
-import { clipboard, dom, find, image, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
+import { clipboard, dom, find, fire, image, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
 
 const ok = data => ({ content: [], structuredContent: { ok: true, data } });
 const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, blobPath: "/fixture/picture.bmp",
@@ -12,7 +12,7 @@ const detail = { ...image, image, observations: [], sources: [], obsTotal: 0, bl
 async function workspace(t, options = {}) {
   const calls = [];
   const server = {
-    version: "0.4.6", gen: 1, replyDetail: true,
+    version: "0.4.7", gen: 1, replyDetail: true,
     settings: { vaultDir: "/fixture", vaultSource: "config", revision: 9, vaultEpoch: 3, locale: "zh", hoverDwellMs: 400 },
     reply({ name, arguments: args }, result) {
       calls.push(name);
@@ -65,6 +65,92 @@ function press(key = "Escape", options = {}) {
   const event = Object.assign(new Event("keydown", { cancelable: true }), { key, altKey: key === "ArrowLeft", ...options });
   document.dispatchEvent(event);
   return event.defaultPrevented;
+}
+
+function enableTitleSave(server) {
+  const reply = server.reply;
+  server.detail = { recordId: "c".repeat(64) };
+  server.reply = (params, initial) => {
+    const result = reply(params, initial);
+    if (params.name === "iris_app_manage" && params.arguments.action === "patchMetadata") {
+      Object.assign(server.detail, params.arguments.patch, { noteRev: "d".repeat(64) });
+      return ok({ noteCommitted: true, indexUpdated: true });
+    }
+    if (params.name === "iris_app_list" && server.detail.userTitle) {
+      result.structuredContent.data.items = result.structuredContent.data.items.map(item =>
+        item.sha256 === image.sha256 ? { ...item, title: server.detail.userTitle } : item);
+    }
+    return result;
+  };
+}
+
+for (const blur of [false, true]) {
+  test("UX-P1-01: inline rename restores scroll and " + (blur ? "the newly clicked card" : "the Enter opener"), async t => {
+    const { n, server, barriers, lists, calls } = await workspace(t);
+    enableTitleSave(server);
+    barriers.batch = true;
+    await n.overview.onclick();
+    const [first, second] = n.images.querySelectorAll(".tile-open");
+    const reads = lists.length;
+    n["gallery-scroll"].scrollTop = 294;
+    first.focus();
+    selectCard(first);
+    assert.ok(press("F2"));
+    await tick();
+    const input = find(n.images, "tile-rename-input");
+    assert.equal(document.activeElement, input);
+    input.value = "新标题";
+    if (blur) {
+      fire(second, "pointerdown", { button: 0, pointerId: 1 });
+      second.focus();
+      await tick(); // The host has saved before the user releases the mouse.
+      assert.equal(server.detail.userTitle, "新标题");
+      assert.equal(lists.length, reads);
+      assert.ok(n.images.contains(second));
+      fire(second, "pointerup", { button: 0, pointerId: 1 });
+      selectCard(second);
+    } else await fire(input, "keydown", { key: "Enter" }).result;
+    await tick();
+    const next = n.images.querySelectorAll(".tile-open");
+    assert.equal(calls.filter(c => c === "iris_app_manage").length, 1);
+    assert.equal(lists.length, reads + 1);
+    assert.notEqual(next[0], first);
+    assert.equal(find(next[0], "tile-chip").textContent, "新标题");
+    assert.equal(n["gallery-scroll"].scrollTop, 294);
+    assert.equal(document.activeElement, next[blur ? 1 : 0]);
+    assert.deepEqual(next.map(button => button.getAttribute("aria-pressed")),
+      blur ? ["false", "true", "false", "false"] : ["true", "false", "false", "false"]);
+  });
+}
+
+for (const save of [false, true]) {
+  test("UX-P2-04: Viewer Escape preserves the selected occurrence for immediate F2, save=" + save, async t => {
+    const { n, viewer, server, lists } = await workspace(t);
+    enableTitleSave(server);
+    await n.overview.onclick();
+    n["gallery-scroll"].scrollTop = 318;
+    const opener = await viewer();
+    const reads = lists.length;
+    if (save) {
+      find(n.viewer, "btn metadata-edit").click();
+      find(n.viewer, "metadata-userTitle").value = "详情标题";
+      await find(n.viewer, "btn primary metadata-save").click();
+      assert.equal(lists.length, reads, "the hidden gallery waits for return");
+    }
+    n["gallery-scroll"].scrollTop = 0;
+    assert.ok(press());
+    await tick();
+    page(n, "gallery");
+    const current = find(n.images, "tile-open");
+    assert.equal(current === opener, !save);
+    assert.equal(lists.length, reads + Number(save));
+    assert.equal(n["gallery-scroll"].scrollTop, 318);
+    assert.equal(document.activeElement, current);
+    assert.equal(current.getAttribute("aria-pressed"), "true");
+    assert.ok(press("F2"));
+    await tick();
+    assert.equal(find(n.images, "tile-rename-input").value, save ? "详情标题" : image.title);
+  });
 }
 
 test("boot disables every page entry; Health is global-only and lazy", async t => {

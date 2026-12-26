@@ -43,7 +43,8 @@ function connect(configOptions, queueRead) {
     assert.equal(frame.result.isError, true);
     assert.equal(frame.result.structuredContent.error.code, code);
   };
-  return { rpc, app, call, expect };
+  const listTools = () => run({ jsonrpc: "2.0", id: ++seq, method: "tools/list" }).result.tools;
+  return { rpc, app, call, expect, listTools };
 }
 
 function fixture(t) {
@@ -71,6 +72,20 @@ function fixture(t) {
   return { home, file, a, b, opts, ingest, child, ...connect(opts) };
 }
 
+test("Settings advertises optional display preferences without adding MCP tools", t => {
+  const tools = fixture(t).listTools();
+  assert.equal(tools.length, 20);
+  const apps = tools.filter(tool => tool._meta?.ui);
+  assert.equal(apps.length, 15);
+  const { properties, required } = apps.find(tool => tool.name === "iris_app_settings").inputSchema;
+  assert.deepEqual(required, ["action"]);
+  for (const key of ["gridSizeGlobal", "gridSizeAux"]) {
+    assert.equal(properties[key].type, "string");
+    assert.deepEqual(properties[key].enum, ["small", "medium", "large"]);
+  }
+  assert.equal(properties.showSeconds.type, "boolean");
+});
+
 test("Settings is action-strict, app-only and does not put paths into open", async t => {
   const { app, call, expect, a, b } = fixture(t);
   const open = await call("open", {});
@@ -83,13 +98,19 @@ test("Settings is action-strict, app-only and does not put paths into open", asy
   assert.equal(settings.vaultDir, a);
   assert.equal(settings.vaultSource, "config");
   assert.equal(settings.vaultOverridden, false);
+  assert.equal(settings.gridSizeGlobal, "medium");
+  assert.equal(settings.gridSizeAux, "medium");
+  assert.equal(settings.showSeconds, true);
   for (const args of [
     {}, null, { action: "set" }, { action: "get", vaultDir: a }, { action: "get", locale: "en" },
     { action: "get", vaultEpoch: 0 }, { action: "get", extra: false }, { action: "preview" },
     { action: "preview", vaultDir: b, createIfMissing: true }, { action: "preview", vaultDir: " " },
+    { action: "get", showSeconds: false }, { action: "preview", vaultDir: b, gridSizeGlobal: "small" },
+    { action: "update", gridSizeAux: "medium" },
     { action: "update", locale: "en" }, { action: "update", expectedRevision: 1 },
     ...[{ hoverDwellMs: "0" }, { hoverDwellMs: 1 }, { locale: "fr" }, { locale: "zh", createIfMissing: true },
-      { locale: null }, { locale: "zh", expectedRevision: -1 }, { vaultDir: b, createIfMissing: 1 }]
+      { locale: null }, { locale: "zh", expectedRevision: -1 }, { vaultDir: b, createIfMissing: 1 },
+      { showSeconds: false, createIfMissing: true }]
       .map(patch => ({ action: "update", expectedRevision: 1, ...patch })),
   ]) assert.equal((await app("settings", args)).error?.code, -32602, JSON.stringify(args));
   await expect("settings", change(b, 0), "CONFIG_CONFLICT");
@@ -98,6 +119,63 @@ test("Settings is action-strict, app-only and does not put paths into open", asy
     '"'.repeat(300000));
   assert.deepEqual(updated, { ...settings, locale: "en", hoverDwellMs: 0, revision: 2 });
   assert.deepEqual(await call("open", {}), { ...open, settingsRevision: 2 });
+});
+
+test("v0.4.7 Settings round-trips display patches on v0.4.6 config without switching vaults", async t => {
+  const { file, a, call, expect } = fixture(t);
+  const legacy = { schemaVersion: 1, revision: 1, vaultDir: a, locale: "zh", hoverDwellMs: 0 };
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  const get = () => call("settings", { action: "get" });
+  let current = await get();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), legacy);
+  assert.equal(current.vaultDir, a);
+  assert.equal(current.locale, "zh");
+  assert.equal(current.hoverDwellMs, 0);
+  assert.equal(current.reloadRequired, false);
+  for (const patch of [
+    { showSeconds: false }, { gridSizeGlobal: "small" }, { gridSizeAux: "large" },
+    { showSeconds: false }, // Same value: still a CAS write, not a vault switch.
+    { hoverDwellMs: 200 },
+    { gridSizeGlobal: "large", gridSizeAux: "small", showSeconds: true },
+  ]) {
+    const next = await call("settings", { action: "update", expectedRevision: current.revision, ...patch });
+    assert.deepEqual(next, { ...current, ...patch, revision: current.revision + 1 });
+    assert.deepEqual(await get(), next);
+    current = next;
+  }
+  await expect("settings", { action: "update", expectedRevision: 1, showSeconds: false }, "CONFIG_CONFLICT");
+  assert.deepEqual(await get(), current);
+});
+
+test("Settings accepts one CAS update for a vault switch and all preferences", async t => {
+  const { b, call } = fixture(t);
+  const current = await call("settings", { action: "get" });
+  const prefs = { locale: "en", hoverDwellMs: 800, gridSizeGlobal: "small", gridSizeAux: "large", showSeconds: false };
+  const next = await call("settings", { ...change(b), ...prefs });
+  assert.deepEqual(next, { ...current, ...prefs, vaultDir: b, revision: 2, vaultEpoch: 2, reloadRequired: true });
+  assert.deepEqual(await call("settings", { action: "get" }), { ...next, reloadRequired: false });
+});
+
+test("Settings rejects invalid display parameters and never repairs corrupt preferences", async t => {
+  const { app, expect, file } = fixture(t);
+  const legacy = JSON.parse(fs.readFileSync(file));
+  const update = { action: "update", expectedRevision: 1, locale: "en" };
+  const invalid = [
+    { gridSizeGlobal: "Small" }, { gridSizeGlobal: null }, { gridSizeAux: "extra-large" }, { gridSizeAux: ["large"] },
+    { showSeconds: 0 }, { showSeconds: "false" }, { showSeconds: null },
+  ];
+  for (const patch of invalid) {
+    const frame = await app("settings", { ...update, ...patch });
+    assert.equal(frame.error?.code, -32602, JSON.stringify(patch));
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), legacy);
+  for (const patch of invalid) {
+    const broken = JSON.stringify({ ...legacy, ...patch });
+    fs.writeFileSync(file, broken);
+    await expect("settings", { action: "get" }, "CONFIG_INVALID");
+    await expect("settings", update, "CONFIG_INVALID");
+    assert.equal(fs.readFileSync(file, "utf8"), broken);
+  }
 });
 
 test("preview never creates, and update revalidates content and hard-link capability", async t => {

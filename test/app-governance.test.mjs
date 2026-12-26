@@ -5,13 +5,16 @@ import { setImmediate as tick } from "node:timers/promises";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createCaller } from "../app/bridge.mjs";
 import { createCapture } from "../app/capture.mjs";
+import { createDeleteCoordinator } from "../app/delete.mjs";
 import { createThumbnails } from "../app/gallery.mjs";
+import { createAliasEditor } from "../app/governance.mjs";
+import { bindPreview, dismissPreview, HOVER_DWELL_MS, setHoverDwellMs } from "../app/hover-preview.mjs";
 import { PillSet } from "../app/pills.mjs";
 import { dom, find, fire, image, mountApp, project, root, selectCard, thread } from "./app-fixture.mjs";
 import { upgradeCases, upgradeVault } from "./upgrade-vault.mjs";
 
 for (const release of upgradeCases) {
-  test(`${release.version} vault → 0.4.6 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
+  test(`${release.version} vault → 0.4.7 governance → verify, rebuild-index, verify leaves surviving bytes intact`,
     t => upgradeVault(t, release));
 }
 
@@ -26,6 +29,72 @@ function gate() {
   const promise = new Promise(resolve => { release = resolve; });
   return { promise, release };
 }
+
+test("UX-P2-03: cancelling delete returns focus to the requested control or the original opener", async t => {
+  dom(t);
+  const opener = document.createElement("button"), tile = document.createElement("button");
+  document.body.append(opener, tile);
+  const held = gate();
+  const deletion = createDeleteCoordinator({ call: () => held.promise, paneId: "pane", canDelete: true });
+  const pending = deletion.open({ sha256: sha, opener, returnFocus: tile });
+  const dialog = find(document.body, "delete-dialog");
+  assert.equal(document.activeElement, find(dialog, "btn delete-cancel"));
+  fire(dialog, "cancel");
+  assert.equal(dialog.open, false);
+  assert.equal(document.activeElement, tile);
+  assert.deepEqual(tile.focusOptions, { preventScroll: true });
+  held.release();
+  await pending;
+  assert.equal(document.activeElement, tile);
+
+  await deletion.open({ sha256: sha, opener });
+  find(document.body, "btn delete-cancel").click();
+  assert.equal(document.activeElement, opener);
+});
+
+for (const key of ["ArrowLeft", "Escape"]) {
+  test("UX-P2-05: a visible hover preview passes Alt+Left through but consumes Escape: " + key, t => {
+    dom(t);
+    setHoverDwellMs(HOVER_DWELL_MS);
+    t.after(() => dismissPreview());
+    const anchor = document.createElement("button");
+    document.body.append(anchor);
+    document.elementFromPoint = () => anchor;
+    const create = document.createElement;
+    document.createElement = tag => {
+      const node = create(tag);
+      if (tag === "canvas") node.getContext = () => ({ drawImage() {} });
+      return node;
+    };
+    let dwell;
+    t.mock.method(globalThis, "setTimeout", fn => { dwell = fn; });
+    bindPreview(anchor, image, image.title, () => ({ img: { naturalWidth: 40, naturalHeight: 20 } }));
+    fire(anchor, "pointerenter", { pointerType: "mouse", clientX: 1, clientY: 2 });
+    dwell();
+    assert.ok(find(document.body, "hover-preview"));
+    const underlying = t.mock.fn();
+    window.addEventListener("keydown", underlying);
+    const event = fire(window, "keydown", { key, altKey: key === "ArrowLeft" });
+    assert.equal(find(document.body, "hover-preview"), undefined);
+    assert.equal(event.defaultPrevented, key === "Escape");
+    assert.equal(underlying.mock.callCount(), key === "Escape" ? 0 : 1);
+  });
+}
+
+test("UX-P2-06: unchanged aliases close without writes, notifications or refreshes", async t => {
+  dom(t);
+  const call = t.mock.fn(), notify = t.mock.fn(), refresh = t.mock.fn();
+  const editor = createAliasEditor(call, notify, refresh);
+  for (const [alias, draft] of [["Saved", "Saved"], [" Saved ", "  Saved"], [undefined, "  "]]) {
+    editor.edit({ ...thread, alias }, 2);
+    const dialog = find(document.body, "alias-dialog");
+    find(dialog, "alias-input").value = draft;
+    await find(dialog, "btn primary alias-save").click();
+    assert.equal(dialog.open, false);
+    assert.equal(find(document.body, "alias-dialog"), undefined);
+  }
+  for (const fn of [call, notify, refresh]) assert.equal(fn.mock.callCount(), 0);
+});
 
 function queueFixture() {
   const state = { generation: 0, host: "A", updates: [], ids: new Map([[sha, digest("c")], [other.sha256, digest("d")]]) };

@@ -7,9 +7,11 @@ import { createCaller, openFileView, applyTheme, readImage } from "../app/bridge
 import { albumGroup, createGallery, createThumbnails, imageCard, previewTier, UrlCache } from "../app/gallery.mjs";
 import { createAliasEditor } from "../app/governance.mjs";
 import { setLocale } from "../app/i18n.mjs";
-import { PillSet } from "../app/pills.mjs";
+import * as pillSettings from "../app/pills.mjs";
 import { createViewer } from "../app/viewer.mjs";
 import { dom, openCard, selectCard, toggleQueue } from "./app-fixture.mjs";
+
+const { PillSet } = pillSettings;
 
 test("fileView: the installed SDK accepts the lightweight extension schema, validates replies and handles -32601", async t => {
   const app = new App({ name: "IRIS test", version: "1" }, {}, { autoResize: false, webMcpBridge: false });
@@ -306,6 +308,8 @@ test("P2-04: only hover-capable devices hide idle grid and album shortcuts", t =
     "#address:not(:hover,:focus-within) #crumbs .alias-rename",
     "[data-layout=grid] .tile:not(:hover,:focus-within) .tile-actions",
     "[data-layout=album] .tile:not(:hover,:focus-within) .tile-actions",
+    "[data-layout=grid] .tile:not(:hover,:focus-within) .tile-queue[aria-pressed=false]",
+    "[data-layout=album] .tile:not(:hover,:focus-within) .tile-queue[aria-pressed=false]",
     "[data-layout=grid] .folder:not(:hover,:focus-within) > .alias-rename",
   ]) {
     assert.ok(desktop.includes(selector), selector + " must be hover-only");
@@ -321,6 +325,39 @@ test("P2-04: only hover-capable devices hide idle grid and album shortcuts", t =
   assert.equal(rename.type, "button");
   assert.equal(rename.attributes["aria-label"], "重命名对话");
   assert.ok(!rename.disabled && !rename.hidden && rename.tabIndex !== -1 && rename.attributes.tabindex !== "-1");
+});
+
+test("gallery layout: centered fixed-width tiers, bottom selection and clickable expanded album chips", () => {
+  const css = readFileSync(new URL("../app/gallery.css", import.meta.url), "utf8").replace(/\s+/g, " ");
+  const grid = css.match(/#images\[data-layout=grid\] \{([^}]*)\}/)[1];
+  assert.ok(grid.includes("repeat(auto-fill, min(var(--card-w), 100%))"));
+  assert.ok(grid.includes("justify-content: center") && grid.includes("gap: 12px"));
+  assert.ok(grid.includes("--card-w: 200px"));
+  for (const [surface, small, large] of [["", 168, 248], ["[data-surface=aux_pane]", 156, 220]]) {
+    for (const [size, width] of [["small", small], ["large", large]]) {
+      assert.ok(css.includes("body" + surface + "[data-card-size=" + size + "] #images { --card-w: " + width + "px;"));
+    }
+  }
+  assert.ok(css.includes("body[data-surface=aux_pane] #images { --card-w: 184px;"));
+  const bar = css.match(/\.selection-bar \{([^}]*)\}/)[1];
+  for (const rule of ["position: sticky", "order: 1", "top: auto", "bottom: 0", "align-self: center"]) {
+    assert.ok(bar.includes(rule), rule);
+  }
+  assert.match(css, /\[data-expanded\] \.tile-chip \{[^}]*pointer-events:\s*auto/);
+  assert.match(css, /\.tile-open:focus-visible \{[^}]*outline-offset:\s*-2px/);
+});
+
+test("List layout: compact rows reserve a title track, wide rows budget for a cross-year timestamp", () => {
+  const css = readFileSync(new URL("../app/gallery.css", import.meta.url), "utf8").replace(/\s+/g, " ");
+  const rows = condition => css.split("@container rows (" + condition + ")")[1].split("@container")[0];
+  const narrow = rows("width < 320px");
+  assert.match(narrow, /"cover name" "cover metric"[^;]*\/ 32px minmax\(0,1fr\)/);
+  for (const item of [".tile-badge", ".tile-extra", ".tile-actions .btn:not(:first-child)"]) {
+    assert.ok(narrow.split(item)[1].split("}")[0].includes("display: none"), item);
+  }
+  assert.match(rows("width < 520px"), /\.tile-stats \{[^}]*flex-wrap: wrap/);
+  assert.ok(rows("min-width:520px").includes("minmax(0,1fr) 192px"));
+  assert.ok(rows("min-width:760px").includes("minmax(0,1fr) 200px"));
 });
 
 test("compact gallery and album distinguish placeholder sources from literal titles, even after a locale switch", t => {
@@ -342,6 +379,50 @@ test("compact gallery and album distinguish placeholder sources from literal tit
       }
     }
   }
+});
+
+test("UX-P2-02: refreshDisplay updates the metric and placeholder in place without a new read", async t => {
+  const nodes = galleryDOM(t), calls = [];
+  const time = seconds => new Date(new Date().getFullYear(), 11, 26, 0, 19, seconds).toISOString();
+  const item = { ...image, title: "image.jpg", firstSeenAt: time(49), lastSeenAt: time(49) };
+  const gallery = createGallery({
+    aux: true, selection: () => ({ canAttach: true }),
+    call: async name => {
+      calls.push(name);
+      return { items: [item], total: 1, nextOffset: null, conversationScoped: true };
+    },
+    loadImage: assert.fail,
+  });
+  await gallery.refresh();
+  const tile = nodes.images.firstChild, opener = tile.querySelector(".tile-open");
+  const title = tile.querySelector(".tile-title"), metric = tile.querySelector(".tile-info");
+  const check = suffix => {
+    const name = "剪贴板 12-26 00:19" + suffix;
+    assert.equal(title.textContent, name);
+    assert.equal(metric.textContent, "12/26 00:19" + suffix);
+    assert.ok(opener.getAttribute("aria-label").includes(name));
+    assert.equal(tile.querySelector(".tile-queue").getAttribute("aria-label"), "加入整图 · " + name);
+  };
+  check(":49");
+  selectCard(tile);
+  opener.focus();
+  item.firstSeenAt = item.lastSeenAt = time(51);
+  gallery.refreshDisplay();
+  check(":51");
+  if (pillSettings.setShowSeconds) {
+    t.after(() => pillSettings.setShowSeconds(true));
+    pillSettings.setShowSeconds(false);
+    gallery.refreshDisplay();
+    check("");
+    pillSettings.setShowSeconds(true);
+    gallery.refreshDisplay();
+    check(":51");
+  }
+  assert.equal(nodes.images.firstChild, tile);
+  assert.equal(document.activeElement, opener);
+  assert.equal(opener.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(calls, ["list"]);
+  gallery.destroy();
 });
 
 test("title row only elides proven matching filename extensions; header drives the adjacent format pill", t => {
@@ -637,7 +718,7 @@ test("aux gallery toggles only the full image directly from list rows and keeps 
   assert.match(order.attributes["aria-label"], /加入整图 · 测试图片/);
   assert.equal(order.type, "button");
   assert.equal(order.parentNode, tile);
-  assert.equal(main.attributes["aria-pressed"], undefined);
+  assert.equal(main.attributes["aria-pressed"], "false");
   for (const name of ["open", "meta", "title"]) assert.equal(part(name).title, undefined);
   assert.ok(descendants(part("actions")).every(node => !node.onpointerenter));
   assert.equal(part("badge").parentNode, part("frame"));
@@ -701,6 +782,7 @@ test("global gallery cards open details on double-click and have one location sh
   });
   await nodes.overview.onclick();
   const [main, actions] = nodes.images.children.find(node => node.className === "tile").children;
+  assert.equal(main.attributes["aria-pressed"], "false");
   selectCard(main);
   assert.equal(main.parentNode.dataset.selected, "true");
   assert.equal(main.parentNode.querySelector(".tile-queue"), null);
@@ -710,6 +792,28 @@ test("global gallery cards open details on double-click and have one location sh
   assert.deepEqual(actions.children.map(b => b.attributes["aria-label"]), ["打开原图位置"]);
   assert.equal(main.attributes["aria-pressed"], "true");
   gallery.destroy();
+});
+
+test("Reveal restores lost focus, but a late reply never takes it from another control or a replacement card", async t => {
+  const nodes = galleryDOM(t);
+  let finish;
+  const card = imageCard(image, {
+    call: () => new Promise(resolve => { finish = resolve; }), notify() {},
+  });
+  nodes.images.append(card.tile);
+  for (const next of ["body", "search", "retire"]) {
+    card.reveal.focus();
+    const pending = card.reveal.click();
+    assert.equal(card.reveal.disabled, true);
+    document.body.focus(); // Browsers blur the focused button when disabled.
+    if (next === "search") nodes.query.focus();
+    if (next === "retire") card.retire();
+    finish();
+    await pending;
+    assert.equal(card.reveal.disabled, false);
+    assert.equal(document.activeElement, next === "body" ? card.opener : next === "search" ? nodes.query : document.body);
+  }
+  assert.deepEqual(card.opener.focusOptions, { preventScroll: true });
 });
 
 test("quick delete is a localized sibling shortcut on both surfaces; revocation and retirement fence old clicks", t => {
@@ -735,9 +839,10 @@ test("quick delete is a localized sibling shortcut on both surfaces; revocation 
     assert.equal(quick.attributes["aria-label"], "Quick delete");
     if (album) assert.ok(descendants(card.tile).every(node => !node.title));
     setLocale("zh");
-    quick.onclick();
+    quick.click();
     assert.equal(requests[0].sha256, image.sha256);
     assert.equal(requests[0].opener, quick);
+    assert.equal(requests[0].returnFocus, quick);
     assert.equal(requests[0].signal.aborted, false);
     assert.notEqual(quick.disabled, true);
     card.setDelete(false);
@@ -751,10 +856,15 @@ test("quick delete is a localized sibling shortcut on both surfaces; revocation 
     replacement.onclick();
     assert.equal(requests[1].opener, replacement);
     assert.equal(requests[1].signal.aborted, false);
+    card.remove(main);
+    assert.equal(requests[2].opener, main);
+    assert.equal(requests[2].returnFocus, main);
+    assert.equal(requests[2].signal, requests[1].signal);
     card.retire();
     assert.ok(requests[1].signal.aborted);
     replacement.onclick();
-    assert.equal(requests.length, 2);
+    card.remove(main);
+    assert.equal(requests.length, 3);
   }
 });
 

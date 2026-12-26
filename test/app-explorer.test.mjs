@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate as tick } from "node:timers/promises";
 import test from "node:test";
-import { root, project, thread, unlinked, image, find, rows, dom, mountApp, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
+import { root, project, thread, unlinked, image, find, rows, dom, mountApp, fire, selectCard, openCard, toggleQueue } from "./app-fixture.mjs";
 import { createGallery } from "../app/explorer.mjs";
+import { createEdits } from "../app/edits.mjs";
 
 function setup(t, reply, options = {}) {
   let gallery;
@@ -382,6 +383,97 @@ test("project B has its own detail return anchor even after cards were replaced"
   assert.equal(pane.scrollTop, 888);
 });
 
+test("UX-P1-01: metadata replaces a live page without losing its anchor, surviving occurrences or focus", async t => {
+  const items = ["a", "b", "c"].map(groupKey => ({ ...image, groupKey, groupLabel: groupKey }));
+  const compact = [];
+  let release;
+  const { gallery, calls, nodes: n } = setup(t, args => {
+    if (args.offset && !args.snapshotId) return new Promise(resolve => { release = resolve; });
+    return rows(items, { nextOffset: args.offset ? null : 3, total: 6, snapshotId: "old" });
+  }, { onHasItems: has => compact.push(has) });
+  await n.overview.onclick();
+  n.groupBy.value = "project";
+  await n.groupBy.onchange();
+  await n.more.onclick();
+  const pane = n["gallery-scroll"], [a, b, c] = gallery.pointer.getCards();
+  pane.scrollTop = 460;
+  b.tile.rect = { top: 315, height: 60 };
+  selectCard(a.tile);
+  a.opener.focus();
+  const frames = [];
+  t.mock.method(globalThis, "requestAnimationFrame", fn => frames.push(fn));
+  const saving = gallery.metadataChanged();
+  assert.equal(calls.at(-1).offset, 3);
+  assert.equal(calls.at(-1).snapshotId, undefined, "no frozen metadata");
+  assert.equal(document.activeElement, a.opener);
+  assert.ok(n.images.contains(a.tile), "no empty page or height collapse while waiting");
+  selectCard(b.tile, { ctrlKey: true });
+  selectCard(c.tile, { ctrlKey: true });
+  c.opener.focus();
+  release(rows([items[2], items[1]], { total: 5, snapshotId: "new" }));
+  await saving;
+  const [nextC, nextB] = gallery.pointer.getCards();
+  nextB.tile.rect = { top: 391, height: 60 };
+  frames.forEach(fn => fn());
+  assert.equal(pane.scrollTop, 536, "track B's original -5px offset, not the focused card or stale pixels");
+  assert.deepEqual(gallery.pointer.getSelectedIds(), new Set([b.id, c.id]));
+  assert.equal(document.activeElement, nextC.opener);
+  assert.deepEqual(nextC.opener.focusOptions, { preventScroll: true });
+  assert.equal(nextB.opener.getAttribute("aria-pressed"), "true");
+  assert.ok(!nextB.tile.dataset.expanded && !nextC.tile.dataset.expanded);
+  assert.ok(compact.every(Boolean), "no capture expansion during refresh");
+  await n.previous.onclick();
+  assert.equal(calls.at(-1).snapshotId, "new");
+  assert.equal(gallery.pointer.getSelectedIds().size, 0);
+});
+
+test("UX-P1-01: superseded metadata cannot restore selection or compact state into a different folder", async t => {
+  let release;
+  const compact = [];
+  const { gallery, nodes: n } = setup(t, args => {
+    if (args.nodeId) return rows([]);
+    if (!compact.length) return rows([project]);
+    return new Promise(resolve => { release = resolve; });
+  }, { onHasItems: has => compact.push(has) });
+  await gallery.refresh();
+  selectCard(n.images);
+  const pending = gallery.metadataChanged();
+  await openCard(n.images);
+  release(rows([project]));
+  await pending;
+  assert.deepEqual(compact, [true, false]);
+  assert.equal(gallery.pointer.getSelectedIds().size, 0);
+  assert.equal(n.images.children.length, 0);
+});
+
+test("UX-P1-01: an in-flight refresh cannot discard a subsequent F2 draft; a vanished hit falls back to search", async t => {
+  const edits = createEdits({
+    isEnabled: () => true,
+    call: async () => ({ ...image, noteRev: "b".repeat(64), recordId: "c".repeat(64), metadataTruncated: {} }),
+  });
+  let reply = () => rows([image]), release;
+  const { gallery, nodes: n } = setup(t, () => reply(), { aux: true, edits, metadata: true });
+  await gallery.refresh();
+  const opener = find(n.images, "tile-open");
+  opener.focus();
+  selectCard(opener);
+  reply = () => new Promise(resolve => { release = resolve; });
+  const pending = gallery.metadataChanged();
+  fire(opener, "keydown", { key: "F2" });
+  await tick();
+  const input = find(n.images, "tile-rename-input");
+  input.value = "unsaved";
+  reply = () => rows([]);
+  release(reply());
+  await pending;
+  assert.equal(find(n.images, "tile-rename-input"), input);
+  assert.equal(document.activeElement, input);
+  fire(input, "keydown", { key: "Escape" });
+  await tick();
+  assert.equal(gallery.pointer.getSelectedIds().size, 0);
+  assert.equal(document.activeElement, n.query);
+});
+
 test("quick delete updates live layouts without a list read and retires every project copy and frozen cursor", async t => {
   const opened = [];
   let deleted = false;
@@ -487,6 +579,75 @@ test("compact toolbar: deep and filters float at each breakpoint, sort alone sta
   n.tag.oninput();
   assert.equal(toggle.classList.active, true);
   assert.match(toggle.attributes["aria-label"], /1 项筛选/);
+});
+
+test("UX-P1-05: focus leaving facets closes without stealing focus; Escape dismisses only the top layer", async t => {
+  const { gallery, nodes: n } = setup(t, () => rows([project]));
+  await gallery.refresh();
+  n.facets.append(n.filters);
+  n.filters.append(n.tag);
+  const toggle = n["filter-toggle"], opener = find(n.images, "tile-open");
+  toggle.click();
+  fire(toggle, "focusin");
+  fire(n.tag, "focusin");
+  assert.equal(n.filters.hidden, false);
+  opener.focus();
+  fire(opener, "focusin");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, opener);
+
+  toggle.click();
+  fire(opener, "contextmenu", { clientX: 30, clientY: 60 });
+  fire(document.activeElement, "focusin");
+  assert.ok(document.querySelector(".tile-menu"));
+  assert.equal(n.filters.hidden, false);
+  assert.ok(fire(document.activeElement, "keydown", { key: "Escape" }).defaultPrevented);
+  assert.equal(document.querySelector(".tile-menu"), null);
+  assert.equal(document.activeElement, toggle);
+  fire(document.activeElement, "focusin");
+  assert.equal(n.filters.hidden, false);
+  assert.ok(fire(toggle, "keydown", { key: "Escape" }).defaultPrevented);
+  assert.equal(n.filters.hidden, true);
+  assert.equal(opener.getAttribute("aria-pressed"), "true");
+});
+
+test("UX-P2: repeated arrows move, repeated commands do not; Cmd navigation and Find leave inputs alone", async t => {
+  const { gallery, nodes: n, calls } = setup(t, a => rows(a.nodeId ? [thread] : [project, thread]));
+  await gallery.refresh();
+  const [a, b] = gallery.pointer.getCards();
+  a.tile.rect = { left: 10, top: 50 };
+  b.tile.rect = { left: 220, top: 50 };
+  const key = (target, key, flags) => fire(target, "keydown", { key, ...flags }).defaultPrevented;
+  a.opener.focus();
+  assert.ok(key(a.opener, "ArrowRight", { repeat: true }));
+  assert.equal(document.activeElement, b.opener);
+  for (const command of ["Escape", "Enter", "F2", "Delete"]) assert.ok(!key(b.opener, command, { repeat: true }));
+  assert.equal(b.opener.getAttribute("aria-pressed"), "true");
+  assert.equal(calls.length, 1);
+  n.query.value = "keyword";
+  for (const flag of ["ctrlKey", "metaKey"]) {
+    b.opener.focus();
+    assert.ok(!key(b.opener, "f", { [flag]: true, altKey: true }));
+    assert.ok(key(b.opener, "F", { [flag]: true }));
+    assert.equal(document.activeElement, n.query);
+    assert.deepEqual([n.query.selectionStart, n.query.selectionEnd], [0, 7]);
+    assert.ok(!key(n.tag, "f", { [flag]: true }));
+  }
+  for (const command of ["[", "]", "ArrowUp", "Backspace"]) assert.ok(!key(n.query, command, { metaKey: true }));
+  key(n.query, "Enter", { repeat: true });
+  assert.equal(calls.length, 1);
+  await openCard(a.tile);
+  const cmd = async command => {
+    assert.ok(key(n.back, command, { metaKey: true }));
+    await tick();
+    return calls.at(-1).nodeId;
+  };
+  assert.ok(!key(n.back, "[", { metaKey: true, ctrlKey: true }));
+  assert.ok(!key(n.back, "[", { metaKey: true, repeat: true }));
+  assert.equal(await cmd("["), undefined);
+  assert.equal(await cmd("]"), project.nodeId);
+  assert.equal(await cmd("ArrowUp"), undefined);
+  assert.equal(n.forward.disabled, true, "parent navigation creates a new history entry");
 });
 
 test("pagination depends on the server cursor, not on a full page; both directions reset the inner scroll", async t => {
@@ -1819,7 +1980,7 @@ test("aux history never redirects selection or watermark; a genuine A → B → 
   assert.equal(lists.at(-1).scope, "conversation");
   await n.up.onclick();
   const folder = find(n.images, "tile-open");
-  assert.equal(folder.attributes["aria-pressed"], undefined);
+  assert.equal(folder.attributes["aria-pressed"], "false");
   await openCard(folder);
   await openCard(n.images);
   assert.equal(n["send-hint"], undefined);

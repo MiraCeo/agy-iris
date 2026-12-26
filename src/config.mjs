@@ -21,7 +21,9 @@ const LEGACY_DIR = "D:\\agy-iris-vault";
 const PLUGIN_DIR = fileURLToPath(new URL("../", import.meta.url));
 const MAX_BYTES = 64 * 1024;
 const initial = { schemaVersion: 1, revision: 0, locale: "auto", hoverDwellMs: 400 };
-const keys = new Set([...Object.keys(initial), "vaultDir"]);
+export const gridSizes = Object.freeze(["small", "medium", "large"]);
+export const preferenceKeys = Object.freeze(["locale", "hoverDwellMs", "gridSizeGlobal", "gridSizeAux", "showSeconds"]);
+const keys = new Set(["schemaVersion", "revision", "vaultDir", ...preferenceKeys]);
 const MANAGED_DIRS = ["blobs", "notes", "crops", "thumbs", ".uploads", "logs", ".pending", ".vault.lock"];
 const MANAGED_ENTRIES = new Set(["index.json", GENERATIONS_FILE, ALIASES_FILE, ...MANAGED_DIRS]);
 const lstat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -71,6 +73,9 @@ function context({ env = process.env, home = os.homedir(), platform = process.pl
 function validate(doc) {
   if (doc?.schemaVersion !== 1 || !positive(doc.revision) || Object.keys(doc).some(key => !keys.has(key)) ||
       !["auto", "zh", "en"].includes(doc.locale) || ![0, 200, 400, 800].includes(doc.hoverDwellMs) ||
+      (Object.hasOwn(doc, "gridSizeGlobal") && !gridSizes.includes(doc.gridSizeGlobal)) ||
+      (Object.hasOwn(doc, "gridSizeAux") && !gridSizes.includes(doc.gridSizeAux)) ||
+      (Object.hasOwn(doc, "showSeconds") && typeof doc.showSeconds !== "boolean") ||
       (Object.hasOwn(doc, "vaultDir") && !absolute(doc.vaultDir))) throw invalid();
   return doc;
 }
@@ -426,9 +431,12 @@ function legacyError(dir, cause) {
 }
 
 function metadata(ctx, { doc, epoch }, root, source, vaultError) {
+  // Default only the response, so unrelated edits keep older v1 files sparse.
+  const { gridSizeGlobal = "medium", gridSizeAux = "medium", showSeconds = true } = doc;
   return {
     root, physicalKey: physicalKey(root), source, overridden: !!ctx.override,
     revision: doc.revision, configPath: ctx.configPath, locale: doc.locale, hoverDwellMs: doc.hoverDwellMs,
+    gridSizeGlobal, gridSizeAux, showSeconds,
     vaultEpoch: epoch, ...(vaultError && { vaultError }),
   };
 }
@@ -575,15 +583,16 @@ function checkWritable(target, createIfMissing) {
 export function updateConfig(patch, options = {}) {
   const ctx = context({ ...options, recover: true });
   return locked(ctx, state => {
-    const { expectedRevision, vaultDir, createIfMissing, locale, hoverDwellMs } = patch;
+    const { expectedRevision, vaultDir, createIfMissing } = patch;
     if (expectedRevision !== state.doc.revision) throw error("CONFIG_CONFLICT", "IRIS settings have changed.");
     if (vaultDir !== undefined && ctx.override) throw error("VAULT_OVERRIDDEN", "The vault is overridden.");
     const current = resolveState(ctx, state, false);
     options.beforeUpdate?.(current);
-    const doc = validate({
-      ...state.doc, revision: state.doc.revision + 1,
-      ...(locale !== undefined && { locale }), ...(hoverDwellMs !== undefined && { hoverDwellMs }),
-    });
+    const doc = { ...state.doc, revision: state.doc.revision + 1 };
+    for (const key of preferenceKeys) {
+      if (patch[key] !== undefined) doc[key] = patch[key];
+    }
+    validate(doc);
     let root = current.root, source = current.source, reloadRequired = false;
     if (vaultDir !== undefined) {
       const target = preview(vaultDir, ctx, current.root);
@@ -602,3 +611,5 @@ export function updateConfig(patch, options = {}) {
     };
   });
 }
+
+export { resolveConfig as readSettings, updateConfig as updateSettings };

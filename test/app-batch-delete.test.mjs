@@ -323,7 +323,7 @@ test("mid-dispatch capability loss still notifies the user about committed/recov
 test("batch receipts refresh once; only a newer host generation should invalidate the replacement list", async t => {
   let gen = 4;
   const server = {
-    version: "0.4.6", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
+    version: "0.4.7", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
     reply({ name, arguments: args }, result) {
       if (name === "iris_app_open") result._meta = { "agy-iris/delete-gen": gen, "agy-iris/governance": { delete: 1 } };
       if (name === "iris_app_list") {
@@ -360,7 +360,7 @@ test("FE-P1-05: a peer delete during the first DELETE_BUSY refreshes stale cards
   let gen = 4, release;
   const writes = [];
   const server = {
-    version: "0.4.6", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
+    version: "0.4.7", settings: { vaultEpoch: 1, revision: 1, locale: "zh", vaultDir: "/fixture" },
     reply({ name, arguments: args }, result) {
       if (name === "iris_app_open") result._meta = { "agy-iris/delete-gen": gen, "agy-iris/governance": { delete: 1 } };
       if (name === "iris_app_list") {

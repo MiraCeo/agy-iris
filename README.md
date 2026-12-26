@@ -1,6 +1,6 @@
 English · [简体中文](README.zh-CN.md)
 
-# agy-iris v0.4.6
+# agy-iris v0.4.7
 
 Keep original images on disk and send Antigravity a reference to the exact image or region you want it to read. **IRIS** (Immutable Raw Image Store) deduplicates originals by SHA-256, builds overviews and multi-column fold canvases for navigation, and stores pixel-coordinated observations so you can reuse verified facts across conversations.
 
@@ -50,6 +50,25 @@ node scripts/install.mjs
 
 Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from the side pane or full-page view. The installer targets `~/.gemini/config/plugins/agy-iris` (pass `--target <dir>` to stage separately). See the [User Guide](docs/guide.md) for settings, CLI usage, and recovery commands.
 
+## What changed in v0.4.7
+
+- **Rename in place.** Select one image, pause, then click its title again, or press **F2**. The editor starts with the displayed title. Saving restores the scroll position and selection for cards still in the results. Double-click still opens the image.
+- **More room to browse.** Choose a centered, fixed-width S/M/L Grid separately for each view. List keeps titles visible below 320 px, even in a 260 px pane. The selection bar sits at the bottom center without pushing cards down, and notifications appear above it. Right-click menus stay open while you scroll.
+- **Side pane.** With cards visible and the queue idle and empty, the upload area shrinks to 44 px. It expands when the gallery is empty, items are queued or an upload starts (216 px, or 194 px in short windows). In Grid and Overview, hover or focus a card to reveal its **＋** queue button (`.tile-queue`); queued numbers stay visible.
+- **Gallery shortcuts.** **Ctrl+F** / **Cmd+F** selects the search text. In Folders, use **Alt+←/→/↑** or **Cmd+[**, **Cmd+]**, **Cmd+↑** for back, forward and up. **Delete** or **Cmd+Backspace** opens the deletion preview. These shortcuts leave text editing alone.
+
+### Display settings · `config.json` v1
+
+In **Settings → Interface & Display**, changes apply immediately. v0.4.7 reads v0.4.6 files without migration and uses these defaults for missing fields:
+
+| Optional field | Values | Default |
+| --- | --- | --- |
+| `gridSizeGlobal` | `"small"`, `"medium"`, `"large"` (full page: 168 / 200 / 248 px) | `"medium"` |
+| `gridSizeAux` | `"small"`, `"medium"`, `"large"` (side pane: 156 / 184 / 220 px) | `"medium"` |
+| `showSeconds` | `true` / `false` for gallery timestamps and generated names | `true` |
+
+Gallery timestamps use local `MM/DD HH:mm:ss`, with a year prefix outside the current year. Turn off seconds for `MM/DD HH:mm`.
+
 ## What changed in v0.4.6
 
 - **Batch deletion:** The App skips records replaced since selection and stops sending confirmations if another pane changes the deletion count. Check the summary for deleted, failed, skipped and pending items before reviewing the remaining records.
@@ -75,12 +94,12 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 - **Workspace navigation:** Open Settings or Health & Log from a zoomed image. Back restores your selection, pan, zoom and unsaved edits. Returning to the gallery preserves the page and scroll position. Use the refresh button beside the address bar to reload just the current view.
 - **Search:** The App and `iris_index` split queries on whitespace, require **all** terms (AND), and rank hits by relevance tier. Try `invoice April` instead of searching twice.
 - **Trace an image:** In Details, open a source or review conversation’s IRIS folder, or copy its exact ID. **Unlinked local images** appears only if no source or observation links the image to a conversation. **Copy short ID** copies the first 12 SHA-256 characters (`shortId`); **Copy ref=** copies `ref=` plus the full hash.
-- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Managed installs through v0.4.5 can upgrade without converting Vault v1.
+- **Vault controls:** Rename conversations locally, edit titles, summaries, tags and projects, or clear derived caches without changing originals. Notes distinguish delivered 1:1 crop coverage from unverified coverage. Managed installs through v0.4.6 can upgrade without converting Vault v1.
 - **Tiered deletion:** **Quick delete** on an image card and **Delete record** in the viewer open the same preview. Confirm once for an ordinary record. Observations, a review level, a custom title, or multiple conversations or projects trigger a second confirmation. Deletion affects **every conversation in this vault**, not the external source file. [Deletion and recovery](docs/guide.md#vault-controls-and-deletion).
 - **IRIS Vault UI (Side Pane & Full Page):** Drop, paste (`Ctrl+V`), or pick images up to 100 MiB. Queue up to 8 whole images or regions per conversation in the side pane. For a region, draw the box and click **Attach selection**. Browse by Folders or Overview album groups (date, project, size); inspect originals with pan/zoom/EXIF controls.
-- **Settings:** The full page groups Vault, Cache & Storage and Interface & Display in a sidebar. The side pane stacks the same groups. The three preferences remain vault directory, language and hover delay; switching vaults never moves files.
+- **Settings:** The full page groups Vault, Cache & Storage and Interface & Display in a sidebar. The side pane stacks the same groups. Set the language, hover delay, card sizes and time precision here. Switching vaults never moves files.
 - **5 model-visible tools + CLI:** `iris_inspect`, `iris_index`, `iris_overview` (`single` / `fold` / `pages`), `iris_crop`, and `iris_note`. A negotiated MCP Apps session adds 15 App-only tools (20 total), including `iris_app_manage`, backed by a single-file HTML bundle.
-- **200px grid cards:** Folders and images share one width in both views. Image corners show queue controls in the side pane, actions, review level (if any) and pixel dimensions. A format pill shows the actual image type; the next line pairs the date or file size with **Used n×** (`seenCount`). Overview keeps its compact square tiles.
+- **Grid cards:** Folders and images share a width within each view, with 12 px gaps. Image corners show queue controls in the side pane, actions, review level (if any) and pixel dimensions. A format pill shows the actual image type; the next line pairs the timestamp or file size with **Used n×** (`seenCount`). Overview keeps its compact square tiles.
 - **Readable names:** Explicit titles take priority. A PNG named `011.png` appears as `011` with a **PNG** pill. Generic names become labels like `Clipboard 12-24 16:00:00` in the gallery and viewer. Queue and composer labels retain filename extensions and add dimensions to generic labels. Composer labels stay within 60 Unicode code points.
 - **Pre-warming:** After host confirmation, `iris_app_prewarm` uses free cache slots for a large image’s default overview or a full 1:1 selection. Click **Cold ↻** at the bottom left to retry without covering the thumbnail. Set `AGY_IRIS_PREWARM=0` in the MCP server environment to disable it.
 - **Health & Log (full page):** Scroll storage, cache maintenance and verification separately from the operation log. Viewing and verifying are read-only. Opening this page from Settings takes you to the maintenance controls without clearing anything.
@@ -92,27 +111,28 @@ Restart Antigravity Desktop, enable **agy-iris**, and open **IRIS Vault** from t
 
 `npm test` runs `test/*.test.mjs`, not the offline Edge scripts. After `npm run build:app`, run `delete-governance.mjs`, `edge-gallery.mjs` and `edge-pointer.mjs` separately with Playwright. See the [browser test commands](docs/guide.md#offline-browser-tests).
 
-## Guardrails & Non-Goals (v0.4.6)
+## Guardrails & Non-Goals (v0.4.7)
 
 ### Architectural guardrails
 - **Minimal runtime footprint:** Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime; self-contained `assets/app.html` with no external URLs/CDN, source maps, `localStorage`, or `IndexedDB`.
-- **Bundle budget:** The build reports byte attribution and the largest JS/CSS inputs. CI requires a byte-exact match and `< 480 KiB`; local builds warn at 480 KiB and fail above 512 KiB. The v0.4.6 target is ≤455 KiB; `npm test` enforces a ≤458 KiB regression cap.
+- **Bundle budget:** v0.4.7 targets `≤ 464 KiB`; `npm test` enforces a `≤ 466 KiB` regression cap. CI requires a byte-exact match and `< 480 KiB`. Option 2A leaves `node_modules` untouched and requires `Other vendor: 0 B`. Local builds warn at 480 KiB and fail above 512 KiB.
 - **Strictly local & non-invasive:** No HTTP server, open ports, background daemon, clipboard watcher, binary/DOM patching, per-step blocking hooks, cloud sync, or external OCR/billing APIs.
 - **Immutable originals:** Archived blobs are never modified, re-encoded, or silently moved; damaged vaults or configs are reported for explicit recovery rather than overwritten.
 
-### Explicit non-goals in v0.4.6
+### Explicit non-goals in v0.4.7
 - No model or CLI delete command. Clearing a queue or a cache never deletes a record.
 - No persistent gallery selection or cross-page batch operations.
 - No access to private host APIs or replacement of native composer controls.
 
 ## Roadmap
 
-- **`v0.4.6` (current):** Batch deletion checks, structured verification reports, cache lock recovery and a smaller App bundle.
+- **`v0.4.7` (current):** Desktop gallery refinements, compact upload bar and independent display settings.
+- **`v0.4.6`:** Batch deletion checks, structured verification reports, cache lock recovery and a smaller App bundle.
 - **`v0.4.5`:** Desktop gallery selection, keyboard shortcuts, context menus, batch actions and queue reordering.
 - **`v0.4.4`:** Explicit hard-link repair, batch inspection improvements, zero-write search, deployment crash diagnostics and bundle attribution. No UI changes.
 - **`v0.4.3`:** Multi-term search and relevance ranking within the 8,000-byte `iris_index` budget, plus IRIS folder navigation and image references in Details.
 - **`v0.4.2`:** Tiered confirmation, gallery Quick delete, responsive toolbars, fixed-width cards and unobtrusive queue retries.
-- **Later:** Queue history, Model View, compact strips and onboarding.
+- **`v0.4.8` (next · v0.4.x feature finale):** Queue history, Model View and onboarding.
 - **`v0.5.0` (Fast capture & ecosystem):** Zero-daemon `agy-iris clip` CLI, inline verification cards, cross-client reuse, and SEP-1865 `image` block support when available in host.
 
 ## Documentation

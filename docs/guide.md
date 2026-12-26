@@ -1,14 +1,20 @@
 English · [简体中文](guide.zh-CN.md) · [Back to README](../README.md)
 
-# agy-iris v0.4.6 — User Guide, CLI & Recovery
+# agy-iris v0.4.7 — User Guide, CLI & Recovery
 
 This document covers day-to-day usage of **IRIS Vault**, settings and vault resolution rules, model tools, CLI examples, local architecture, and offline recovery. For full protocol contracts, see [SPEC.md](../SPEC.md).
+
+## What changed in v0.4.7
+
+The current release, **v0.4.7**, lets you rename a selected image by clicking its title again, choose separate Grid sizes for the full page and side pane, and hide seconds. The compact upload strip and bottom selection bar leave more room for results. **v0.4.8** is planned as the final feature release in the 0.4 series.
 
 ## Using IRIS Vault
 
 - **Side pane (`updateModelContext` available):** drop, paste (`Ctrl+V`), or pick images (up to 100 MiB each, streamed in 512 KiB chunks with SHA-256 verification). With a conversation connected, click the **＋** on an image to queue it, or click its number to remove the whole image without removing regions. For images that support pixel operations, open **Details**. Shift-drag or use **Select** to draw a region, then click **Attach selection** to queue it. Other images can be queued whole only. Up to 8 whole images or regions can be queued per conversation; clearing the queue never deletes originals. After the model reads a queued item in the same conversation, the side pane silently clears delivered items without rewriting the composer input.
 - **Full page:** opens **Folders** at the vault root, or switch to **Overview** to browse the whole collection grouped by date, project, or size (or ungrouped). Search metadata first, then enable observation-text search when needed. Open **Health & Log** to inspect storage, `crops/` slot occupancy (`used / limit`) and 5-second protection counts, warnings, and recent operations (annotated with zero-privacy `ref`, `source`, `cached`, `strategy` tags); both Health summary and on-demand App verification are strictly zero-write.
 - **Viewer:** defaults to pan mode. Scroll to zoom around the pointer, drag to pan, or hold `Shift` to draw a region. Compare overview (`overview`) and verified (`verified-1:1`) bounding boxes against observations. Reveal originals in the OS file manager on Windows (`explorer.exe`) and macOS (`open -R`), or open the containing directory on Linux (`xdg-open`). Copy the raw path from Details if no launcher is available.
+
+With a conversation connected, the side pane shows a **44px upload strip** when the gallery has cards, the queue is empty and no uploads or retries need attention. Click the strip to pick files. An empty gallery, queued items or an upload restores the full area (216px, or 194px in windows under 600px high), with progress rows below it as needed. Dragging a gallery image to an empty queue expands the strip only after you drop it.
 
 ### Selecting and opening cards
 
@@ -17,18 +23,20 @@ In both views, **click once to select** an image or folder. Selection is immedia
 | Action | Mouse or keyboard |
 | --- | --- |
 | Select several cards | Drag from empty gallery space. Ctrl/Cmd-click toggles a card; Shift-click selects a range in display order. Ctrl/Cmd+Shift-click adds a range. |
-| Move or extend | Use the arrow keys to move between cards, or Shift+Arrow to extend. Use **/** to focus search. Alt+←/→ navigate folder history; Alt+↑ goes up. |
+| Move or extend | Use the arrow keys to move between cards, or Shift+Arrow to extend. |
+| Search | **/** focuses search. **Ctrl+F** or **Cmd+F** also selects the query. |
+| Navigate Folders | Alt+← / Alt+→ go back / forward; Alt+↑ goes up. On macOS use `Cmd+[` / `Cmd+]` and `Cmd+↑`. |
 | Select the page or clear it | Ctrl/Cmd+A selects all cards on the current page. Click empty space to clear. Right-click empty space for these commands and **Refresh current view**. |
 | Space | Full page: toggle selection of the active card. Connected side pane: add missing whole images to the queue, or remove them if all are already queued. |
-| F2 / Delete | Rename one image or conversation folder, or start a deletion review for the selected images. Neither action changes the external source file. |
+| Rename or review deletion | F2 renames one image or conversation folder. Delete or `Cmd+Backspace` opens a deletion review for selected images. Neither action changes the external source file. |
 
-Right-click a selected card to keep the selection; right-click another card to select only that card. In the menu, ↑/↓ cycle through available actions, Enter runs one and Esc closes the menu and restores focus. The gallery leaves typing, dialogs and the native Enter/Space actions of buttons alone.
+Right-click a selected card to keep the selection; right-click another card to select only that card. The menu stays open while you scroll. In the menu, ↑/↓ cycle through available actions, Enter runs one and Esc closes the menu and restores focus. The gallery leaves typing, dialogs and the native Enter/Space actions of buttons alone.
 
-With two or more cards selected, use the bar above the results to manage the queue, add tags, review a permanent deletion or clear the selection. Available commands depend on the session and server. Only images participate in batch changes: a folder does **not** include its contents. In **Overview → Project**, copies of the same image can be selected independently but share a queue number and count as one record for changes.
+With two or more cards selected, a bar appears at the **bottom center** of the results without pushing cards down. Notifications appear above it. Use the bar to manage the queue, add tags, review a permanent deletion or clear the selection. Available commands depend on the session and server. Only images participate in batch changes: a folder does **not** include its contents. In **Overview → Project**, copies of the same image can be selected independently but share a queue number and count as one record for changes.
 
 Drag images into the side-pane queue to add them, then drag the queued items to change their send order. If the queue fills, check the operation summary for skipped images. Clicking a queue thumbnail still opens the image or region directly.
 
-Switching Grid ↔ List keeps the selection. Sorting, paging, changing the search, filters, grouping, folder or tab, leaving the gallery, or switching conversations clears it. Clearing the selection does **not** empty the queue.
+Switching Grid ↔ List or opening an image and returning keeps the selection. Sorting, paging, changing the search, filters, grouping, folder or tab, or switching conversations clears it. Clearing the selection does **not** empty the queue.
 
 ### Moving between pages
 
@@ -52,19 +60,21 @@ Use **Back** to retrace your steps. For example, open Settings from an image, th
 
 The App and `iris_index` split a query on whitespace, require **every term** (AND), and rank matches by relevance tier. For example, `invoice April` finds only results matching both terms. Search metadata first. To include observation text, turn on deep search and press Enter after editing the query.
 
-- **Grid:** Both surfaces use 200px cards for folders and images. On the 4:3 image frame, the upper left holds the side-pane queue button and region count, the upper right holds actions, the lower left shows review level only when available, and the lower right shows pixel dimensions. A subtle mat and border separate white screenshots from the background. Click the centered play control to load a GIF.
-- **List:** Switch layouts without losing your place. Actions stay visible. In Grid and Overview, hover or tab into the card to reveal actions; touch devices show them by default.
-- **Long titles:** Selected image titles expand in Grid and List. During a drag selection, only the highlight changes until you release. In **Overview**, a floating label shows the selected title without moving the square tiles.
+- **Grid:** Columns are centered with 12px gaps. S/M/L card widths are fixed at 168/200/248px on the full page and 156/184/220px in the side pane, limited by the available width. The 4:3 image frame shows queue controls and region count at upper left, actions at upper right, review level (if available) at lower left and dimensions at lower right. Click the centered play control to load a GIF.
+- **Queue button:** In Grid and Overview, hover or tab into a card to reveal the unqueued **＋** (`.tile-queue`) and actions. Queued numbers stay visible. Touch devices show the controls by default.
+- **List:** Actions stay visible. Below 320px of row width, the title and statistics stack beside a 32px thumbnail. Only the first shortcut remains, leaving the title readable even in a 260px pane.
+- **Long titles:** A single selected image title expands in Grid and List. During a drag selection, only the highlight changes until you release. In **Overview**, a floating label shows the selected title without moving the square tiles.
 - **Names and format:** A user title, AI title or meaningful filename takes precedence, in that order. The format pill comes from the image header, not the filename. A PNG named `011.png` shows `011` **PNG**, but a mislabeled PNG named `wrong.jpg` shows `wrong.jpg` **PNG**. Matching extensions on explicit titles are never removed.
 - **Generic names:** An automatically named `image.png` may appear as `Clipboard 12-26 00:19:49` in the gallery and viewer. Local time comes from the first archive date, then file modification time; missing time is omitted. Queue and composer labels preserve meaningful filenames and append dimensions to generic labels, e.g. `Clipboard 12-26 00:19:49 · 640×360`. Regions use their own dimensions. Composer labels have a 60-code-point limit. Original names and model instructions are unchanged.
-- **Statistics:** Read the local date on the left (`12/26` this year, `2025/12/26` otherwise; `—` if unknown), or file size when sorting by bytes. **Used n×** on the right is the record's `seenCount`, not the number of distinct conversations or thumbnail views. Missing counts on older servers are omitted. Deep-search matches keep their own snippet.
+- **Statistics:** The left side shows local time as `MM/DD HH:mm:ss` (prepend `YYYY/` for other years; `—` if unknown), or file size when sorting by bytes. A timestamp that includes the year can be truncated beside the usage count on a narrow card. Turn off seconds in Settings for `MM/DD HH:mm` and shorter generic names. **Used n×** on the right is the record's `seenCount`, not the number of distinct conversations or thumbnail views. Missing counts on older servers are omitted. Deep-search matches keep their own snippet.
 
 ## Vault controls and deletion
 
 These controls appear only when the connected server advertises them. Servers before v0.4.0 and sessions using `IRIS_APP_HTML` hide them. The model has no delete tool.
 
 - **Folders → Rename conversation:** set a vault-only alias (up to 80 characters). Clear it to restore automatic naming. The conversation ID and host title stay unchanged.
-- **Gallery → Rename / Add tags:** use F2 to edit a single image title in place. To add tags to several images without replacing existing tags, select the images and choose **Add tags**. Review the result for each batch. If a save succeeds but refreshing fails, refresh the view before editing again.
+- **Gallery → Rename:** select just one image or conversation folder, pause, then click its title again with the mouse. A double-click still opens it. For images, the editor selects the current display title, even when no custom title exists. Press Enter to save or Esc to cancel. Leaving the suggested name unchanged does not create a custom title. After saving, the gallery restores the scroll position and keeps the selection for cards still on the page.
+- **Gallery → Add tags:** to add tags to several images without replacing existing tags, select the images and choose **Add tags**. Review the result for each batch. If a save succeeds but refreshing fails, refresh the view before editing again.
 - **Image details → Edit:** replace the user title, summary, tags or projects. A saved nonempty summary is protected from model updates until you clear it. Truncated fields are read-only. If another editor saved first, reload and review before saving again.
 - **Full page → Health & Log → Clear cache:** choose crops, thumbnails or both. Check the counts of cleared, protected, active, unsafe and failed entries. This skips recent files and never removes a note or original. Settings and Health show the effective limits and their sources. On `lockReleased:false`, keep the counts and [recover the lock offline](#recovery-and-troubleshooting) before continuing.
 
@@ -98,11 +108,24 @@ Open **⚙ Settings**. On the full page, choose **Vault**, **Cache & Storage** o
 
 Leaving Settings cancels directory checks and clears creation confirmation. After a detour to Health, preview the preserved path again before switching. Leaving Settings via Back ends the edit: reopening reads current preferences. Wait for a save to finish before navigating. A successful vault switch starts in the new gallery with no previous viewer or draft.
 
-The three preferences are:
+**Vault directory:** enter an absolute path and preview it. Choose an existing Vault v1 directory, an empty directory, or explicitly confirm creating a missing one. Use a local filesystem supporting hard links. Finish uploads, resolve pending receipts, and send or clear drafts before switching. Switching reloads the gallery and **never moves or copies archived files**.
 
-1. **Vault directory:** enter an absolute path and preview it. Choose an existing Vault v1 directory, an empty directory, or explicitly confirm creating a missing one. Use a local filesystem supporting hard links. Finish uploads, resolve pending receipts, and send or clear drafts before switching. Switching reloads the gallery and **never moves or copies archived files**.
-2. **Language:** follow host (`zh*` → Chinese, otherwise English), 简体中文, or English. Switching language preserves drafts.
-3. **Hover preview delay:** Off, 200, 400 (default), or 800 ms.
+**Interface & Display:** change language, hover delay, **Full-page card size**, **Side panel card size** or **Time & naming precision**. Display changes apply immediately without switching vaults or resending attachments.
+
+### `config.json` v1
+
+v0.4.7 reads v0.4.6 files without migration. Missing display fields use the defaults below; reading does not add them to the file. Older readers reject unknown fields, so v0.4.6 cannot read a file saved with new fields.
+
+| Field | Values and defaults |
+| --- | --- |
+| `schemaVersion` | `1` |
+| `revision` | Positive integer in a saved file; managed by IRIS to detect concurrent edits. |
+| `vaultDir` (optional) | Absolute directory; omitted until selected or adopted. |
+| `locale` | `"auto"` (default: Chinese for `zh*` hosts, otherwise English), `"zh"`, `"en"`. |
+| `hoverDwellMs` | `0` (off), `200`, `400` (default), `800`. |
+| `gridSizeGlobal` (optional) | Full-page Grid: `"small"`, `"medium"` (default), `"large"`. |
+| `gridSizeAux` (optional) | Side-pane Grid: `"small"`, `"medium"` (default), `"large"`. |
+| `showSeconds` (optional) | `true` (default) or `false` for gallery times and generated names. |
 
 The CLI, MCP server, and App share `~/.agy-iris/config.json`. Set `AGY_IRIS_CONFIG` to an absolute file path to isolate configuration. Vault resolution order (highest priority first):
 
@@ -149,7 +172,7 @@ For images that cannot be read losslessly in one pass, a new `verified-1:1` obse
 - Pure JavaScript with only `jpeg-js@0.4.4` and `pngjs@^7.0.0` at runtime.
 - Stdio MCP (`src/mcp-entry.mjs`) exposes 5 model tools; a negotiated MCP Apps (`2025-11-25`) session adds 15 App-only tools (20 total, including `iris_app_manage`) and `ui://iris/app.html`. The App calls `iris_app_prewarm` only if `iris_app_open` advertises `_meta["agy-iris/prewarm"]: 1`, and requests terminal per-item status only if `_meta["agy-iris/prewarm-result"]: 1` is also advertised. Older v0.3.0/v0.3.1 servers degrade cleanly.
 - `npm run build:app` compiles `app/` into a self-contained `assets/app.html` with one inline script and one inline stylesheet. No remote assets, CDN, CSS `@import`, source maps, `localStorage` or `IndexedDB`. Override locally only when debugging via `IRIS_APP_HTML`.
-- Both build and `node scripts/build-app.mjs --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Local builds warn at **480 KiB** (491,520 bytes) and fail **above 512 KiB** (524,288 bytes). CI uses the zero-write `--check`: a byte mismatch or size **≥ 480 KiB** fails. The v0.4.6 target is ≤455 KiB; `npm test` enforces a ≤458 KiB regression cap.
+- Both `npm run build:app` and `npm run build:app -- --check` report byte attribution for application, shared and vendor code, CSS, bundler overhead, HTML and inline transformations, plus the five largest JS and three largest CSS inputs. Option 2A keeps `node_modules` unmodified and `Other vendor: 0 B`. The v0.4.7 target is **≤ 464 KiB**; `npm test` enforces a **≤ 466 KiB** regression cap. CI's zero-write check requires a byte-exact match and **< 480 KiB**. Local builds warn at 480 KiB (491,520 bytes) and fail above 512 KiB (524,288 bytes).
 - Vault v1 layout: `blobs/` (immutable originals), `notes/` (authoritative JSON), `index.json` (rebuildable projection), `thumbs/` (default 500 items / 128 MiB via `AGY_IRIS_MAX_THUMBS`, `AGY_IRIS_MAX_THUMB_BYTES`), and `crops/` (default 120 items via `AGY_IRIS_MAX_CROPS`). Conversation aliases and cache/deletion counters are stored separately in `conversation-aliases.json` and `.iris-generations.json`.
 
 ### Offline browser tests
@@ -160,9 +183,10 @@ Set `IRIS_PLAYWRIGHT` to an existing Playwright package directory and `IRIS_CHRO
 
 ```sh
 npm run build:app
+npm run build:app -- --check
+node test/browser/edge-gallery.mjs       # layouts, display settings, selection and rename
+node test/browser/edge-pointer.mjs       # marquee, stable drag, expansion on drop and reordering
 node test/browser/delete-governance.mjs  # single and batch deletion, queue sync
-node test/browser/edge-gallery.mjs       # gallery, navigation and workspace layouts
-node test/browser/edge-pointer.mjs       # marquee, drag-and-drop and queue reordering
 ```
 
 ## Recovery and troubleshooting
@@ -178,7 +202,7 @@ node test/browser/edge-pointer.mjs       # marquee, drag-and-drop and queue reor
 
 ### Interrupted deployment
 
-Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.5`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
+Managed installs (`v0.1.3`, `v0.2.0`–`v0.2.5`, `v0.3.0`–`v0.3.2`, `v0.4.0`–`v0.4.6`) can upgrade without a vault migration. Modified or unmanaged files block replacement. Keep any permanent `v0.1.2` migration backup.
 
 A first install to a missing directory uses one rename, then syncs the parent directory where supported. Replacing an existing directory, even an empty one, uses two renames: old target to `previous`, then `next` to target. This is not an indivisible swap. The parent’s `.agy-iris-deploy-<hash>.tx.json` records the atomic replacement. A Windows in-place fallback is possible only if the first rename fails with `EBUSY` or `EPERM`, the old target is still intact, `previous` is absent and the installer has safely removed its own prepared transaction.
 

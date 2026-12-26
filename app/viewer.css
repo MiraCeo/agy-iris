@@ -27,6 +27,7 @@
 }
 .viewer-toolbar, .viewer-footer, .viewer-dialog-head { padding: 9px 12px; flex-wrap: wrap; }
 .viewer-toolbar { gap: 5px; }
+.viewer-toolbar .btn:not([aria-pressed=true]):not(:hover) { border-color: transparent; }
 .viewer-toolbar .btn[aria-pressed="true"], .viewer-card.is-active {
   background: color-mix(in srgb, var(--ink, var(--accent)) 9%, var(--panel));
   border-color: color-mix(in srgb, var(--ink, var(--accent)) 55%, var(--line));
@@ -36,7 +37,8 @@
   position: relative; isolation: isolate; overflow: clip;
   min-height: 0; touch-action: none; user-select: none;
   grid-row: 2;
-  background: var(--soft) radial-gradient(circle, color-mix(in srgb, var(--muted) 20%, transparent) .7px, transparent .9px) 0 0 / 14px 14px;
+  --dots: light-dark(color-mix(in srgb, var(--muted) 20%, transparent), color-mix(in srgb, var(--muted) 13%, transparent));
+  background: var(--soft) radial-gradient(circle, var(--dots) .7px, transparent .9px) 0 0 / 14px 14px;
   box-shadow: inset 0 1px 0 var(--line), inset 0 -1px 0 var(--line);
 }
 .viewer-stage:focus-visible { outline-offset: -3px; }
@@ -135,8 +137,12 @@
 .tile-rename-input:is(:focus,:focus-visible) {
   box-shadow: 0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent), 0 2px 8px #0002;
 }
+.tile-rename-input::placeholder { opacity: .72; }
+[data-layout=list] .tile-rename-input { line-height: 17px; padding-block: 0; }
 [data-layout=album] .tile-rename-input { left: 3px; width: calc(100% - 6px); bottom: 3px; }
 .tile[data-renaming] .tile-actions { display: none; }
+[data-layout=list] .tile[data-renaming] .tile-actions { display: flex; visibility: hidden; pointer-events: none; }
+.tile[data-renaming] :is(.tile-title-row,.tile-chip) { visibility: hidden; }
 .alias-dialog textarea { font: inherit; color: inherit; min-height: 6em; resize: vertical; }
 .metadata-form textarea {
   width: 100%; min-height: 36px; resize: vertical;

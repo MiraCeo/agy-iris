@@ -117,9 +117,11 @@ export function createAliasEditor(call, notify, refresh) {
     dialog.onkeydown = e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); };
     input.select();
 
+    let baseline = (item.alias ?? "").trim();
     async function run(read) {
       if (signal.aborted || save.disabled) return;
       const label = input.value.trim();
+      if (!read && baseline !== null && label === baseline) return close();
       // 80 Unicode scalar values imply at most 320 UTF-8 bytes.
       const problem = !read && invalidField(input.value, 80, msg("请使用不超过 80 个字符的单行名称，不含控制字符。"));
       if (problem) return setText(status, problem);
@@ -131,6 +133,7 @@ export function createAliasEditor(call, notify, refresh) {
           const last = page.breadcrumbs.at(-1);
           if (last.nodeId !== nodeId || !revisionValid(page.aliasRevision)) throw new Error();
           expectedAliasRevision = page.aliasRevision;
+          baseline = typeof last.alias === "string" ? last.alias.trim() : last.nameKey ? "" : null;
           setText(current, () => folderName(last));
           return;
         }
@@ -145,6 +148,7 @@ export function createAliasEditor(call, notify, refresh) {
         if (err.code === "ALIAS_CONFLICT") {
           // A conflict never resubmits. The user may inspect the current
           // name without losing the draft, then explicitly save again.
+          baseline = null;
           latest.hidden = false;
           if (revisionValid(err.details?.aliasRevision)) expectedAliasRevision = err.details.aliasRevision;
           setText(save, msg("重新保存"));

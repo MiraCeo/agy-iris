@@ -248,6 +248,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   expand.onclick = queue.expand;
   heading.append(title, count, note, state, retry, expand, clear);
   tray.append(heading, film);
+  root.dataset.compact = "false";
   root.replaceChildren(input, drop, jobs, tray);
 
   function render() {
@@ -258,6 +259,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
     const retryable = ["pending", "failed"].includes(pills.status);
     root.dataset.queued = String(!empty);
     tray.hidden = empty && !busy && !!pills.conversationId && !retryable;
+    root.dataset.clearing = String(tray.hidden && pills.status === "syncing");
     // Use the existing subtitle line rather than growing an empty tray.
     setText(subtitle, tray.hidden && pills.status === "syncing" ? msg("正在清空…") : hint);
     title.hidden = count.hidden = note.hidden = expand.hidden = film.hidden = empty;
@@ -565,6 +567,7 @@ export function createCapture({ root, call, loadImage, open, updateModelContext,
   render();
   return {
     attach, toggleFull, close: queue.close,
+    setCompact(value) { root.dataset.compact = String(Boolean(value)); },
     setFull: (entries, add) => pills.setFull(entries, add),
     reorder: ids => pills.reorder(ids),
     queueSnapshot: () => ({
